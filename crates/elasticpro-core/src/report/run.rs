@@ -1441,7 +1441,7 @@ The files {} ({}) are larger than the {cap_mb} MB a mail may carry (UI_REPORT_MA
             ReportKind::Volume => {
                 let today = day_key(local.date());
                 self.report_schedule_clusters(s).iter().all(|id| {
-                    self.volume_unreachable(id) || (store.read_state(id).last_scheduled_day.as_deref() == Some(today.as_str())
+                    self.volume_unreachable(id) || (store.read_state(id).tried_on(&today)
                         && !self.volume.runs.lock().get(id).is_some_and(|r| r.running))
                 })
             }

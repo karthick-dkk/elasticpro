@@ -1013,6 +1013,70 @@ with its digest, or, when it is gone or changed by then, named in `fileNote`. Th
 stream has its own share of the queue (2 000 of 20 000) and is evicted first when the queue
 is full: no other stream is ever pushed out for an alert.
 
+## Job scheduling — when the background jobs run
+
+Plain words for the operator; docs/JOBS.md has the contract. Since 0.3.103 (production: log delay
+measured only from 04:00 to 08:00, and some clusters' daily volume never measured):
+
+**Busy clusters.** Background jobs leave a busy cluster alone (a full search queue, a 429, or slow
+answers). Two things changed about *slow*:
+
+- A job's own heavy searches — the volume collection, the log delay measurement, a report — no
+  longer mark their cluster slow. Only other traffic does: the pages, the health poller. Before,
+  a job's 9-second search marked the cluster slow, the jobs then left it alone, and so nothing
+  ever sent the quick answers that end it: the cluster stayed "busy" all day and the jobs got
+  through only in the quiet early morning.
+- Slow ends by itself 10 minutes after the last slow answer, as well as after three quick ones.
+
+**Daily volume — measured within 24 hours.** Every enabled cluster with indices gets a
+successful daily volume measurement within 24 hours:
+
+- The day counts as done only when its run *succeeded* (`lastScheduledDay` in the cluster's
+  `state.json`). Before, the day was marked when the run began, so one failure lost the whole day.
+- A failed run is tried again 15 minutes later, then every hour, until it succeeds — after
+  midnight too, until the next day's run takes over (that run collects every day not yet final
+  anyway). The tries are kept in `state.json` (`dayTries`): a restart neither forgets them nor
+  hands out new ones, and a run that took the process down counts as a failed try (not again on
+  every restart).
+- A busy cluster's run waits for it to ease — 4 hours at most. Then it runs anyway: the
+  collection asks one thing at a time, and its backfill still pauses for query pressure.
+- An emergency stop, or a cluster that turned busy during the run, does not use up a try.
+- A person who cancels the run ends the day for that cluster, as before.
+- The mailed volume report waits for each cluster's first try of the day, not for every retry.
+
+Jobs › All jobs says each of these: "… is busy: …; tried again when it eases, or at 10:30 at the
+latest", "…; try 1 failed; tried again at 06:45 (then hourly until it succeeds)", or a note
+"ran though the cluster was still busy: its 4 h wait was over".
+
+**Log delay — on the clock.** The scheduled measurement runs in fixed slots of the server's clock,
+every `everyHours` from midnight (every 2 h: 00:00, 02:00, 04:00 …; an interval that does not
+divide 24 starts again at midnight):
+
+- The last slot begun is kept in `<data>/delay-sink-state.json`: a restart neither runs a slot
+  twice nor loses one. A slot whose run was cut short by the restart is run again once. Slots
+  missed while the server was down are not run one by one: the next run measures the last
+  interval, which is what they would have read.
+- A run still going when the next slot starts is not cut short; the slot runs as soon as it ends.
+- A cluster that cannot be read (a time-out, a refusal) is read again on its own: 5 minutes after
+  the run, and if that fails, 30 minutes after that; then it waits for the next slot. The other
+  clusters and the schedule are not moved. Before, a run in which every cluster timed out doubled
+  the whole schedule's interval — 4 h, 8 h, 16 h, up to a day — which is why production measured
+  only in the early morning.
+- Only a failure to *write* the measurements (the destination cluster, the history store or the
+  built-in store refused them) slows the schedule, and to every other slot at most (2× the
+  interval) after two such runs in a row. A run that writes ends it.
+- The measurement itself is unchanged: the same full query, the same window. Nothing is
+  estimated to make it cheaper.
+- A cluster that was not measured says so in the Log Delay page with the reason's code, e.g.
+  **not measured — TIMEOUT: the last run failed (…); last measured 3 h ago** — never its old
+  reading as a fresh one.
+- Arming (or changing) the schedule still never runs at once: the first run is the first slot at
+  least one interval later.
+- Jobs › All jobs lists each retry as its own run, with which clusters, which retry, and why.
+
+Writes stay gated twice: the measurement still needs the config to permit writes and an admin to
+have armed it; none of this changes either gate.
+
 ## Volume record — the message contract
 
 Index volume per day and per month, by field, for every cluster: the core collects it and keeps
@@ -1023,7 +1087,8 @@ short version.
 - **When**: hosted only, once a day at `collectAt` (server local time, `TZ` of the core; 06:00
   by default), from a 60 s tick started by the bridge binary (`volume daily: timer started`, an
   audit line with no user). A restart neither repeats today's run nor skips a missed one: the
-  local date of the last scheduled run is kept in each cluster's `state.json`. **Refresh now**
+  local date of the last scheduled run that *succeeded* is kept in each cluster's `state.json`,
+  with the day's tries while it has not (since 0.3.103 — "Job scheduling" below). **Refresh now**
   (`VOLUME_RUN`) runs at once, at most once a minute per cluster (`tooSoon`). Desktop has no
   timer; Indices › Summary asks for a run.
 - **What counts** (0.3.53): `indexPattern` (default `logstash-*`, comma-separated, no date part

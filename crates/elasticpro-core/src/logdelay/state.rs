@@ -863,12 +863,18 @@ impl Tracker {
     }
 
     /// Why the devices' states say nothing about the cluster now: it was never measured, or its
-    /// last run failed. `None`: measured.
+    /// last run failed. `None`: measured. A failure leads with its code (0.3.103) — "not measured —
+    /// TIMEOUT: the last run failed (…)" — the same code Jobs › run details gives it
+    /// (`jobs::detail::ErrorCode`), so the grid never shows a stale reading as a fresh one.
     pub fn not_measured(&self, now: i64) -> Option<String> {
         let Some(last) = self.last_run_ms else { return Some("never measured".into()) };
         let failed = self.last_failed.as_ref().filter(|f| f.at > last).map(|f| f.error.as_str())
             .or_else(|| self.last_read.as_ref().filter(|r| !r.complete && !r.is_partial()).and_then(|r| r.error.as_deref()))?;
-        Some(format!("the last run failed ({failed}); last measured {}", super::time::when(last, now)))
+        let code = match crate::jobs::detail::ErrorCode::of(failed) {
+            crate::jobs::detail::ErrorCode::Other => String::new(),
+            c => format!("not measured — {}: ", c.as_str()),
+        };
+        Some(format!("{code}the last run failed ({failed}); last measured {}", super::time::when(last, now)))
     }
 
     /// Open silences, every device.
@@ -1273,6 +1279,23 @@ mod tests {
     use super::*;
 
     const H: i64 = 3_600_000;
+
+    /// 0.3.103: a cluster whose last read timed out says so by code — never its old reading as
+    /// a fresh one.
+    #[test]
+    fn a_timed_out_cluster_is_not_measured_timeout() {
+        let mut t = Tracker { last_run_ms: Some(10 * H), ..Tracker::default() };
+        assert_eq!(t.not_measured(11 * H), None, "measured");
+        t.last_failed = Some(FailedRun { at: 12 * H, error: "page 1 failed 3 times (the request timed out after 120 s)".into() });
+        let why = t.not_measured(12 * H).expect("not measured");
+        assert!(why.starts_with("not measured — TIMEOUT: the last run failed (page 1 failed 3 times"), "{why}");
+        assert!(why.contains("last measured"), "{why}");
+        t.last_failed = Some(FailedRun { at: 12 * H, error: "timed out: the cluster took longer than 20 min to read: 10 devices read, the rest not measured this run".into() });
+        assert!(t.not_measured(12 * H).unwrap().starts_with("not measured — TIMEOUT:"));
+        t.last_failed = Some(FailedRun { at: 12 * H, error: "something odd".into() });
+        assert!(t.not_measured(12 * H).unwrap().starts_with("the last run failed (something odd)"), "no code is made up");
+        assert_eq!(Tracker::default().not_measured(0).as_deref(), Some("never measured"));
+    }
 
     fn r(device: &str, m: Option<f64>, run: i64) -> Reading {
         Reading { device: device.into(), docs: 10, arrival_ms: m.map(|_| run), event_ms: m.map(|x| run - (x * 60_000.0) as i64),

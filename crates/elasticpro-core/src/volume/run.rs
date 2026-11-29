@@ -26,6 +26,15 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+/// The timer's run of one cluster's day (0.3.103): the day it is for — what `lastScheduledDay`
+/// becomes when it succeeds — and whether it goes though its cluster is still busy, its 4 h
+/// wait over (`schedule::BUSY_WAIT_CAP_MS`).
+#[derive(Clone, Debug)]
+pub(crate) struct Scheduled {
+    pub day: String,
+    pub forced: bool,
+}
+
 /// When `id`'s daily run starts, local time: its `collectAt` plus its place in the half hour
 /// after it (`jobs::spread::scheduled_at`), never before `collectAt`. The timer's tick and the
 /// "next run" Volume and Jobs show both ask this, so they cannot disagree.
@@ -275,7 +284,14 @@ impl Core {
     pub(crate) fn volume_next_run_at(&self, id: &str, s: &VolumeSettings, st: &ClusterState, members: &[crate::jobs::spread::Member]) -> Option<i64> {
         self.edition().schedules().then(|| {
             let last = st.last_scheduled_day.as_deref().and_then(parse_day);
-            schedule::local_to_ms(schedule::next_run(schedule::local_now(), volume_start_at(members, id, s), last))
+            let next = schedule::local_to_ms(schedule::next_run(schedule::local_now(), volume_start_at(members, id, s), last));
+            // A failed day waiting for its retry (0.3.103): that is the next run.
+            let retry = st.day_tries.as_ref().filter(|t| t.tries > 0 && last.is_none_or(|l| parse_day(&t.day).is_some_and(|d| l < d)))
+                .and_then(|t| t.retry_at);
+            match retry {
+                Some(r) => Some(r.max(crate::fleet::now_ms() as i64)),
+                None => next,
+            }
         }).flatten()
     }
 
@@ -866,16 +882,17 @@ impl Core {
     /// Run one cluster in the background, behind the two-at-once limit. The caller has
     /// already marked it running.
     ///
-    /// `scheduled` is set for the timer's run: the cluster's `lastScheduledDay` before the
-    /// timer marked today. A scheduled run that ends at the emergency stop — while it waited
-    /// for its turn, before `_cat`, or with days left — puts that back, so the first tick
-    /// after the stop runs the cluster again. A run that finished, or failed for any other
-    /// reason, leaves today marked: at most one scheduled run a day.
+    /// `scheduled` is set for the timer's run: the day it is for (0.3.103: `lastScheduledDay`
+    /// becomes that day only when the run succeeds). Its try was counted when it began
+    /// (`schedule::DayTries`). A run that fails is tried again by the tick at its retry time
+    /// (15 min, then hourly); one that ends at the emergency stop, or fails because its cluster
+    /// turned busy, gives its try back and goes again on the first tick it may. A person's cancel
+    /// ends the day: the timer does not run it again today.
     /// `logged`: the scheduled run's part for this cluster in the run log (docs/JOBS.md); a
     /// Refresh now is not a run of the daily job.
     /// `final_margin_ms`: a day that ended less than this ago is left not final (a run moved into
     /// a heavy-job window too close to UTC midnight, `schedule::Shift`); 0 otherwise.
-    fn volume_spawn(self: &Arc<Self>, id: String, s: VolumeSettings, prune: bool, scheduled: Option<Option<String>>, logged: Option<crate::jobs::Run>,
+    fn volume_spawn(self: &Arc<Self>, id: String, s: VolumeSettings, prune: bool, scheduled: Option<Scheduled>, logged: Option<crate::jobs::Run>,
                     final_margin_ms: u64) {
         let core = self.clone();
         tokio::spawn(async move {
@@ -894,15 +911,46 @@ impl Core {
             let cancelled = logged.as_ref().and_then(crate::jobs::Run::cancel_asked)
                 .filter(|_| matches!(&result, Ok(c) if c.interrupted.is_some()));
             // Failed while its cluster is busy (a 429, answers over 8 s, a full search queue):
-            // deferred, and a scheduled run is tried again once the cluster eases.
+            // deferred, and a scheduled run is tried again once the cluster eases — unless it went
+            // because its 4 h busy wait was over: then it is a failed try like any other.
             let failed = match &result {
                 Err(_) => true,
                 Ok(c) => c.error.is_some() && c.interrupted.is_none(),
             };
-            let busy = if failed { core.cluster_busy(&id) } else { None };
-            if let (Some(_), Some(prev), Some(store)) = (&busy, &scheduled, &core.volume.store) {
-                let _ = store.update_state(&id, |st| st.last_scheduled_day = prev.clone());
+            let forced = scheduled.as_ref().is_some_and(|s| s.forced);
+            let busy = if failed && !forced { core.cluster_busy(&id) } else { None };
+            // The day's record (0.3.103): done only on success; a failed try keeps the retry time
+            // it was given when it began; a stop or a busy cluster gives the try back.
+            let ok = matches!(&result, Ok(c) if c.error.is_none() && c.interrupted.is_none());
+            let interrupted = matches!(&result, Ok(c) if c.interrupted.is_some());
+            let mut day_after: Option<schedule::DayTries> = None;
+            if let (Some(sch), Some(store)) = (&scheduled, &core.volume.store) {
+                let r = store.update_state(&id, |st| {
+                    if ok || cancelled.is_some() {
+                        if st.last_scheduled_day.as_deref().is_none_or(|l| l < sch.day.as_str()) {
+                            st.last_scheduled_day = Some(sch.day.clone());
+                        }
+                        if st.day_tries.as_ref().is_some_and(|t| t.day.as_str() <= sch.day.as_str()) {
+                            st.day_tries = None;
+                        }
+                    } else if busy.is_some() || interrupted {
+                        // The busy wait's start is the tick's to set, by the tick's own clock, when it
+                        // next finds the cluster busy.
+                        let mut t = schedule::DayTries::for_day(st.day_tries.as_ref(), &sch.day);
+                        t.give_back();
+                        st.day_tries = Some(t);
+                    }
+                });
+                day_after = r.ok().and_then(|st| st.day_tries).filter(|t| t.day == sch.day);
             }
+            // When a failed scheduled run goes again, in the run log's words.
+            let retry_words = day_after.as_ref().filter(|_| failed && busy.is_none())
+                .and_then(|t| t.retry_at.map(|at| format!("try {} failed; tried again at {} ({})", t.tries, schedule::local_hhmm(at),
+                                                         if t.tries <= 1 { "then hourly until it succeeds" } else { "hourly until it succeeds" })));
+            let busy_words = day_after.as_ref().and_then(|t| t.busy_since).map(|since| {
+                format!("tried again when it eases, or at {} at the latest (after a 4 h wait it runs anyway, one request at a time)",
+                        schedule::local_hhmm(since + schedule::BUSY_WAIT_CAP_MS))
+            }).unwrap_or_else(|| "tried again when it eases".into());
             match &result {
                 _ if cancelled.is_some() => {
                     if let Some(store) = &core.volume.store {
@@ -921,12 +969,7 @@ impl Core {
                     let why = if scheduled.is_some() { format!("{why}; the scheduled run is tried again when the stop is over") } else { why };
                     tracing::info!(cluster = %id, reason = %why, "volume daily: run ended at the emergency stop");
                     if let Some(store) = &core.volume.store {
-                        let _ = store.update_state(&id, |st| {
-                            if let Some(prev) = &scheduled {
-                                st.last_scheduled_day = prev.clone();
-                            }
-                            st.last_error = Some(why.clone());
-                        });
+                        let _ = store.update_state(&id, |st| st.last_error = Some(why.clone()));
                     }
                 }
                 // The day's capacity measurements, once a day: after the scheduled run only.
@@ -945,15 +988,21 @@ impl Core {
                     _ if busy.is_some() => {
                         let b = busy.clone().unwrap_or_else(|| crate::jobs::load::Busy { cluster: id.clone(), signal: String::new(), reason: String::new(), since: None });
                         core.jobs.mark_waiting(crate::jobs::VOLUME_DAILY, &id, &rid);
-                        Outcome::deferred(format!("{id} is busy: {}; tried again when it eases", b.reason), searched)
+                        let words = if scheduled.is_some() { busy_words.clone() } else { "tried again when it eases".into() };
+                        Outcome::deferred(format!("{id} is busy: {}; {words}", b.reason), searched)
                     }
-                    Err(e) => Outcome::failed(e.clone(), None),
+                    Err(e) => Outcome::failed(match &retry_words { Some(w) => format!("{e}; {w}"), None => e.clone() }, None),
                     // The emergency stop: the scheduled run is tried again when it is over.
                     Ok(c) if c.interrupted.is_some() => Outcome::deferred(c.error.clone().or_else(|| c.interrupted.clone()).unwrap_or_default(), Some(c.searched)),
                     Ok(c) => {
                         let o = match &c.error {
-                            Some(e) => Outcome::failed(e.clone(), Some(c.searched)),
+                            Some(e) => Outcome::failed(match &retry_words { Some(w) => format!("{e}; {w}"), None => e.clone() }, Some(c.searched)),
                             None => Outcome::completed(Some(c.searched)),
+                        };
+                        let o = if forced && c.error.is_none() {
+                            o.with_note(Some("ran though the cluster was still busy: its 4 h wait was over (one request at a time)".into()))
+                        } else {
+                            o
                         };
                         // The run log says what the backfill did (docs/JOBS.md "Volume backfill"),
                         // and, the timer's run paused for pressure, where it moved (quiet hours).
@@ -963,6 +1012,10 @@ impl Core {
                         let note = match (b.and_then(backfill::Status::note), moved) {
                             (Some(n), Some(m)) => Some(format!("{n}; {m}")),
                             (n, m) => n.or(m),
+                        };
+                        let note = match (o.note.clone(), note) {
+                            (Some(f), Some(n)) => Some(format!("{f}; {n}")),
+                            (f, n) => f.or(n),
                         };
                         o.with_note(note)
                             .with_count(crate::jobs::COUNT_BACKFILLED, b.map_or(0, |b| b.filled))
@@ -1494,8 +1547,8 @@ impl Core {
         for spec in specs {
             let id = spec.id;
             let r = self.volume_resolve(raw.as_ref(), Some(&id), None);
-            let prev = store.read_state(&id).last_scheduled_day;
-            let last = prev.as_deref().and_then(parse_day);
+            let st = store.read_state(&id);
+            let last = st.last_scheduled_day.as_deref().and_then(parse_day);
             // A backfill moved to the cluster's quietest hour (docs/JOBS.md "Quiet hours"): its
             // run goes when that hour comes, outside the daily schedule.
             if self.volume_quiet_backfill_due(&id, &spec.collection, &r.settings, local) {
@@ -1527,7 +1580,23 @@ impl Core {
                     }
                 }
             };
-            if !due || self.volume_unreachable(&id) {
+            // 0.3.103, within 24 h: the day is done only once it succeeded. A day whose try failed
+            // waits for its retry time (15 min, then hourly) — and once that comes, it goes even
+            // past midnight, before the next day's place (`schedule::retry_due`).
+            let now = schedule::local_to_ms(local).unwrap_or_else(|| crate::fleet::now_ms() as i64);
+            if due && schedule::retry_pending(st.day_tries.as_ref(), &day_key(mark), now).is_some() {
+                continue;
+            }
+            if !due {
+                match schedule::retry_due(st.day_tries.as_ref(), last, now) {
+                    Some(d) => {
+                        mark = d;
+                        margin_ms = 0;
+                    }
+                    None => continue,
+                }
+            }
+            if self.volume_unreachable(&id) {
                 continue;
             }
             // Its heavy-job hours (Edit cluster › Collection): a hard rule. Not marked, so it
@@ -1543,10 +1612,34 @@ impl Core {
             self.jobs.ease_signal(crate::jobs::VOLUME_DAILY, &id, "hours");
             // Busy (docs/JOBS.md "Busy clusters"): not marked, so it waits, with one deferred
             // run saying why, and is collected on the first tick after it eases; the other
-            // clusters carry on.
+            // clusters carry on. At most 4 h (0.3.103): the wait's start is kept with the day, and
+            // past it the run goes anyway — the collection asks one thing at a time.
+            let today = day_key(mark);
+            let mut forced = false;
             if let Some(b) = self.cluster_busy(&id) {
-                self.jobs.defer(crate::jobs::VOLUME_DAILY, crate::jobs::Trigger::Timer, &b, crate::fleet::now_ms());
-                continue;
+                let since = match st.day_tries.as_ref().filter(|t| t.day == today).and_then(|t| t.busy_since) {
+                    Some(s) => s,
+                    None => {
+                        let _ = store.update_state(&id, |st| {
+                            let mut t = schedule::DayTries::for_day(st.day_tries.as_ref(), &today);
+                            t.busy_since.get_or_insert(now);
+                            st.day_tries = Some(t);
+                        });
+                        now
+                    }
+                };
+                match schedule::busy_wait_until(since, now) {
+                    Some(until) => {
+                        let words = format!("{id} is busy: {}; tried again when it eases, or at {} at the latest (after a 4 h wait it runs anyway, one request at a time)",
+                                            b.reason, schedule::local_hhmm(until));
+                        self.jobs.defer_with(crate::jobs::VOLUME_DAILY, crate::jobs::Trigger::Timer, &b, Some(words), crate::fleet::now_ms());
+                        continue;
+                    }
+                    None => {
+                        tracing::warn!(cluster = %id, reason = %b.reason, "volume daily: busy for 4 h; the day's run goes anyway, one request at a time");
+                        forced = true;
+                    }
+                }
             }
             self.jobs.eased(crate::jobs::VOLUME_DAILY, &id);
             let begin = {
@@ -1562,10 +1655,14 @@ impl Core {
             if !begin {
                 continue;
             }
-            // Marked before the run, not after: a run that crashes the process must not be
-            // started again by every restart. A run that ends at the stop puts `prev` back.
-            let today = day_key(mark);
-            if store.update_state(&id, |st| st.last_scheduled_day = Some(today.clone())).is_err() {
+            // The try is counted before the run, with its retry time: a run that takes the process
+            // down is a failed try, tried again on the same rule — not again by every restart. The
+            // day itself is marked only when the run succeeds (`volume_spawn`).
+            if store.update_state(&id, |st| {
+                let mut t = schedule::DayTries::for_day(st.day_tries.as_ref(), &today);
+                t.begin(now);
+                st.day_tries = Some(t);
+            }).is_err() {
                 if let Some(r) = self.volume.runs.lock().get_mut(&id) {
                     r.running = false;
                 }
@@ -1579,7 +1676,7 @@ impl Core {
                 tracing::info!(cluster = %id, margin_min = margin_ms / 60_000,
                                "volume daily: run in the heavy-job window too soon after UTC midnight; a day that ended within the margin stays not final");
             }
-            self.volume_spawn(id.clone(), r.settings, prune, Some(prev), Some(part), margin_ms);
+            self.volume_spawn(id.clone(), r.settings, prune, Some(Scheduled { day: today, forced }), Some(part), margin_ms);
             started.push(id);
         }
         started

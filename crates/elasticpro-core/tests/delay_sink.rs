@@ -239,6 +239,30 @@ async fn the_schedule_survives_a_restart_but_the_run_history_does_not() {
     assert!(res["blocked"].as_str().unwrap_or("").contains("primed"), "{res}");
 }
 
+/// 0.3.103: the schedule sits on the server clock and its state is on disk — a restart answers
+/// the same next slot, it does not run at once (before, every restart ran immediately).
+#[tokio::test]
+async fn the_wall_clock_slot_survives_a_restart() {
+    let dir = TempDir::new("sink-slot-restart");
+    let srv = cluster().await;
+    let due = {
+        let c = core(&dir, Edition::Hosted);
+        let s = admin(&c).await;
+        prime(&c, &s, &srv.url(), false).await;
+        let res = arm(&c, &s).await;
+        res["state"]["nextDueAt"].as_i64().expect("a due time")
+    };
+    assert!(dir.0.join("delay-sink-state.json").exists(), "the schedule's state is kept");
+    // On the hour, an interval out at least: every 2 h from local midnight.
+    let now = elasticpro_core::delay_sink::now_ms();
+    assert!(due >= now + 2 * 3_600_000 - 60_000 && due <= now + 4 * 3_600_000 + 60_000, "{due} vs {now}");
+    assert_eq!(due % 3_600_000 % 60_000, 0, "a slot starts on a whole minute");
+    let c = core(&dir, Edition::Hosted);
+    let s = sign_in(&c).await;
+    let res = c.handle(json!({ "type": "DELAY_SINK_GET", "session": &s })).await;
+    assert_eq!(res["state"]["nextDueAt"].as_i64(), Some(due), "the same slot after the restart, not now: {res}");
+}
+
 #[tokio::test]
 async fn a_config_that_cannot_work_is_refused_at_the_point_of_arming() {
     let dir = TempDir::new("sink-bad");
