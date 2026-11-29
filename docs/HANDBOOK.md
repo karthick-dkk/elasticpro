@@ -606,6 +606,21 @@ until removed, with a reason. They are the team's, kept on the server in
 | `SILENCE_SET {scope, target, minutes?, reason?}` | operator | `{ok, silence, silences}`; no `minutes` = until removed; at most 7 days timed; one silence per target (a new one replaces it); `forbidden` for a cluster the caller cannot see (an alert key's cluster is the longest known cluster id it starts with) |
 | `SILENCE_CLEAR {id}` | operator | `{ok, silences}`; `forbidden` / `not_found` |
 
+**Log availability notes** are people's comments on a stretch of days of one log family on the Log
+availability map ("down for maintenance", "the January migration"). Like silences they are the
+team's: `<data dir>/logmap-notes.json` (0600, rewritten atomically), with who wrote each and when.
+An edit keeps the text it replaced in `history`; a cleared note is **not erased** — it is marked
+`removed {by, at}` and left in the file for audit, and is no longer listed. At most 20 000 notes in
+the file (cleared ones count) and 200 edits on one note, then `too_many`. Set and clear are audited
+(`target: "audit"`), are in the activity log, and are alert-stream records for the history store
+(docs/HISTORY.md: `log_noted`, `log_note_edited`, `log_note_cleared`). `by` is the signed-in name.
+
+| Message | Role | Answer |
+|---|---|---|
+| `LOGMAP_NOTE_LIST {cluster}` | user | `{ok, notes: [{id, cluster, family, from, to, text, by, at, history: [{text, by, at}]}]}` — the live notes of that cluster, oldest period first; `forbidden` for a cluster the caller cannot see |
+| `LOGMAP_NOTE_SET {cluster, family, from, to, text, id?}` | operator | `{ok, note, notes}`. No `id`: a new note. With `id`: an edit — the previous `{text, by, at}` is pushed onto `history`, then text, by and at are replaced (family and period stay the note's). `bad_request`: text trimmed 1–1000 characters, family 1–200, `from`/`to` real calendar days `YYYY-MM-DD`, `from` ≤ `to`. `forbidden` for a cluster the caller cannot see; `not_found` for an unknown id, a cleared one, or one of another cluster |
+| `LOGMAP_NOTE_CLEAR {id}` | operator | `{ok, notes}` (that cluster's live notes); `not_found` / `forbidden` |
+
 ## REST console — tabs and saved queries
 
 Up to ten tabs, each with its own request and its last response; the tabs are remembered in

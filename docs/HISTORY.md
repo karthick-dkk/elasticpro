@@ -246,7 +246,7 @@ still refuses one). Code: `crates/elasticpro-core/src/data_routing.rs`; settings
 |---|---|---|---|
 | **history** | volume, capacity, log-delay records | the volume record's month files (`keepMonths`, default 13); the delay measurement is written to a cluster or the store, never kept locally | `<prefix>-volume-YYYY.MM`, `-capacity-YYYY.MM`, `-delay-YYYY.MM`, as above |
 | **reports** | generated report files and the job history | `<data>/reports/` (`KEEP_FILE_DAYS` 7 for files, `KEEP_FINISHED` 200 jobs in `jobs.json`) | `<prefix>-reports-YYYY`, `_id` = the job id, one document per job that ended |
-| **alerts** | acknowledged, silenced, and what the pages saw raised and cleared | `acks.json`, `silences.json` (the live state) | `<prefix>-alerts-YYYY`, `_id` = `<event>\|<key>\|<at>` |
+| **alerts** | acknowledged, silenced, log availability notes, and what the pages saw raised and cleared | `acks.json`, `silences.json`, `logmap-notes.json` (the live state) | `<prefix>-alerts-YYYY`, `_id` = `<event>\|<key>\|<at>` |
 
 | Mode | Meaning |
 |---|---|
@@ -277,7 +277,10 @@ an overwrite; an existing one is accepted only when it is ElasticPro's for that 
   rule, level, by, at, day, reason, note, until, approx, reportedBy, writtenAt`. Events the core
   witnesses: `acknowledged` / `unacknowledged` / `ack_cleared` (`ACK_SET`, `ACK_CLEAR`,
   `PLAY_NODE_FORGET`), `silenced` / `unsilenced` (`SILENCE_SET`, `SILENCE_CLEAR`; the key is the
-  alert's for an alert silence, the cluster id for a cluster-wide one). The core evaluates no
+  alert's for an alert silence, the cluster id for a cluster-wide one), and a log availability
+  note's `log_noted` / `log_note_edited` / `log_note_cleared` (`LOGMAP_NOTE_SET`, `LOGMAP_NOTE_CLEAR`;
+  key `<clusterId>:logmap:<family>:<from>..<to>`, scope `logmap`, target the family, `note` the
+  text; the built-in record is `logmap-notes.json`, where a cleared note stays). The core evaluates no
   alert itself, so `raised` and `cleared` come from the page that saw them (`ALERT_EVENTS_PUT`,
   below): `reportedBy` names whose page, `approx` says the start may have been missed, and the
   same event for the same key from another page within 15 minutes is dropped as a duplicate.

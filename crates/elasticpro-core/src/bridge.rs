@@ -311,6 +311,8 @@ pub struct Core {
     /// Each person's notification history. See `notify`.
     notify: crate::notify::NotifyStore,
     silences: crate::silences::Silences,
+    /// People's comments on log availability periods. See `logmap_notes`.
+    logmap_notes: crate::logmap_notes::LogmapNotes,
     /// Each cluster's type, ULM bucket and whether SLM is expected (hosted). See `cluster_meta`.
     pub(crate) cluster_meta: crate::cluster_meta::ClusterMeta,
     saved_queries: crate::saved_queries::SavedQueries,
@@ -988,6 +990,7 @@ impl Core {
             read_cache: crate::inflight::ReadCache::default(),
             flights: Arc::new(crate::inflight::Flights::default()),
             silences: crate::silences::Silences::open(data_dir_for_notify.as_ref().map(|d| d.join("silences.json"))),
+            logmap_notes: crate::logmap_notes::LogmapNotes::open(data_dir_for_notify.as_ref().map(|d| d.join(crate::logmap_notes::FILE))),
             cluster_meta: crate::cluster_meta::ClusterMeta::open(
                 data_dir_for_notify.as_ref().filter(|_| hosted).map(|d| d.join(crate::cluster_meta::META_FILE))),
             plan_templates: Core::plan_templates_store(edition, data_dir_for_notify.as_deref()),
@@ -1656,6 +1659,7 @@ impl Core {
                     },
                 }
             }
+            "LOGMAP_NOTE_LIST" | "LOGMAP_NOTE_SET" | "LOGMAP_NOTE_CLEAR" => self.logmap_note_msg(&t, &msg, caller.as_ref()),
             "TUNNELS" => json!({ "ok": true, "tunnels": self.tunnels_for(caller.as_ref()).await }),
             "TUNNEL_RECONNECT" => {
                 let id = msg.get("jumpId").and_then(|v| v.as_str()).unwrap_or("");
@@ -2095,6 +2099,69 @@ impl Core {
             }
         }
         json!({ "ok": true, "clusters": out })
+    }
+
+    /// `LOGMAP_NOTE_LIST {cluster}` (user), `LOGMAP_NOTE_SET {cluster, family, from, to, text, id?}`
+    /// and `LOGMAP_NOTE_CLEAR {id}` (operator): people's comments on log availability periods
+    /// (`logmap_notes`), on the clusters the caller sees. Set and clear are audited and are
+    /// alert-stream records for the history store, like silences (docs/HISTORY.md).
+    fn logmap_note_msg(&self, t: &str, msg: &Value, caller: Option<&Caller>) -> Value {
+        use crate::logmap_notes::{Note, NoteError};
+        let s = |k: &str| msg.get(k).and_then(Value::as_str).unwrap_or("");
+        let visible = |cluster: &str| self.fleet_visible(caller).iter().any(|c| c == cluster);
+        let by = caller.map(|c| c.name.clone()).unwrap_or_else(|| "local".into());
+        let refuse = |e: NoteError| json!({ "ok": false, "kind": e.kind(), "message": e.message() });
+        let event = |event: &str, n: &Note, at: u64| crate::data_routing::AlertEvent {
+            event: event.into(), key: format!("{}:logmap:{}:{}..{}", n.cluster, n.family, n.from, n.to),
+            cluster_id: Some(n.cluster.clone()), scope: Some("logmap".into()), target: Some(n.family.clone()),
+            by: by.clone(), at, note: Some(n.text.clone()),
+            ..crate::data_routing::AlertEvent::default()
+        };
+        match t {
+            "LOGMAP_NOTE_LIST" => {
+                let cluster = s("cluster").trim();
+                if !visible(cluster) {
+                    return json!({ "ok": false, "kind": "forbidden", "message": "that is not a cluster you can see" });
+                }
+                json!({ "ok": true, "notes": self.logmap_notes.list(cluster) })
+            }
+            "LOGMAP_NOTE_SET" => {
+                let cluster = s("cluster").trim();
+                if !visible(cluster) {
+                    return json!({ "ok": false, "kind": "forbidden", "message": "that is not a cluster you can see" });
+                }
+                let id = msg.get("id").and_then(Value::as_str);
+                let edit = id.is_some_and(|i| !i.trim().is_empty());
+                let draft = crate::logmap_notes::Draft { family: s("family"), from: s("from"), to: s("to"), text: s("text") };
+                match self.logmap_notes.set(cluster, id, draft, &by) {
+                    Ok(n) => {
+                        tracing::info!(target: "audit", user = %by, cluster = %n.cluster, family = %n.family, from = %n.from, to = %n.to,
+                                       id = %n.id, edit, "log availability note {}", if edit { "edited" } else { "added" });
+                        self.routing_alert_event(event(if edit { "log_note_edited" } else { "log_noted" }, &n, n.at));
+                        json!({ "ok": true, "note": n, "notes": self.logmap_notes.list(cluster) })
+                    }
+                    Err(e) => refuse(e),
+                }
+            }
+            _ => {
+                let id = s("id").trim();
+                match self.logmap_notes.get(id) {
+                    None => refuse(NoteError::NotFound),
+                    Some(n) if !visible(&n.cluster) =>
+                        json!({ "ok": false, "kind": "forbidden", "message": "that note is for a cluster you cannot see" }),
+                    Some(_) => match self.logmap_notes.clear(id, &by) {
+                        Ok(n) => {
+                            tracing::info!(target: "audit", user = %by, cluster = %n.cluster, family = %n.family, from = %n.from, to = %n.to,
+                                           id = %n.id, "log availability note cleared");
+                            let at = n.removed.as_ref().map_or_else(crate::fleet::now_ms, |r| r.at);
+                            self.routing_alert_event(event("log_note_cleared", &n, at));
+                            json!({ "ok": true, "notes": self.logmap_notes.list(&n.cluster) })
+                        }
+                        Err(e) => refuse(e),
+                    },
+                }
+            }
+        }
     }
 
     /// The live silences this caller may see.
