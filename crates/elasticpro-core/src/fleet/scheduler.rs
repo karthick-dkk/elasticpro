@@ -163,6 +163,9 @@ pub struct Slowed {
     pub reason: String,
     pub level: u32,
     pub quick: u32,
+    /// The last slow answer: the busy rule (`jobs::load::busy`) stops counting it
+    /// `jobs::load::SLOW_EXPIRE_MS` after this.
+    pub last_at: u64,
 }
 
 pub const BACKOFF_FIRST_MS: u64 = 60_000;
@@ -276,8 +279,9 @@ impl State {
         match slow {
             Some(reason) => {
                 let s = self.slowed.entry(cluster.to_string())
-                    .or_insert(Slowed { since: now, reason: String::new(), level: 0, quick: 0 });
+                    .or_insert(Slowed { since: now, reason: String::new(), level: 0, quick: 0, last_at: now });
                 s.level = (s.level + 1).min(4);
+                s.last_at = now;
                 s.reason = reason;
                 s.quick = 0;
             }

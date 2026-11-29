@@ -161,6 +161,88 @@ pub fn next_run(local_now: NaiveDateTime, collect_at: NaiveTime, last: Option<Na
     today.and_time(collect_at)
 }
 
+/* ------------------------------ within 24 hours (0.3.103) ------------------------------ */
+
+/// After a failed try the day's run is tried again this soon…
+pub const RETRY_FIRST_MS: i64 = 15 * 60_000;
+/// …and after that every hour, until it succeeds or the next day's run takes over.
+pub const RETRY_LATER_MS: i64 = 60 * 60_000;
+/// A busy cluster's run waits this long at most; past it the run goes anyway — the collection
+/// asks one thing at a time, and its backfill still pauses for query pressure.
+pub const BUSY_WAIT_CAP_MS: i64 = 4 * 3_600_000;
+
+/// A day's scheduled run that has not succeeded yet, kept in the cluster's `state.json` so a
+/// restart neither forgets it nor hands it a fresh set of tries. Gone once the day succeeds.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DayTries {
+    /// The day the run is for (`YYYY-MM-DD`, what `lastScheduledDay` becomes on success).
+    pub day: String,
+    /// Tries started for it. Counted before the run begins, so a run that takes the process down
+    /// is a failed try — retried on the same rule, not again by every restart.
+    pub tries: u32,
+    /// When it is tried again (epoch ms), after a try that failed. `None`: as soon as it may go.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<i64>,
+    /// Since when it has waited for its busy cluster (epoch ms): the wait ends at
+    /// `BUSY_WAIT_CAP_MS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy_since: Option<i64>,
+}
+
+/// How long after the `tries`-th failed try the next one goes.
+pub fn retry_wait_ms(tries: u32) -> i64 {
+    if tries <= 1 { RETRY_FIRST_MS } else { RETRY_LATER_MS }
+}
+
+impl DayTries {
+    /// These tries, when they are for `day`; a fresh set otherwise.
+    pub fn for_day(t: Option<&DayTries>, day: &str) -> DayTries {
+        t.filter(|t| t.day == day).cloned().unwrap_or_else(|| DayTries { day: day.to_string(), ..DayTries::default() })
+    }
+
+    /// A try begins at `now_ms`: counted, and its retry time set now — a run that never reports
+    /// back (the process went down) is retried at that time.
+    pub fn begin(&mut self, now_ms: i64) {
+        self.tries += 1;
+        self.retry_at = Some(now_ms + retry_wait_ms(self.tries));
+    }
+
+    /// The try ended for a reason that passes and is not the cluster's fault to count (the
+    /// emergency stop; a cluster that turned busy): given back, tried again as soon as it may go.
+    pub fn give_back(&mut self) {
+        self.tries = self.tries.saturating_sub(1);
+        self.retry_at = None;
+    }
+}
+
+/// Whether the day `day`'s run waits for its retry at `now_ms`: the time it waits for, if so.
+pub fn retry_pending(t: Option<&DayTries>, day: &str, now_ms: i64) -> Option<i64> {
+    t.filter(|t| t.day == day).and_then(|t| t.retry_at).filter(|at| *at > now_ms)
+}
+
+/// An earlier day whose run failed and whose retry has come, though the day's own place has
+/// passed (after midnight, before `collectAt`): that day, to run for now. `last`: the last day
+/// that succeeded.
+pub fn retry_due(t: Option<&DayTries>, last: Option<NaiveDate>, now_ms: i64) -> Option<NaiveDate> {
+    let t = t?;
+    let day = parse_day(&t.day)?;
+    (t.tries > 0 && last.is_none_or(|l| l < day) && t.retry_at.is_some_and(|at| at <= now_ms)).then_some(day)
+}
+
+/// What a busy cluster's due run does at `now_ms`, having waited since `busy_since`: `Some(until)`
+/// — it waits, at most until then; `None` — the wait is over, it runs anyway.
+pub fn busy_wait_until(busy_since: i64, now_ms: i64) -> Option<i64> {
+    let until = busy_since + BUSY_WAIT_CAP_MS;
+    (now_ms < until).then_some(until)
+}
+
+/// `HH:MM` of an epoch ms in the server's zone, for the run log's words.
+pub fn local_hhmm(ms: i64) -> String {
+    use chrono::TimeZone;
+    chrono::Local.timestamp_millis_opt(ms).earliest().map(|d| d.format("%H:%M").to_string()).unwrap_or_else(|| "—".into())
+}
+
 /// The server's local time now (TZ of the process; UTC when the zone is unknown).
 pub fn local_now() -> NaiveDateTime {
     chrono::Local::now().naive_local()
@@ -329,6 +411,54 @@ mod tests {
         // Down for days: still one run, not one per missed day.
         assert!(is_due(at("2026-10-29 09:30"), six, Some(d("2026-10-20"))));
         assert!(!is_due(at("2026-10-29 09:31"), six, Some(d("2026-10-29"))));
+    }
+
+    /// 0.3.103: the day is done only after it succeeded; a failed try is tried again 15 min later,
+    /// then hourly; a restart keeps the count (it is in `state.json`).
+    #[test]
+    fn a_failed_day_is_tried_again_15_min_then_hourly() {
+        let at_ms = |s: &str| at(s).and_utc().timestamp_millis();
+        let mut t = DayTries::for_day(None, "2026-10-29");
+        t.begin(at_ms("2026-10-29 06:00"));
+        assert_eq!(t.retry_at, Some(at_ms("2026-10-29 06:15")));
+        assert_eq!(retry_pending(Some(&t), "2026-10-29", at_ms("2026-10-29 06:14")), Some(at_ms("2026-10-29 06:15")), "waits for its retry");
+        assert_eq!(retry_pending(Some(&t), "2026-10-29", at_ms("2026-10-29 06:15")), None, "then goes");
+        // Through JSON, as a restart reads it: the same tries.
+        let back: DayTries = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+        assert_eq!(back, t);
+        let mut t = back;
+        t.begin(at_ms("2026-10-29 06:15"));
+        assert_eq!(t.retry_at, Some(at_ms("2026-10-29 07:15")), "then hourly");
+        t.begin(at_ms("2026-10-29 07:15"));
+        assert_eq!((t.tries, t.retry_at), (3, Some(at_ms("2026-10-29 08:15"))));
+        // A stop, or a cluster that turned busy, gives the try back: tried as soon as it may go.
+        t.give_back();
+        assert_eq!((t.tries, t.retry_at), (2, None));
+        // Another day's tries are not these.
+        assert_eq!(DayTries::for_day(Some(&t), "2026-10-30").tries, 0);
+        assert_eq!(retry_pending(Some(&t), "2026-10-30", at_ms("2026-10-29 06:00")), None);
+    }
+
+    /// A day still failing at midnight is tried at its retry time, before the next day's
+    /// `collectAt` — the measurement comes within 24 h.
+    #[test]
+    fn a_failed_day_is_retried_after_midnight() {
+        let at_ms = |s: &str| at(s).and_utc().timestamp_millis();
+        let t = DayTries { day: "2026-10-29".into(), tries: 5, retry_at: Some(at_ms("2026-10-30 01:00")), busy_since: None };
+        assert_eq!(retry_due(Some(&t), Some(d("2026-10-28")), at_ms("2026-10-30 00:59")), None);
+        assert_eq!(retry_due(Some(&t), Some(d("2026-10-28")), at_ms("2026-10-30 01:00")), Some(d("2026-10-29")));
+        assert_eq!(retry_due(Some(&t), Some(d("2026-10-29")), at_ms("2026-10-30 01:00")), None, "it succeeded since");
+        assert_eq!(retry_due(Some(&DayTries { retry_at: None, ..t.clone() }), None, at_ms("2026-10-30 01:00")), None, "nothing to retry");
+        assert_eq!(retry_due(Some(&DayTries { tries: 0, ..t }), None, at_ms("2026-10-30 01:00")), None, "never tried");
+    }
+
+    /// A busy cluster's run waits at most 4 h, then goes anyway.
+    #[test]
+    fn a_busy_wait_is_capped_at_four_hours() {
+        let at_ms = |s: &str| at(s).and_utc().timestamp_millis();
+        let since = at_ms("2026-10-29 06:00");
+        assert_eq!(busy_wait_until(since, at_ms("2026-10-29 09:59")), Some(at_ms("2026-10-29 10:00")));
+        assert_eq!(busy_wait_until(since, at_ms("2026-10-29 10:00")), None, "four hours: run anyway");
     }
 
     #[test]

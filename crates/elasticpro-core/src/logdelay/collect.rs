@@ -229,7 +229,7 @@ impl Core {
                 break;
             }
             if begun.elapsed() >= crate::delay_sink::CLUSTER_READ_MAX {
-                out.error = Some(format!("the cluster took longer than {} min to read: {} devices read, the rest not measured this run",
+                out.error = Some(format!("timed out: the cluster took longer than {} min to read: {} devices read, the rest not measured this run",
                                          crate::delay_sink::CLUSTER_READ_MAX.as_secs() / 60, out.readings.len()));
                 break;
             }

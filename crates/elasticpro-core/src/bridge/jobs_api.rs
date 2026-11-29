@@ -136,6 +136,7 @@ impl Core {
         match d.next_run {
             NextRun::OnRequest => none("runs when a person asks"),
             NextRun::DelaySink => {
+                self.delay_sink_refresh_next_due();
                 let s = self.delay_sink.read();
                 if !s.config.enabled {
                     return none("not armed (Config-Management › Data › Scheduled log delay)");

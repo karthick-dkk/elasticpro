@@ -582,12 +582,61 @@ fixed place in its job's window, worked out in one place (`jobs::spread`):
 |---|---|
 | `hosts.collect` | the two hours from `UI_REPORT_HOSTS_AT` (06:00–08:00 by default). Its retries (15 min after a failed try, three tries a day) follow from each cluster's own start, so they are spread too |
 | `volume.daily` | the 30 minutes from each cluster's `collectAt`, never before it (with `collectAt` just after UTC midnight an earlier start would close the day before too soon for its late logs) and never into the next day. *Refresh now* starts at once |
-| `logdelay.measure` | the timer's own run reads its clusters in the spread's order, each started no sooner than its place in the first quarter of the interval, at most 10 minutes, so a run still ends well inside `everyHours`. Clusters are read together, up to the job's requests at once (4 unless set otherwise), so one that is slow or down holds up no other (docs/LOGDELAY.md "Clusters together"). *Run now* and *Fetch now* read at once |
+| `logdelay.measure` | the run of each wall-clock slot (0.3.103, "Log delay slots" below) reads its clusters in the spread's order, each started no sooner than its place in the first quarter of the interval, at most 10 minutes, so a run still ends well inside `everyHours`. Clusters are read together, up to the job's requests at once (4 unless set otherwise), so one that is slow or down holds up no other (docs/LOGDELAY.md "Clusters together"). *Run now* and *Fetch now* read at once |
 
 Why: production saw twelve clusters deferred or timed out between 08:03 and 08:11 UTC, the
 hosts collection having started all of them at 06:00 and retried them together. The places only
 decide when a cluster may start; the governor, the busy rule and the request gate still decide
 how much it asks.
+
+### Daily volume within 24 h (0.3.103)
+
+`volume.daily` guarantees every enabled cluster with indices a *successful* measurement within 24 h:
+
+- `lastScheduledDay` (the cluster's `state.json`) is set only when the day's run succeeded; before,
+  it was set when the run began and any failure lost the day.
+- The day's tries are kept beside it, `dayTries: {day, tries, retryAt, busySince}`
+  (`volume::schedule::DayTries`). A try is counted, with its retry time, *before* the run starts:
+  a run that takes the process down is a failed try, not one more run on every restart.
+- A failed try is tried again 15 min after it began, then hourly (`RETRY_FIRST_MS`,
+  `RETRY_LATER_MS`), until it succeeds; once its retry time comes it goes even past midnight,
+  before the next day's `collectAt` (`schedule::retry_due`). The heavy-job hours still hold.
+- The emergency stop, and a failure because the cluster turned busy, give the try back; a
+  person's cancel ends the day (as before).
+- The failed part's `error` ends with "try N failed; tried again at HH:MM (then hourly until it
+  succeeds)"; a busy wait's says "tried again when it eases, or at HH:MM at the latest"; a run that
+  went after the 4 h wait carries the note "ran though the cluster was still busy".
+- `VOLUME_DAILY.status.nextRunAt` is the retry time while one waits. The mailed volume report waits
+  for each cluster's first try of the day (`ClusterState::tried_on`), not for every retry.
+
+### Log delay slots (0.3.103)
+
+The scheduled measurement runs on the server's clock: one run per slot, every `everyHours` from
+local midnight (`delay_sink::slot_start`; an interval that does not divide 24 starts again at
+midnight). `<data>/delay-sink-state.json` (`delay_sink::Schedule`) keeps the last slot begun,
+whether its run ended, the write back-off and the clusters to read again:
+
+- A slot is begun on disk before anything is sent. A restart does not run it again; a run the
+  restart cut short is run again **once**. Missed slots are not caught up one by one.
+- A tick that finds a run going (a slot that overran, a person's run) leaves the slot for the next
+  tick: it waits, it is not lost.
+- A cluster that could not be read (whole or in part) is read again on its own
+  (`CLUSTER_RETRY_WAITS_MS`: 5 min after the run, then 30 min after its first retry); after that
+  it waits for the next slot. Each retry is a run of the job (`trigger: timer`, scope the clusters),
+  its note naming each cluster, which retry and the reason. A new slot's run takes over any retry
+  still waiting.
+- Only a failure to write what was read (the destination, the history store or the built-in store)
+  backs the schedule off: after `WRITE_FAILURES_TO_SLOW` (2) such runs in a row the next slot is
+  skipped — 2× the interval, never more — and a run that writes ends it. Before 0.3.103 any run that
+  read nothing doubled the interval up to 24 h (from the run's start, held in memory): daytime
+  timeouts left production measuring only between 04:00 and 08:00.
+- Arming (`DELAY_SINK_SET`, a restore) still never runs at once: no slot before an interval from
+  then. A person's *Run now* and *Fetch now* leave the schedule alone.
+- The query is unchanged and never approximated. A cluster not measured shows its reason's code on
+  the Log Delay page: "not measured — TIMEOUT: the last run failed (…); last measured …"
+  (`Tracker::not_measured`, the same `ErrorCode` the run details use).
+- `nextDueAt` (`DELAY_SINK_GET`, `JOBS_LIST`) is the next slot the back-off allows, or the next
+  retry when sooner; `consecutiveFailures` is the write failures in a row.
 
 ### Busy clusters
 
@@ -599,16 +648,23 @@ when:
   than 5 minutes says nothing, a calm one ends it);
 - `429` — it answered 429 Too Many Requests: the poller's backoff, or an answer of this process's
   own, held for its `Retry-After` or a minute;
-- `slow` — its answers take longer than 8 s: the poller's *slowed*, or an answer of this
-  process's own; three quick answers end it.
+- `slow` — its answers take longer than 8 s: the poller's *slowed*, or an answer this process
+  sent for a page, the poller or the task reaper. **Not** a job's own request (one sent from a
+  job's lane: the volume and hosts collections, the log delay measurement, reports): its heavy
+  search is the job's, not the cluster's load (0.3.103). Three quick answers end it, and so does
+  `SLOW_EXPIRE_MS` (10 min) with no fresh slow answer — the poller's *slowed* too, for this rule.
+  Before 0.3.103 a job's own slow search marked the cluster, the jobs then deferred, no quick
+  answer ever came, and the cluster stayed busy for the rest of the day.
 
 The core publishes its busy clusters to `<data>/job-runs/busy.json` each minute for the worker,
 which has no poller; the worker's own come back to the core in its heartbeat (`busy` in
 `worker/status.json`). Background collection for a busy cluster waits: the daily volume and hosts
 collections do not start it (and spend none of its tries), and record **one** `deferred` run for
 the wait (`deferred: {cluster, signal, reason, since}`), however many ticks it lasts; one that
-failed because its cluster turned busy ends `deferred` and gives its day back. The first tick
-after it eases collects it. Other clusters carry on. A run already going is not cut short by a
+failed because its cluster turned busy ends `deferred` and gives its try back. The first tick
+after it eases collects it. The daily volume run waits **4 h at most** (0.3.103,
+`volume::schedule::BUSY_WAIT_CAP_MS`, the wait's start kept in the cluster's `state.json`): then
+it runs anyway — the collection asks one thing at a time — and its run's note says so. Other clusters carry on. A run already going is not cut short by a
 busy signal (the hosts collection slows itself, the volume collection asks one thing at a time).
 People's own requests are never held back by any of this. `JOBS_LIST {busy}` lists them, to whoever
 sees the cluster.

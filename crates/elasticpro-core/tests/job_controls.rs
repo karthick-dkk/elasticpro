@@ -112,9 +112,18 @@ async fn arm(c: &Arc<Core>, s: &str, url: &str, read_only: bool) {
 /// A volume cluster: `_cat` lists `days` daily indices; each day's search takes `search_ms`.
 /// `throttled` answers 429 to everything while it is set.
 async fn volume_cluster(days: i64, search_ms: u64, throttled: Arc<AtomicBool>) -> GaugedServer {
+    volume_cluster_gated(days, search_ms, throttled, Arc::new(AtomicBool::new(false))).await
+}
+
+/// `volume_cluster`, refusing every request with a 403 while `refused` holds: a failure that is
+/// not the cluster being busy.
+async fn volume_cluster_gated(days: i64, search_ms: u64, throttled: Arc<AtomicBool>, refused: Arc<AtomicBool>) -> GaugedServer {
     let t = today();
     let names: Vec<String> = (1..=days).map(|d| format!("logstash-linux-{}", (t - Duration::days(d)).format("%Y.%m.%d"))).collect();
     GaugedServer::start(move |hit: &Hit| {
+        if refused.load(Ordering::SeqCst) {
+            return (403, r#"{"error":"no"}"#.into(), 0);
+        }
         if throttled.load(Ordering::SeqCst) {
             return (429, r#"{"error":"too many requests"}"#.into(), 0);
         }
@@ -522,6 +531,89 @@ async fn a_busy_cluster_defers_only_itself_and_resumes_when_it_eases() {
     c.load_clear_for_tests("busy");
     assert_eq!(c.volume_tick_at(local(t, "06:33")).await, vec!["busy".to_string()]);
     wait_for("the busy cluster's run", || busy.hits().iter().any(|h| support::day_search(h).is_some())).await;
+}
+
+/// Waits for the open run of the daily volume job to end; returns JOBS_LIST then.
+async fn volume_settled(c: &Arc<Core>) -> Value {
+    for _ in 0..400 {
+        let l = c.handle(json!({ "type": "JOBS_LIST", "limit": 200 })).await;
+        if job(&l, "volume.daily")["state"]["current"].is_null() {
+            return l;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("the volume run did not end");
+}
+
+fn volume_state(dir: &TempDir, id: &str) -> Value {
+    serde_json::from_slice(&std::fs::read(dir.0.join("volume").join(id).join("state.json")).expect("state.json")).unwrap()
+}
+
+/// 0.3.103: the day is done only when its run succeeded. A failed run is tried again 15 min after
+/// it began (then hourly), the try kept in state.json; the retry that succeeds marks the day.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_day_is_retried_and_marked_only_after_success() {
+    let t = today();
+    let refused = Arc::new(AtomicBool::new(true));
+    let srv = volume_cluster_gated(1, 0, Arc::new(AtomicBool::new(false)), refused.clone()).await;
+    let dir = TempDir::new("jc-retry-day");
+    let c = portable(&dir, vec![("flaky", srv.url())]).await;
+    assert_eq!(c.volume_tick_at(local(t, "06:00")).await, vec!["flaky".to_string()]);
+    let l = volume_settled(&c).await;
+    let run = &job(&l, "volume.daily")["state"]["lastRun"];
+    assert_eq!(run["status"], json!("failed"), "{run}");
+    assert!(run["error"].as_str().unwrap().contains("try 1 failed; tried again at"), "the run says when it goes again: {run}");
+    let st = volume_state(&dir, "flaky");
+    assert!(st["lastScheduledDay"].is_null(), "a failed day is not done: {st}");
+    assert_eq!(st["dayTries"]["tries"], json!(1), "{st}");
+    // Not before its retry time, and not the next minute as a new run either.
+    assert!(c.volume_tick_at(local(t, "06:01")).await.is_empty());
+    assert!(c.volume_tick_at(local(t, "06:14")).await.is_empty(), "waits for 06:15");
+    // A restart keeps the try.
+    drop(c);
+    let c = portable(&dir, vec![("flaky", srv.url())]).await;
+    assert!(c.volume_tick_at(local(t, "06:14")).await.is_empty(), "still waits after a restart");
+    // 06:15, still refused: try 2, then hourly.
+    assert_eq!(c.volume_tick_at(local(t, "06:15")).await, vec!["flaky".to_string()]);
+    volume_settled(&c).await;
+    assert_eq!(volume_state(&dir, "flaky")["dayTries"]["tries"], json!(2));
+    assert!(c.volume_tick_at(local(t, "07:14")).await.is_empty(), "hourly after the second");
+    // It comes back: the retry at 07:15 succeeds and marks the day.
+    refused.store(false, Ordering::SeqCst);
+    assert_eq!(c.volume_tick_at(local(t, "07:15")).await, vec!["flaky".to_string()]);
+    let l = volume_settled(&c).await;
+    assert_eq!(job(&l, "volume.daily")["state"]["lastRun"]["status"], json!("completed"), "{l}");
+    let st = volume_state(&dir, "flaky");
+    assert_eq!(st["lastScheduledDay"], json!(t.format("%Y-%m-%d").to_string()), "{st}");
+    assert!(st.get("dayTries").is_none(), "the tries go with success: {st}");
+    assert!(c.volume_tick_at(local(t, "09:00")).await.is_empty(), "and once a day");
+}
+
+/// 0.3.103: a busy cluster's run waits at most 4 h; then it goes anyway, and says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_wait_is_capped_at_four_hours() {
+    let t = today();
+    let throttled = Arc::new(AtomicBool::new(true));
+    let srv = volume_cluster(1, 0, throttled.clone()).await;
+    let dir = TempDir::new("jc-busy-cap");
+    let c = portable(&dir, vec![("busy", srv.url())]).await;
+    // A person's request meets a 429: the cluster is busy for the next minute (HOLD_429_MS).
+    c.handle(json!({ "type": "ES", "clusterId": "busy", "method": "GET", "path": "/_cat/indices/x?format=json" })).await;
+    throttled.store(false, Ordering::SeqCst);
+    assert!(c.volume_tick_at(local(t, "06:30")).await.is_empty(), "busy: waits");
+    let l = c.handle(json!({ "type": "JOBS_LIST", "limit": 200 })).await;
+    let run = &job(&l, "volume.daily")["state"]["lastRun"];
+    assert_eq!(run["status"], json!("deferred"), "{run}");
+    assert!(run["error"].as_str().unwrap().contains("10:30 at the latest"), "the wait says how long at most: {run}");
+    assert_eq!(volume_state(&dir, "busy")["dayTries"]["tries"], json!(0), "waiting spends no try");
+    assert!(c.volume_tick_at(local(t, "10:29")).await.is_empty(), "still inside the 4 h");
+    // 10:30: four hours, still busy: it runs anyway.
+    assert_eq!(c.volume_tick_at(local(t, "10:30")).await, vec!["busy".to_string()]);
+    let l = volume_settled(&c).await;
+    let run = &job(&l, "volume.daily")["state"]["lastRun"];
+    assert_eq!(run["status"], json!("completed"), "{run}");
+    assert!(run["note"].as_str().unwrap_or("").contains("still busy"), "{run}");
+    assert_eq!(volume_state(&dir, "busy")["lastScheduledDay"], json!(t.format("%Y-%m-%d").to_string()));
 }
 
 /* -------------------------------------------- stale -------------------------------------------- */

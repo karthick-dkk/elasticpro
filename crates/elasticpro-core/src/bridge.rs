@@ -962,7 +962,10 @@ impl Core {
             started: std::time::Instant::now(),
             delay_sink: RwLock::new(Sink {
                 config: read_sink_config(data_dir_for_sink.as_deref(), edition),
-                state: SinkState::default(),
+                state: SinkState {
+                    schedule: delay_sink::read_schedule(schedule_path(data_dir_for_sink.as_deref(), edition).as_deref()),
+                    ..SinkState::default()
+                },
             }),
             backup: crate::backup::core::BackupState::open(data_dir_for_sink.as_deref(), edition),
             zbx,
@@ -4556,9 +4559,11 @@ impl Core {
         self.record_request(cluster);
         // The cluster's load as this answer shows it (a 429, an answer over 8 s): what background
         // work consults before it asks a busy cluster again (docs/JOBS.md "Busy clusters").
+        // A job's own request (sent from its lane) never marks the cluster slow: its heavy
+        // searches are the job's, not the cluster's load (0.3.103, jobs::load).
         self.load.note_answer(cluster, out.get("status").and_then(Value::as_u64).unwrap_or(0),
                               out.get("tookMs").and_then(Value::as_u64).unwrap_or(0),
-                              out.get("retryAfterS").and_then(Value::as_u64).map(|s| s.min(3600) * 1000), crate::fleet::now_ms());
+                              out.get("retryAfterS").and_then(Value::as_u64).map(|s| s.min(3600) * 1000), ctx.lane.is_some(), crate::fleet::now_ms());
         if out.get("kind").and_then(Value::as_str) == Some("response_too_large") {
             self.gate.note_too_large();
         }
@@ -4913,6 +4918,13 @@ impl Core {
 /// file — a portable copy carried to another machine cannot bring a timer with it.
 pub(crate) fn sink_path(data_dir: Option<&std::path::Path>, edition: Edition) -> Option<PathBuf> {
     data_dir.filter(|_| edition.schedules()).map(|d| d.join("delay-sink.json"))
+}
+
+/// Where the schedule's own state lives (`delay_sink::Schedule`, 0.3.103): the last slot begun,
+/// the clusters to read again, the write back-off — so a restart neither loses a slot nor runs
+/// one twice. Hosted only, like the config.
+pub(crate) fn schedule_path(data_dir: Option<&std::path::Path>, edition: Edition) -> Option<PathBuf> {
+    data_dir.filter(|_| edition.schedules()).map(|d| d.join(delay_sink::SCHEDULE_FILE))
 }
 
 pub(crate) fn read_sink_config(data_dir: Option<&std::path::Path>, edition: Edition) -> SinkConfig {
@@ -5899,22 +5911,32 @@ impl Core {
         tracing::info!(target: "audit", "delay sink: timer started");
     }
 
-    /// One minute's worth of deciding whether to run.
+    /// One minute's worth of deciding whether to run (0.3.103: wall-clock slots,
+    /// `delay_sink::Schedule`). A slot is run once, by the first tick that may: none while a run
+    /// is still going (it waits for that run, it is not lost), none while paused. Between slots,
+    /// the clusters a run could not read are read again on their own.
     async fn delay_sink_tick(self: &Arc<Self>) {
         let now = delay_sink::now_ms();
-        let due = {
+        let (enabled, every) = {
             let s = self.delay_sink.read();
-            if !s.config.enabled {
-                return;
-            }
-            s.state.next_due_at.unwrap_or(now)
+            (s.config.enabled, s.config.every_hours)
         };
-        if now < due {
-            self.delay_sink_retry(now).await;
+        if !enabled {
             return;
         }
+        self.delay_sink_refresh_next_due();
         // Paused, or its automatic runs off (docs/JOBS.md): the timer does not start it.
         if self.jobs.held(crate::jobs::LOGDELAY_MEASURE).is_some() {
+            return;
+        }
+        // A run going (a slot that overran, a person's run): the slot waits for it.
+        if self.jobs.running(crate::jobs::LOGDELAY_MEASURE).is_some() {
+            return;
+        }
+        let local = crate::volume::schedule::local_now();
+        let slot = crate::volume::schedule::local_to_ms(delay_sink::slot_start(local, every)).unwrap_or(now);
+        if self.delay_sink.read().state.schedule.due(slot).is_none() {
+            self.delay_sink_retry(now).await;
             return;
         }
         // The first run since the core started waits for the cluster list: Zabbix's clusters are
@@ -5931,24 +5953,45 @@ impl Core {
                 return;
             }
         }
-        // A run somebody started by hand is still going: this tick leaves it be.
         self.run_delay_sink(crate::jobs::Trigger::Timer, delay_sink::MeasureScope::default()).await;
     }
 
-    /// The clusters the last scheduled run could not read, once more (`delay_sink::RETRY_AFTER_MS`
-    /// later) instead of at the next interval. Once: what fails again waits for the next run. Only
-    /// while armed, with nothing in the way — the same asks as the run itself.
+    /// The scheduled measurement's next start as the pages show it (`nextDueAt`), from the
+    /// schedule as it stands.
+    pub(crate) fn delay_sink_refresh_next_due(&self) {
+        let now = delay_sink::now_ms();
+        let mut s = self.delay_sink.write();
+        let (enabled, every) = (s.config.enabled, s.config.every_hours);
+        s.state.next_due_at = enabled.then(|| s.state.schedule.next_due(crate::volume::schedule::local_now(), now, every, &crate::volume::schedule::local_to_ms));
+    }
+
+    /// Keep the schedule's state on disk (hosted). A write that fails is logged: the schedule
+    /// still runs from memory, and at worst a restart runs the current slot again.
+    fn delay_sink_save_schedule(&self) {
+        let Some(path) = schedule_path(self.data_dir.as_deref(), self.edition) else { return };
+        let body = serde_json::to_vec_pretty(&self.delay_sink.read().state.schedule).unwrap_or_default();
+        if let Err(e) = crate::volume::store::write_atomic(&path, &body) {
+            tracing::warn!(error = %e, "delay sink: the schedule's state could not be kept");
+        }
+    }
+
+    /// The clusters the last scheduled run could not read, read again on their own
+    /// (`delay_sink::CLUSTER_RETRY_WAITS_MS`: 5 min after the run, then 30 min after that) instead
+    /// of at the next slot. What fails both waits for the next slot. Only while armed, with nothing
+    /// in the way — the same asks as the run itself.
     async fn delay_sink_retry(self: &Arc<Self>, now: i64) {
-        let due = self.delay_sink.read().state.retry.as_ref().is_some_and(|r| now >= r.at);
-        if !due || self.jobs.held(crate::jobs::LOGDELAY_MEASURE).is_some() || self.jobs.running(crate::jobs::LOGDELAY_MEASURE).is_some()
-            || self.delay_sink_halt().is_some() {
+        let due = self.delay_sink.read().state.schedule.retries_due(now);
+        if due.is_empty() || self.delay_sink_halt().is_some() {
             return;
         }
-        let Some(r) = self.delay_sink.write().state.retry.take() else { return };
         // Still measured: the config may have changed since.
         let targets = self.delay_sink_targets(&self.delay_sink.read().config.clone());
-        let ids: Vec<String> = r.ids.into_iter().filter(|id| targets.contains(id)).collect();
+        let ids: Vec<String> = due.iter().map(|(id, _)| id.clone()).filter(|id| targets.contains(id)).collect();
         if ids.is_empty() {
+            let mut s = self.delay_sink.write();
+            s.state.schedule.retries.retain(|r| !due.iter().any(|(id, _)| *id == r.id));
+            drop(s);
+            self.delay_sink_save_schedule();
             return;
         }
         let scope = delay_sink::MeasureScope { clusters: Some(ids), retry: true, ..Default::default() };
@@ -6118,20 +6161,49 @@ impl Core {
         let now = delay_sink::now_ms();
         let full = scope.is_full();
 
+        // The timer's run is its slot's (0.3.103): begun on disk before anything is sent, so a
+        // restart neither runs it twice nor loses it (`delay_sink::Schedule`).
+        let every_ms = (cfg.every_hours.clamp(1, 24) as i64) * 3_600_000;
+        let slot = paced.then(|| {
+            let local = crate::volume::schedule::local_now();
+            let at = crate::volume::schedule::local_to_ms(delay_sink::slot_start(local, cfg.every_hours)).unwrap_or(now);
+            let resume = self.delay_sink.read().state.schedule.due(at).is_some_and(|r| r.resume);
+            delay_sink::SlotRun { slot: at, resume }
+        });
+        if let Some(run) = slot {
+            self.delay_sink.write().state.schedule.begin(run);
+            self.delay_sink_save_schedule();
+        }
         if let Some(why) = self.delay_sink_refusal(&cfg) {
             if full {
                 let mut s = self.delay_sink.write();
                 s.state.last_skipped = Some(why.clone());
                 s.state.last_run_at = Some(now);
-                // A refusal is not a failure: nothing was attempted, so nothing backs off.
-                // It is retried at the normal interval, by which time somebody may have
+                // A refusal is not a failure: nothing was attempted, so nothing backs off. The
+                // slot is spent; the next one tries again, by which time somebody may have
                 // primed the app or turned off read-only.
-                s.state.next_due_at = Some(delay_sink::next_due(now, cfg.every_hours, 0));
+                if slot.is_some() {
+                    s.state.schedule.end(false, every_ms, &[], false, now);
+                }
             }
+            if slot.is_some() {
+                self.delay_sink_save_schedule();
+            }
+            self.delay_sink_refresh_next_due();
             tracing::info!(target: "audit", message = "delay sink skipped", reason = %why.text());
             return (SinkRun { body: json!({ "ok": false }), skipped: Some(why), error: None }, vec![]);
         }
 
+        // A retry's words for the run log (Jobs › All jobs): which retry, of which clusters, why.
+        let retry_note = scope.retry.then(|| {
+            let s = self.delay_sink.read();
+            let ids = scope.clusters.clone().unwrap_or_default();
+            let parts: Vec<String> = s.state.schedule.retries.iter().filter(|r| ids.contains(&r.id))
+                .map(|r| format!("{} (retry {} of {}, after: {})", r.id, r.attempt, delay_sink::CLUSTER_RETRY_WAITS_MS.len(), r.reason))
+                .collect();
+            format!("retry of {} cluster(s) the scheduled run could not read: {}; a cluster that fails its first retry is tried again 30 min later, after its second it waits for the next slot",
+                    ids.len(), parts.join("; "))
+        });
         let (year, month, _) = delay_sink::month_and_hour_bucket(now);
         let to_history = cfg.destination == delay_sink::Destination::History;
         let to_builtin = cfg.destination == delay_sink::Destination::Builtin;
@@ -6168,8 +6240,9 @@ impl Core {
         let mut write_failed = 0usize;
         // Every cluster the run could not read or write, named in the log and the answer.
         let mut failed_ids: Vec<String> = vec![];
-        // Of those, the ones that could not be read (whole or in part): read once more, soon.
-        let mut retry: Vec<String> = vec![];
+        // Of those, the ones that could not be read (whole or in part), with why: read again on
+        // their own, soon (`delay_sink::Schedule::end`).
+        let mut unread: Vec<(String, String)> = vec![];
         // Every failure, with its cluster's place: the reads end in any order, the answer names the
         // first by the targets' order.
         let mut errors: Vec<(usize, SinkNote)> = vec![];
@@ -6378,7 +6451,7 @@ impl Core {
             if got.readings.is_empty() && got.error.is_some() {
                 failed += 1;
                 failed_ids.push(id.clone());
-                retry.push(id.clone());
+                unread.push((id.clone(), got.error.clone().unwrap_or_default()));
                 errors.push((place, SinkNote::read(id, got.error.clone().unwrap_or_default())));
                 if !filter.is_partial() {
                     self.logdelay_failed(id, now, got.error.as_deref().unwrap_or(""));
@@ -6396,7 +6469,7 @@ impl Core {
                 // Part of the list read: kept, nobody it did not read turned silent; the run says so.
                 failed += 1;
                 failed_ids.push(id.clone());
-                retry.push(id.clone());
+                unread.push((id.clone(), e.clone()));
                 errors.push((place, SinkNote::read(id, e.clone())));
             }
             let (levels, _) = crate::logdelay::levels_for(&settings, id, in_file.get(id));
@@ -6477,7 +6550,7 @@ impl Core {
         }
         let at = |id: &String| targets.iter().position(|t| t == id);
         failed_ids.sort_by_key(at);
-        retry.sort_by_key(at);
+        unread.sort_by_key(|(id, _)| at(id));
         truncated.sort_by_key(at);
         let first_error = errors.into_iter().min_by_key(|(p, _)| *p).map(|(_, n)| n);
         if paced {
@@ -6496,27 +6569,28 @@ impl Core {
             s.state.last_error = first_error.clone();
             s.state.last_measured = measured;
             s.state.last_failed = failed;
-            // Back off only when the run could not do its job (nothing written, or nothing read at
-            // all): one cluster that cannot be read must not stretch every cluster's schedule
-            // from 2 h to a day (0.3.80 — a cluster with no log index did exactly that).
-            s.state.consecutive_failures =
-                if delay_sink::backs_off(measured, failed, write_failed) { s.state.consecutive_failures + 1 } else { 0 };
-            s.state.next_due_at =
-                Some(delay_sink::next_due(now, cfg.every_hours, s.state.consecutive_failures));
-            // What could not be read is read once more, soon (the timer's run only; not one a
-            // person cancelled, or the stop ended).
-            let cancelled = self.jobs.cancel_asked(crate::jobs::LOGDELAY_MEASURE).is_some();
-            s.state.retry = delay_sink::retry_soon(paced && !cancelled && halted.is_none(), &retry, delay_sink::now_ms());
+            // 0.3.103: the schedule stays on the clock. Only a failure to write what was read slows
+            // it — to every other slot at most; a cluster that could not be read is read again on
+            // its own (+5 min, then +30 min), never moving the others (before, a run of daytime
+            // timeouts doubled the interval up to a day). The timer's slot run only; a person's
+            // Run now leaves the schedule alone.
+            if slot.is_some() {
+                let cancelled = self.jobs.cancel_asked(crate::jobs::LOGDELAY_MEASURE).is_some();
+                s.state.schedule.end(write_failed > 0, every_ms, &unread, !cancelled && halted.is_none(), delay_sink::now_ms());
+                s.state.consecutive_failures = s.state.schedule.write_failures;
+            }
         } else if scope.retry {
-            // The second try: what it read is no longer failed. It never schedules a third.
+            // A retry: what it read is no longer failed; what failed again is tried once more
+            // after its first retry, and after its second waits for the next slot.
             let mut s = self.delay_sink.write();
             s.state.last_failed = failed;
             s.state.last_ok = ok;
             s.state.last_error = first_error.clone();
-            if measured > 0 && s.state.consecutive_failures > 0 && write_failed == 0 {
-                s.state.consecutive_failures = 0;
-                s.state.next_due_at = Some(delay_sink::next_due(s.state.last_run_at.unwrap_or(now), cfg.every_hours, 0));
-            }
+            s.state.schedule.after_retry(&targets, &unread, delay_sink::now_ms());
+        }
+        if slot.is_some() || scope.retry {
+            self.delay_sink_save_schedule();
+            self.delay_sink_refresh_next_due();
         }
         tracing::info!(
             target: "audit",
@@ -6529,7 +6603,7 @@ impl Core {
         let mut notes: Vec<String> = vec![];
         if !full {
             notes.push(match scope_note {
-                _ if scope.retry => format!("second try of {} cluster(s) the scheduled run could not read", targets.len()),
+                _ if scope.retry => retry_note.clone().unwrap_or_else(|| format!("retry of {} cluster(s) the scheduled run could not read", targets.len())),
                 Some(n) if scope.device.is_none() => n,
                 _ => format!("fetch now: {}{}", targets.first().map(|id| self.cluster_name(id)).unwrap_or_else(|| format!("{} cluster(s)", targets.len())),
                              scope.device.as_ref().map(|d| format!(", device {d}")).unwrap_or_default()),
@@ -6566,6 +6640,8 @@ impl Core {
 
     /// The schedule's state as `caller` may read it.
     pub(crate) fn delay_sink_state_for(&self, caller: Option<&Caller>) -> Value {
+        // From the schedule as it stands (a restart's first answer included).
+        self.delay_sink_refresh_next_due();
         self.sink_view(caller).state(&self.delay_sink.read().state)
     }
 
@@ -6659,12 +6735,15 @@ impl Core {
         let every = cfg.every_hours;
         let armed = cfg.enabled;
         s.config = cfg;
-        s.state.next_due_at = armed.then(|| delay_sink::next_due(now, every, 0));
+        // The first run an interval out, at the slot after it; no retry or back-off of the old
+        // schedule carries over (0.3.103, `delay_sink::Schedule::armed`).
+        s.state.schedule.armed(now, (every.clamp(1, 24) as i64) * 3_600_000);
+        s.state.next_due_at = armed.then(|| s.state.schedule.next_due(crate::volume::schedule::local_now(), now, every, &crate::volume::schedule::local_to_ms));
         s.state.consecutive_failures = 0;
-        // A second try belongs to the schedule that asked for it.
-        s.state.retry = None;
         // A skip reason was about the config it was decided under; this one is new.
         s.state.last_skipped = None;
+        drop(s);
+        self.delay_sink_save_schedule();
         Ok(())
     }
 }
