@@ -7,8 +7,15 @@ import { h, mount, $ } from '../lib/dom.js';
 
 export function modal(title, sub, bodyNodes, actions, { width = '640px', cls = '' } = {}) {
   return new Promise((resolve) => {
+    // The backdrop closes the dialog only when the press began on it too. A browser sends the
+    // click of a press that began inside the dialog and ended on the backdrop — selecting text
+    // in an editor past its edge, dragging a textarea's resize corner — to the backdrop (the
+    // nearest element holding both ends), which closed the dialog and threw the typing away
+    // without a word: the template editor's "I edited it and it did not save" (0.3.103).
+    let pressedOnBackdrop = false;
     const overlay = h(/\bdrawer\b/.test(cls) ? 'div.modal-overlay.drawer-overlay' : 'div.modal-overlay',
-      { onclick: (e) => { if (e.target === overlay) done(null); } });
+      { onmousedown: (e) => { pressedOnBackdrop = e.target === overlay; },
+        onclick: (e) => { if (e.target === overlay && pressedOnBackdrop) done(null); pressedOnBackdrop = false; } });
     // cls may name several classes ('evidence drawer'); a class token cannot hold a space.
     // 100% of the overlay's padded box, not 96vw: with the overlay's 20px padding 96vw ran past a
     // phone's edge (about 20px at 390px wide). The width option is the most it may take.
