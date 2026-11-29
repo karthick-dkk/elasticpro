@@ -224,7 +224,9 @@ function drawPage() {
   // Summary: its own toolbar, with these tabs at its left.
   if (ui.view === 'summary') return mount(host, ...built.sameAll('ixs', [indicesSummary(c, { tabs: viewSeg, redraw: draw })]));
   // Log availability: its own toolbar too, following the top-bar cluster.
-  if (ui.view === 'availability') return mount(host, ...built.sameAll('ixla', [availabilityView(c, { tabs: viewSeg, redraw: draw })]));
+  // Mounted as it is (not through `built`): the view keeps its own node between redraws, and a
+  // node swapped for an equal-looking one would no longer be the one it redraws.
+  if (ui.view === 'availability') return mount(host, availabilityView(c, { tabs: viewSeg, redraw: draw }));
   const all = state.indices.get(c.id) || [];
   const rows = rowsFor(c);
 
