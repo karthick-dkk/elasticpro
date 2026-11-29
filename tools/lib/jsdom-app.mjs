@@ -154,6 +154,14 @@ export async function bootApp({ JSDOM, uiRoot, bridgeUrl, fleet = true }) {
       try { msg = JSON.parse(init.body); sent.push(msg); } catch { /* not ours */ }
     }
     const res = await nodeFetch(url, init);
+    if (msg && /^LOGMAP_NOTE_/.test(String(msg.type || ''))) {
+      // A core older than the Log availability comments answers bad_message: the stand-in answers instead.
+      let j = null;
+      try { j = await res.clone().json(); } catch { /* not JSON: leave it */ }
+      if (j && j.kind === 'bad_message') {
+        return new Response(JSON.stringify(logmapNoteAnswer(msg)), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+    }
     if (!fleet && msg && msg.type === 'PING') {
       // The fallback, exercised: what an older core (or one without its poller) answers.
       const j = await res.json();
@@ -184,6 +192,45 @@ export async function bootApp({ JSDOM, uiRoot, bridgeUrl, fleet = true }) {
     load: (p) => import(path.join(uiRoot, 'js', p)),
     restoreConsole: () => { console.error = realError; },
   };
+}
+
+/**
+ * People's comments on Log availability periods (LOGMAP_NOTE_LIST / _SET / _CLEAR, 0.3.103), kept
+ * in memory and answered by the contract — only while the core in front of the harness does not
+ * know the messages (it answers `bad_message`); a core that keeps them answers for itself. A
+ * check may put notes in `logmapNotes.list` before it draws the page.
+ */
+export const logmapNotes = { list: [], next: 1, answered: 0 };
+const NOTE_DAY = /^\d{4}-\d{2}-\d{2}$/;
+export function logmapNoteAnswer(msg) {
+  logmapNotes.answered++;
+  const own = (cluster) => logmapNotes.list.filter((n) => n.cluster === cluster);
+  if (msg.type === 'LOGMAP_NOTE_LIST') return { ok: true, notes: own(msg.cluster) };
+  if (msg.type === 'LOGMAP_NOTE_SET') {
+    const text = String(msg.text || '').trim();
+    if (!text || text.length > 1000 || !NOTE_DAY.test(msg.from || '') || !NOTE_DAY.test(msg.to || '') || msg.from > msg.to) {
+      return { ok: false, kind: 'bad_request', message: 'text 1 to 1000 characters; dates YYYY-MM-DD with from <= to' };
+    }
+    const at = Date.now();
+    let note;
+    if (msg.id) {
+      note = logmapNotes.list.find((n) => n.id === msg.id);
+      if (!note) return { ok: false, kind: 'not_found', message: `no comment ${msg.id}` };
+      note.history = [...(note.history || []), { text: note.text, by: note.by, at: note.at }];
+      Object.assign(note, { text, by: 'harness', at });
+    } else {
+      note = { id: `n${logmapNotes.next++}`, cluster: msg.cluster, family: msg.family, from: msg.from, to: msg.to, text, by: 'harness', at, history: [] };
+      logmapNotes.list.push(note);
+    }
+    return { ok: true, note, notes: own(note.cluster) };
+  }
+  if (msg.type === 'LOGMAP_NOTE_CLEAR') {
+    const i = logmapNotes.list.findIndex((n) => n.id === msg.id);
+    if (i < 0) return { ok: false, kind: 'not_found', message: `no comment ${msg.id}` };
+    const [gone] = logmapNotes.list.splice(i, 1);
+    return { ok: true, notes: own(gone.cluster) };
+  }
+  return { ok: false, kind: 'bad_message', message: `Unknown message type ${JSON.stringify(msg.type)}` };
 }
 
 /** Wait for the app's own timers to settle, which is how the pages finish drawing. */

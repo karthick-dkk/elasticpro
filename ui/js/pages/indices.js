@@ -32,11 +32,13 @@ import { sumKnown, notCounted, figureWhy } from '../core/index-figures.js';
 import { INDEX_PAGE_SIZES, documentsTarget, docsHash, docsTargetOf } from '../core/documents.js';
 import { documentsView, pageSizePref } from '../ui/documents-view.js';
 import { indicesSummary, resetIndicesSummary, leaveIndicesSummary } from '../ui/indices-summary.js';
+import { availabilityView, resetAvailability } from '../ui/log-availability-view.js';
 
 let host = null;
 // `view`: indices | templates | summary | docs — docs is an index's (or a pattern's) documents, drawn
 // in place of the list at #/indices/docs/<target> (ui/documents-view.js); `docs.target` names them.
-// summary is #/indices/summary (ui/indices-summary.js).
+// summary is #/indices/summary (ui/indices-summary.js); availability is #/indices/availability
+// (ui/log-availability-view.js, 0.3.103).
 const ui = { ilmOnly: false, noPolicy: null, sourceFilter: 'all', text: '', not: false, status: 'all', from: '', to: '', loading: false, error: null, page: 0, view: 'indices', docs: { target: null } };
 /** Rows per page on the list: 10 by default, up to 100, remembered per browser (core/documents.js INDEX_PAGE_SIZES). */
 const IDX_SIZE = pageSizePref('elasticpro.indices.perPage', INDEX_PAGE_SIZES);
@@ -103,6 +105,15 @@ export function render(el) {
   if (f && (f.health === 'red' || f.health === 'yellow')) { ui.status = f.health; ui.view = 'indices'; ui.page = 0; }
   if (f && Array.isArray(f.noPolicy)) { ui.noPolicy = new Set(f.noPolicy); ui.view = 'indices'; ui.page = 0; }
   if (f && f.ilm) { ui.ilmOnly = true; ui.view = 'indices'; ui.page = 0; if (f.index) ui.text = f.index; }
+  // From a day of Log availability (its day panel's Open in Indices): that day's indices of that pattern.
+  if (f && f.day) { resetFilters(); ui.from = f.day; ui.to = f.day; ui.text = f.pattern || ''; ui.view = 'indices'; }
+  // From the ▦ dialog's "Open in Indices › Log availability".
+  if (f && f.availability && location.hash !== '#/indices/availability') {
+    try { window.history.replaceState(null, '', '#/indices/availability'); } catch (_) { location.hash = '#/indices/availability'; }
+  }
+  if (f && f.day && !/^#\/indices\/?$/.test(location.hash)) {
+    try { window.history.replaceState(null, '', '#/indices'); } catch (_) { /* sandboxed frame */ }
+  }
   // A hint asked for the list: an address left on someone's documents must not win over it.
   if (f && (f.health || f.noPolicy || f.ilm) && docsTargetOf(location.hash)) {
     try { window.history.replaceState(null, '', '#/indices'); } catch (_) { /* sandboxed frame */ }
@@ -110,6 +121,7 @@ export function render(el) {
   syncRoute();
   // Each visit reads the daily record as it is now.
   resetIndicesSummary();
+  resetAvailability();
   syncWrites().then(draw).catch(() => {});
   draw();
   load();
@@ -124,9 +136,13 @@ function syncRoute() {
   const target = docsTargetOf(location.hash);
   if (target) { ui.view = 'docs'; ui.docs.target = target; }
   else if (SUMMARY_HASH.test(location.hash)) ui.view = 'summary';
-  else if (ui.view === 'docs' || ui.view === 'summary') ui.view = 'indices';
+  else if (AVAIL_HASH.test(location.hash)) ui.view = 'availability';
+  else if (ui.view === 'docs' || ui.view === 'summary' || ui.view === 'availability') ui.view = 'indices';
 }
 const SUMMARY_HASH = /^#\/indices\/summary\/?$/;
+const AVAIL_HASH = /^#\/indices\/availability\/?$/;
+/** The views with an address of their own. */
+const VIEW_HASH = { summary: '#/indices/summary', availability: '#/indices/availability' };
 export function onRoute() { syncRoute(); draw(); }
 export function onLeave() { leaveIndicesSummary(); }
 
@@ -207,6 +223,8 @@ function drawPage() {
   if (ui.view === 'docs' && ui.docs.target) return mount(host, docsPanel(c));
   // Summary: its own toolbar, with these tabs at its left.
   if (ui.view === 'summary') return mount(host, ...built.sameAll('ixs', [indicesSummary(c, { tabs: viewSeg, redraw: draw })]));
+  // Log availability: its own toolbar too, following the top-bar cluster.
+  if (ui.view === 'availability') return mount(host, ...built.sameAll('ixla', [availabilityView(c, { tabs: viewSeg, redraw: draw })]));
   const all = state.indices.get(c.id) || [];
   const rows = rowsFor(c);
 
@@ -262,6 +280,8 @@ function drawPage() {
  * ui/templates-view.js. "Summary" (0.3.71, #/indices/summary) is the index size per day from
  * the daily volume record — ui/indices-summary.js. The line that pointed to Reports › Daily &
  * monthly when the old Summary moved there (0.3.53) is gone: a Summary tab is here again.
+ * "Log availability" (0.3.103, #/indices/availability) is which days of logs are live, backed
+ * up or missing — ui/log-availability-view.js.
  */
 function viewSeg() {
   const tab = (id, label, title) => h('button.btn.sm', {
@@ -271,15 +291,16 @@ function viewSeg() {
       if (ui.view === id) return;
       ui.view = id;
       draw();
-      // Summary has an address of its own; leaving it puts the list's back.
-      const want = id === 'summary' ? '#/indices/summary' : '#/indices';
-      if (location.hash !== want && (id === 'summary' || SUMMARY_HASH.test(location.hash))) location.hash = want;
+      // Summary and Log availability have an address of their own; leaving them puts the list's back.
+      const want = VIEW_HASH[id] || '#/indices';
+      if (location.hash !== want && (VIEW_HASH[id] || SUMMARY_HASH.test(location.hash) || AVAIL_HASH.test(location.hash))) location.hash = want;
     },
   }, label);
   return h('div.seg', { role: 'group', 'aria-label': 'Indices view' },
     tab('indices', 'Indices', 'The index list, and the actions that manage it'),
     tab('templates', 'Templates', 'Index, component and legacy templates — view, edit, simulate, compare across clusters'),
-    tab('summary', 'Summary', 'Index size per day: yesterday, the averages, today so far, and per tag1 value'));
+    tab('summary', 'Summary', 'Index size per day: yesterday, the averages, today so far, and per tag1 value'),
+    tab('availability', 'Log availability', 'Which days of logs are live, backed up in successful snapshots, or missing — from the date in the index names'));
 }
 function viewTabs() {
   return h('div.ix-views', viewSeg());

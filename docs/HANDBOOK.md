@@ -652,6 +652,47 @@ go through the write guard and a confirmation; Simulate
 on the core's read-only allow-list. Compare reads clusters one at a time; Apply uses the
 multi-cluster task runner.
 
+### Indices › Log availability
+
+The Indices page's **Log availability** tab (`#/indices/availability`, 0.3.103;
+`ui/js/ui/log-availability-view.js`, `ui/js/core/log-availability.js`) says, for the cluster chosen
+in the top bar (it has no picker of its own; on All clusters it asks for one), which days of logs
+are held and where. The **Indices** menu picks the pattern: `logstash-*` (the default, not
+remembered), each family found (the index name with its date taken out, `logstash-app-*`), or All
+dated indices; everything on the tab is worked out for the indices of that pattern, live and inside
+snapshots.
+
+One colour per UTC day, the day being the date in the **index name** (never the day a snapshot ran):
+dark green *Live + backup* (every live index of the day is in a successful snapshot), light green
+*Live only* (live, not all of it backed up: the day panel says "12 of 15"), blue *Only in successful
+snapshots*, grey *Missing* (no live index and no successful snapshot), hatched *Not known* (no live
+index, and not every snapshot could be read — never counted as missing; the reason and the setting
+that fixes it are named). Backup is SUCCESS snapshots with no failed shard only: a day only PARTIAL,
+FAILED or running snapshots name is Missing, and those snapshots are named. An index with no date in
+its name goes on no day and is counted apart.
+
+In order: five tiles (Live, Backed up, Live + backup, Missing, Not known, each with from → to and
+days); the timeline band, one segment per period; the day map (6 months by default; 12 months, 2, 4
+or 5 years in a menu that opens on hover, a click or ArrowDown; months before the pattern's first
+day drawn as dashed squares); the periods (From, To, Days, Where the logs are, Why (worked out),
+Live indices, Held in successful snapshots, Comment (people); Copy table and CSV) beside the Missing
+days card (each missing range with why, the not-known ranges with reason and fix, the newest live
+index); and By index family (a row switches the pattern). There is no warning banner: a gap at the
+end is a Missing period. A day (on the map, or a period's Days) opens its panel: the live indices
+with docs, size and health, the successful snapshots that hold them ("holds N of M"), the snapshots
+named but not counted, ‹ previous / next ›, Copy list and Open in Indices (filtered to the day and
+pattern). The ▦ button (Clusters row, Overview, Capacity) opens the same result in a dialog on its
+Periods view, with a Day map tab and a link to this tab.
+
+**Comments (people).** Operators and admins add and edit a comment per period; every role that sees
+the cluster reads them, with name and time, apart from the worked-out Why; they go into Copy table and
+CSV. Kept by the core: `LOGMAP_NOTE_LIST {cluster}` (user) → `{ok, notes: [{id, cluster, family, from,
+to, text, by, at, history}]}`, `LOGMAP_NOTE_SET {cluster, family, from, to, text, id?}` (operator; with
+`id` an edit, the old text moves to `history`), `LOGMAP_NOTE_CLEAR {id}` (operator). `family` is the
+pattern as shown. A comment is matched to a period by cluster + pattern + from + to; when the period's
+days have moved since, it shows on the period it overlaps most, marked "written for <from> → <to>, the
+period has changed since". A list that could not be read says so, never "no comments".
+
 ## Notification history — the message contract
 
 The bell keeps every notice in the browser (`localStorage`, last 50), and — when `PING` says
