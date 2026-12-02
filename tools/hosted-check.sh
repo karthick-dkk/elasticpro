@@ -577,7 +577,7 @@ check "and PING still answers" "$(post "http://127.0.0.1:$CP/bridge" -d '{"type"
 check "and the jobs are still read" "$(post "http://127.0.0.1:$CP/bridge" -d '{"type":"REPORT_JOBS"}' | field ok)" "True"
 # docs/JOBS.md: the core lists every job, the worker's from the files the worker writes; it writes
 # no file of the worker's.
-check "the core lists every job with the worker down" "$(post "http://127.0.0.1:$CP/bridge" -d '{"type":"JOBS_LIST"}' | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["ok"],len(d["jobs"]),d["process"]["worker"]["state"] in ("down","late","up"))')" "True 13 True"
+check "the core lists every job with the worker down" "$(post "http://127.0.0.1:$CP/bridge" -d '{"type":"JOBS_LIST"}' | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["ok"],len(d["jobs"]),d["process"]["worker"]["state"] in ("down","late","up"))')" "True 14 True"
 check "and never writes the worker's run file" "$( [ -e "$DW/job-runs/worker.json" ] && echo written || echo none)" "none"
 kill $PIDC; wait $PIDC 2>/dev/null || true
 

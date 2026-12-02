@@ -43,6 +43,9 @@ import { SNAPSHOT_PAGE_SIZES, snapshotPage, snapshotCsvRows, filterSnapshots, so
 import { cycleSort, sortCaption, sortOptions, parseSort, sortValue } from '../lib/sort-order.js';
 
 let host = null;
+/** The page's first node as last drawn: the router reuses #view, so `host` stays connected under other pages. */
+let shown = null;
+const onScreen = () => !!host && host.isConnected && (shown === null || shown.isConnected);
 /**
  * Page state, kept for as long as the tab is open (like the Indices page's): which view,
  * which repository per cluster, the page and search per cluster, and rows per page.
@@ -69,6 +72,7 @@ let focusSection = null;
 
 export function render(el) {
   host = el;
+  shown = null;
   { const f = takeFocus('snapshots'); if (f) { if (f.view === 'summary' || f.section) ui.open = {}; focusSection = f.section || null; } }
   el.classList.add('dense');   // long tables: fit more on one screen
   // Arriving with a view asked for (the Clusters page's "Repo" opens the repositories).
@@ -153,6 +157,7 @@ function draw() {
   built.begin();
   const blocks = list.map((c) => built.get(c.id, blockSig(c), () => clusterBlock(c), () => placeholder(c)));
   mount(host, ...blocks, list.length ? null : empty('No cluster selected'));
+  shown = host.firstChild;
   built.end();
   if (focusSection && revealFocus(host, `[data-focus="${focusSection}"]`)) focusSection = null;
   if (built.incomplete && !moreTimer) {
@@ -426,7 +431,7 @@ function repositoriesView(c, d, repos) {
  */
 const sized = new Map();
 let sizesRev = 0;
-const bump = () => { sizesRev++; if (host && host.isConnected) draw(); };
+const bump = () => { sizesRev++; if (onScreen()) draw(); };
 
 function sizesOf(c) {
   let e = sized.get(c.id);
@@ -462,7 +467,7 @@ async function measure(c) {
   }
   e.measuring = true; bump();
   const until = Date.now() + MEASURE_WAIT_MS;
-  while (Date.now() < until && host && host.isConnected) {
+  while (Date.now() < until && onScreen()) {
     await sleep(MEASURE_POLL_MS);
     const g = await getRepoSizes(c.id);
     if (!g.ok || !g.store.running) break;

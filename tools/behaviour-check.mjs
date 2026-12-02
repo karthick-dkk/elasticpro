@@ -1393,6 +1393,7 @@ await goOne('snapshots');
       const after = panel('Backup disk') && panel('Backup disk').querySelector('button[data-act="measure-backup"]');
       ok(!!after && (after.disabled || /Measuring/.test(after.textContent) || doc.querySelector('.toast')),
         'snapshots: Measure neither shows the measurement running nor says why not');
+      await settleFor(1800);   // the card looks at the measurement every 1.5 s
       ok(sent.slice(n).some((m) => m.type === 'REPO_SIZE_GET'), 'snapshots: Measure does not follow the measurement (REPO_SIZE_GET)');
     }
   }
@@ -3797,29 +3798,29 @@ if (config.clusters.length >= 2 && viaFleet) {
   ok(![...doc.querySelectorAll('.toolbar button, .toolbar label')].some((b) => /^Columns/.test(b.textContent)), 'snapshot columns: the toolbar should not show a "Columns" caption or button');
   const colsBtn = doc.querySelector('.toolbar button.menu-trigger');
   const colsLabel = () => (colsBtn && colsBtn.getAttribute('aria-label')) || '';
-  ok(!!colsBtn && colsBtn.textContent === '⋮' && /9 of 9 columns shown/.test(colsLabel()), `snapshot columns: no ⋮ trigger, or it miscounts (${colsLabel()})`);
+  ok(!!colsBtn && colsBtn.textContent === '⋮' && /11 of 11 columns shown/.test(colsLabel()), `snapshot columns: no ⋮ trigger, or it miscounts (${colsLabel()})`);
   // Without the select-all tick's column, which is not one of the chooser's.
   const ths = () => (list() ? [...list().querySelectorAll('thead th')].filter((th) => !th.querySelector('input.snap-all')).map((th) => th.textContent.replace(/ [▲▼]$/, '')) : []);
   if (colsBtn) {
     colsBtn.click(); await settleFor(50);
     const pop = doc.querySelector('.pop');
     ok(!!pop, 'snapshot columns: the ⋮ opened nothing');
-    ok(!!pop && /Show columns/.test(pop.textContent) && /9 of 9 shown/.test(pop.textContent), 'snapshot columns: the menu should be titled Show columns and count 9 of 9 shown');
+    ok(!!pop && /Show columns/.test(pop.textContent) && /11 of 11 shown/.test(pop.textContent), 'snapshot columns: the menu should be titled Show columns and count 11 of 11 shown');
     if (pop) {
       const boxes = [...pop.querySelectorAll('input[type="checkbox"]')];
-      ok(boxes.length === 9 && boxes.every((b) => b.checked), `snapshot columns: expected 9 ticked boxes, got ${boxes.length}`);
+      ok(boxes.length === 11 && boxes.every((b) => b.checked), `snapshot columns: expected 11 ticked boxes, got ${boxes.length}`);
       ok(boxes[0].disabled, 'snapshot columns: the Snapshot column should not be hideable');
       const ended = boxes.find((b) => /Ended/.test(b.getAttribute('aria-label') || ''));
       if (ended) {
         ended.checked = false; ended.dispatchEvent(new window.Event('change', { bubbles: true })); await settleFor(50);
-        ok(!ths().includes('Ended') && ths().length === 9, `snapshot columns: unticking Ended should drop its column, headers now ${ths().join('|')}`);
-        ok([...list().querySelector('tbody tr').children].filter((td) => !td.classList.contains('sel')).length === 9, 'snapshot columns: the rows should lose the cell too');
-        ok(/8 of 9 columns shown/.test(colsLabel()), `snapshot columns: the trigger should count 8 of 9, says ${colsLabel()}`);
-        ok(/8 of 9 shown/.test(pop.textContent), 'snapshot columns: the menu should say 8 of 9 shown');
+        ok(!ths().includes('Ended') && ths().length === 11, `snapshot columns: unticking Ended should drop its column, headers now ${ths().join('|')}`);
+        ok([...list().querySelector('tbody tr').children].filter((td) => !td.classList.contains('sel')).length === 11, 'snapshot columns: the rows should lose the cell too');
+        ok(/10 of 11 columns shown/.test(colsLabel()), `snapshot columns: the trigger should count 10 of 11, says ${colsLabel()}`);
+        ok(/10 of 11 shown/.test(pop.textContent), 'snapshot columns: the menu should say 10 of 11 shown');
         ok(rowIds().length === 10 && rowIds()[0] === 'snap-22', 'snapshot columns: hiding a column changed the rows');
       }
       const reset = [...pop.querySelectorAll('button')].find((b) => /Show all columns/.test(b.textContent));
-      if (reset) { reset.click(); await settleFor(50); ok(ths().includes('Ended') && ths().length === 10, 'snapshot columns: Show all did not bring Ended back'); }
+      if (reset) { reset.click(); await settleFor(50); ok(ths().includes('Ended') && ths().length === 12, 'snapshot columns: Show all did not bring Ended back'); }
       const away = doc.body; away.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true })); await settleFor(30);
       ok(!doc.querySelector('.pop'), 'snapshot columns: a click outside should close the chooser');
     }
@@ -7094,9 +7095,10 @@ if (viaFleet) {
     ok(![...doc.querySelectorAll('#topbar button')].some((b) => /Refresh|▶ Play/.test(b.textContent)), `evidence ${id}: a Refresh or Play control is in the top bar`);
     noFleetChrome(id);
     if (id === 'snapshots') {
-      // Where the backups are kept (a bucket, an NFS path) is not evidence and must not be in
-      // it (user decision, 0.3.23): no Location column and no repository path, in either view.
-      // The mock's "daily" repository is an fs repository at /mnt/backups.
+      // Where the backups are kept (a bucket, an NFS path) was left out of evidence (user
+      // decision, 0.3.23). The Backup disk design (owner, 2026-12-02) brings it back on this page
+      // as the Repositories table's "Where" column and the opened repository's line, and nowhere
+      // else: still no Location column. The mock's "daily" repository is an fs one at /mnt/backups.
       // Both levels: the repositories and policies, then one repository opened.
       { const back = doc.querySelector('#view button[data-act="back-to-repos"]'); if (back) { back.click(); await settleFor(200); } }
       for (const label of ['Repositories', 'Opened repository']) {
@@ -7106,7 +7108,10 @@ if (viaFleet) {
           ok(!!b && !!doc.querySelector('input[aria-label="Search snapshots"]'), 'evidence snapshots: Open did not show the snapshot list');
         }
         ok(![...doc.querySelectorAll('#view th')].some((th) => /^Location/.test(th.textContent.trim())), `evidence snapshots (${label}): a Location column is shown`);
-        ok(!text().includes('/mnt/backups'), `evidence snapshots (${label}): the repository path /mnt/backups is on the page`);
+        const where = label === 'Repositories' ? [...doc.querySelectorAll('#view td.bk-where')] : [...doc.querySelectorAll('#view .bk-repo-line')];
+        const elsewhere = where.reduce((t, el) => t.replace(el.textContent, ''), text());
+        ok(where.some((el) => el.textContent.includes('/mnt/backups')), `evidence snapshots (${label}): the repository path is not where the design puts it`);
+        ok(!elsewhere.includes('/mnt/backups'), `evidence snapshots (${label}): the repository path /mnt/backups is on the page outside Where`);
       }
     }
     if (id === 'console') {
