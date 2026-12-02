@@ -372,7 +372,7 @@ async fn several_created_schedules_per_kind_and_the_built_in_one_is_untouched() 
     assert_eq!(bad["kind"], json!("bad_request"), "{bad}");
 
     let l = c.handle(json!({ "type": "JOBS_LIST", "session": &s })).await;
-    assert_eq!(l["jobs"].as_array().unwrap().len(), 15, "the registry's 13 and the two created");
+    assert_eq!(l["jobs"].as_array().unwrap().len(), 16, "the registry's 14 and the two created");
     let one = job(&l, &made[0]);
     assert_eq!((one["report"].clone(), one["created"]["to"].clone()), (json!("indices"), json!(["ops@example.com"])), "{one}");
     assert!(one["state"]["nextRunAt"].is_i64(), "{one}");
@@ -398,7 +398,7 @@ async fn several_created_schedules_per_kind_and_the_built_in_one_is_untouched() 
     assert_eq!(c.handle(json!({ "type": "JOB_DELETE", "session": &s, "jobId": made[1] })).await["deleted"], json!(true));
     assert_eq!(c.handle(json!({ "type": "JOB_DELETE", "session": &s, "jobId": "volume.daily" })).await["kind"], json!("bad_request"));
     let l = c.handle(json!({ "type": "JOBS_LIST", "session": &s })).await;
-    assert_eq!(l["jobs"].as_array().unwrap().len(), 14);
+    assert_eq!(l["jobs"].as_array().unwrap().len(), 15, "the registry's 14 and the one left");
     c.handle(json!({ "type": "REPORT_STOP", "session": &s, "all": true })).await;
 }
 

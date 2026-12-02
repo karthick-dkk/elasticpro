@@ -440,7 +440,7 @@ impl Core {
                 }
                 Err((_, why)) => s.error = Some(why),
             }
-            if asked as usize % rs::SAVE_EVERY == 0 {
+            if (asked as usize).is_multiple_of(rs::SAVE_EVERY) {
                 save(&f);
                 part.records(measured);
             }
