@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.103
+
+- **Indices › Log availability (new tab).** Shows, per day, where a cluster's logs are: dark green "Live + backup" (every live index of the day is in a successful snapshot), light green "Live only" (the day says "N of M backed up"), blue (only in successful snapshots), grey "Missing" (nothing holds the day) and hatched "Not known" (not every snapshot could be read; never counted as missing). Future days are blank.
+  - Only SUCCESS snapshots with no failed shard count as backup. The red partial state is gone: a day held only in PARTIAL snapshots is Missing, and those snapshots are named as not counted.
+  - A day is the date in the index name, never the snapshot run date; undated indices are counted apart.
+  - Follows the top-bar cluster (on All clusters it asks for one). Pattern select: logstash-* by default, each index family, All dated indices. Tiles with from → to, a timeline, a day map (6 months by default; 12 months, 2, 4 or 5 years from a menu that opens on hover), a Periods table with Copy and CSV, a Missing days card and a By index family table.
+  - Day panel: live indices, successful snapshots with "holds N of M", partial snapshots named as not counted, previous/next day, Copy list, Open in Indices.
+  - People's comments on periods, kept on the server (`<data dir>/logmap-notes.json`): operators and admins write, everyone who sees the cluster reads, with name and time. An edit keeps the earlier text; a removed comment is kept for audit. Comments are in the CSV. A comment whose period has since changed is marked so.
+  - The ▦ dialog (Clusters, Overview, Capacity) opens on Periods with a Day map tab and links to the new tab.
+- **Jobs: log delay runs on fixed clock times all day** (every 2 hours: 00:00, 02:00, 04:00 …). Before, a few slow or timed-out clusters during the day pushed the next run out to 4, 8 or even 24 hours, so measurements only appeared early in the morning. A restart no longer skips or repeats a run (`<data dir>/delay-sink-state.json`).
+  - A cluster that could not be read is tried again on its own 5 minutes later, then 30 minutes later; the others are not held up.
+  - The schedule slows down only when writing results to the destination fails, and then to at most twice the interval.
+  - A cluster that timed out shows "not measured — TIMEOUT" with the reason, never a guessed figure.
+- **Jobs: daily volume is measured within 24 hours.** A day counts as done only when the measurement succeeds. A failure is tried again 15 minutes later, then every hour. A cluster that stays busy waits at most 4 hours, then runs anyway, one request at a time. This carries on after a restart.
+- **Jobs: "slow" no longer sticks all day.** The mark clears after 10 minutes without new slow answers, and ElasticPro's own heavy searches no longer count as the cluster being slow. The Jobs page says why a job waited or was tried again, and when it next runs.
+- **Deleting indices no longer ties you to the page.** The deletes carry on when you leave; no error appears on the next page, and one notice gives the result. Before, leaving the page cancelled the delete in flight and counted it as failed although the cluster may have deleted it.
+- **Index templates: an edit is no longer lost.** Two causes, both fixed: a mouse press that began in the editor and ended outside it (selecting text, dragging the resize corner) closed the editor without a word; and after a save that changed only settings or mappings, View / Edit still opened the text from before the save, so a second Save wrote the old text back.
+
 ## 0.3.102
 
 - **Log Delay › Summary › Day by day: the green figure on each bar reads "On time N"** (was "No delay N"). N is the devices measured on time that day, the tooltip's "on time N". The green part of the bar also holds the silent and can't-measure devices; those, and the No delay total that includes them, stay in the tooltip and the legend, so the bar's word never counts a device that was not measured on time. "Delay N" is unchanged.
