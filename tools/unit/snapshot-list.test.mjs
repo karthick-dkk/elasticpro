@@ -56,6 +56,17 @@ test('CSV rows: every row, with the data days inside, unknown where the listing 
   assert.equal(cat.start, '');
 });
 
+test('the export carries each snapshot\'s measured sizes, and says when one is not measured', () => {
+  const sizes = { repo: 'daily', inc: new Map([['daily/daily-00', 10]]), total: new Map([['daily/daily-00', 900]]) };
+  const rows = snapshotCsvRows([...SNAPS, { id: 'now', status: 'IN_PROGRESS', start: 2e12 }], null, sizes);
+  const r0 = rows.find((r) => r.snapshot === 'daily-00');
+  assert.deepEqual([r0.added_bytes, r0.holds_in_all_bytes], [10, 900]);
+  const r1 = rows.find((r) => r.snapshot === 'daily-01');
+  assert.deepEqual([r1.added_bytes, r1.holds_in_all_bytes], ['not measured', 'not measured'], 'never 0');
+  assert.equal(rows.find((r) => r.snapshot === 'now').added_bytes, 'running');
+  assert.equal(snapshotCsvRows(SNAPS)[0].added_bytes, 'not measured', 'no sizes given: not measured');
+});
+
 /* ---- the sort select / header click, one order for the page and its export ---- */
 
 const ids = (rows) => rows.map((s) => s.id);
@@ -110,10 +121,12 @@ test('durationMs reads a number or an Elasticsearch time string; anything else i
   assert.equal(durationMs('n/a'), null);
 });
 
-test('columns: all nine by default, Snapshot cannot be hidden, the rest can', () => {
-  assert.equal(SNAPSHOT_COLUMNS.length, 9);
-  assert.equal(shownColumns().length, 9);
+test('columns: all eleven by default, Snapshot cannot be hidden, the rest can', () => {
+  assert.equal(SNAPSHOT_COLUMNS.length, 11);
+  assert.equal(shownColumns().length, 11);
   const shown = shownColumns(['ended', 'shards', 'snapshot']);
-  assert.deepEqual(shown.map((c) => c.key), ['snapshot', 'status', 'taken', 'duration', 'indices', 'cover', 'failed']);
+  assert.deepEqual(shown.map((c) => c.key), ['snapshot', 'status', 'taken', 'duration', 'indices', 'added', 'holds', 'cover', 'failed']);
+  assert.ok(SNAPSHOT_COLUMNS.find((c) => c.key === 'added').title.includes('sum of these'), 'the meaning is in the header, not under the table');
+  assert.ok(SNAPSHOT_COLUMNS.find((c) => c.key === 'holds').title.includes('Not added up'));
   assert.equal(shown[0].key, 'snapshot', 'the fixed column stays even when asked off');
 });

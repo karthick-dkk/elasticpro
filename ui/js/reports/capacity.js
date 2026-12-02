@@ -18,7 +18,7 @@ import { card, snapshotStatusByKey } from '../pages/common.js';
 import { volumeReport, reportRows, SHEET_COLUMNS, CLIENT_COLUMNS, sheetCell, measureRepoBytes, repoMeasureText, liveHeldDays, parseRetention, leftOutText, leftOutShort } from '../core/volume.js';
 import { utcDay } from '../core/volume-daily.js';
 import { popover } from '../ui/menu.js';
-import { repoSizeCache } from '../lib/idb.js';
+import { seededSizeCache } from '../core/repo-size.js';
 import { sharePut } from '../play/api.js';
 import { columnsMenu } from '../lib/columns.js';
 import { clusterFigures, repoBytes, repoPartial, RATE_DAYS, recordState } from './record.js';
@@ -79,7 +79,8 @@ async function measureRepos(c) {
   const d = state.data.get(c.id) || {};
   ui.measuring.add(c.id); redraw();
   let counted = 0, failed = 0;
-  const cache = repoSizeCache(c.id);
+  // The browser's cache, seeded with what the server measured (core/repo-size.js): only the rest is asked.
+  const cache = seededSizeCache(c.id);
   try {
     await cache.ready;
     const m = await measureRepoBytes(cl, d, { cache: cache.map });

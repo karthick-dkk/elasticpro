@@ -90,6 +90,10 @@ export const SNAPSHOT_COLUMNS = [
   { key: 'ended', label: 'Ended' },
   { key: 'duration', label: 'Duration', sort: 'duration', num: true },
   { key: 'indices', label: 'Indices', sort: 'indices' },
+  // What each snapshot takes on the backup disk (core/repo-size.js, measured by the core): the
+  // meaning is in the header's hover, not in a line under the table (owner, 2026-12-02).
+  { key: 'added', label: 'Added', num: true, title: 'The new data this snapshot wrote to the repository. The repository size is the sum of these.' },
+  { key: 'holds', label: 'Holds in all', num: true, title: 'Everything this snapshot needs to restore, shared files included. Not added up.' },
   { key: 'cover', label: 'Data inside covers', sort: 'cover' },
   { key: 'shards', label: 'Shards ok', num: true },
   { key: 'failed', label: 'Failed', num: true },
@@ -117,15 +121,23 @@ export function snapshotPage(snaps, { text = '', page = 0, perPage = SNAPSHOT_PA
  * `data_days` is the span from data_from to data_to, both ends counted; `data_missing_days`
  * how many days inside it the snapshot does not hold; `data_left_out_days` / `data_left_out`
  * older days it also holds before a long gap, not in the span; `data_note` says what is not counted.
+ * `added_bytes` / `holds_in_all_bytes` are the measured incremental and total sizes (`sizes`:
+ * `{repo, inc, total}` Maps keyed `repo/snapshot`), "not measured" or "running" when there is none.
  */
-export function snapshotCsvRows(snaps, listing = null) {
+export function snapshotCsvRows(snaps, listing = null, sizes = null) {
   const iso = (ms) => (ms ? new Date(Number(ms)).toISOString() : '');
   const cut = listing ? cutText(listing) : '';
+  // Measured bytes (core/repo-size.js sizesFrom, keyed `repo/snapshot`); not measured is said, never 0.
+  const measured = (m, s) => {
+    const k = sizes ? `${sizes.repo}/${s.id}` : '';
+    return sizes && m && m.has(k) ? m.get(k) : String(s.status || '').toUpperCase() === 'IN_PROGRESS' ? 'running' : 'not measured';
+  };
   return (snaps || []).map((s) => {
     const known = restorableIndices(s) !== null;
     return {
       snapshot: s.id, status: s.status, start: iso(s.start), end: iso(s.end),
       duration: s.duration, indices: s.indices,
+      added_bytes: measured(sizes && sizes.inc, s), holds_in_all_bytes: measured(sizes && sizes.total, s),
       data_from: known ? (s.coverFrom || '') : 'unknown',
       data_to: known ? (s.coverTo || '') : 'unknown',
       data_days: known ? (s.coverDays || 0) : '',

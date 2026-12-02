@@ -1367,7 +1367,56 @@ await goOne('snapshots');
     ok(heads.includes(hd), `snapshots: the Repositories table has no "${hd}" column`);
   }
   // Where the backups are kept is not evidence (0.3.23): no Location column on this level either.
+  // The Backup disk design (2026-12-02) brings the place back as "Where", beside the Size.
   ok(!heads.includes('Location'), 'snapshots: the Repositories table shows a Location column');
+  ok(heads.includes('Where'), 'snapshots: the Repositories table has no "Where" column');
+  const sizeHead = [...panel('Repositories').querySelectorAll('thead th')].find((x) => /^Size/.test(x.textContent.trim()));
+  ok(!!sizeHead && sizeHead.textContent.includes('ⓘ') && /one snapshot alone is not this big/.test(sizeHead.title || ''),
+    'snapshots: the Size header does not carry its meaning in its hover, with an ⓘ');
+  ok(!/Snapshots share files|Where: /.test(panel('Repositories').textContent), 'snapshots: a footnote under Repositories is back');
+
+  // Backup disk, above Repositories: one card for every repository, Measure asks the core.
+  const bk = panel('Backup disk');
+  ok(!!bk && shown('Backup disk'), 'snapshots: no Backup disk card above Repositories');
+  if (bk) {
+    ok(bk.compareDocumentPosition(panel('Repositories')) & 4, 'snapshots: Backup disk is not above Repositories');
+    const measureBtn = bk.querySelector('button[data-act="measure-backup"]');
+    ok(!!measureBtn && /^Measure/.test(measureBtn.textContent), `snapshots: Backup disk has no Measure button (${measureBtn && measureBtn.textContent})`);
+    ok(!/\b0 B\b/.test(bk.textContent) || /measured/.test(bk.textContent), 'snapshots: Backup disk shows 0 B for a size nobody measured');
+    if (measureBtn && !measureBtn.disabled) {
+      const n = sent.length;
+      measureBtn.click();
+      await settleFor(400);
+      const asked = sent.slice(n).filter((m) => m.type === 'REPO_SIZE_RUN');
+      const shownId = (await load('core/state.js')).state.selected;
+      ok(asked.length === 1 && asked[0].clusterId === shownId, `snapshots: Measure sent ${asked.length} REPO_SIZE_RUN for ${asked[0] && asked[0].clusterId}, page shows ${shownId}`);
+      const after = panel('Backup disk') && panel('Backup disk').querySelector('button[data-act="measure-backup"]');
+      ok(!!after && (after.disabled || /Measuring/.test(after.textContent) || doc.querySelector('.toast')),
+        'snapshots: Measure neither shows the measurement running nor says why not');
+      ok(sent.slice(n).some((m) => m.type === 'REPO_SIZE_GET'), 'snapshots: Measure does not follow the measurement (REPO_SIZE_GET)');
+    }
+  }
+
+  // Log availability: one row below Policies, closed each time the page opens; ▸ shows tiles and band.
+  const laBtn = () => doc.querySelector('button[data-act="log-avail"]');
+  ok(!!laBtn() && laBtn().getAttribute('aria-expanded') === 'false', 'snapshots: the Log availability row is not there, closed');
+  ok(!doc.querySelector('.bk-la .la-tiles') && !doc.querySelector('.bk-la .la-band'), 'snapshots: Log availability shows its days while closed');
+  ok(!!doc.querySelector('.bk-la button.lm-btn'), 'snapshots: the Log availability row has no ▦ map button');
+  if (laBtn()) {
+    ok(panel('Policies (SLM)').compareDocumentPosition(laBtn()) & 4, 'snapshots: Log availability is not below Policies');
+    laBtn().click();
+    await waitFor(() => doc.querySelector('.bk-la .la-tiles, .bk-la p.muted'), 'log availability tiles', 8000).catch(() => {});
+    await settleFor(300);
+    ok(laBtn().getAttribute('aria-expanded') === 'true', 'snapshots: ▸ did not open Log availability');
+    const la = doc.querySelector('.bk-la');
+    ok(!!(la && (la.querySelector('.la-tiles') || /No logstash-\* index|Reading the index list/.test(la.textContent))),
+      'snapshots: the open Log availability row shows neither tiles nor why not');
+    if (la && la.querySelector('.la-tiles')) ok(!!la.querySelector('.la-band'), 'snapshots: Log availability shows tiles without the band');
+    ok(!(la && /The same figures as/.test(la.textContent)), 'snapshots: the footnote under Log availability is back');
+    await go('reports');
+    await goOne('snapshots');
+    ok(!!laBtn() && laBtn().getAttribute('aria-expanded') === 'false', 'snapshots: Log availability stayed open across a page change');
+  }
 
   // Open one, by its own Open control, as a person would.
   const openBtn = repoRows()[0].querySelector('button[data-act="open-repo"]');

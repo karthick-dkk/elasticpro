@@ -3,7 +3,7 @@
 import { h, mount, $ } from '../lib/dom.js';
 import { tableSort } from '../lib/table-sort.js';
 import { nodeCache, objId } from '../lib/keyed.js';
-import { num, dt, dur, ago, toCsv, download, plural } from '../lib/fmt.js';
+import { num, dt, dur, ago, toCsv, download, plural, bytes } from '../lib/fmt.js';
 import { state, client, activeClusters, fetchSnapshots, fetchOverview, ensureFullSnapshots, expectChange,
          fleetMode, datasetFreshness, demandDataset, clusterRev, askForPage } from '../core/state.js';
 import { freshnessBar } from '../lib/freshness.js';
@@ -26,7 +26,14 @@ import { slmExempt, ulmLabel, ULM_WHY, clusterKindRev } from '../core/cluster-ki
 import { takeFocus, revealFocus } from '../core/focus.js';
 import { isOff, offText } from '../core/collection.js';
 import { listingTitle, listingEmptyText, repoOverview, openRepo, spanTitle, repoEmptyFacts } from '../core/snapshot-evidence.js';
-import { leftOutShort, leftOutText } from '../core/volume.js';
+import { leftOutShort, leftOutText, repoBytesOf, repoMeasureText } from '../core/volume.js';
+import { backupDisk, capacityBytes, levelClass, whenText, objectStorage, RATE_DAYS } from '../core/backup-disk.js';
+import { seededSizeCache, sizesFrom, measureNow, getRepoSizes, EVERY_DAYS } from '../core/repo-size.js';
+import { diskLines } from '../core/alert-tuning.js';
+import { sharePut } from '../play/api.js';
+import { logMapButton } from '../ui/log-map.js';
+import { ensureAvailabilityData, availabilityInput, tilesView, bandView, dataSig } from '../ui/log-availability-view.js';
+import { logAvailability, DEFAULT_PATTERN } from '../core/log-availability.js';
 import { repoListing, cutText, spanText, snapshotCover, availability, reposRead, noRepository } from '../core/snapshot-restorable.js';
 import { serverZoneName } from '../core/es.js';
 import { browserZone } from '../core/log-range.js';
@@ -42,7 +49,7 @@ let host = null;
  */
 // `sort` is per cluster, like the search; `hiddenCols` is one choice for the tab — the
 // columns a person wants to see do not change with the cluster they look at.
-const ui = { open: {}, days: 60, page: {}, q: {}, perPage: SNAPSHOT_PAGE_SIZES[0], sort: {}, hiddenCols: new Set() };
+const ui = { open: {}, days: 60, page: {}, q: {}, perPage: SNAPSHOT_PAGE_SIZES[0], sort: {}, hiddenCols: new Set(), logOpen: {} };
 /** The snapshot list's remembered order (lib/table-sort.js); its Sort select and headers set it. */
 const SNAP_SORT = tableSort('snapshots', { initial: DEFAULT_SNAPSHOT_SORT });
 
@@ -67,6 +74,11 @@ export function render(el) {
   // Arriving with a view asked for (the Clusters page's "Repo" opens the repositories).
   if (intent.snapshots && intent.snapshots.view === 'summary') ui.open = {};
   intent.snapshots = null;
+  // Log availability is closed each time the page opens; the measured sizes are read afresh.
+  ui.logOpen = {};
+  sized.clear();
+  laProblems.clear();
+  laSettled.clear();
   syncWrites().then(draw).catch(() => {});
   draw();
   loadFull();
@@ -115,7 +127,8 @@ function blockSig(c) {
   // The page and the search are not here: moving through pages or typing redraws only the
   // table under them (see snapshotsCard), and a rebuild reads them from `ui` anyway.
   return [clusterRev(c.id), objId(state.data.get(c.id)), objId(client(c.id)), ui.open[c.id] || '', ui.days,
-    ui.perPage, writesAllowed(), roleMayWrite(), fleetMode(), folded(), focusSection, minute(), clusterKindRev()].join('|');
+    ui.perPage, writesAllowed(), roleMayWrite(), fleetMode(), folded(), focusSection, minute(), clusterKindRev(),
+    sizesRev, ui.logOpen[c.id] ? `la:${dataSig(c)}:${laSettled.has(c.id)}:${[...(laProblems.get(c.id) || new Map()).values()].join('|')}` : ''].join('|');
 }
 
 /**
@@ -369,7 +382,8 @@ function snapshotsView(c, repos, selected, snaps, listing) {
           disabled: !snaps.length,
           title: 'Every snapshot that matches the search, in the order shown — all pages and all columns, not just this page',
           onclick: () => download(`snapshots-${c.id}-${selected}.csv`,
-            toCsv(snapshotCsvRows(sortSnapshots(filterSnapshots(snaps, ui.q[c.id] || ''), sortOf()), listing)), 'text/csv'),
+            toCsv(snapshotCsvRows(sortSnapshots(filterSnapshots(snaps, ui.q[c.id] || ''), sortOf()), listing,
+              { repo: selected, inc: sizesOf(c).inc, total: sizesOf(c).total })), 'text/csv'),
         }, 'Export CSV'),
       ]));
 }
@@ -382,31 +396,213 @@ function snapshotsView(c, repos, selected, snaps, listing) {
 function focusable(name, el) { el.dataset.focus = name; return el; }
 
 /**
- * What the page opens on: the repositories and the SLM policies, and no snapshot list. */
+ * What the page opens on: the backup disk, the repositories and the SLM policies, and the log
+ * availability row (closed), and no snapshot list. */
 function repositoriesView(c, d, repos) {
   const policies = d.slm || [];
   const read = policiesRead(c.id);
   return h('div',
-    focusable('repos', card('Repositories',
+    backupCard(c, d),
+    h('div', { style: { marginTop: '10px' } }, focusable('repos', card('Repositories',
       repos.length ? `${repos.length} registered · open one to see its snapshots` : read ? 'none registered' : 'not read yet',
       repoTable(c, d, repos),
       [h('button.btn.sm.primary', {
         onclick: async () => { if (await createRepositoryDialog(c, d.pathRepo || [])) await reload(c); },
-      }, '+ Add repository')])),
+      }, '+ Add repository')]))),
     h('div', { style: { marginTop: '10px' } },
       focusable('policies', card('Policies (SLM)',
         policies.length ? `${policies.length} configured` : read ? 'none configured' : 'not read yet',
         policies.length ? slmTable(c, policies, repos)
           : empty(!read ? 'SLM policies not read yet' : d.slmSupported === false ? 'SLM API not available on this cluster'
-            : slmExempt(c) ? `No SLM policies configured — none expected: ${ulmLabel(c)}` : 'No SLM policies configured')))));
+            : slmExempt(c) ? `No SLM policies configured — none expected: ${ulmLabel(c)}` : 'No SLM policies configured')))),
+    logAvailRow(c));
+}
+
+/* ------------------------------- backup disk ------------------------------- */
+
+/**
+ * Each cluster's measured snapshot sizes (core/repo-size.js): the server's, merged into the
+ * browser's own cache. Read once each time the page opens, and again after a Measure.
+ */
+const sized = new Map();
+let sizesRev = 0;
+const bump = () => { sizesRev++; if (host && host.isConnected) draw(); };
+
+function sizesOf(c) {
+  let e = sized.get(c.id);
+  if (!e) {
+    e = { loading: true, store: null, inc: new Map(), total: new Map(), failed: new Map(), measuring: false, why: '' };
+    sized.set(c.id, e);
+    const cache = seededSizeCache(c.id);
+    cache.ready.then(() => {
+      if (sized.get(c.id) !== e) return;
+      const s = sizesFrom(cache.server);
+      Object.assign(e, { loading: false, store: cache.server, inc: cache.map, total: s.total, failed: s.failed,
+        why: cache.server ? '' : cache.serverWhy || 'the measurements kept on the server could not be read' });
+      bump();
+    });
+  }
+  return e;
+}
+
+const failedSet = (e) => new Set(e.failed.keys());
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** How often a Measure in progress is looked at, and for how long at most. */
+const MEASURE_POLL_MS = 1500;
+const MEASURE_WAIT_MS = 25 * 60000;
+
+/** Measure: the core measures this cluster's snapshots not measured yet; the card follows it. */
+async function measure(c) {
+  const e = sizesOf(c);
+  if (e.measuring) return;
+  const r = await measureNow(c.id);
+  if (!r.ok) {
+    toast(`Backup disk: ${r.why}`, r.kind === 'rate_limited' || r.kind === 'already_running' ? 'warn' : 'err', 8000, { meta: c.name });
+    if (r.kind !== 'already_running') return;
+  }
+  e.measuring = true; bump();
+  const until = Date.now() + MEASURE_WAIT_MS;
+  while (Date.now() < until && host && host.isConnected) {
+    await sleep(MEASURE_POLL_MS);
+    const g = await getRepoSizes(c.id);
+    if (!g.ok || !g.store.running) break;
+  }
+  sized.delete(c.id);
+  bump();
+}
+
+/** The not-known cell of a size: its short words, and why and what to do in its hover. */
+function notMeasured(text, why) {
+  return h('span.muted', { title: why }, text);
+}
+const MEASURE_FIX = `Press Measure on Backup disk above; the server also measures new snapshots every ${EVERY_DAYS} days.`;
+
+/**
+ * Backup disk (design "Snapshot backup disk", 2026-12-02): every repository of the cluster
+ * together. The figures are core/backup-disk.js's; a state that cannot be known says so and
+ * names what would fix it.
+ */
+function backupCard(c, d) {
+  const e = sizesOf(c);
+  const store = e.store;
+  const lines = diskLines(state.defaults);
+  const f = backupDisk({ data: d, sizes: e.inc, failed: failedSet(e), capacity: capacityBytes(c), lines });
+  const repos = d.repos || [];
+  const running = e.measuring || !!(store && store.running);
+  // Play's backups slide shows the same figure (play/backups.js), shared when it is whole.
+  if (f.size !== null && store && store.measuredAt && !e.shared) {
+    e.shared = true;
+    sharePut('repoSize', c.id, Number(store.measuredAt), { bytes: f.size, counted: f.m.counted, failed: f.m.failed }).catch(() => {});
+  }
+  const sub = [repos.length > 1 ? `all ${repos.length} repositories together` : '',
+    e.loading ? 'reading the measurements…' : store ? whenText(store) : e.why,
+    f.m.of ? `${num(f.m.counted)} of ${num(f.m.of)}${f.m.more ? '+' : ''} snapshots` : ''].filter(Boolean).join(' · ');
+  const off = isOff(c, 'snapshots');
+  const label = running ? 'Measuring…' : f.state === 'part' ? 'Measure the rest' : f.state === 'notMeasured' ? 'Measure' : 'Measure again';
+  const cap = store && store.capPerRun ? store.capPerRun : null;
+  const btn = h('button.btn.sm', { type: 'button', 'data-act': 'measure-backup', disabled: running || off || !repos.length,
+    title: off ? `${offText('snapshots')}.` : !repos.length ? 'No repository to measure'
+      : `Ask the cluster the size of each snapshot not measured yet — one request per snapshot, one at a time${cap ? `, at most ${num(cap)} a press` : ''}. The server also does this every ${(store && store.everyDays) || EVERY_DAYS} days.`,
+    onclick: () => measure(c) }, label);
+  return focusable('backup', h('div.bk', card('Backup disk', sub, backupBody(c, d, f, e, lines), [btn])));
+}
+
+function backupBody(c, d, f, e, lines) {
+  const line = (...parts) => h('div.bk-line', ...parts);
+  const note = (text) => h('div.bk-note.muted', text);
+  const running = f.m.running ? ` · ${plural(f.m.running, 'snapshot')} running, not counted` : '';
+  const repoNames = (d.repos || []).map((r) => r.name);
+  const added = f.added.bytes !== null ? ` · added ${bytes(f.added.bytes)} in the last ${RATE_DAYS} days` : '';
+  if (e.loading) return line(h('span.muted', 'Reading the measured sizes…'));
+  switch (f.state) {
+    case 'unread': return line(h('span.muted', 'Not known: the repositories have not been read yet'));
+    case 'none': return line(h('span.muted', 'No snapshot repository: nothing is backed up'));
+    case 'notMeasured': return line(f.m.failed || f.m.unlisted.length
+      ? notMeasured(repoMeasureText(f.m, bytes), MEASURE_FIX)
+      : h('span', `Repository size not measured · one request per snapshot, ${plural(f.m.of, 'snapshot')}${f.m.more ? ' and more not listed' : ''}${running}`));
+    case 'part': return h('div',
+      line(h('b', repoMeasureText(f.m, bytes)), running),
+      note('Free, used % and "lasts" stay blank until every snapshot is measured: a part sum is not the size.'));
+    case 'noCapacity': return h('div',
+      line(h('b', bytes(f.size)), ` in ${plural(f.repos, 'repository', 'repositories')}${added}${running}`),
+      note(`Free space not known: Elasticsearch does not report the disk behind a repository. Set backupCapacity in Edit cluster (for example 2.5 TB) to see used, free and how long it lasts.`));
+    case 'object': {
+      const where = (d.repos || []).map((r) => (r.location ? `${r.name} (bucket ${r.location})` : r.name)).join(', ');
+      return h('div',
+        line(h('b', bytes(f.size)), ` in ${where}${added}${running}`),
+        note('Object storage has no disk to fill; no bar unless backupCapacity is set (a quota or budget).'));
+    }
+    default: break;
+  }
+  // Every figure known.
+  const pct = f.usedPct;
+  const word = f.level === 'critical' ? 'Critical · ' : f.level === 'high' ? 'High · ' : f.level === 'warning' ? 'Warning · ' : '';
+  const levels = [Number.isFinite(lines.warning) ? `Warning ${lines.warning} %` : '', Number.isFinite(lines.high) ? `High ${lines.high} %` : '',
+    Number.isFinite(lines.critical) ? `Critical ${lines.critical} %` : ''].filter(Boolean).join(' · ');
+  const title = `Used ${pct.toFixed(1)} % of backupCapacity (${bytes(f.capacity)}): ${bytes(f.size)} in ${repoNames.join(', ')}. ${levels}, the node disk's levels.`;
+  const ticks = [lines.warning, lines.high, lines.critical].filter(Number.isFinite);
+  const lastsWhy = f.free !== null && f.free <= 0 ? 'the repositories are over the capacity'
+    : f.added.perDay === null ? (f.added.why || 'the last 7 days\' rate is not known')
+    : f.added.perDay <= 0 ? `nothing was added in the last ${RATE_DAYS} days` : `estimate, at the last ${RATE_DAYS} days' rate`;
+  return h('div',
+    h('div.bk-tiles',
+      statTile('Repository size', bytes(f.size), "sum of each snapshot's added data"),
+      statTile('Capacity', bytes(f.capacity), 'Edit cluster › backupCapacity'),
+      statTile('Free', f.free <= 0 ? 'none' : bytes(f.free), f.free < 0 ? `over by ${bytes(-f.free)}` : 'capacity − repository size'),
+      statTile(`Added, last ${RATE_DAYS} days`, f.added.bytes === null ? 'not known' : bytes(f.added.bytes),
+        f.added.perDay !== null ? `about ${bytes(f.added.perDay)} a day` : f.added.why),
+      statTile('Free space lasts', f.lasts === null ? 'not known' : f.lasts === 0 ? 'no free space' : `about ${plural(f.lasts, 'day')}`, lastsWhy)),
+    h('div.bk-bar',
+      h('div.bk-bar-head', h(`span.bk-used.${levelClass(f.level)}`, `${word}Used ${Math.round(pct)} %${running}`), h('span.muted', levels)),
+      h('div.disk-bar.bk-disk', { role: 'img', title, 'aria-label': title },
+        h(`i.disk-fill.${levelClass(f.level)}`, { style: { width: `${Math.min(100, Math.max(1.5, pct))}%` } }),
+        ...ticks.map((t) => h('i.disk-tick', { style: { left: `${Math.min(100, t)}%` }, title: `${t} %` })))));
+}
+
+/* ------------------------------ log availability ------------------------------ */
+
+/** Problems reading what the days need, per cluster (ui/log-availability-view.js ensureAvailabilityData). */
+const laProblems = new Map();
+/** The clusters whose reads for it have ended (answered or not). */
+const laSettled = new Set();
+
+/**
+ * Log availability, one row below the policies: closed each time the page opens; ▸ shows the
+ * tiles and the band of Indices › Log availability for the default pattern — the same figures
+ * (core/log-availability.js), drawn by the same pieces. No line under it (owner, 2026-12-02).
+ */
+function logAvailRow(c) {
+  const open = !!ui.logOpen[c.id];
+  const toggle = h('button.btn.sm.ghost.bk-la-toggle', { type: 'button', 'aria-expanded': String(open), 'data-act': 'log-avail',
+    title: open ? 'Hide log availability' : `Show which days of ${DEFAULT_PATTERN} logs are live and backed up`,
+    onclick: () => {
+      ui.logOpen[c.id] = !open;
+      if (!open) {
+        laProblems.set(c.id, new Map());
+        laSettled.delete(c.id);
+        ensureAvailabilityData(c, (what, text) => { (laProblems.get(c.id) || new Map()).set(what, text); bump(); })
+          .finally(() => { laSettled.add(c.id); bump(); });
+      }
+      draw();
+    } }, h('span.bk-la-chev', { 'aria-hidden': 'true' }, open ? '▾' : '▸'), ' Log availability');
+  const head = h('header', toggle, h('span.sub.mono', DEFAULT_PATTERN), h('div', { style: { marginLeft: 'auto' } }, logMapButton(c)));
+  if (!open) return h('section.card.bk-la', { style: { marginTop: '10px' } }, head);
+  const av = logAvailability(availabilityInput(c, DEFAULT_PATTERN));
+  const probs = [...(laProblems.get(c.id) || new Map()).values()];
+  const errs = probs.length ? h('div.la-problem', { role: 'status' }, probs.join(' · ')) : null;
+  const body = !av ? [errs, h('p.muted', laSettled.has(c.id) ? 'The index list could not be read, so there are no days to show.' : 'Reading the index list…')]
+    : !av.from ? [errs, h('p.muted', `No ${DEFAULT_PATTERN} index, live or in a snapshot read, carries a date in its name, so there is no day to show.`)]
+    : [errs, tilesView(av), bandView(av)];
+  return h('section.card.bk-la', { style: { marginTop: '10px' } }, head, h('div.body', ...body));
 }
 
 /** One repository opened: the way back, its snapshot list and actions, and its availability strip. */
 function openedRepoView(c, d, repos, selected, snaps, listing) {
   return h('div',
-    h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '10px' } },
+    h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '4px 10px', marginBottom: '10px' } },
       h('button.btn.sm', { type: 'button', 'data-act': 'back-to-repos', title: 'Back to the repositories and policies',
-        onclick: () => { ui.open[c.id] = null; draw(); } }, '← Repositories')),
+        onclick: () => { ui.open[c.id] = null; draw(); } }, '← Repositories'),
+      openedRepoLine(c, d, repos, selected)),
     snapshotsView(c, repos, selected, snaps, listing),
     h('div', { style: { marginTop: '10px' } },
       collapsible('Snapshot availability', `last ${ui.days} days in ${selected}`, () =>
@@ -419,6 +615,16 @@ function openedRepoView(c, d, repos, selected, snaps, listing) {
             })())),
           ...availabilityBody(listing)),
         { key: 'snap-coverage', open: false })));
+}
+
+/** "fs · /mnt/backup/es · 1.61 TB (all measured)" beside the way back. */
+function openedRepoLine(c, d, repos, selected) {
+  const r = repos.find((x) => x.name === selected);
+  if (!r) return null;
+  const e = sizesOf(c);
+  const m = repoBytesOf(d, e.inc, failedSet(e), { only: r.name });
+  const size = m.total !== null ? `${bytes(m.total)} (all measured)` : m.counted ? repoMeasureText(m, bytes) : '';
+  return h('span.muted.bk-repo-line', { style: { fontSize: '12px' } }, [r.type, r.location, size].filter(Boolean).join(' · '));
 }
 
 /** The strip and what it says: days in the server's zone, today not judged, unread days not called missing. */
@@ -447,6 +653,7 @@ function availabilityBody(listing) {
 
 function repoTable(c, d, repos) {
   const open = (name) => { ui.open[c.id] = name; ui.page[c.id] = 0; draw(); };
+  const sz = sizesOf(c);
   const trs = repos.map((r) => {
     const l = repoListing(d, r);
     const o = repoOverview(r, l.rows, d.slm || []);
@@ -467,8 +674,10 @@ function repoTable(c, d, repos) {
           title: `Open ${r.name}: its snapshots`, onclick: (e) => { e.preventDefault(); open(r.name); } }, r.name),
         r.error ? h('div.muted', { style: { fontSize: '11px', color: 'var(--critical-ink)' }, title: hideAddress(r.error, c) }, 'unreadable') : null),
       h('td', pill(r.type || '?', 'grey')),
+      h('td.mono.trunc.bk-where', { title: r.location ? `${objectStorage(r) ? 'Bucket' : 'Location'}: ${r.location}` : 'Not in the repository settings' }, r.location || '–'),
       h('td.num', o.count === null ? unknown(notKnown)
         : l.cut ? h('span', { title: `The ${cutText(l)} snapshots were read` }, l.total === null ? `${num(o.count)}+` : `${num(o.count)} of ${num(l.total)}`) : num(o.count)),
+      h('td.num.nowrap', repoSizeCell(d, r, l, sz, unknown, notKnown)),
       h('td.nowrap', { style: { fontSize: '11.5px' } }, o.newest
         ? h('div', { style: { display: 'flex', gap: '6px', alignItems: 'center' } }, pill(st || '?', cls),
             h('span', { title: dt(o.newest.start) }, ago(o.newest.start)))
@@ -492,7 +701,9 @@ function repoTable(c, d, repos) {
             onClick: () => deleteRepository(c, r.name, { onChanged: () => reload(c) }) },
         ], { title: `Actions for ${r.name}` }))));
   });
-  return table(['Repository', 'Type', 'Snapshots', 'Newest snapshot', 'Data span', 'SLM policies', ''], trs, {
+  return table(['Repository', 'Type', 'Where', 'Snapshots',
+    { label: infoLabel('Size'), num: true, title: "The data this repository's snapshots added. Snapshots share files, so one snapshot alone is not this big." },
+    'Newest snapshot', 'Data span', 'SLM policies', ''], trs, {
     emptyText: !noRepository(d) ? empty(unreadableReason(c) ? `Repositories not read: ${unreadableReason(c)}`
       : d.reachable === false && d.updatedAt ? 'Repositories not read: the cluster is not answering' : 'Repositories not read yet')
     : empty('This cluster has no snapshot repository, so nothing can be backed up.', {
@@ -502,6 +713,22 @@ function repoTable(c, d, repos) {
       actions: [h('button.btn.sm', { onclick: () => navigateTo('console') }, 'Open REST console')],
     }),
   });
+}
+
+/** A header with a small ⓘ: its meaning is in the header's hover (UI rules: i = reason + fix). */
+function infoLabel(text) {
+  return h('span', text, ' ', h('span.th-i', { 'aria-hidden': 'true' }, 'ⓘ'));
+}
+
+/** One repository's size: the sum when every finished snapshot is measured, "at least" when some are, else why not. */
+function repoSizeCell(d, r, l, sz, unknown, notKnown) {
+  if (!l.rows) return unknown(notKnown);
+  if (sz.loading) return notMeasured('…', 'Reading the measured sizes');
+  const m = repoBytesOf(d, sz.inc, failedSet(sz), { only: r.name });
+  if (m.total !== null) return h('span', { title: `${num(m.counted)} snapshots measured${m.running ? `; ${m.running} running, not counted` : ''}` }, bytes(m.total));
+  if (m.counted) return notMeasured(`≥ ${bytes(m.atLeast)}`, `${repoMeasureText(m, bytes)}. ${MEASURE_FIX}`);
+  if (m.failed) return notMeasured('not known', `${repoMeasureText(m, bytes)}. ${MEASURE_FIX}`);
+  return notMeasured('not measured', `Not measured yet. ${MEASURE_FIX}`);
 }
 
 /* -------------------------------------- SLM ------------------------------------- */
@@ -569,6 +796,16 @@ async function execute(c, id, repo) {
 function snapTable(c, repo, snaps, { searching = false, sort = DEFAULT_SNAPSHOT_SORT, onSort = null, hidden = null, select = null } = {}) {
   const refresh = { onChanged: () => reload(c) };
   const cols = shownColumns(hidden);
+  const sz = sizesOf(c);
+  // A snapshot's measured size (core/repo-size.js), or why there is none — never 0.
+  const sizeCell = (s, map) => {
+    const k = `${repo}/${s.id}`;
+    if (String(s.status || '').toUpperCase() === 'IN_PROGRESS') return h('td.num', notMeasured('running', 'Measured once it has finished: a running snapshot is still growing'));
+    if (sz.loading) return h('td.num', notMeasured('…', 'Reading the measured sizes'));
+    if (map.has(k)) return h('td.num', bytes(map.get(k)));
+    if (sz.failed.has(k)) return h('td.num', notMeasured('not known', `It could not be measured: ${sz.failed.get(k)}. ${MEASURE_FIX}`));
+    return h('td.num', notMeasured('not measured', `Not measured yet. ${MEASURE_FIX}`));
+  };
   const trs = snaps.map((s) => {
     const st = String(s.status || '').toUpperCase();
     const cls = st === 'SUCCESS' ? 'green' : st === 'PARTIAL' || st === 'IN_PROGRESS' ? 'yellow' : st === 'FAILED' ? 'red' : 'grey';
@@ -600,6 +837,8 @@ function snapTable(c, repo, snaps, { searching = false, sort = DEFAULT_SNAPSHOT_
           v.kind === 'span' && v.left ? h('span.muted', ` · ${leftOutShort(v.left)}`) : null,
           v.kind === 'span' && v.note ? h('span.muted', ` · ${v.note}`) : null);
       },
+      added: () => sizeCell(s, sz.inc),
+      holds: () => sizeCell(s, sz.total),
       shards: () => h('td.num', `${num(s.successful)}/${num(s.total)}`),
       failed: () => h('td.num', s.failed ? h('span.pill.red', h('i.dot'), num(s.failed)) : h('span.muted', '0')),
     };
@@ -628,7 +867,7 @@ function snapTable(c, repo, snaps, { searching = false, sort = DEFAULT_SNAPSHOT_
   });
   // A header whose column has an order sorts on click; `table()` draws the arrow and aria-sort.
   const headers = [...(select ? [{ label: select.head, width: '28px' }] : []),
-    ...cols.map((col) => ({ label: col.label, sort: col.sort, num: col.num })), ''];
+    ...cols.map((col) => ({ label: col.title ? infoLabel(col.label) : col.label, sort: col.sort, num: col.num, title: col.title || null })), ''];
   return table(headers, trs,
     { sort: onSort ? { id: 'snapshots', key: sort.key, dir: sort.dir, on: (key) => onSort(cycleSort(sort, key, SNAPSHOT_SORTS)) } : null,
       emptyText: (() => {

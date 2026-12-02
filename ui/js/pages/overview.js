@@ -10,7 +10,7 @@ import { CLUSTER_TYPES, clusterKind, clusterKindRev } from '../core/cluster-kind
 import { heapOverHigh, HEAP_HIGH_PERCENT, HEAP_CLEAR_PERCENT, HEAP_RAISE_READINGS } from '../core/alert-rules.js';
 import { isSnapshotMode } from '../core/snapshot.js';
 import { navigateTo, canOpenPage } from '../core/intent.js';
-import { repoSizeCache } from '../lib/idb.js';
+import { seededSizeCache, EVERY_DAYS } from '../core/repo-size.js';
 import { compareNames } from '../lib/cluster-order.js';
 import { compareSortValues, ariaSort as ariaSortOf, sortArrow } from '../core/sort.js';
 import { tableSort } from '../lib/table-sort.js';
@@ -18,7 +18,7 @@ import { readPrefs, writePrefs, resolveColumns, visibleColumns, setColumnShown, 
          renameColumn, resetColumns, MAX_NAME, detailItems, detailShown, setDetailShown,
          expandByDefault, setExpandByDefault } from '../core/cluster-view.js';
 import { nodeRoles, roleKind, taskSummary, statsCounters, rateBetween, slmForRepo,
-         repoSizeFromCache, healthCounts } from '../core/cluster-detail.js';
+         healthCounts } from '../core/cluster-detail.js';
 import { privilegeHint } from '../core/es-tasks.js';
 import { restoreSnapshotDialog } from '../ui/snapshot-dialogs.js';
 import { rowMenu, popover, ICON, toast } from '../ui/menu.js';
@@ -36,7 +36,7 @@ import { nodeFreeBytes, isDataNode, roleChips, nodesSummary, problemIndices, pro
          unassignedByIndex, unassignedText, explainLine, reasonFor, donutSegments, shardCard, ilmCard, slmCard } from '../core/cluster-boxes.js';
 import { sumKnown } from '../core/index-figures.js';
 import { repoOverview, spanTitle } from '../core/snapshot-evidence.js';
-import { leftOutShort } from '../core/volume.js';
+import { leftOutShort, repoBytesOf } from '../core/volume.js';
 import { logMapButton } from '../ui/log-map.js';
 import { repoListing, cutText, spanText, reposRead, noRepository } from '../core/snapshot-restorable.js';
 // Clusters › Overview, the page's other section (#/clusters/overview): one cluster on one screen.
@@ -1180,14 +1180,14 @@ function stopLiveForClosed() {
 }
 
 /**
- * The per-snapshot size cache (lib/idb.js) the Volume report and the Snapshots page fill:
- * an open row reads a repository's size from it and never measures on its own.
+ * The per-snapshot size cache (lib/idb.js), seeded from the sizes the server measures
+ * (core/repo-size.js): an open row reads a repository's size from it and never measures on its own.
  */
 const sizeCaches = new Map();
 function sizeCacheFor(c) {
   let cache = sizeCaches.get(c.id);
   if (!cache) {
-    cache = repoSizeCache(c.id);
+    cache = seededSizeCache(c.id);
     cache.size = 0;
     sizeCaches.set(c.id, cache);
     cache.ready.then(() => { cache.size = cache.map.size; if (host && host.isConnected && cache.size) draw(); });
@@ -1561,7 +1561,7 @@ function repoSection(c, d) {
     const snaps = unlisted ? [] : l.rows;
     const newest = snaps[0];
     const policies = slmForRepo(d.slm, rp.name);
-    const size = repoSizeFromCache(rp.name, snaps, cache.map);
+    const size = unlisted ? null : repoBytesOf(d, cache.map, undefined, { only: rp.name }).total;
     const span = repoOverview(rp, unlisted ? null : snaps, d.slm || []).span;
     const cell = {
       name: () => h('td', h('span.mono', rp.name)),
@@ -1583,8 +1583,8 @@ function repoSection(c, d) {
         ? [statusPill(newest), ' ', h('span.muted', { title: `Snapshot ${newest.id} started ${dt(newest.start)}` }, `${clock(newest.start)} · ${ago(newest.start)}`)]
         : h('span.muted', 'none')),
       // Unknown is not a figure: a size is shown only once every snapshot has been measured.
-      size: () => h('td.num', size !== null ? h('span.mono', { title: `Sum of the incremental bytes of ${snaps.length} snapshot(s), measured on the Reports page` }, bytes(size))
-        : h('span.muted', { title: 'Sizing a repository is an expensive call: the Reports page measures it on demand (Measure size), and this reads that measurement' }, 'not measured')),
+      size: () => h('td.num', size !== null ? h('span.mono', { title: `Sum of the incremental bytes of ${snaps.length} snapshot(s)` }, bytes(size))
+        : h('span.muted', { title: `Not every snapshot is measured yet. Press Measure on Snapshots › Backup disk; the server also measures new snapshots every ${EVERY_DAYS} days.` }, 'not measured')),
       actions: () => h('td.num', h('div.cl-acts',
         canOpenPage('snapshots')
           ? h('a.cl-lnk', { href: '#/snapshots', title: 'Open Snapshots: list, take, restore, delete, SLM policies',
