@@ -178,6 +178,7 @@ pub fn kind_of(origin: &str) -> String {
         o if o == crate::report::hosts::ORIGIN => Some(crate::jobs::HOSTS_COLLECT),
         o if o == "volume-report" || o == crate::report::indices::ORIGIN => Some(crate::jobs::REPORT_RUN),
         o if o == crate::history_store::ORIGIN => Some(crate::jobs::HISTORY_MIRROR),
+        o if o == crate::repo_size::ORIGIN => Some(crate::jobs::REPO_SIZE),
         _ => None,
     };
     if let Some(j) = job {

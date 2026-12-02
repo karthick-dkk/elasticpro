@@ -23,6 +23,7 @@ Jobs page.
 | `report.mailed.indices` | Mailed indices report | automatic | worker | Medium | 1–4 | yes | `mailed_schedule` |
 | `report.mailed.hosts` | Mailed volume by host report | automatic | worker | Medium | 1–4 | yes | `mailed_schedule` |
 | `report.mailed.log_delay` | Mailed log delay report | automatic | worker | Medium | 1–4 | yes | `mailed_schedule` |
+| `repo.size` | Snapshot size measurement | automatic | core | Low | 1–1 | yes | `repo_size` — the earliest cluster's next due run (every 5 days) |
 | `history.mirror` | History store mirror | automatic | core | Low | 1–2 | yes | `every_minute` — no fixed time |
 | `housekeeping` | Housekeeping | automatic | core | Low | 1–1 | yes | `housekeeping` — the timer's `nextRunAt` |
 | `settings.backup` | Settings backup | automatic | core | Medium | 1–4 | yes | `backup` — the backup schedule |
@@ -582,12 +583,35 @@ fixed place in its job's window, worked out in one place (`jobs::spread`):
 |---|---|
 | `hosts.collect` | the two hours from `UI_REPORT_HOSTS_AT` (06:00–08:00 by default). Its retries (15 min after a failed try, three tries a day) follow from each cluster's own start, so they are spread too |
 | `volume.daily` | the 30 minutes from each cluster's `collectAt`, never before it (with `collectAt` just after UTC midnight an earlier start would close the day before too soon for its late logs) and never into the next day. *Refresh now* starts at once |
+| `repo.size` | each cluster's place in the two hours from 02:00 server local time, once every 5 days (from the last *scheduled* run; a person's Measure does not move it). *Measure* on Snapshots › Backup disk starts at once |
 | `logdelay.measure` | the run of each wall-clock slot (0.3.103, "Log delay slots" below) reads its clusters in the spread's order, each started no sooner than its place in the first quarter of the interval, at most 10 minutes, so a run still ends well inside `everyHours`. Clusters are read together, up to the job's requests at once (4 unless set otherwise), so one that is slow or down holds up no other (docs/LOGDELAY.md "Clusters together"). *Run now* and *Fetch now* read at once |
 
 Why: production saw twelve clusters deferred or timed out between 08:03 and 08:11 UTC, the
 hosts collection having started all of them at 06:00 and retried them together. The places only
 decide when a cluster may start; the governor, the busy rule and the request gate still decide
 how much it asks.
+
+### Snapshot sizes (0.3.104)
+
+`repo.size` measures what each snapshot added to its repository, for Snapshots › Backup disk
+(docs/HANDBOOK.md "Snapshot sizes"). Hosted only, started by the core (role `core` or `all`).
+
+- **When.** Every 5 days per cluster, at its place in 02:00–04:00 (the spread above). `lastScheduledDay`
+  in the cluster's file is the day of the last scheduled run; the next is due 5 days after it. A
+  repository list that cannot be read is tried again 15 minutes later, three tries that day.
+- **What it sends.** GET only, class Background, origin `repo-size`: `/_snapshot?local=false`, one
+  `_cat/snapshots/<repo>?format=json&h=id,status,start_epoch` per repository, then one
+  `/_snapshot/<repo>/<snapshot>/_status` per snapshot **not measured before** — newest first, then
+  those that failed last time — one at a time, 500 ms apart, at most **300 a cluster a run**, at
+  most 20 minutes a run. A finished snapshot is never asked twice; a running one (`IN_PROGRESS`)
+  is not asked until it ends; a snapshot no longer listed is dropped from the file.
+- **Obeys** the pause, *Stop*, the emergency stop, the cluster's Snapshots switch (one `skipped`
+  run), its heavy hours (one `deferred` run per wait), the quiet hour, an unreachable or red
+  cluster (not started), and the busy rule: a busy cluster is `deferred`; a second busy wait the
+  same day moves it to the cluster's quietest hour. A 429 stops the run as busy; what was measured
+  is kept and the rest is asked next time.
+- **Run** note: "212 of 212 snapshots measured", or "60 of 212 snapshots measured · 152 left for the
+  next run · …". `JOB_RUN` (Run now on Jobs) measures the clusters given, or every one the caller sees.
 
 ### Daily volume within 24 h (0.3.103)
 
@@ -678,10 +702,10 @@ what ElasticPro may ask one cluster for, and when its heavy jobs may run. One de
 | switch | holds back | where it shows |
 |---|---|---|
 | ILM checks | the poller's `ilm_errors` and `ilm_assign` | the Clusters page's ILM pill reads *Off* (its tooltip: where to turn it on); the Overview's ILM card *Off* |
-| Snapshots | the poller's `snapshots`, `snapshots_full`, `snapshot_status` | the Clusters page's snapshot cell *Off*; the Snapshots page's block for the cluster says so |
+| Snapshots | the poller's `snapshots`, `snapshots_full`, `snapshot_status`, and the snapshot size measurement (`repo.size`, timer and *Measure*) | the Clusters page's snapshot cell *Off*; the Snapshots page's block for the cluster says so |
 | Log delay | the measurement, scheduled and *Fetch now* | a `skipped` part of each scheduled run; *Fetch now* is refused (`switched_off`); the Log Delay page says so |
 | Hosts collection | the hosts collection (volume by host), by the timer, *Run now* and a report | one `skipped` run a day; *Run now* skips it with the reason; Reports › Volume by host says so (days already held stay readable) |
-| Heavy jobs only between HH and HH | the daily volume collection (with its backfill) and the hosts collection | one `deferred` run per wait: "\<cluster\> waits for 22:00: heavy jobs only 22:00–06:00 for this cluster (Edit cluster › Collection)" |
+| Heavy jobs only between HH and HH | the daily volume collection (with its backfill), the hosts collection and the snapshot size measurement (`repo.size`, 0.3.104) | one `deferred` run per wait: "\<cluster\> waits for 22:00: heavy jobs only 22:00–06:00 for this cluster (Edit cluster › Collection)" |
 
 - **Never asked.** A switched-off dataset is never planned and a page's `CLUSTER_DATASET` for it is
   answered at once with `switchedOff: "<switch>"` and the sentence (no request, no wait). A

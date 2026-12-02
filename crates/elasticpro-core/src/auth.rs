@@ -687,6 +687,11 @@ pub fn required_role(msg_type: &str) -> Option<Role> {
         // handler. A display link reaches none of it: not in PLAY_READS.
         "LOGMAP_NOTE_LIST" => Some(Role::User),
         "LOGMAP_NOTE_SET" | "LOGMAP_NOTE_CLEAR" => Some(Role::Operator),
+        // Each snapshot's size (repo_size): the same facts as the Snapshots page, so a user's, on
+        // the clusters they see (checked in the handler). Measure now sends only reads, one at a
+        // time, and is limited to once a minute per cluster in the handler — like VOLUME_RUN.
+        // A display link reaches neither: not in PLAY_READS.
+        "REPO_SIZE_GET" | "REPO_SIZE_RUN" => Some(Role::User),
         // A cluster's type, ULM bucket and whether SLM is expected (cluster_meta): read by every
         // page that decides whether "no snapshot" is a problem, so a user's; setting it changes
         // which alerts the whole team is shown, so an administrator's (audited).

@@ -467,6 +467,18 @@ for _ in $(seq 1 25); do
   N=$(grep '"target":"audit"' "$OUT5" | grep -c 'log availability note' || true); [ "$N" -ge 3 ] && break; sleep 0.2
 done
 check "notes: added, edited and cleared are audited" "$N" "3"
+# Snapshot sizes (docs/HANDBOOK.md "Snapshot sizes", 0.3.104): a user reads a cluster's measured
+# sizes and may ask for a measurement (GET requests only, at most once a minute per cluster); a
+# display link and a cluster the caller cannot see get nothing. The job itself (cap, never asking
+# twice, pruning, the switches and hours) is proved in-process (tests/repo_size.rs).
+check "REPO_SIZE_GET needs a caller"              "$(post "$B5" -d '{"type":"REPO_SIZE_GET","clusterId":"hc-es"}' | field kind)" "unauthenticated"
+check "REPO_SIZE_RUN needs a caller"              "$(post "$B5" -d '{"type":"REPO_SIZE_RUN","clusterId":"hc-es"}' | field kind)" "unauthenticated"
+check "sizes: a user reads them, every 5 days"    "$(as_jar "$JUS" -d '{"type":"REPO_SIZE_GET","clusterId":"hc-es"}' | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d.get("ok"),d.get("everyDays"),d.get("measuredAt"),d.get("repos"))')" "True 5 None {}"
+check "sizes: a display link may not"             "$(as_jar "$JTV" -d '{"type":"REPO_SIZE_GET","clusterId":"hc-es"}' | field kind)" "forbidden"
+check "sizes: nor ask for a measurement"          "$(as_jar "$JTV" -d '{"type":"REPO_SIZE_RUN","clusterId":"hc-es"}' | field kind)" "forbidden"
+check "sizes: a cluster nobody configured is refused" "$(as_jar "$JUS" -d '{"type":"REPO_SIZE_GET","clusterId":"hc-nowhere"}' | field kind)" "forbidden"
+check "sizes: a user may ask for a measurement"   "$(as_jar "$JUS" -d '{"type":"REPO_SIZE_RUN","clusterId":"hc-es"}' | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d.get("ok"),d.get("started"))')" "True True"
+check "sizes: but not twice in a minute"          "$(as_jar "$JUS" -d '{"type":"REPO_SIZE_RUN","clusterId":"hc-es"}' | python3 -c 'import json,sys;print(json.load(sys.stdin).get("kind") in ("rate_limited","already_running"))')" "True"
 # Backup and restore (docs/HANDBOOK.md "Backup and restore — the message contract"): an
 # administrator's and nobody else's; a backup made without a password carries no secret and a
 # sealed one none in the clear; the wrong password is refused; a preview writes nothing; a

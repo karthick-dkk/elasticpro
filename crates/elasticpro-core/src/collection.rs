@@ -16,7 +16,7 @@
 //!   dataset or job never asks the cluster anything; Jobs says "skipped — switched off for this
 //!   cluster (Edit cluster › Collection)", never a failure.
 //! * `heavyHours` is a **hard rule**: the heavy jobs (`HEAVY_JOBS`: the daily volume collection
-//!   with its backfill, and the hosts collection) send nothing to the cluster outside it, by the
+//!   with its backfill, the hosts collection, the snapshot size measurement) send nothing to the cluster outside it, by the
 //!   timer or by a person's *Run now*. Whole hours of the server's time zone (the stack's `TZ`);
 //!   `from` is the first hour in, `to` the first hour out, so `22–06` runs from 22:00 to 05:59
 //!   and a window may cross midnight. The scheduled log delay measurement is not a heavy job: it
@@ -32,7 +32,7 @@ use serde_json::{json, Value};
 pub const WHERE: &str = "Edit cluster › Collection";
 
 /// The jobs `heavyHours` holds (docs/JOBS.md "Per-cluster switches").
-pub const HEAVY_JOBS: [&str; 2] = [crate::jobs::VOLUME_DAILY, crate::jobs::HOSTS_COLLECT];
+pub const HEAVY_JOBS: [&str; 3] = [crate::jobs::VOLUME_DAILY, crate::jobs::HOSTS_COLLECT, crate::jobs::REPO_SIZE];
 
 /// What can be switched off for one cluster.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

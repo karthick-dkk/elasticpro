@@ -67,6 +67,8 @@ const POLLS: &[&str] = &[
     "HEALTH_HISTORY",
     // The Log availability map reads its notes whenever it opens or changes cluster (a read).
     "LOGMAP_NOTE_LIST",
+    // The Snapshots page reads the measured snapshot sizes when it opens and after a Measure (a read).
+    "REPO_SIZE_GET",
 ];
 
 /// One thing somebody did, already reduced to what may be written down.

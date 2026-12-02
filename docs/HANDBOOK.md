@@ -1144,6 +1144,29 @@ short version.
 `nextRunAt` is `null` where nothing schedules. Without a data directory every record message
 answers `{ok: false, kind: "no_store"}`.
 
+## Snapshot sizes — the message contract (0.3.104)
+
+Snapshots › Repositories › **Backup disk** needs each snapshot's size, which Elasticsearch gives
+only one snapshot at a time (`/_snapshot/<repo>/<snapshot>/_status`). The core measures them
+(`repo.size`, docs/JOBS.md "Snapshot sizes": every 5 days per cluster in 02:00–04:00, and when a
+person presses **Measure**) and keeps them per cluster in `<data>/repo-size/<escaped id>.json`
+(0600, tmp + rename): per repository its `type`, `where` (location, or bucket/base_path) and
+per snapshot `{start, state, incremental, total, measuredAt, error}` — `incremental` is what the
+snapshot added to the repository (`stats.incremental.size_in_bytes`), `total` everything it needs
+to restore (`stats.total.size_in_bytes`). An answer without a size is an `error`, never 0.
+
+The file keeps **no sum**. A repository's size is the sum of the incremental bytes of its
+finished snapshots, worked out once, in the browser, against the listing the page holds
+(`ui/js/core/volume.js` `repoBytesOf`): whole only when every finished snapshot is measured,
+otherwise "at least". The browser's own cache (IndexedDB `repoSize`) is seeded from the file, so
+the Clusters page, Reports, Play and Snapshots say the same. Not with a desktop core: without a
+data directory both messages answer `not_configured`.
+
+| Message | Role | Answer |
+|---|---|---|
+| `REPO_SIZE_GET {clusterId}` | user | `{ok, clusterId, everyDays, capPerRun, measuredAt, lastScheduledDay, lastRun, running, nextDueAt, nextWhy, counts: {of, counted, failed, more, inProgress}, unlisted, repos: {<repo>: {type, where, error, inProgress, snapshots: {<id>: {start, state, incremental, total, measuredAt, error}}}}}`. `lastRun` is `{startedAt, endedAt, trigger, asked, measured, of, counted, failed, more, inProgress, unlisted, stopped, error}` or null; `nextDueAt` null with `nextWhy` when no timer will run it (not hosted, paused, Snapshots switched off). `forbidden` for a cluster the caller cannot see (a display link sees none) |
+| `REPO_SIZE_RUN {clusterId}` | user | `{ok, started: true, clusterId, runId}` — measures that cluster now, a run of `repo.size` by its person; at most once a minute per cluster (`rate_limited`, `retryAfterMs`). Refused: `already_running`, `switched_off` (Snapshots off), `not_now` (outside the cluster's heavy hours), `unreachable`, `stopped` (emergency stop), `forbidden`. Audited |
+
 ## Volume reports and mail — the message contract
 
 The short version of docs/VOLUME.md "Reports and mail". Code: `crates/elasticpro-core/src/report/`.

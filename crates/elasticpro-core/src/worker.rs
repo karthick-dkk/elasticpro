@@ -94,6 +94,8 @@ impl Role {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Starts {
     pub delay_sink: bool,
+    /// The snapshot size measurement (`repo_size`): reads only, every few days per cluster.
+    pub repo_size: bool,
     pub history_store: bool,
     pub housekeeping: bool,
     /// The daily backup of ElasticPro's own settings (`backup`): writes files under
@@ -119,6 +121,7 @@ pub fn starts(role: Role) -> Starts {
     let batch = role.runs_batch();
     Starts {
         delay_sink: core,
+        repo_size: core,
         history_store: core,
         housekeeping: core,
         backup: core,
@@ -501,12 +504,14 @@ mod tests {
         assert!(!all.worker_http && !all.worker_loops, "role all runs no worker port");
         let core = starts(Role::Core);
         assert!(core.fleet_poller && core.delay_sink && core.history_store && core.housekeeping && core.backup && core.zabbix_sync
-            && core.request_reaper && core.zabbix_push && core.health && core.public_http);
+            && core.request_reaper && core.zabbix_push && core.health && core.public_http && core.repo_size);
+        assert!(all.repo_size, "role all measures snapshot sizes too");
         assert!(!core.report_timer && !core.volume_daily, "the core never starts the report timer in role core");
         assert!(!core.worker_http);
         let w = starts(Role::Worker);
         assert!(w.report_timer && w.volume_daily && w.worker_http && w.worker_loops);
-        assert!(!w.public_http && !w.fleet_poller && !w.delay_sink && !w.history_store && !w.backup && !w.zabbix_push && !w.zabbix_sync,
+        assert!(!w.public_http && !w.fleet_poller && !w.delay_sink && !w.history_store && !w.backup && !w.zabbix_push && !w.zabbix_sync
+                && !w.repo_size,
                 "the worker serves nobody and polls nothing");
     }
 

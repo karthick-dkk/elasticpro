@@ -81,7 +81,10 @@ async fn jobs_list_names_every_job_and_needs_a_user() {
 
     let list = c.handle(json!({ "type": "JOBS_LIST", "session": &u })).await;
     assert_eq!(list["ok"], json!(true), "{list}");
-    assert_eq!(list["jobs"].as_array().unwrap().len(), 13, "{list}");
+    assert_eq!(list["jobs"].as_array().unwrap().len(), 14, "{list}");
+    let rs = job(&list, "repo.size");
+    assert_eq!((rs["priority"].clone(), rs["owner"].clone(), rs["pausable"].clone()), (json!("low"), json!("core"), json!(true)));
+    assert!(rs["schedule"].as_str().unwrap_or("").contains("every 5 days"), "{rs}");
     assert_eq!(list["runs"], json!([]));
     assert_eq!(list["next"], Value::Null);
     let ld = job(&list, "logdelay.measure");
