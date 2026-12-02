@@ -6187,6 +6187,142 @@ consolePanels: {
   }
 }
 
+// Deleting indices does not tie the person to the page (owner, 0.3.103). Once both questions are
+// answered the deletes carry an origin of their own, so leaving the Indices page mid-way — which
+// aborts what the page asked — cancels none of them: every DELETE reaches the cluster, the result
+// is said once, no error appears because of the navigation, and the list is not re-read (nor
+// drawn over the next page) once the Indices page is gone. The mock takes 600 ms per `slow-*`.
+{
+  const stx = await load('core/state.js');
+  const esm = await load('core/es.js');
+  const wr = await load('core/writes.js');
+  const ia = await load('ui/index-actions.js');
+  stx.state.config = config;
+  const c = config.clusters[0];
+  stx.state.selected = c.id;
+  for (const cl of config.clusters) stx.state.clients.set(cl.id, new esm.EsClient(cl, stx.state.defaults, async () => {}));
+  const mockUrl = String(c.url).replace(/\/$/, '');
+  const deletesSeen = async () => { try { return await (await fetch(`${mockUrl}/_mock/index-deletes`)).json(); } catch { return null; } };
+  const before = await deletesSeen();
+  ok(Array.isArray(before), 'delete & leave: the mock does not answer /_mock/index-deletes');
+  const names = ['slow-del-a', 'slow-del-b', 'slow-del-c'];
+  const wasUnlocked = wr.writesUnlocked();
+  if (!wasUnlocked) await wr.setWritesUnlocked(true, { confirmFirst: false });
+  await go('indices');
+  const toastsNow = () => [...doc.querySelectorAll('.toast-wrap .toast')];
+  toastsNow().forEach((t) => t.remove());
+  const n0 = sent.length;
+  let refreshed = 0;
+  const run = ia.deleteIndices(c, names, { onChanged: () => { refreshed++; } });
+  const top = () => { const m = doc.querySelectorAll('.modal'); return m.length ? m[m.length - 1] : null; };
+  const pressIn = (root, re) => { const b = root && [...root.querySelectorAll('.modal-foot button')].find((x) => re.test(x.textContent.trim())); if (b) b.click(); return !!b; };
+  // First the deletion itself, then (none of these is in a snapshot) the second question.
+  const first = await waitFor(() => { const m = top(); return m && /^Delete 3 indices\?/.test(m.textContent) ? m : null; }, 'delete & leave: the delete confirmation', 8000);
+  if (first) {
+    pressIn(first, /^delete them$/i); await settleFor(150);
+    const second = await waitFor(() => { const m = top(); return m && /no snapshot/.test(m.textContent) ? m : null; }, 'delete & leave: the "no snapshot" question');
+    if (second) pressIn(second, /^delete all 3$/i);
+    // Wait until the first DELETE is on its way, then leave the page while it is in flight.
+    for (let i = 0; i < 40 && !sent.slice(n0).some((m) => m.type === 'ES' && m.method === 'DELETE'); i++) await settleFor(25);
+    await settleFor(150);
+    await go('overview');
+    const ended = await Promise.race([run.then(() => true), settleFor(10000).then(() => false)]);
+    ok(ended, 'delete & leave: the deletion did not finish within 10 s of leaving the page');
+    await settleFor(200);
+    const after = await deletesSeen();
+    const reached = Array.isArray(after) && Array.isArray(before) ? after.slice(before.length) : [];
+    ok(names.every((n) => reached.includes(n)), `delete & leave: not every DELETE reached the cluster after the page was left (reached: ${reached.join(', ') || 'none'})`);
+    const dels = sent.slice(n0).filter((m) => m.type === 'ES' && m.method === 'DELETE');
+    ok(dels.length === 3 && dels.every((m) => m.origin === ia.DELETE_ORIGIN && m.allowWrites === true),
+      `delete & leave: the DELETEs should carry the deletion's own origin and allowWrites, saw ${JSON.stringify(dels.map((m) => [m.path, m.origin, m.allowWrites]))}`);
+    const errs = toastsNow().filter((t) => t.classList.contains('err')).map((t) => t.textContent);
+    ok(!errs.length, `delete & leave: an error was shown because the page was left: "${errs.join(' | ')}"`);
+    const said = toastsNow().map((t) => t.textContent).join(' | ');
+    ok(/Deleted: 3 indices/.test(said), `delete & leave: the result was not said once it was done ("${said}")`);
+    ok(refreshed === 0, 'delete & leave: the Indices list was re-read after the page was left');
+  }
+  toastsNow().forEach((t) => t.remove());
+  if (!wasUnlocked) await wr.setWritesUnlocked(false);
+}
+
+// Editing an index template saves (owner, 0.3.103: "after edit not saving"). Through the page as a
+// person does it: View / Edit, change the body, Save, allow writes, confirm. The PUT must carry a
+// body Elasticsearch takes — nothing the GET answered that a PUT refuses — and the cluster's
+// template must be the edited one afterwards, and View / Edit must open the edited body: the
+// Indices page keeps an element whose markup is unchanged, and an edit to settings alone leaves
+// the row looking the same, so its button used to open the body from before the save.
+{
+  const stx = await load('core/state.js');
+  const esm = await load('core/es.js');
+  const wr = await load('core/writes.js');
+  stx.state.config = config;
+  const c = config.clusters[0];
+  stx.state.selected = c.id;
+  for (const cl of config.clusters) stx.state.clients.set(cl.id, new esm.EsClient(cl, stx.state.defaults, async () => {}));
+  const mockUrl = String(c.url).replace(/\/$/, '');
+  const onCluster = async () => { try { return ((await (await fetch(`${mockUrl}/_index_template/logs-app`)).json()).index_templates || [])[0]; } catch { return null; } };
+  const original = await onCluster();
+  if (wr.writesUnlocked()) await wr.setWritesUnlocked(false);
+  await go('indices');
+  const tabs = () => [...doc.querySelectorAll('#view .seg button')];
+  const tplTab = tabs().find((b) => b.textContent.trim() === 'Templates');
+  const top = () => { const m = doc.querySelectorAll('.modal'); return m.length ? m[m.length - 1] : null; };
+  const pressIn = (root, re) => { const b = root && [...root.querySelectorAll('button')].find((x) => re.test(x.textContent.trim())); if (b) b.click(); return !!b; };
+  const toasts = () => [...doc.querySelectorAll('.toast-wrap .toast')].map((t) => t.textContent).join(' | ');
+  if (tplTab) {
+    tplTab.click();
+    const row = await waitFor(() => doc.querySelector('#view tr[data-name="logs-app"]'), 'template edit: the logs-app row');
+    const view = row && row.querySelector('button[data-act="tpl-view"]');
+    if (view) {
+      view.click(); await settleFor(250);
+      const area = doc.querySelector('#tpl-json');
+      ok(!!area, 'template edit: the editor did not open');
+      if (area) {
+        const body = JSON.parse(area.value);
+        ok(!Object.keys(body).some((k) => /_date(_millis)?$/.test(k)),
+          `template edit: the editor offers fields Elasticsearch answers but refuses on PUT (${Object.keys(body).filter((k) => /_date(_millis)?$/.test(k)).join(', ')})`);
+        body.template = { ...(body.template || {}), settings: { index: { ...(((body.template || {}).settings || {}).index || {}), refresh_interval: '30s' } } };
+        area.value = JSON.stringify(body, null, 2);
+        // Selecting text past the editor's edge: the press begins in the textarea and the browser
+        // sends the click to the backdrop. That closed the editor and lost the edit, silently.
+        const ov = area.closest('.modal-overlay');
+        area.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true }));
+        if (ov) ov.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+        await settleFor(50);
+        ok(doc.querySelector('#tpl-json') === area && area.isConnected, 'template edit: a drag from the editor ending on the backdrop closed it and threw the edit away');
+        const n0 = sent.length;
+        doc.querySelector('button[data-act="tpl-save"]').click(); await settleFor(300);
+        if (top() && /Allow writes to this cluster\?/.test(top().textContent)) { pressIn(top(), /^allow writes$/i); await settleFor(400); }
+        const conf = await waitFor(() => { const m = top(); return m && /^Save logs-app on/.test(m.textContent) ? m : null; }, 'template edit: the "Save logs-app on …?" confirmation');
+        ok(!conf || /Changed: template\.settings/.test(conf.textContent), `template edit: the confirmation does not name what changed ("${conf && conf.textContent.slice(0, 200)}")`);
+        if (conf) pressIn(conf, /^save it$/i);
+        await waitFor(() => /Saved logs-app|logs-app not saved/.test(toasts()) ? true : null, 'template edit: no word after Save');
+        const puts = sent.slice(n0).filter((m) => m.type === 'ES' && m.method === 'PUT' && m.path === '/_index_template/logs-app');
+        ok(puts.length === 1 && puts[0].allowWrites === true, `template edit: expected one PUT /_index_template/logs-app with allowWrites, saw ${puts.length}`);
+        const putBody = puts[0] ? JSON.parse(puts[0].body) : {};
+        ok(!Object.keys(putBody).some((k) => /_date(_millis)?$/.test(k)), `template edit: the PUT carried read-only fields (${Object.keys(putBody).join(', ')})`);
+        ok(/Saved logs-app/.test(toasts()) && !/not saved/.test(toasts()), `template edit: the save was refused ("${toasts()}")`);
+        const now = await onCluster();
+        ok(now && now.index_template.template.settings.index.refresh_interval === '30s',
+          `template edit: the cluster's template is not the edited one (${JSON.stringify(now && now.index_template.template)})`);
+        // The list the page re-read holds the edit too: opening it again shows 30s.
+        const again = doc.querySelector('#view tr[data-name="logs-app"] button[data-act="tpl-view"]');
+        if (again) {
+          again.click(); await settleFor(250);
+          ok(/"refresh_interval": "30s"/.test((doc.querySelector('#tpl-json') || {}).value || ''), 'template edit: the editor opened again shows the old body');
+          pressIn(top(), /^cancel$/i); await settleFor(150);
+        }
+      }
+    } else ok(false, 'template edit: no View / Edit on logs-app');
+    // Put the fixture back as it was for whatever runs next.
+    if (original) await fetch(`${mockUrl}/_index_template/logs-app`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(original.index_template) });
+    const back = tabs().find((b) => b.textContent.trim() === 'Indices');
+    if (back) { back.click(); await settleFor(100); }
+  } else ok(false, 'template edit: no Templates tab');
+  if (wr.writesUnlocked()) await wr.setWritesUnlocked(false);
+  [...doc.querySelectorAll('.toast-wrap .toast')].forEach((t) => t.remove());
+}
+
 /* ------------- alerts: grouped by cluster, repeats merged, a way on from each ------------- */
 
 // Last, on purpose: it follows links to other pages, which selects clusters and leaves a request

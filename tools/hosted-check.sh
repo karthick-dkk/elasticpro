@@ -444,6 +444,29 @@ check "and the queued record is still there"       "$(cookie -d '{"type":"DATA_R
 MORE=$(python3 -c 'import json;print(json.dumps({"type":"ALERT_EVENTS_PUT","events":[{"event":"raised","key":"hc-es:heap:n%d"%i} for i in range(60)]}))')
 check "and the account is over its budget"         "$(cookie -d "$MORE" | field kind)" "too_many"
 check "alerts back to built-in lets the queue go"  "$(cookie -d '{"type":"DATA_ROUTING_SET","routing":{"alerts":"builtin"}}' >/dev/null; cookie -d '{"type":"DATA_ROUTING_STATUS"}' | python3 -c 'import json,sys;a=json.load(sys.stdin)["kinds"]["alerts"];print(a["state"],a["store"]["queued"],a["store"]["dropped"])')" "builtin 0 1"
+# Log availability notes (docs/HANDBOOK.md "Log availability notes"): a user reads a cluster's
+# notes, an operator writes and clears them, a display link reaches neither; a cleared note stays
+# in the file for audit. Validation, edit history and scoped callers are proved in-process
+# (logmap_notes.rs, tests/logmap_notes.rs).
+NOTE='{"type":"LOGMAP_NOTE_SET","cluster":"hc-es","family":"fw-logs","from":"2026-11-01","to":"2026-11-03","text":"hosted-check maintenance"}'
+check "notes: a list needs a caller"               "$(post "$B5" -d '{"type":"LOGMAP_NOTE_LIST","cluster":"hc-es"}' | field kind)" "unauthenticated"
+check "notes: a user reads a cluster's notes"      "$(as_jar "$JUS" -d '{"type":"LOGMAP_NOTE_LIST","cluster":"hc-es"}' | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d.get("ok"),d.get("notes"))')" "True []"
+check "notes: but may not write one"               "$(as_jar "$JUS" -d "$NOTE" | field kind)" "forbidden"
+check "notes: nor may a display link read them"    "$(as_jar "$JTV" -d '{"type":"LOGMAP_NOTE_LIST","cluster":"hc-es"}' | field kind)" "forbidden"
+check "notes: a cluster nobody configured is refused" "$(as_jar "$JOP" -d '{"type":"LOGMAP_NOTE_LIST","cluster":"hc-nowhere"}' | field kind)" "forbidden"
+check "notes: a day that does not exist is refused" "$(as_jar "$JOP" -d '{"type":"LOGMAP_NOTE_SET","cluster":"hc-es","family":"fw","from":"2026-02-30","to":"2026-03-01","text":"x"}' | field kind)" "bad_request"
+NID=$(as_jar "$JOP" -d "$NOTE" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["note"]["id"] if d.get("ok") and d["note"]["by"]=="hc-op" else "")')
+check "notes: an operator writes one, by name"     "$([ -n "$NID" ] && echo yes)" "yes"
+check "notes: the user now reads it"               "$(as_jar "$JUS" -d '{"type":"LOGMAP_NOTE_LIST","cluster":"hc-es"}' | python3 -c 'import json,sys;print([n["text"] for n in json.load(sys.stdin)["notes"]])')" "['hosted-check maintenance']"
+check "notes: an edit keeps what it replaced"      "$(cookie -d "$(printf '{"type":"LOGMAP_NOTE_SET","cluster":"hc-es","family":"fw-logs","from":"2026-11-01","to":"2026-11-03","text":"edited","id":"%s"}' "$NID")" | python3 -c 'import json,sys;n=json.load(sys.stdin)["note"];print(n["text"],n["by"],[h["by"] for h in n["history"]])')" "edited Admin ['hc-op']"
+check "notes: a user may not clear it"             "$(as_jar "$JUS" -d "$(printf '{"type":"LOGMAP_NOTE_CLEAR","id":"%s"}' "$NID")" | field kind)" "forbidden"
+check "notes: an operator clears it"               "$(as_jar "$JOP" -d "$(printf '{"type":"LOGMAP_NOTE_CLEAR","id":"%s"}' "$NID")" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d.get("ok"),d.get("notes"))')" "True []"
+check "notes: and it stays in the file for audit"  "$(python3 -c 'import json,sys;print([(n["removed"]["by"],len(n["history"])) for n in json.load(open(sys.argv[1]))])' "$D5/logmap-notes.json")" "[('hc-op', 1)]"
+check "notes: the file is the owner's only"        "$(python3 -c 'import os,sys;print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$D5/logmap-notes.json")" "0o600"
+for _ in $(seq 1 25); do
+  N=$(grep '"target":"audit"' "$OUT5" | grep -c 'log availability note' || true); [ "$N" -ge 3 ] && break; sleep 0.2
+done
+check "notes: added, edited and cleared are audited" "$N" "3"
 # Backup and restore (docs/HANDBOOK.md "Backup and restore — the message contract"): an
 # administrator's and nobody else's; a backup made without a password carries no secret and a
 # sealed one none in the clear; the wrong password is refused; a preview writes nothing; a

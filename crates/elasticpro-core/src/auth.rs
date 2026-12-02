@@ -681,6 +681,12 @@ pub fn required_role(msg_type: &str) -> Option<Role> {
         // (the handler checks ownership), and sees what others chose to share.
         "QUERY_LIST" | "QUERY_SAVE" | "QUERY_DELETE" => Some(Role::User),
         "SILENCE_SET" | "SILENCE_CLEAR" => Some(Role::Operator),
+        // Comments on log availability periods (logmap_notes): read by everyone who sees the
+        // map; writing or clearing one is what the whole team is shown, so an operator's like
+        // a silence (audited; a cleared one is kept in the file). The cluster is checked in the
+        // handler. A display link reaches none of it: not in PLAY_READS.
+        "LOGMAP_NOTE_LIST" => Some(Role::User),
+        "LOGMAP_NOTE_SET" | "LOGMAP_NOTE_CLEAR" => Some(Role::Operator),
         // A cluster's type, ULM bucket and whether SLM is expected (cluster_meta): read by every
         // page that decides whether "no snapshot" is a problem, so a user's; setting it changes
         // which alerts the whole team is shown, so an administrator's (audited).

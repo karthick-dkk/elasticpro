@@ -542,6 +542,7 @@ pub fn report_only(data_dir: Option<&Path>, now: SystemTime) -> Vec<ReportOnly> 
     }
     for (id, label, names, note) in [
         ("saved-queries", "Saved queries", &["saved-queries.json"][..], "people's saved console queries"),
+        ("logmap-notes", "Log availability notes", &[crate::logmap_notes::FILE][..], "people's comments on log availability periods; cleared ones are kept for audit"),
         ("users", "Users", &["users.json"][..], "the accounts"),
         ("config-files", "Config files", &["config_cluster.json", "primed.json", "pins.json", "policy.json", "zabbix-link.json", "delay-sink.json"][..], "what configures the core"),
     ] {

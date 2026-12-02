@@ -33,6 +33,7 @@ pub mod http;
 pub mod inflight;
 pub mod jobs;
 pub mod logdelay;
+pub mod logmap_notes;
 pub mod memory;
 pub mod notify;
 pub mod plan_templates;

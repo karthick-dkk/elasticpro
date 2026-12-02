@@ -13,15 +13,17 @@ import { modal, confirmDialog, nameList, field, text, select, checkbox, val, che
 import { toast } from './menu.js';
 import { ensureWrites } from '../core/writes.js';
 import { client, state } from '../core/state.js';
+import { getRequestOrigin } from '../core/es.js';
 import { verifyIndicesInSnapshots, coverageLabel } from '../core/snapshot-verify.js';
 import { sumKnown } from '../core/index-figures.js';
 import { pill } from '../pages/common.js';
 
 /** Run one action per index, collecting failures rather than stopping at the first. */
-async function forEachIndex(cl, names, fn) {
+async function forEachIndex(cl, names, fn, onEach) {
   const failed = [];
-  for (const n of names) {
+  for (const [i, n] of names.entries()) {
     try { await fn(n); } catch (e) { failed.push(`${n}: ${e.message}`); }
+    if (onEach) onEach(i + 1, failed.length);
   }
   return failed;
 }
@@ -155,11 +157,29 @@ export async function deleteIndices(cluster, names, { onChanged } = {}) {
     if (!sure) return false;
   }
 
-  const failed = await forEachIndex(client(cluster.id), names, (n) => client(cluster.id).deleteIndex(n));
-  report('delete', names.length, failed, { cluster, names, uncovered: uncovered.length });
-  if (onChanged) await onChanged();
+  // Confirmed: from here the deletion is the operator's, not the page's. Leaving a page lets go
+  // of every request it asked (app.js go(): ABORT_REQUESTS, and the browser closing the
+  // connection) — a DELETE then in flight answered "cancelled: the page that asked was left",
+  // was counted as failed although the cluster may well have deleted the index, and the list
+  // was redrawn over whatever page came next. So the deletes carry an origin of their own
+  // (DELETE_ORIGIN, which nothing aborts), run to the end wherever the person goes, say how it
+  // went once, and the list is re-read only while the page that asked is still the one open.
+  const startedOn = getRequestOrigin();
+  const cl = client(cluster.id);
+  // One card for the whole run: it says it is running, then becomes the result (same key).
+  const key = `delete-indices:${cluster.id}:${Date.now()}`;
+  const title = `Deleting ${names.length === 1 ? names[0] : `${num(names.length)} indices`} on ${cluster.name}`;
+  const leave = 'You can leave this page — the result is shown here when it is done';
+  toast(title, 'run', 0, { key, meta: cluster.name, detail: [leave] });
+  const failed = await forEachIndex(cl, names, (n) => cl.deleteIndex(n, { origin: DELETE_ORIGIN }),
+    (done) => toast(title, 'run', 0, { key, silent: true, meta: cluster.name, detail: [`${num(done)} of ${num(names.length)} done`, leave] }));
+  report('delete', names.length, failed, { cluster, names, uncovered: uncovered.length, key });
+  if (onChanged && getRequestOrigin() === startedOn) await onChanged();
   return true;
 }
+
+/** The origin a confirmed deletion's requests carry: not a page's, so leaving one aborts none of them. */
+export const DELETE_ORIGIN = 'task:delete-indices';
 
 /* ------------------------------ move a shard -------------------------------- */
 
@@ -356,7 +376,7 @@ function report(what, total, failed, opts = {}) {
 
   const noun = (n) => `${num(n)} ${n === 1 ? 'index' : 'indices'}`;
   const listOf = (xs) => xs.slice(0, 4).join(', ') + (xs.length > 4 ? ` +${xs.length - 4} more` : '');
-  const card = { meta: opts.cluster ? opts.cluster.name : '' };
+  const card = { meta: opts.cluster ? opts.cluster.name : '', ...(opts.key ? { key: opts.key } : {}) };
   const done = (opts.names || []).filter((n) => !failed.some((f) => String(f).startsWith(`${n}:`) || f === n));
   if (!failed.length) {
     toast(`${cap(past)}: ${noun(ok)}`, 'ok', 7000, { ...card, detail: [

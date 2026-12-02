@@ -24,6 +24,9 @@
  *                       ILM pill's red "N of M open log indices have no policy" shows
  * Each instance counts the requests it is holding at once; GET /_mock/stats answers
  * {port, now, peak, total, rejected429} and POST /_mock/reset starts the count again.
+ * GET /_mock/index-deletes answers the index names a `DELETE /<index>` reached and finished
+ * (in order; the caller still connected when the answer was due); an index whose name starts
+ * `slow-` takes 600 ms to delete, so a check can leave the page while one is in flight.
  *
  * At scale, for the fleet cache's memory (tools/fleet-load.sh): MOCK_INDICES=4000 makes
  * every listing that many indices long — _cat/indices and _cat/shards, the ILM settings and
@@ -933,6 +936,8 @@ function volumeSearch(url, body) {
 // "cancelled and still there" means the app, not the fixture.
 const seenOpaqueIds = [];
 const cancelledTasks = new Set();
+/** `DELETE /<index>` that ran to its answer, in order (GET /_mock/index-deletes). */
+const indexDeletes = [];
 function tasksListing() {
   const ours = seenOpaqueIds.length ? seenOpaqueIds[seenOpaqueIds.length - 1] : 'elasticpro/mock/page:indices/mock-prod/1';
   const all = {
@@ -1078,6 +1083,7 @@ http.createServer((req, res) => {
     const url = req.url;
     res.setHeader('content-type', 'application/json');
     if (url === '/_mock/stats') return res.end(JSON.stringify({ ...gauge, fleetNow: all.now, fleetPeak: all.peak }));
+    if (url === '/_mock/index-deletes') return res.end(JSON.stringify(indexDeletes));
     if (url === '/_mock/reset' && req.method === 'POST') {
       Object.assign(gauge, { peak: gauge.now, total: 0, rejected429: 0 });
       all.peak = all.now;
@@ -1092,7 +1098,8 @@ http.createServer((req, res) => {
     res.on('finish', release);
     res.on('close', release);
     const slowSearch = SEARCH_DELAY && /\/_search(\?|$)/.test(url) ? SEARCH_DELAY.lo + Math.random() * (SEARCH_DELAY.hi - SEARCH_DELAY.lo) : 0;
-    const delay = LATENCY_MS + (JITTER_MS ? Math.random() * JITTER_MS : 0) + slowSearch;
+    const slowDelete = req.method === 'DELETE' && /^\/slow-[^/?]*(\?|$)/.test(url) ? 600 : 0;
+    const delay = LATENCY_MS + (JITTER_MS ? Math.random() * JITTER_MS : 0) + slowSearch + slowDelete;
     const answer = () => handle(req, res, url, body, port);
     if (RATE_429 && Math.random() < RATE_429) {
       gauge.rejected429++;
@@ -1168,6 +1175,9 @@ function handle(req, res, url, body, port) {
         slmPolicies.set(id, { version: ((slmPolicies.get(id) || {}).version || 0) + 1, policy: parsed });
         return res.end(JSON.stringify({ acknowledged: true }));
       }
+      // An index (or several, `a,b`): recorded, so a check can tell what reached the cluster.
+      const idxDel = req.method === 'DELETE' && /^\/([^_/][^/]*)$/.exec(bare);
+      if (idxDel) indexDeletes.push(...decodeURIComponent(idxDel[1]).split(',').filter(Boolean));
       // Several at once (`a,b,c`, or `a%2Cb`), as Elasticsearch takes them.
       const del = req.method === 'DELETE' && /^\/_snapshot\/[^/]+\/[^/?]+/.exec(bare);
       if (del) {
