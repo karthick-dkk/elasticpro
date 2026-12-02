@@ -169,19 +169,26 @@ function templateTable(c, rows, allRows, lists, indexNames, draw) {
   const patCell = (r) => h('td.mono', { style: { fontSize: '11.5px', maxWidth: '260px' } }, r.patterns.join(', ') || '–');
   const verCell = (r) => h('td.num.muted', r.version == null ? '–' : String(r.version));
 
+  // Every action reads the template as the list holds it NOW, by name, never the row it was
+  // drawn from. The Indices page keeps an element whose markup did not change (lib/keyed.js
+  // same()), and a save that changes only what the table does not show — settings, mappings,
+  // _meta — leaves the row looking the same, so its buttons kept the body from before the save:
+  // View / Edit opened the old text, the edit seemed not to have saved, and a second Save sent
+  // the old body back over the first (owner, 0.3.103: "after edit not saving").
+  const now = (r) => latestRow(c, kind, r);
   const actions = (r) => {
     const used = kind === 'component' ? usedBy(r.name) : [];
     const delWhy = r.managed ? 'Built-in templates are owned by Elasticsearch or a product; deleting one breaks what installed it, and it is usually put back on restart.'
       : used.length ? `In use by ${used.join(', ')} — Elasticsearch refuses to delete a component template an index template uses.` : '';
     return h('td', h('div', { style: { display: 'flex', gap: '3px', justifyContent: 'flex-end' } },
-      h('button.btn.sm', { 'data-act': 'tpl-view', onclick: () => editTemplate(c, kind, r, draw) }, r.managed ? 'View' : 'View / Edit'),
+      h('button.btn.sm', { 'data-act': 'tpl-view', onclick: () => editTemplate(c, kind, now(r), draw) }, r.managed ? 'View' : 'View / Edit'),
       kind === 'index' ? h('button.btn.sm', { 'data-act': 'tpl-simulate', title: 'What would a new index of a given name get?',
-        onclick: () => simulate(c, r, indexRows, indexNames) }, 'Simulate') : null,
+        onclick: () => simulate(c, now(r), (tv.lists.get(c.id)?.index?.rows) || indexRows, indexNames) }, 'Simulate') : null,
       rowMenu([
-        { label: 'Duplicate…', icon: ICON.edit, onClick: () => editTemplate(c, kind, r, draw, { duplicate: true }) },
+        { label: 'Duplicate…', icon: ICON.edit, onClick: () => editTemplate(c, kind, now(r), draw, { duplicate: true }) },
         { sep: true },
         { label: 'Delete…', icon: ICON.delete, danger: true, disabled: !!delWhy, title: delWhy || `Delete ${r.name}`,
-          onClick: () => deleteTemplate(c, kind, r, draw) },
+          onClick: () => deleteTemplate(c, kind, now(r), draw) },
       ], { title: `Actions for ${r.name}` })));
   };
 
@@ -209,6 +216,12 @@ function templateTable(c, rows, allRows, lists, indexNames, draw) {
     rows.map((r) => h('tr', { 'data-name': r.name },
       nameCell(r), patCell(r), h('td.num', r.order == null ? '0' : String(r.order)), matchCell(r), verCell(r), actions(r))),
     { emptyText: allRows.length ? 'No template matches the filter' : 'This cluster has no legacy templates' });
+}
+
+/** The template named like `r` as the cluster's list holds it now; `r` itself when it is gone. */
+function latestRow(c, kind, r) {
+  const rows = ((tv.lists.get(c.id) || {})[kind] || {}).rows || [];
+  return rows.find((x) => x.name === r.name) || r;
 }
 
 /* --------------------------------- editing --------------------------------- */

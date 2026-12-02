@@ -38,9 +38,13 @@ pub struct ClusterState {
     pub version: u32,
     pub last_run_at: Option<i64>,
     pub last_error: Option<String>,
-    /// The local date of the last scheduled run, so a restart neither repeats today's run
-    /// nor skips a missed one.
+    /// The local date of the last scheduled run that succeeded (before 0.3.103: that began), so
+    /// a restart neither repeats today's run nor skips a missed one.
     pub last_scheduled_day: Option<String>,
+    /// A day's scheduled run not yet succeeded: its tries, retry time and busy wait (0.3.103,
+    /// `schedule::DayTries`). Absent once it succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub day_tries: Option<super::schedule::DayTries>,
     /// When a run last applied a whole `_cat` listing to every kept month (epoch ms): a
     /// finished day with no record by then had no index (`report` builds such a period
     /// from the record without asking the cluster).
@@ -61,6 +65,15 @@ pub struct ClusterState {
     /// while it is off, and on a record no run has backfilled yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backfill: Option<super::backfill::Status>,
+}
+
+impl ClusterState {
+    /// Whether `day`'s scheduled run has been tried — succeeded, or at least once begun and not
+    /// now waiting to begin — so what waits for the day's collection (the mailed volume report)
+    /// waits for its first try, not for every retry.
+    pub fn tried_on(&self, day: &str) -> bool {
+        self.last_scheduled_day.as_deref() == Some(day) || self.day_tries.as_ref().is_some_and(|t| t.day == day && t.tries > 0)
+    }
 }
 
 pub struct Store {

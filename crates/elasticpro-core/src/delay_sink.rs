@@ -215,7 +215,8 @@ pub struct MeasureScope {
     pub device: Option<String>,
     /// Which of the cluster's devices: its late ones (the default for a person's run) or all.
     pub devices: Devices,
-    /// The timer's second try of the clusters its run could not read (`RETRY_AFTER_MS`).
+    /// The timer's retry of the clusters its slot's run could not read
+    /// (`CLUSTER_RETRY_WAITS_MS`, `Schedule::retries`).
     pub retry: bool,
 }
 
@@ -356,10 +357,10 @@ pub struct SinkState {
     /// While the timer's run spreads its clusters (`jobs::spread`): when its last cluster may
     /// start, epoch ms — what a person refused as "already running" is told. Never stored.
     pub pacing_until: Option<i64>,
-    /// What the last scheduled run could not read, to be read once more. Never stored, never answered.
-    pub retry: Option<RetrySoon>,
     /// When the first run since the core started began to wait for the cluster list.
     pub list_wait_since: Option<i64>,
+    /// The wall-clock schedule (0.3.103), as kept in `SCHEDULE_FILE`.
+    pub schedule: Schedule,
 }
 
 /// What one caller may read of the scheduled measurement: the one place its notes, state and
@@ -404,19 +405,6 @@ impl SinkView {
     }
 }
 
-/// When to try again. A failing run backs off — doubling, capped at a day — so a sink
-/// that is down is retried without being hammered, and a sink that comes back is picked
-/// up within one normal interval.
-pub fn next_due(now_ms: i64, every_hours: u64, consecutive_failures: u32) -> i64 {
-    let base = (every_hours.clamp(1, 24) as i64) * 3_600_000;
-    let factor = 1i64 << consecutive_failures.min(4); // 1, 2, 4, 8, 16
-    now_ms + (base * factor).min(24 * 3_600_000)
-}
-
-/// How long after a scheduled run the clusters it could not read are read once more: a cluster
-/// that restarted, or a tunnel that dropped, is measured again now and not an interval later.
-pub const RETRY_AFTER_MS: i64 = 5 * 60_000;
-
 /// One cluster's read may take this long; what was read by then is kept, the rest not measured
 /// this run. With the spread (at most 10 min) a run still ends inside the shortest interval.
 pub const CLUSTER_READ_MAX: std::time::Duration = std::time::Duration::from_secs(20 * 60);
@@ -439,19 +427,6 @@ pub fn wait_for_list(partial: bool, since_ms: i64, now_ms: i64) -> bool {
     partial && now_ms - since_ms < LIST_WAIT_MAX_MS
 }
 
-/// The clusters to read once more, and when.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RetrySoon {
-    pub at: i64,
-    pub ids: Vec<String>,
-}
-
-/// The second try a run asks for: of `ids`, when `may` (the timer's own run, not cancelled, not
-/// ended by the stop) and something could not be read.
-pub fn retry_soon(may: bool, ids: &[String], now_ms: i64) -> Option<RetrySoon> {
-    (may && !ids.is_empty()).then(|| RetrySoon { at: now_ms + RETRY_AFTER_MS, ids: ids.to_vec() })
-}
-
 /// One cluster's read on its way: what `measure_delay_sink` needs when it ends.
 #[derive(Clone, Debug)]
 pub struct ClusterRead {
@@ -461,11 +436,11 @@ pub struct ClusterRead {
     pub filter: crate::logdelay::measure::DeviceFilter,
 }
 
-/// Whether a scheduled run counts as failed for the back-off: it wrote nothing it read (the
-/// store or the sink refused), or it read nothing at all while something failed. Some clusters
-/// failing to read is a run that worked — those clusters are named in the run's note and log —
-/// and the next run comes at the normal interval. Before 0.3.80 any failed cluster backed the
-/// whole schedule off, so one cluster with no log index made every cluster's measurement daily.
+/// Whether a run counts as failed in the run log: it wrote nothing it read (the store or the sink
+/// refused), or it read nothing at all while something failed. Some clusters failing to read is a
+/// run that worked — those clusters are named in the run's note and log. Since 0.3.103 this no
+/// longer moves the schedule: only a write failure does (`Schedule::end`), and a cluster that
+/// could not be read is read again on its own.
 pub fn backs_off(measured: usize, failed: usize, write_failed: usize) -> bool {
     write_failed > 0 || (measured == 0 && failed > 0)
 }
@@ -667,6 +642,193 @@ pub fn month_and_hour_bucket(ms: i64) -> (i64, i64, String) {
     (y, m, format!("{y:04}-{m:02}-{d:02}T{hour:02}:00:00Z"))
 }
 
+/* ------------------------------- wall-clock slots (0.3.103) ------------------------------- */
+//
+// Before 0.3.103 the next run was "the last run's start + everyHours", doubled after a failed run
+// up to a day, and held only in memory: a restart ran at once (a duplicate), a run of daytime
+// timeouts pushed the next one 4 h, 8 h, 16 h out — production measured only from 04:00 to 08:00.
+// Now the runs sit on the server clock (every `everyHours` from midnight: 00:00, 02:00, …), the
+// last slot begun is kept on disk, a cluster that could not be read is read again on its own
+// (+5 min, then +30 min), and only a failure to write the measurements slows the schedule — to
+// every other slot at most.
+
+/// `<data>/delay-sink-state.json`, beside the config: the schedule's own state.
+pub const SCHEDULE_FILE: &str = "delay-sink-state.json";
+/// A cluster the scheduled run could not read is read again this long after it, then after the
+/// second wait; what still fails waits for the next slot.
+pub const CLUSTER_RETRY_WAITS_MS: [i64; 2] = [5 * 60_000, 30 * 60_000];
+/// Destination write failures in a row before the schedule takes every other slot (2× the
+/// interval, never more).
+pub const WRITE_FAILURES_TO_SLOW: u32 = 2;
+
+/// The slot `local` falls in: the last whole multiple of `every_hours` since local midnight. A day
+/// that 24 does not divide by the interval starts again at midnight (every 5 h: 00, 05, 10, 15, 20).
+pub fn slot_start(local: chrono::NaiveDateTime, every_hours: u64) -> chrono::NaiveDateTime {
+    use chrono::Timelike;
+    let e = every_hours.clamp(1, 24) as u32;
+    let h = local.hour() / e * e;
+    local.date().and_hms_opt(h, 0, 0).unwrap_or(local)
+}
+
+/// The slot after the one `local` falls in.
+pub fn next_slot_start(local: chrono::NaiveDateTime, every_hours: u64) -> chrono::NaiveDateTime {
+    let s = slot_start(local, every_hours);
+    let n = s + chrono::Duration::hours(every_hours.clamp(1, 24) as i64);
+    if n.date() != s.date() { (s.date() + chrono::Duration::days(1)).and_hms_opt(0, 0, 0).unwrap_or(n) } else { n }
+}
+
+/// One cluster the scheduled run could not read, to be read again.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterRetry {
+    pub id: String,
+    /// When (epoch ms).
+    pub at: i64,
+    /// Which retry this is: 1 (5 min after the run) or 2 (30 min after the first retry).
+    pub attempt: u32,
+    /// Why the last read failed, as the run said it.
+    pub reason: String,
+}
+
+/// The schedule's state, kept on disk so a restart neither loses a slot nor runs one twice.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Schedule {
+    /// The slot whose scheduled run last began: its start, epoch ms.
+    #[serde(default)]
+    pub slot: Option<i64>,
+    /// That run ended. False after a restart while it ran: the slot is run again, once.
+    #[serde(default)]
+    pub ended: bool,
+    /// The unfinished slot has had its one run again.
+    #[serde(default)]
+    pub resumed: bool,
+    /// Runs in a row that could not write their measurements (the destination or the built-in
+    /// store refused): the only thing that slows the schedule.
+    #[serde(default)]
+    pub write_failures: u32,
+    /// No slot starting before this (epoch ms) is run: arming (the first run is an interval out)
+    /// and the write back-off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_before: Option<i64>,
+    /// Clusters to read again soon.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retries: Vec<ClusterRetry>,
+}
+
+/// A slot due now: its start, and whether it is an unfinished one run again after a restart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotRun {
+    pub slot: i64,
+    pub resume: bool,
+}
+
+impl Schedule {
+    /// Whether the slot starting at `slot` (the current one, epoch ms) is to be run now. A slot
+    /// already begun is not run again, unless its run never ended (the process stopped while it
+    /// ran: once). Missed slots are not run one by one: the current slot measures the last
+    /// interval, which is what a catch-up would have read.
+    pub fn due(&self, slot: i64) -> Option<SlotRun> {
+        if self.not_before.is_some_and(|nb| slot < nb) {
+            return None;
+        }
+        match self.slot {
+            Some(s) if s == slot => (!self.ended && !self.resumed).then_some(SlotRun { slot, resume: true }),
+            // The clock went back: wait for it.
+            Some(s) if s > slot => None,
+            _ => Some(SlotRun { slot, resume: false }),
+        }
+    }
+
+    /// The slot's run begins: kept before anything is sent. It reads every cluster, so the retries
+    /// still waiting are its now.
+    pub fn begin(&mut self, run: SlotRun) {
+        self.slot = Some(run.slot);
+        self.ended = false;
+        self.resumed = run.resume;
+        self.retries.clear();
+    }
+
+    /// The slot's run ended. `write_failed`: it could not write what it read. `unread`: the
+    /// clusters it could not read, with why; read again `CLUSTER_RETRY_WAITS_MS[0]` after `now`
+    /// when `may_retry` (not cancelled, disarmed or stopped).
+    pub fn end(&mut self, write_failed: bool, every_ms: i64, unread: &[(String, String)], may_retry: bool, now: i64) {
+        self.ended = true;
+        self.write_failures = if write_failed { self.write_failures + 1 } else { 0 };
+        self.not_before = match (self.write_failures >= WRITE_FAILURES_TO_SLOW, self.slot) {
+            (true, Some(s)) => Some(s + 2 * every_ms),
+            _ => None,
+        };
+        self.retries = if may_retry {
+            unread.iter().map(|(id, why)| ClusterRetry { id: id.clone(), at: now + CLUSTER_RETRY_WAITS_MS[0], attempt: 1, reason: why.clone() }).collect()
+        } else {
+            vec![]
+        };
+    }
+
+    /// The clusters whose retry has come at `now`, and which retry it is for each.
+    pub fn retries_due(&self, now: i64) -> Vec<(String, u32)> {
+        self.retries.iter().filter(|r| r.at <= now).map(|r| (r.id.clone(), r.attempt)).collect()
+    }
+
+    /// A retry run of `tried` ended at `now`: what read is done; what failed again (`unread`) is
+    /// tried once more `CLUSTER_RETRY_WAITS_MS[1]` later after its first retry, and after its second
+    /// waits for the next slot.
+    pub fn after_retry(&mut self, tried: &[String], unread: &[(String, String)], now: i64) {
+        self.retries.retain_mut(|r| {
+            if !tried.contains(&r.id) {
+                return true;
+            }
+            match unread.iter().find(|(id, _)| *id == r.id) {
+                Some((_, why)) if (r.attempt as usize) < CLUSTER_RETRY_WAITS_MS.len() => {
+                    r.at = now + CLUSTER_RETRY_WAITS_MS[r.attempt as usize];
+                    r.attempt += 1;
+                    r.reason = why.clone();
+                    true
+                }
+                _ => false,
+            }
+        });
+    }
+
+    /// Arming (or changing) the schedule: nothing runs before an interval from `now`, the
+    /// slot after that is the first; no retry or back-off of the old schedule carries over.
+    pub fn armed(&mut self, now: i64, every_ms: i64) {
+        self.not_before = Some(now + every_ms);
+        self.write_failures = 0;
+        self.retries.clear();
+        self.ended = true;
+    }
+
+    /// When the timer next starts a run (epoch ms): now while a slot is due, else the next slot
+    /// start the back-off and arming allow, or the earliest retry when that is sooner. `to_ms`
+    /// turns a local time into epoch ms (`volume::schedule::local_to_ms`).
+    pub fn next_due(&self, local_now: chrono::NaiveDateTime, now: i64, every_hours: u64,
+                    to_ms: &dyn Fn(chrono::NaiveDateTime) -> Option<i64>) -> i64 {
+        let cur = to_ms(slot_start(local_now, every_hours)).unwrap_or(now);
+        if self.due(cur).is_some() {
+            return now;
+        }
+        let mut t = local_now;
+        let mut next = now + (every_hours.clamp(1, 24) as i64) * 3_600_000;
+        // At most two days of slots: the back-off is two intervals, arming one.
+        for _ in 0..(48 / every_hours.clamp(1, 24) + 2) {
+            t = next_slot_start(t, every_hours);
+            let Some(ms) = to_ms(t) else { continue };
+            if self.not_before.is_none_or(|nb| ms >= nb) {
+                next = ms;
+                break;
+            }
+        }
+        self.retries.iter().map(|r| r.at.max(now)).min().map_or(next, |r| r.min(next))
+    }
+}
+
+/// The schedule's file: hosted only, like the config (`bridge::sink_path`).
+pub fn read_schedule(path: Option<&std::path::Path>) -> Schedule {
+    path.and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -780,29 +942,12 @@ mod tests {
     }
 
     #[test]
-    fn backoff_doubles_and_stops() {
-        let h = 3_600_000i64;
-        assert_eq!(next_due(0, 2, 0), 2 * h);
-        assert_eq!(next_due(0, 2, 1), 4 * h);
-        assert_eq!(next_due(0, 2, 3), 16 * h);
-        assert_eq!(next_due(0, 2, 9), 24 * h, "capped at a day, however long it has failed");
-    }
-
-    #[test]
     fn one_unreadable_cluster_does_not_back_the_schedule_off() {
         assert!(!backs_off(16_238, 4, 0), "67 of 71 clusters measured, 4 unreadable: the next run at the normal interval");
         assert!(!backs_off(10, 0, 0));
         assert!(backs_off(16_000, 1, 1), "a write that failed backs off: the sink may be down");
         assert!(backs_off(0, 3, 0), "nothing read at all: back off");
         assert!(!backs_off(0, 0, 0), "nothing to measure and nothing failed is not a failure");
-    }
-
-    #[test]
-    fn what_could_not_be_read_is_read_once_more_and_only_by_the_schedule() {
-        let ids = vec!["b".to_string()];
-        assert_eq!(retry_soon(true, &ids, 1_000), Some(RetrySoon { at: 1_000 + RETRY_AFTER_MS, ids: ids.clone() }));
-        assert_eq!(retry_soon(false, &ids, 1_000), None, "cancelled, stopped, or not the timer's run");
-        assert_eq!(retry_soon(true, &[], 1_000), None, "nothing failed");
     }
 
     #[test]
@@ -872,5 +1017,123 @@ mod tests {
         assert_eq!(bulk_rejected(&json!({ "ok": false, "kind": "http" })), None);
         assert!(partial.contains("1 of 2"), "{partial}");
         assert!(partial.contains("mapper_parsing_exception"), "{partial}");
+    }
+
+    fn local(s: &str) -> chrono::NaiveDateTime {
+        chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap()
+    }
+    fn utc(t: chrono::NaiveDateTime) -> Option<i64> {
+        Some(t.and_utc().timestamp_millis())
+    }
+    fn ms(s: &str) -> i64 {
+        local(s).and_utc().timestamp_millis()
+    }
+    const H2: i64 = 2 * 3_600_000;
+
+    /// 0.3.103: slots on the server clock, every interval from midnight.
+    #[test]
+    fn slots_are_wall_clock_from_midnight() {
+        assert_eq!(slot_start(local("2026-11-29 03:59"), 2), local("2026-11-29 02:00"));
+        assert_eq!(slot_start(local("2026-11-29 04:00"), 2), local("2026-11-29 04:00"));
+        assert_eq!(next_slot_start(local("2026-11-29 23:10"), 2), local("2026-11-30 00:00"));
+        // 24 is not a multiple of 5: the day starts again at midnight.
+        assert_eq!(slot_start(local("2026-11-29 23:10"), 5), local("2026-11-29 20:00"));
+        assert_eq!(next_slot_start(local("2026-11-29 23:10"), 5), local("2026-11-30 00:00"));
+    }
+
+    /// A restart neither loses a slot nor runs one twice; a run cut short by the restart is run
+    /// again once.
+    #[test]
+    fn slots_survive_a_restart_without_loss_or_duplicate() {
+        let mut s = Schedule::default();
+        let two = ms("2026-11-29 02:00");
+        let run = s.due(two).expect("never run: due");
+        assert_eq!(run, SlotRun { slot: two, resume: false });
+        s.begin(run);
+        s.end(false, H2, &[], true, ms("2026-11-29 02:20"));
+        // The process restarts at 03:10: the file says 02:00 ran.
+        let back: Schedule = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.due(two), None, "02:00 ran: not again");
+        assert_eq!(back.due(ms("2026-11-29 04:00")).map(|r| r.resume), Some(false), "04:00 comes as usual");
+        // Down from 03:00 to 07:30: the 04:00 and 06:00 slots were missed; one run, for 06:00.
+        assert!(back.due(ms("2026-11-29 06:00")).is_some());
+        // Stopped while 04:00 ran: run again once after the restart, not every restart.
+        let mut s = back;
+        s.begin(s.due(ms("2026-11-29 04:00")).unwrap());
+        let restarted: Schedule = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        let again = restarted.due(ms("2026-11-29 04:00")).expect("unfinished: once more");
+        assert!(again.resume);
+        let mut s = restarted;
+        s.begin(again);
+        assert_eq!(s.due(ms("2026-11-29 04:00")), None, "and only once");
+        // The clock going back does not re-run a slot.
+        assert_eq!(s.due(ms("2026-11-29 02:00")), None);
+    }
+
+    /// A cluster that could not be read is read again on its own, +5 min then +30 min; the
+    /// schedule itself is not moved.
+    #[test]
+    fn a_failed_cluster_is_retried_on_its_own() {
+        let mut s = Schedule::default();
+        let two = ms("2026-11-29 02:00");
+        s.begin(s.due(two).unwrap());
+        let ended = ms("2026-11-29 02:12");
+        s.end(false, H2, &[("slow".into(), "the request timed out".into())], true, ended);
+        assert_eq!((s.write_failures, s.not_before), (0, None), "a read failure never slows the schedule");
+        assert!(s.retries_due(ended + 4 * 60_000).is_empty());
+        assert_eq!(s.retries_due(ended + 5 * 60_000), vec![("slow".to_string(), 1)]);
+        assert_eq!(s.next_due(local("2026-11-29 02:12"), ended, 2, &utc), ended + 5 * 60_000, "the retry is the next thing the timer does");
+        // The first retry fails again: +30 min.
+        let r1 = ended + 5 * 60_000;
+        s.after_retry(&["slow".into()], &[("slow".into(), "the request timed out".into())], r1 + 60_000);
+        assert_eq!(s.retries_due(r1 + 60_000 + 30 * 60_000), vec![("slow".to_string(), 2)]);
+        // The second fails too: it waits for the next slot.
+        s.after_retry(&["slow".into()], &[("slow".into(), "the request timed out".into())], r1 + 32 * 60_000);
+        assert!(s.retries.is_empty());
+        assert_eq!(s.next_due(local("2026-11-29 02:50"), ms("2026-11-29 02:50"), 2, &utc), ms("2026-11-29 04:00"));
+        // A retry that reads is done.
+        s.end(false, H2, &[("x".into(), "refused".into())], true, ended);
+        s.after_retry(&["x".into()], &[], ended + 5 * 60_000);
+        assert!(s.retries.is_empty());
+        // A cancelled or stopped run asks for none.
+        s.end(false, H2, &[("x".into(), "refused".into())], false, ended);
+        assert!(s.retries.is_empty());
+    }
+
+    /// Only a failure to write the measurements slows the schedule, and to every other slot at
+    /// most (2× the interval), however long it lasts.
+    #[test]
+    fn a_write_failure_backs_off_to_twice_the_interval_at_most() {
+        let mut s = Schedule::default();
+        let t0 = ms("2026-11-29 00:00");
+        s.begin(s.due(t0).unwrap());
+        s.end(true, H2, &[], true, t0 + 60_000);
+        assert_eq!(s.write_failures, 1);
+        let t1 = t0 + H2;
+        s.begin(s.due(t1).expect("one failure: the next slot as usual"));
+        s.end(true, H2, &[], true, t1 + 60_000);
+        assert_eq!(s.due(t1 + H2), None, "two in a row: the next slot is skipped");
+        let t3 = t1 + 2 * H2;
+        s.begin(s.due(t3).expect("2x the interval at most"));
+        s.end(true, H2, &[], true, t3 + 60_000);
+        assert_eq!(s.due(t3 + H2), None);
+        assert!(s.due(t3 + 2 * H2).is_some(), "however long it lasts, never more than 2x");
+        assert_eq!(s.next_due(local("2026-11-29 06:01"), t3 + 60_000, 2, &utc), t3 + 2 * H2);
+        // A run that writes ends the back-off.
+        s.begin(s.due(t3 + 2 * H2).unwrap());
+        s.end(false, H2, &[], true, t3 + 2 * H2 + 60_000);
+        assert_eq!((s.write_failures, s.not_before), (0, None));
+    }
+
+    /// Arming: never immediately — the first slot an interval out.
+    #[test]
+    fn arming_waits_an_interval() {
+        let mut s = Schedule::default();
+        let now = ms("2026-11-29 01:59");
+        s.armed(now, H2);
+        assert_eq!(s.due(ms("2026-11-29 00:00")), None);
+        assert_eq!(s.due(ms("2026-11-29 02:00")), None, "a minute later is not an interval out");
+        assert!(s.due(ms("2026-11-29 04:00")).is_some());
+        assert_eq!(s.next_due(local("2026-11-29 01:59"), now, 2, &utc), ms("2026-11-29 04:00"));
     }
 }

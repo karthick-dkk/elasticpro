@@ -606,6 +606,21 @@ until removed, with a reason. They are the team's, kept on the server in
 | `SILENCE_SET {scope, target, minutes?, reason?}` | operator | `{ok, silence, silences}`; no `minutes` = until removed; at most 7 days timed; one silence per target (a new one replaces it); `forbidden` for a cluster the caller cannot see (an alert key's cluster is the longest known cluster id it starts with) |
 | `SILENCE_CLEAR {id}` | operator | `{ok, silences}`; `forbidden` / `not_found` |
 
+**Log availability notes** are people's comments on a stretch of days of one log family on the Log
+availability map ("down for maintenance", "the January migration"). Like silences they are the
+team's: `<data dir>/logmap-notes.json` (0600, rewritten atomically), with who wrote each and when.
+An edit keeps the text it replaced in `history`; a cleared note is **not erased** — it is marked
+`removed {by, at}` and left in the file for audit, and is no longer listed. At most 20 000 notes in
+the file (cleared ones count) and 200 edits on one note, then `too_many`. Set and clear are audited
+(`target: "audit"`), are in the activity log, and are alert-stream records for the history store
+(docs/HISTORY.md: `log_noted`, `log_note_edited`, `log_note_cleared`). `by` is the signed-in name.
+
+| Message | Role | Answer |
+|---|---|---|
+| `LOGMAP_NOTE_LIST {cluster}` | user | `{ok, notes: [{id, cluster, family, from, to, text, by, at, history: [{text, by, at}]}]}` — the live notes of that cluster, oldest period first; `forbidden` for a cluster the caller cannot see |
+| `LOGMAP_NOTE_SET {cluster, family, from, to, text, id?}` | operator | `{ok, note, notes}`. No `id`: a new note. With `id`: an edit — the previous `{text, by, at}` is pushed onto `history`, then text, by and at are replaced (family and period stay the note's). `bad_request`: text trimmed 1–1000 characters, family 1–200, `from`/`to` real calendar days `YYYY-MM-DD`, `from` ≤ `to`. `forbidden` for a cluster the caller cannot see; `not_found` for an unknown id, a cleared one, or one of another cluster |
+| `LOGMAP_NOTE_CLEAR {id}` | operator | `{ok, notes}` (that cluster's live notes); `not_found` / `forbidden` |
+
 ## REST console — tabs and saved queries
 
 Up to ten tabs, each with its own request and its last response; the tabs are remembered in
@@ -651,6 +666,47 @@ go through the write guard and a confirmation; Simulate
 (`POST _index_template/_simulate_index/<name>`, `_index_template/_simulate`) is a read and is
 on the core's read-only allow-list. Compare reads clusters one at a time; Apply uses the
 multi-cluster task runner.
+
+### Indices › Log availability
+
+The Indices page's **Log availability** tab (`#/indices/availability`, 0.3.103;
+`ui/js/ui/log-availability-view.js`, `ui/js/core/log-availability.js`) says, for the cluster chosen
+in the top bar (it has no picker of its own; on All clusters it asks for one), which days of logs
+are held and where. The **Indices** menu picks the pattern: `logstash-*` (the default, not
+remembered), each family found (the index name with its date taken out, `logstash-app-*`), or All
+dated indices; everything on the tab is worked out for the indices of that pattern, live and inside
+snapshots.
+
+One colour per UTC day, the day being the date in the **index name** (never the day a snapshot ran):
+dark green *Live + backup* (every live index of the day is in a successful snapshot), light green
+*Live only* (live, not all of it backed up: the day panel says "12 of 15"), blue *Only in successful
+snapshots*, grey *Missing* (no live index and no successful snapshot), hatched *Not known* (no live
+index, and not every snapshot could be read — never counted as missing; the reason and the setting
+that fixes it are named). Backup is SUCCESS snapshots with no failed shard only: a day only PARTIAL,
+FAILED or running snapshots name is Missing, and those snapshots are named. An index with no date in
+its name goes on no day and is counted apart.
+
+In order: five tiles (Live, Backed up, Live + backup, Missing, Not known, each with from → to and
+days); the timeline band, one segment per period; the day map (6 months by default; 12 months, 2, 4
+or 5 years in a menu that opens on hover, a click or ArrowDown; months before the pattern's first
+day drawn as dashed squares); the periods (From, To, Days, Where the logs are, Why (worked out),
+Live indices, Held in successful snapshots, Comment (people); Copy table and CSV) beside the Missing
+days card (each missing range with why, the not-known ranges with reason and fix, the newest live
+index); and By index family (a row switches the pattern). There is no warning banner: a gap at the
+end is a Missing period. A day (on the map, or a period's Days) opens its panel: the live indices
+with docs, size and health, the successful snapshots that hold them ("holds N of M"), the snapshots
+named but not counted, ‹ previous / next ›, Copy list and Open in Indices (filtered to the day and
+pattern). The ▦ button (Clusters row, Overview, Capacity) opens the same result in a dialog on its
+Periods view, with a Day map tab and a link to this tab.
+
+**Comments (people).** Operators and admins add and edit a comment per period; every role that sees
+the cluster reads them, with name and time, apart from the worked-out Why; they go into Copy table and
+CSV. Kept by the core: `LOGMAP_NOTE_LIST {cluster}` (user) → `{ok, notes: [{id, cluster, family, from,
+to, text, by, at, history}]}`, `LOGMAP_NOTE_SET {cluster, family, from, to, text, id?}` (operator; with
+`id` an edit, the old text moves to `history`), `LOGMAP_NOTE_CLEAR {id}` (operator). `family` is the
+pattern as shown. A comment is matched to a period by cluster + pattern + from + to; when the period's
+days have moved since, it shows on the period it overlaps most, marked "written for <from> → <to>, the
+period has changed since". A list that could not be read says so, never "no comments".
 
 ## Notification history — the message contract
 
@@ -972,6 +1028,70 @@ with its digest, or, when it is gone or changed by then, named in `fileNote`. Th
 stream has its own share of the queue (2 000 of 20 000) and is evicted first when the queue
 is full: no other stream is ever pushed out for an alert.
 
+## Job scheduling — when the background jobs run
+
+Plain words for the operator; docs/JOBS.md has the contract. Since 0.3.103 (production: log delay
+measured only from 04:00 to 08:00, and some clusters' daily volume never measured):
+
+**Busy clusters.** Background jobs leave a busy cluster alone (a full search queue, a 429, or slow
+answers). Two things changed about *slow*:
+
+- A job's own heavy searches — the volume collection, the log delay measurement, a report — no
+  longer mark their cluster slow. Only other traffic does: the pages, the health poller. Before,
+  a job's 9-second search marked the cluster slow, the jobs then left it alone, and so nothing
+  ever sent the quick answers that end it: the cluster stayed "busy" all day and the jobs got
+  through only in the quiet early morning.
+- Slow ends by itself 10 minutes after the last slow answer, as well as after three quick ones.
+
+**Daily volume — measured within 24 hours.** Every enabled cluster with indices gets a
+successful daily volume measurement within 24 hours:
+
+- The day counts as done only when its run *succeeded* (`lastScheduledDay` in the cluster's
+  `state.json`). Before, the day was marked when the run began, so one failure lost the whole day.
+- A failed run is tried again 15 minutes later, then every hour, until it succeeds — after
+  midnight too, until the next day's run takes over (that run collects every day not yet final
+  anyway). The tries are kept in `state.json` (`dayTries`): a restart neither forgets them nor
+  hands out new ones, and a run that took the process down counts as a failed try (not again on
+  every restart).
+- A busy cluster's run waits for it to ease — 4 hours at most. Then it runs anyway: the
+  collection asks one thing at a time, and its backfill still pauses for query pressure.
+- An emergency stop, or a cluster that turned busy during the run, does not use up a try.
+- A person who cancels the run ends the day for that cluster, as before.
+- The mailed volume report waits for each cluster's first try of the day, not for every retry.
+
+Jobs › All jobs says each of these: "… is busy: …; tried again when it eases, or at 10:30 at the
+latest", "…; try 1 failed; tried again at 06:45 (then hourly until it succeeds)", or a note
+"ran though the cluster was still busy: its 4 h wait was over".
+
+**Log delay — on the clock.** The scheduled measurement runs in fixed slots of the server's clock,
+every `everyHours` from midnight (every 2 h: 00:00, 02:00, 04:00 …; an interval that does not
+divide 24 starts again at midnight):
+
+- The last slot begun is kept in `<data>/delay-sink-state.json`: a restart neither runs a slot
+  twice nor loses one. A slot whose run was cut short by the restart is run again once. Slots
+  missed while the server was down are not run one by one: the next run measures the last
+  interval, which is what they would have read.
+- A run still going when the next slot starts is not cut short; the slot runs as soon as it ends.
+- A cluster that cannot be read (a time-out, a refusal) is read again on its own: 5 minutes after
+  the run, and if that fails, 30 minutes after that; then it waits for the next slot. The other
+  clusters and the schedule are not moved. Before, a run in which every cluster timed out doubled
+  the whole schedule's interval — 4 h, 8 h, 16 h, up to a day — which is why production measured
+  only in the early morning.
+- Only a failure to *write* the measurements (the destination cluster, the history store or the
+  built-in store refused them) slows the schedule, and to every other slot at most (2× the
+  interval) after two such runs in a row. A run that writes ends it.
+- The measurement itself is unchanged: the same full query, the same window. Nothing is
+  estimated to make it cheaper.
+- A cluster that was not measured says so in the Log Delay page with the reason's code, e.g.
+  **not measured — TIMEOUT: the last run failed (…); last measured 3 h ago** — never its old
+  reading as a fresh one.
+- Arming (or changing) the schedule still never runs at once: the first run is the first slot at
+  least one interval later.
+- Jobs › All jobs lists each retry as its own run, with which clusters, which retry, and why.
+
+Writes stay gated twice: the measurement still needs the config to permit writes and an admin to
+have armed it; none of this changes either gate.
+
 ## Volume record — the message contract
 
 Index volume per day and per month, by field, for every cluster: the core collects it and keeps
@@ -982,7 +1102,8 @@ short version.
 - **When**: hosted only, once a day at `collectAt` (server local time, `TZ` of the core; 06:00
   by default), from a 60 s tick started by the bridge binary (`volume daily: timer started`, an
   audit line with no user). A restart neither repeats today's run nor skips a missed one: the
-  local date of the last scheduled run is kept in each cluster's `state.json`. **Refresh now**
+  local date of the last scheduled run that *succeeded* is kept in each cluster's `state.json`,
+  with the day's tries while it has not (since 0.3.103 — "Job scheduling" below). **Refresh now**
   (`VOLUME_RUN`) runs at once, at most once a minute per cluster (`tooSoon`). Desktop has no
   timer; Indices › Summary asks for a run.
 - **What counts** (0.3.53): `indexPattern` (default `logstash-*`, comma-separated, no date part

@@ -980,10 +980,159 @@ await go('indices');
     await type('');
   }
   const tabs = [...doc.querySelectorAll('.ix-views .seg .btn')].map((b) => b.textContent.trim());
-  ok(JSON.stringify(tabs) === JSON.stringify(['Indices', 'Templates', 'Summary']), `indices: the view tabs are ${tabs.join(' | ')}, want Indices | Templates | Summary`);
+  ok(JSON.stringify(tabs) === JSON.stringify(['Indices', 'Templates', 'Summary', 'Log availability']), `indices: the view tabs are ${tabs.join(' | ')}, want Indices | Templates | Summary | Log availability`);
   ok(!doc.querySelector('.vs') && !doc.querySelector('.isum'), 'indices: a daily record is drawn on the Indices tab');
   ok(!/summary is now in/.test(txt), 'indices: the old line pointing to Reports is still there');
   ok(!btn('15d'), 'indices: the Summary\'s day buttons are on the Indices tab');
+}
+
+// Indices › Log availability (0.3.103, design "Log availability redesign", owner 2026-11-29): the
+// tab follows the top-bar cluster, opens on logstash-*, draws tiles, the band, six months of days,
+// the periods with people's comments, the missing days and the families. The range menu opens on
+// hover; 12 months draws more rows; a day opens its panel; an operator is offered + Add comment and
+// a reader is not; the comments come from LOGMAP_NOTE_LIST, never guessed. Early in the run, while
+// the mock's snapshots are as shipped (later cases delete some): Sep 7-9 dark green, then missing.
+{
+  const st = await load('core/state.js');
+  const realFetch = globalThis.fetch;
+  const view = () => doc.getElementById('view');
+  const cur = () => st.activeClusters()[0] || st.clusters()[0];
+  let listed = [];
+  const noteSent = [];
+  let listFails = false;
+  globalThis.fetch = async (input, init) => {
+    const body = init && init.body ? JSON.parse(init.body) : {};
+    if (body.type === 'LOGMAP_NOTE_LIST') { noteSent.push(body); return stubReply(listFails ? { ok: false, kind: 'worker_error', message: 'store offline' } : { ok: true, notes: listed }); }
+    if (body.type === 'LOGMAP_NOTE_SET') {
+      noteSent.push(body);
+      const note = { id: 'n-new', cluster: body.cluster, family: body.family, from: body.from, to: body.to, text: body.text, by: 'olga', at: Date.now(), history: [] };
+      listed = [...listed, note];
+      return stubReply({ ok: true, note, notes: listed });
+    }
+    return realFetch(input, init);
+  };
+  const was = st.state.caller;
+  try {
+    st.state.caller = { name: 'olga', role: 'operator' };
+    await go('indices');
+    const tab = [...doc.querySelectorAll('.ix-views .seg .btn')].find((b) => b.textContent.trim() === 'Log availability');
+    ok(!!tab, 'log availability: no Log availability tab on the Indices page');
+    if (tab) tab.click();
+    await settleFor(300);
+    const drawn = await waitFor(() => view().querySelector('#la-page #la-periods tbody tr'), 'log availability: the periods did not draw', 10000);
+    if (drawn) {
+      await settleFor(300);
+      ok((doc.location.hash || '') === '#/indices/availability', `log availability: the address is ${doc.location.hash}`);
+      const pressed = [...view().querySelectorAll('.la-bar .seg button[aria-pressed="true"]')].map((b) => b.textContent.trim());
+      ok(pressed.join() === 'Log availability', `log availability: pressed ${pressed.join(' | ')}`);
+      const sel = view().querySelector('#la-pattern');
+      ok(sel && sel.value === 'logstash-*', `log availability: the pattern is ${sel && sel.value}, want logstash-*`);
+      const opts = sel ? [...sel.options].map((o) => o.value) : [];
+      ok(opts[0] === 'logstash-*' && opts.at(-1) === 'All dated indices' && opts.includes('logstash-acme-*'), `log availability: the pattern menu is ${opts.join(' | ')}`);
+      ok(/Cluster .+ · from the top bar/.test((view().querySelector('.la-cl') || {}).textContent || '') && !view().querySelector('#la-page select#cluster-select'),
+        'log availability: no "Cluster … · from the top bar" line, or a picker of its own');
+      ok(!!view().querySelector('#la-refresh[aria-label="Refresh"]'), 'log availability: no icon-only refresh');
+      ok(!view().querySelector('#la-page .banner'), 'log availability: a banner is on the page (the owner wants none)');
+      const tiles = [...view().querySelectorAll('.la-tiles .la-tile')].map((t) => t.dataset.state);
+      ok(tiles.join() === 'live,ok,both,none,unknown', `log availability: the tiles are ${tiles.join(',')}`);
+      // The fixture: Sep 7-9 live and in the SUCCESS snapshot (dark green), the last 45 days live
+      // only (light green), the days between missing.
+      const has = (s) => !!view().querySelector(`#la-map button.la-c.la-s-${s}`);
+      ok(has('both') && has('live') && has('none'), `log availability: the map lacks a state — both ${has('both')}, live ${has('live')}, none ${has('none')}`);
+      ok(view().querySelectorAll('#la-map .la-s-pre').length > 0 || view().querySelectorAll('#la-map .la-mrow[data-ym]').length === 6, 'log availability: no dashed days before the first one');
+      const rows = () => view().querySelectorAll('#la-map .la-mrow[data-ym]').length;
+      ok(rows() === 6, `log availability: the day map opens on ${rows()} months, want 6`);
+      const list = view().querySelector('#la-range-list');
+      ok(list && list.hidden, 'log availability: the range menu is open before anything asked');
+      view().querySelector('.la-range').dispatchEvent(new window.MouseEvent('mouseenter'));
+      ok(list && !list.hidden && view().querySelector('#la-range-btn').getAttribute('aria-expanded') === 'true', 'log availability: the range menu did not open on hover');
+      const labels = list ? [...list.querySelectorAll('.la-opt')].map((o) => o.textContent.replace('✓', '').trim()) : [];
+      ok(labels.join(' | ') === '6 months | 12 months | 2 years | 4 years | 5 years', `log availability: the range menu offers ${labels.join(' | ')}`);
+      const twelve = list && list.querySelector('.la-opt[data-months="12"]');
+      if (twelve) { twelve.click(); await settleFor(150); }
+      ok(rows() === 12, `log availability: 12 months drew ${rows()} rows`);
+      ok(/12 months/.test((view().querySelector('#la-range-btn') || {}).textContent || ''), 'log availability: the range button does not say 12 months');
+      // The periods and the band are one result; the Missing card names the missing ranges.
+      const prow = [...view().querySelectorAll('#la-periods tbody tr')];
+      ok(prow.length === view().querySelectorAll('.la-band .la-seg').length, 'log availability: the band and the periods differ in count');
+      ok(prow.some((r) => r.dataset.state === 'none') && view().querySelectorAll('#la-missing .la-miss').length === prow.filter((r) => r.dataset.state === 'none').length,
+        'log availability: the Missing days card does not list every missing period');
+      const heads = [...view().querySelectorAll('#la-periods thead th')].map((t) => t.textContent.trim());
+      ok(heads.join(' | ') === 'From | To | Days | Where the logs are | Why (worked out) | Live indices | Held in successful snapshots | Comment (people)', `log availability: the periods columns are ${heads.join(' | ')}`);
+      // A day opens its panel.
+      const cell = view().querySelector('#la-map button.la-c.la-s-both');
+      if (cell) {
+        cell.click(); await settleFor(150);
+        const dlg = doc.querySelector('.modal.la-day-modal');
+        ok(!!dlg && /Live \+ backup/.test(dlg.querySelector('.la-day-t').textContent), `log availability: the day panel reads "${dlg && dlg.textContent.slice(0, 120)}"`);
+        ok(dlg && dlg.querySelector('.la-day-live tbody tr') && dlg.querySelector('.la-day-snaps tbody tr') && /\d+ of \d+/.test(dlg.querySelector('.la-day-snaps').textContent),
+          'log availability: the day panel has no live indices or no snapshot "holds N of M"');
+        ok(dlg && dlg.querySelector('#la-day-prev') && dlg.querySelector('#la-day-next') && dlg.querySelector('#la-day-copy') && dlg.querySelector('#la-day-open'), 'log availability: the day panel lacks ‹ › / Copy list / Open in Indices');
+        if (dlg) {
+          const t0 = dlg.querySelector('.la-day-t').textContent;
+          dlg.querySelector('#la-day-next').click(); await settleFor(50);
+          ok(dlg.querySelector('.la-day-t').textContent !== t0, 'log availability: next › did not move the day');
+          dlg.querySelector('.modal-head button').click(); await settleFor(50);
+        }
+      } else ok(false, 'log availability: no dark green day to open');
+      // Comments: the operator is offered + Add comment; saving sends LOGMAP_NOTE_SET with the period's days.
+      ok(noteSent.some((m) => m.type === 'LOGMAP_NOTE_LIST' && m.cluster === cur().id), `log availability: no LOGMAP_NOTE_LIST for ${cur().id}`);
+      const add = view().querySelector('#la-periods .la-cmt-add');
+      ok(!!add, 'log availability: an operator is not offered + Add comment');
+      const first = view().querySelector('#la-periods tbody tr');
+      if (add) {
+        add.click(); await settleFor(100);
+        const input = view().querySelector('#la-periods .la-cmt-in');
+        ok(!!input, 'log availability: + Add comment opened no field');
+        if (input) {
+          input.value = 'shipper stopped after an OS patch'; input.dispatchEvent(new window.Event('input', { bubbles: true }));
+          view().querySelector('#la-periods .la-cmt-save').click(); await settleFor(250);
+          const set = noteSent.find((m) => m.type === 'LOGMAP_NOTE_SET');
+          ok(set && set.family === 'logstash-*' && set.cluster === cur().id && /^\d{4}-\d{2}-\d{2}$/.test(set.from) && set.text === 'shipper stopped after an OS patch',
+            `log availability: Save sent ${JSON.stringify(set)}`);
+          ok(/shipper stopped/.test(view().querySelector('#la-periods').textContent) && /olga/.test(view().querySelector('#la-periods').textContent), 'log availability: the saved comment is not shown with its author');
+        }
+      }
+      // A comment written for days that have moved since shows on the overlapping period, said so.
+      if (first) {
+        listed = [{ id: 'n-old', cluster: cur().id, family: 'logstash-*', from: first.dataset.from, to: first.dataset.from, text: 'older note', by: 'asha', at: Date.now() - 864e5, history: [] }];
+        view().querySelector('#la-refresh').click();
+        await waitFor(() => /older note/.test(view().querySelector('#la-periods') ? view().querySelector('#la-periods').textContent : ''), 'log availability: a LOGMAP_NOTE_LIST comment is not in the Comment column', 6000);
+        const moved = view().querySelector('#la-periods .la-note-moved');
+        ok(first.dataset.from === first.dataset.to || (moved && /the period has changed since/.test(moved.textContent)), 'log availability: a comment for days that moved does not say so');
+      }
+      // CSV carries the comment column.
+      const csvBefore = files.length;
+      view().querySelector('#la-csv').click(); await settleFor(50);
+      const csv = files.length > csvBefore ? files.at(-1) : null;
+      ok(csv && /^log-availability-.+\.csv$/.test(csv.name) && csv.text.split('\n')[0].includes('Comment (people)') && /older note/.test(csv.text), `log availability: the CSV is ${csv && csv.name}: ${csv && csv.text.split('\n')[0]}`);
+      // The family table switches the pattern.
+      const famBtn = view().querySelector('#la-fams .la-fam');
+      ok(!!view().querySelector('#la-fams tr.la-shown[data-family="logstash-*"]') && !!famBtn, 'log availability: the family table does not mark logstash-* or offers no other family');
+      if (famBtn) {
+        const fam = famBtn.textContent.trim();
+        famBtn.click(); await settleFor(200);
+        ok(view().querySelector('#la-pattern').value === fam, `log availability: the family row did not switch the pattern to ${fam}`);
+      }
+      // A reader sees comments but no buttons; a list that failed is said so.
+      st.state.caller = { name: 'uma', role: 'user' };
+      listFails = true;
+      await go('indices'); await settleFor(300);
+      await waitFor(() => view().querySelector('#la-periods tbody tr'), 'log availability: the page did not draw again for a reader', 8000);
+      await settleFor(300);
+      ok(!view().querySelector('.la-cmt-add') && !view().querySelector('.la-cmt-edit'), 'log availability: a reader is offered Add / Edit');
+      ok(/Comments could not be read: store offline/.test((view().querySelector('.la-cmt-err') || {}).textContent || ''), 'log availability: a failed comment list is not said so');
+      listFails = false;
+      // Open in Indices › Log availability from the ▦ dialog lands here.
+      location.hash = '#/indices'; await go('indices');
+      ok(!!view().querySelector('#idx-table'), 'log availability: #/indices did not bring the list back');
+    }
+  } finally {
+    globalThis.fetch = realFetch;
+    doc.querySelectorAll('.modal-overlay').forEach((m) => m.remove());
+    st.state.caller = was;
+  }
+  await go('overview');
 }
 
 /* --------------------- Reports › Daily & monthly against the real core --------------------- */
@@ -1729,25 +1878,38 @@ await go('reports');
       const f = files.at(-1);
       ok(f && /^reports-storage-plan-.+\.csv$/.test(f.name) && f.text.split('\n')[0].startsWith('Cluster,Per day (GB),30% buffer (GB),Live retention (days)'),
         `reports capacity: the Storage plan CSV header is ${f && f.text.split('\n')[0]}`);
-      // The log availability map (0.3.98): a button beside the cluster name opens a day-per-cell map.
+      // The log availability button (0.3.98; dialog redesigned 0.3.103): opens on Periods, with a Day map tab.
       const mapBtn = panel('Storage plan').querySelector('td[data-col="cluster"] button.lm-btn');
       ok(!!mapBtn, 'reports capacity: no log availability button beside the cluster name');
       ok(!f || !/▦/.test(f.text), 'reports capacity: the map button leaked into the CSV');
       if (mapBtn) {
         mapBtn.click();
-        const grid = await waitFor(() => doc.querySelector('.modal.lm-modal .lm-grid'), 'log map: the dialog did not draw its grid', 8000);
+        const per = await waitFor(() => doc.querySelector('.modal.lm-modal #la-periods tbody tr'), 'log map: the dialog did not open on its periods', 8000);
         const m = doc.querySelector('.modal.lm-modal');
-        if (grid && m) {
-          ok(['Live index', 'Only in successful snapshots', 'Only in partial snapshots', 'No index (live or backup)'].every((t) => m.querySelector('.lm-legend').textContent.includes(t)),
-            `log map: the legend reads "${m.querySelector('.lm-legend').textContent}"`);
-          ok(/Live retention/.test(m.querySelector('.lm-sum').textContent) && /Backed up/.test(m.querySelector('.lm-sum').textContent), 'log map: the summary lines are missing');
-          const green = m.querySelector('.lm-c.lm-live');
-          ok(!!green, 'log map: no green day although the fixture has dated live indices');
-          if (green) {
-            green.dispatchEvent(new window.MouseEvent('mouseenter'));
-            ok(/Live: \d+ ind/.test(m.querySelector('.lm-pick').textContent), `log map: hovering a green day says "${m.querySelector('.lm-pick').textContent}"`);
+        if (per && m) {
+          const pressed = [...m.querySelectorAll('.la-dlg-tabs button[aria-pressed="true"]')].map((b) => b.textContent.trim());
+          ok(pressed.join() === 'Periods', `log map: the dialog opens on ${pressed.join(' | ')}, want Periods`);
+          ok(m.querySelectorAll('.la-tiles .la-tile').length === 5 && !!m.querySelector('.la-band .la-seg'), 'log map: the Periods view has no tiles or no band');
+          ok(/Live \+ backup|Live only|Missing|Only in successful snapshots/.test(m.querySelector('#la-periods').textContent), `log map: the periods read "${m.querySelector('#la-periods').textContent.slice(0, 120)}"`);
+          ok(!!m.querySelector('#lm-open-tab') && /Open in Indices › Log availability/.test(m.querySelector('#lm-open-tab').textContent), 'log map: no link to Indices › Log availability');
+          const mapTab = m.querySelector('.la-dlg-tabs button[data-tab="map"]');
+          ok(!!mapTab && mapTab.textContent.trim() === 'Day map', 'log map: no Day map tab');
+          if (mapTab) {
+            mapTab.click(); await settleFor(100);
+            const legend = m.querySelector('.la-legend');
+            ok(legend && ['Live + backup', 'Live only', 'Only in successful snapshots', 'Missing'].every((t) => legend.textContent.includes(t)) && !/partial/i.test(legend.textContent),
+              `log map: the legend reads "${legend && legend.textContent}"`);
+            const green = m.querySelector('button.la-c.la-s-live, button.la-c.la-s-both');
+            ok(!!green, 'log map: no green day although the fixture has dated live indices');
+            if (green) {
+              green.dispatchEvent(new window.MouseEvent('mouseenter'));
+              ok(/Live: \d+ ind/.test(m.querySelector('.la-pick').textContent), `log map: hovering a green day says "${m.querySelector('.la-pick').textContent}"`);
+              green.click(); await settleFor(100);
+              ok(!!m.querySelector('.la-day .la-day-t') && !!m.querySelector('#la-day-back'), 'log map: a day click did not open the day in the dialog');
+              if (m.querySelector('#la-day-back')) { m.querySelector('#la-day-back').click(); await settleFor(100); }
+            }
+            ok(m.querySelectorAll('.la-c.la-today').length === 1, 'log map: today is not marked once');
           }
-          ok(m.querySelectorAll('.lm-c.lm-today').length === 1, 'log map: today is not marked once');
         }
         if (m) { m.querySelector('.modal-head button').click(); await settleFor(50); }
         ok(!doc.querySelector('.modal.lm-modal'), 'log map: the dialog did not close');
@@ -6025,6 +6187,142 @@ consolePanels: {
   }
 }
 
+// Deleting indices does not tie the person to the page (owner, 0.3.103). Once both questions are
+// answered the deletes carry an origin of their own, so leaving the Indices page mid-way — which
+// aborts what the page asked — cancels none of them: every DELETE reaches the cluster, the result
+// is said once, no error appears because of the navigation, and the list is not re-read (nor
+// drawn over the next page) once the Indices page is gone. The mock takes 600 ms per `slow-*`.
+{
+  const stx = await load('core/state.js');
+  const esm = await load('core/es.js');
+  const wr = await load('core/writes.js');
+  const ia = await load('ui/index-actions.js');
+  stx.state.config = config;
+  const c = config.clusters[0];
+  stx.state.selected = c.id;
+  for (const cl of config.clusters) stx.state.clients.set(cl.id, new esm.EsClient(cl, stx.state.defaults, async () => {}));
+  const mockUrl = String(c.url).replace(/\/$/, '');
+  const deletesSeen = async () => { try { return await (await fetch(`${mockUrl}/_mock/index-deletes`)).json(); } catch { return null; } };
+  const before = await deletesSeen();
+  ok(Array.isArray(before), 'delete & leave: the mock does not answer /_mock/index-deletes');
+  const names = ['slow-del-a', 'slow-del-b', 'slow-del-c'];
+  const wasUnlocked = wr.writesUnlocked();
+  if (!wasUnlocked) await wr.setWritesUnlocked(true, { confirmFirst: false });
+  await go('indices');
+  const toastsNow = () => [...doc.querySelectorAll('.toast-wrap .toast')];
+  toastsNow().forEach((t) => t.remove());
+  const n0 = sent.length;
+  let refreshed = 0;
+  const run = ia.deleteIndices(c, names, { onChanged: () => { refreshed++; } });
+  const top = () => { const m = doc.querySelectorAll('.modal'); return m.length ? m[m.length - 1] : null; };
+  const pressIn = (root, re) => { const b = root && [...root.querySelectorAll('.modal-foot button')].find((x) => re.test(x.textContent.trim())); if (b) b.click(); return !!b; };
+  // First the deletion itself, then (none of these is in a snapshot) the second question.
+  const first = await waitFor(() => { const m = top(); return m && /^Delete 3 indices\?/.test(m.textContent) ? m : null; }, 'delete & leave: the delete confirmation', 8000);
+  if (first) {
+    pressIn(first, /^delete them$/i); await settleFor(150);
+    const second = await waitFor(() => { const m = top(); return m && /no snapshot/.test(m.textContent) ? m : null; }, 'delete & leave: the "no snapshot" question');
+    if (second) pressIn(second, /^delete all 3$/i);
+    // Wait until the first DELETE is on its way, then leave the page while it is in flight.
+    for (let i = 0; i < 40 && !sent.slice(n0).some((m) => m.type === 'ES' && m.method === 'DELETE'); i++) await settleFor(25);
+    await settleFor(150);
+    await go('overview');
+    const ended = await Promise.race([run.then(() => true), settleFor(10000).then(() => false)]);
+    ok(ended, 'delete & leave: the deletion did not finish within 10 s of leaving the page');
+    await settleFor(200);
+    const after = await deletesSeen();
+    const reached = Array.isArray(after) && Array.isArray(before) ? after.slice(before.length) : [];
+    ok(names.every((n) => reached.includes(n)), `delete & leave: not every DELETE reached the cluster after the page was left (reached: ${reached.join(', ') || 'none'})`);
+    const dels = sent.slice(n0).filter((m) => m.type === 'ES' && m.method === 'DELETE');
+    ok(dels.length === 3 && dels.every((m) => m.origin === ia.DELETE_ORIGIN && m.allowWrites === true),
+      `delete & leave: the DELETEs should carry the deletion's own origin and allowWrites, saw ${JSON.stringify(dels.map((m) => [m.path, m.origin, m.allowWrites]))}`);
+    const errs = toastsNow().filter((t) => t.classList.contains('err')).map((t) => t.textContent);
+    ok(!errs.length, `delete & leave: an error was shown because the page was left: "${errs.join(' | ')}"`);
+    const said = toastsNow().map((t) => t.textContent).join(' | ');
+    ok(/Deleted: 3 indices/.test(said), `delete & leave: the result was not said once it was done ("${said}")`);
+    ok(refreshed === 0, 'delete & leave: the Indices list was re-read after the page was left');
+  }
+  toastsNow().forEach((t) => t.remove());
+  if (!wasUnlocked) await wr.setWritesUnlocked(false);
+}
+
+// Editing an index template saves (owner, 0.3.103: "after edit not saving"). Through the page as a
+// person does it: View / Edit, change the body, Save, allow writes, confirm. The PUT must carry a
+// body Elasticsearch takes — nothing the GET answered that a PUT refuses — and the cluster's
+// template must be the edited one afterwards, and View / Edit must open the edited body: the
+// Indices page keeps an element whose markup is unchanged, and an edit to settings alone leaves
+// the row looking the same, so its button used to open the body from before the save.
+{
+  const stx = await load('core/state.js');
+  const esm = await load('core/es.js');
+  const wr = await load('core/writes.js');
+  stx.state.config = config;
+  const c = config.clusters[0];
+  stx.state.selected = c.id;
+  for (const cl of config.clusters) stx.state.clients.set(cl.id, new esm.EsClient(cl, stx.state.defaults, async () => {}));
+  const mockUrl = String(c.url).replace(/\/$/, '');
+  const onCluster = async () => { try { return ((await (await fetch(`${mockUrl}/_index_template/logs-app`)).json()).index_templates || [])[0]; } catch { return null; } };
+  const original = await onCluster();
+  if (wr.writesUnlocked()) await wr.setWritesUnlocked(false);
+  await go('indices');
+  const tabs = () => [...doc.querySelectorAll('#view .seg button')];
+  const tplTab = tabs().find((b) => b.textContent.trim() === 'Templates');
+  const top = () => { const m = doc.querySelectorAll('.modal'); return m.length ? m[m.length - 1] : null; };
+  const pressIn = (root, re) => { const b = root && [...root.querySelectorAll('button')].find((x) => re.test(x.textContent.trim())); if (b) b.click(); return !!b; };
+  const toasts = () => [...doc.querySelectorAll('.toast-wrap .toast')].map((t) => t.textContent).join(' | ');
+  if (tplTab) {
+    tplTab.click();
+    const row = await waitFor(() => doc.querySelector('#view tr[data-name="logs-app"]'), 'template edit: the logs-app row');
+    const view = row && row.querySelector('button[data-act="tpl-view"]');
+    if (view) {
+      view.click(); await settleFor(250);
+      const area = doc.querySelector('#tpl-json');
+      ok(!!area, 'template edit: the editor did not open');
+      if (area) {
+        const body = JSON.parse(area.value);
+        ok(!Object.keys(body).some((k) => /_date(_millis)?$/.test(k)),
+          `template edit: the editor offers fields Elasticsearch answers but refuses on PUT (${Object.keys(body).filter((k) => /_date(_millis)?$/.test(k)).join(', ')})`);
+        body.template = { ...(body.template || {}), settings: { index: { ...(((body.template || {}).settings || {}).index || {}), refresh_interval: '30s' } } };
+        area.value = JSON.stringify(body, null, 2);
+        // Selecting text past the editor's edge: the press begins in the textarea and the browser
+        // sends the click to the backdrop. That closed the editor and lost the edit, silently.
+        const ov = area.closest('.modal-overlay');
+        area.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true }));
+        if (ov) ov.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+        await settleFor(50);
+        ok(doc.querySelector('#tpl-json') === area && area.isConnected, 'template edit: a drag from the editor ending on the backdrop closed it and threw the edit away');
+        const n0 = sent.length;
+        doc.querySelector('button[data-act="tpl-save"]').click(); await settleFor(300);
+        if (top() && /Allow writes to this cluster\?/.test(top().textContent)) { pressIn(top(), /^allow writes$/i); await settleFor(400); }
+        const conf = await waitFor(() => { const m = top(); return m && /^Save logs-app on/.test(m.textContent) ? m : null; }, 'template edit: the "Save logs-app on …?" confirmation');
+        ok(!conf || /Changed: template\.settings/.test(conf.textContent), `template edit: the confirmation does not name what changed ("${conf && conf.textContent.slice(0, 200)}")`);
+        if (conf) pressIn(conf, /^save it$/i);
+        await waitFor(() => /Saved logs-app|logs-app not saved/.test(toasts()) ? true : null, 'template edit: no word after Save');
+        const puts = sent.slice(n0).filter((m) => m.type === 'ES' && m.method === 'PUT' && m.path === '/_index_template/logs-app');
+        ok(puts.length === 1 && puts[0].allowWrites === true, `template edit: expected one PUT /_index_template/logs-app with allowWrites, saw ${puts.length}`);
+        const putBody = puts[0] ? JSON.parse(puts[0].body) : {};
+        ok(!Object.keys(putBody).some((k) => /_date(_millis)?$/.test(k)), `template edit: the PUT carried read-only fields (${Object.keys(putBody).join(', ')})`);
+        ok(/Saved logs-app/.test(toasts()) && !/not saved/.test(toasts()), `template edit: the save was refused ("${toasts()}")`);
+        const now = await onCluster();
+        ok(now && now.index_template.template.settings.index.refresh_interval === '30s',
+          `template edit: the cluster's template is not the edited one (${JSON.stringify(now && now.index_template.template)})`);
+        // The list the page re-read holds the edit too: opening it again shows 30s.
+        const again = doc.querySelector('#view tr[data-name="logs-app"] button[data-act="tpl-view"]');
+        if (again) {
+          again.click(); await settleFor(250);
+          ok(/"refresh_interval": "30s"/.test((doc.querySelector('#tpl-json') || {}).value || ''), 'template edit: the editor opened again shows the old body');
+          pressIn(top(), /^cancel$/i); await settleFor(150);
+        }
+      }
+    } else ok(false, 'template edit: no View / Edit on logs-app');
+    // Put the fixture back as it was for whatever runs next.
+    if (original) await fetch(`${mockUrl}/_index_template/logs-app`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(original.index_template) });
+    const back = tabs().find((b) => b.textContent.trim() === 'Indices');
+    if (back) { back.click(); await settleFor(100); }
+  } else ok(false, 'template edit: no Templates tab');
+  if (wr.writesUnlocked()) await wr.setWritesUnlocked(false);
+  [...doc.querySelectorAll('.toast-wrap .toast')].forEach((t) => t.remove());
+}
+
 /* ------------- alerts: grouped by cluster, repeats merged, a way on from each ------------- */
 
 // Last, on purpose: it follows links to other pages, which selects clusters and leaves a request
@@ -6665,8 +6963,8 @@ if (viaFleet) {
   const all = st.clusters();
   ok(all.length === 24, `evidence: expected 24 clusters in the fixture, saw ${all.length}`);
   // The four on port 9 are found unreachable when the core's first answer for them lands, which
-  // on a busy machine can be after applyConfig returns: wait for it (at most 10 s) before counting.
-  for (let i = 0; i < 40 && !all.some((c) => st.healthState(st.state.data.get(c.id)) === 'unreachable'); i++) await settleFor(250);
+  // on a busy machine can be after applyConfig returns: wait for it (at most 30 s) before counting.
+  for (let i = 0; i < 120 && !all.some((c) => st.healthState(st.state.data.get(c.id)) === 'unreachable'); i++) await settleFor(250);
   const down = all.filter((c) => st.healthState(st.state.data.get(c.id)) === 'unreachable');
   ok(down.length >= 1, `evidence: the fixture has no unreachable cluster (${down.length}) - it would prove nothing about them`);
   const byName = (n) => all.find((c) => c.name.startsWith(n));
@@ -6835,7 +7133,7 @@ if (viaFleet) {
   }
 
   // A cluster that cannot be reached: still one cluster on the page, nobody else named.
-  {
+  if (dead) {
     st.state.selected = dead.id;
     await go('indices'); await settleFor(500);
     noFleetChrome('indices (unreachable cluster)');
@@ -10365,6 +10663,6 @@ if (problems.length) {
   for (const p of problems) console.error('  ✗ ' + p);
   process.exit(1);
 }
-console.log('ok: strip, console, shards, the Clusters page (columns, name menu, unreachable rows, Overview button, alerts link), Reports (sections, Columns menu, Storage plan, Measure size, exports), Indices › Summary (day buttons, Columns / Rows, tag1 chips, the "i", CSV, empty record), hand-off, refresh, snapshots, tasks, toasts, accounts split and pinned Zabbix roles, the log-delay preflight, a quiet Config page, Config › Volume fields, report jobs and the Reports pill, the mailed report and the mail server, the Request Centre and the redraw gate, the request policy, the coverage bar, the Tasks panel and the console tabs, template management, the Alerts page grouped by cluster with merged repeats, cluster type (badge, Type filter, edit dialog to file keys and CLUSTER_META_SET), Go to, playbooks and the bell, and the default credential (no password asked for a new cluster, promote, never replaced unticked), and Config › Play (links, revoke, exclusion, locked fields, watch rules), and Config › History store (gated switch, test, arm, delay destination), and Play (slides, keys, zoom, takeover, exclusion, display link, an older core), and Reports (Planning recalculates, the backup target, Based on a cluster, CSV; plan templates save and delete; which indices count), and Reports › Log delay (fleet, cluster, device, fixes: links, filters, unknown not zero) with its settings (levels, fields, the report generator), and Edit cluster › Collection (switches, hours, only what is off saved), and Jobs (a switched-off skip in amber, strip, running now kept while it moves, the governor and allocations when reported, up next, sorting with unknowns last, history pages, settings an administrator\'s, Create job checks, refusals in words)');
+console.log('ok: strip, console, shards, the Clusters page (columns, name menu, unreachable rows, Overview button, alerts link), Reports (sections, Columns menu, Storage plan, Measure size, exports), Indices › Summary (day buttons, Columns / Rows, tag1 chips, the "i", CSV, empty record), Indices › Log availability (tiles, band, day map and its range menu, the day panel, comments, families) and the ▦ dialog, hand-off, refresh, snapshots, tasks, toasts, accounts split and pinned Zabbix roles, the log-delay preflight, a quiet Config page, Config › Volume fields, report jobs and the Reports pill, the mailed report and the mail server, the Request Centre and the redraw gate, the request policy, the coverage bar, the Tasks panel and the console tabs, template management, the Alerts page grouped by cluster with merged repeats, cluster type (badge, Type filter, edit dialog to file keys and CLUSTER_META_SET), Go to, playbooks and the bell, and the default credential (no password asked for a new cluster, promote, never replaced unticked), and Config › Play (links, revoke, exclusion, locked fields, watch rules), and Config › History store (gated switch, test, arm, delay destination), and Play (slides, keys, zoom, takeover, exclusion, display link, an older core), and Reports (Planning recalculates, the backup target, Based on a cluster, CSV; plan templates save and delete; which indices count), and Reports › Log delay (fleet, cluster, device, fixes: links, filters, unknown not zero) with its settings (levels, fields, the report generator), and Edit cluster › Collection (switches, hours, only what is off saved), and Jobs (a switched-off skip in amber, strip, running now kept while it moves, the governor and allocations when reported, up next, sorting with unknowns last, history pages, settings an administrator\'s, Create job checks, refusals in words)');
 // The pages leave auto-refresh timers and a live tail running; nothing here waits on them.
 process.exit(0);

@@ -538,9 +538,12 @@ pub fn report_doc(j: &Job, file: Option<FileRef>, now_ms: u64) -> Value {
 /// One thing that happened to an alert, as the core saw it or a page reported it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AlertEvent {
-    /// `acknowledged`, `unacknowledged`, `ack_cleared`, `silenced`, `unsilenced`, `raised`, `cleared`.
+    /// `acknowledged`, `unacknowledged`, `ack_cleared`, `silenced`, `unsilenced`, `raised`, `cleared`;
+    /// and a log availability note's `log_noted`, `log_note_edited`, `log_note_cleared`.
     pub event: String,
-    /// The alert key (`<clusterId>:<rule>…`), or the cluster id for a cluster-wide silence.
+    /// The alert key (`<clusterId>:<rule>…`), or the cluster id for a cluster-wide silence; for a
+    /// note `<clusterId>:logmap:<family>:<from>..<to>` (scope `logmap`, target the family, note
+    /// the text).
     pub key: String,
     pub cluster_id: Option<String>,
     /// A silence's `scope` (`cluster` / `alert`) and `target`.
@@ -862,7 +865,7 @@ impl Core {
         match kind {
             Kind::History => self.volume.store.as_ref().map(|s| vec![s.root().to_path_buf()]).unwrap_or_default(),
             Kind::Reports => self.reports.dir().into_iter().collect(),
-            Kind::Alerts => vec![data.join(crate::play::acks::FILE), data.join("silences.json")],
+            Kind::Alerts => vec![data.join(crate::play::acks::FILE), data.join("silences.json"), data.join(crate::logmap_notes::FILE)],
         }
     }
 

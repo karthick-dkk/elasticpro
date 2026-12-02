@@ -65,6 +65,8 @@ const POLLS: &[&str] = &[
     "REQUEST_COST",
     // The Jobs page's health lines, read with it (a read).
     "HEALTH_HISTORY",
+    // The Log availability map reads its notes whenever it opens or changes cluster (a read).
+    "LOGMAP_NOTE_LIST",
 ];
 
 /// One thing somebody did, already reduced to what may be written down.
@@ -147,7 +149,7 @@ impl ActivityEvent {
             // Whose account an administrator is changing. A name, never a credential.
             target_user: if t.starts_with("USER_") { s("name").map(|n| clip(n, 64)) } else { None },
             source_ip: source,
-            cluster: s("clusterId").map(|c| clip(c, 128)),
+            cluster: s("clusterId").or_else(|| if t.starts_with("LOGMAP_NOTE_") { s("cluster") } else { None }).map(|c| clip(c, 128)),
             method: if t == "ES" { Some(s("method").unwrap_or("GET").to_ascii_uppercase()) } else { None },
             path,
             query,

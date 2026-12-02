@@ -99,7 +99,8 @@ const HOSTED = new Set(['automation', 'accounts']);
 // drawn in place of the list from its own address.
 // `indices/summary`: Indices › Summary (0.3.71), the index size per day, its record answered from
 // tools/lib/volume-fixture.mjs (a fresh data directory has no daily record).
-const PAGES = ['alerts', 'overview', 'overview/overview', 'indices', 'indices/docs/logstash-*', 'indices/summary', 'shards', ...LD_VIEWS, ...LD_MOVED.map(([old]) => `moved:${old}`), 'console', 'snapshots',
+// `indices/availability`: Indices › Log availability (0.3.103), which days are live, backed up or missing.
+const PAGES = ['alerts', 'overview', 'overview/overview', 'indices', 'indices/docs/logstash-*', 'indices/summary', 'indices/availability', 'shards', ...LD_VIEWS, ...LD_MOVED.map(([old]) => `moved:${old}`), 'console', 'snapshots',
   ...REPORT_SECTIONS.map((s) => `reports/${s}`), 'reports/log-delay-link',
   // Jobs (docs/JOBS.md "Jobs page"): three tabs, each its own route, drawn from the bridge's own JOBS_LIST,
   // and Requests — the Request Centre, its own app page — with its ElasticPro health tab.
@@ -142,8 +143,14 @@ for (const name of PAGES) {
         return real(input, init);
       };
     }
+    // Log availability shows one cluster, as the shell hands the Indices page one (on All clusters it asks for one).
+    let unselect = null;
+    if (name === 'indices/availability' && configured) {
+      const st = await load('core/state.js');
+      if (st.state.selected === 'all' && st.clusters()[0]) { unselect = () => { st.state.selected = 'all'; }; st.state.selected = st.clusters()[0].id; }
+    }
     mod.render(view);
-    await new Promise((r) => setTimeout(r, section ? 900 : 350));
+    await new Promise((r) => setTimeout(r, section ? (name === 'indices/availability' ? 2500 : 900) : 350));
     if (mod.onData) mod.onData();
     await new Promise((r) => setTimeout(r, 150));
     // The bottom status strip was removed; no page may bring it back.
@@ -226,6 +233,21 @@ for (const name of PAGES) {
         if (/\best\./.test(view.textContent)) errors.push(`${name}: "est." is on the page`);
         if (view.querySelector('.isum .card > header .sub')) errors.push(`${name}: a card has a subtitle line`);
       }
+    } else if (page === 'indices' && section === 'availability') {
+      // Indices › Log availability: the tab marked, logstash-* by default, five tiles, a band of
+      // periods, six months of days, the periods table, and no warning banner (owner).
+      const on = [...view.querySelectorAll('.la-bar .seg button[aria-pressed="true"]')].map((b) => b.textContent.trim());
+      if (!on.includes('Log availability')) errors.push(`${name}: the pressed tab is ${on.join(' | ')}, want Log availability`);
+      if (configured) {
+        const sel = view.querySelector('#la-pattern');
+        if (!sel || sel.value !== 'logstash-*') errors.push(`${name}: the pattern reads ${sel && sel.value}, want logstash-*`);
+        if (view.querySelectorAll('.la-tiles .la-tile').length !== 5) errors.push(`${name}: ${view.querySelectorAll('.la-tiles .la-tile').length} tiles, want 5`);
+        if (!view.querySelector('.la-band .la-seg')) errors.push(`${name}: the timeline band has no period`);
+        if (view.querySelectorAll('#la-map .la-mrow[data-ym]').length !== 6) errors.push(`${name}: the day map has ${view.querySelectorAll('#la-map .la-mrow[data-ym]').length} months, want 6`);
+        if (!view.querySelector('#la-periods tbody tr')) errors.push(`${name}: the periods table is empty`);
+        if (!view.querySelector('#la-missing')) errors.push(`${name}: no Missing days card`);
+        if (view.querySelector('#la-page .banner')) errors.push(`${name}: a banner is on the page (the owner wants none)`);
+      }
     } else if (linkOnly) {
       const a = view.querySelector('.rp-nav a[data-section="log-delay"]');
       if (!a || a.getAttribute('href') !== '#/log-delay') errors.push(`${name}: the Reports entry for Log delay is not a link to #/log-delay`);
@@ -234,16 +256,17 @@ for (const name of PAGES) {
       const on = view.querySelector('.rp-nav a[aria-current="page"]');
       if (!on || on.dataset.section !== section) errors.push(`${name}: the section nav does not mark ${section} as the one shown`);
     }
-    // Indices: Indices | Templates | Summary (0.3.71); the line that pointed to Reports is gone.
+    // Indices: Indices | Templates | Summary (0.3.71) | Log availability (0.3.103); the line that pointed to Reports is gone.
     if (page === 'indices' && !section && configured) {
       const tabs = [...view.querySelectorAll('.ix-views .seg button')].map((b) => b.textContent.trim());
-      if (tabs.join(' | ') !== 'Indices | Templates | Summary') errors.push(`indices: the view tabs are ${tabs.join(' | ')}`);
+      if (tabs.join(' | ') !== 'Indices | Templates | Summary | Log availability') errors.push(`indices: the view tabs are ${tabs.join(' | ')}`);
       if (/summary is now in/.test(view.textContent)) errors.push('indices: the old "summary is now in Reports" line is still there');
     }
     if (HOSTED.has(page) && !view.querySelector('.cm-side')) errors.push(`${name}: not drawn inside Config-Management`);
     // Leave the page the way the app does, so a page that re-reads on a timer stops.
     if (mod.onLeave) mod.onLeave();
     restoreFetch(); restoreFetch = () => {};
+    if (unselect) unselect();
     const nodes = view.querySelectorAll('*').length;
     const failed = errors.length > before;
     // Without a config the pages correctly draw a single "No cluster selected" node, so

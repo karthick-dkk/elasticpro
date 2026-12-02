@@ -23,6 +23,8 @@ let requestOrigin = 'page';
  */
 export const REQUEST_PURPOSE = Object.freeze({ console: 'console' });
 export function setRequestOrigin(origin) { requestOrigin = origin || 'page'; }
+/** Who is asking right now: `page:<id>` of the page that is open. */
+export function getRequestOrigin() { return requestOrigin; }
 
 /**
  * While a person's Refresh is running, reads ask the cluster rather than the core's short
@@ -652,8 +654,8 @@ export class EsClient {
    * Delete an index from the CLUSTER. The usual reason is that it is safely in a
    * snapshot and the disk is wanted back — the snapshot copy is not affected.
    */
-  deleteIndex(name) {
-    return this.json('DELETE', `/${encodeURIComponent(name)}`, null, { allowWrites: true, timeoutMs: 60000 });
+  deleteIndex(name, { origin } = {}) {
+    return this.json('DELETE', `/${encodeURIComponent(name)}`, null, { allowWrites: true, timeoutMs: 60000, origin });
   }
 
   /** A closed index keeps its data but uses almost no heap and cannot be searched. */

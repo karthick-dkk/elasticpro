@@ -8,7 +8,11 @@
 //!   `_cat/thread_pool/search`); a reading older than `POOL_FRESH_MS` says nothing any more,
 //!   and a calm one ends it;
 //! * **slow** — its answers take longer than `fleet::scheduler::SLOW_MS` (8 s): the poller's
-//!   `Slowed`, or a background answer of this process's own; three quick answers end it;
+//!   `Slowed`, or an answer this process sent for somebody else than a job — a page, the
+//!   poller, the task reaper. A job's own searches (volume, log delay, reports: a request sent
+//!   from a job's lane) never mark it slow: they are heavy by design, and a job that deferred for
+//!   its own slowness never sent the quick answers that end it (0.3.103). Three quick answers end
+//!   it, and so does `SLOW_EXPIRE_MS` (10 min) with no fresh slow answer;
 //! * **429** — it answered 429 Too Many Requests: the poller's `Throttle` (a backoff), or a
 //!   background answer of this process's own, held for its `Retry-After` or `HOLD_429_MS`.
 //!
@@ -26,6 +30,10 @@ use std::collections::{BTreeMap, HashMap};
 pub const POOL_FRESH_MS: u64 = 5 * 60_000;
 /// A 429 without `Retry-After` holds the cluster busy this long.
 pub const HOLD_429_MS: u64 = 60_000;
+/// A slow signal with no fresh slow answer for this long says nothing any more (0.3.103): while a
+/// cluster is busy the jobs leave it alone, so the quick answers that would end it may never
+/// come from them — before, a cluster slow at 09:00 stayed "busy" for the rest of the day.
+pub const SLOW_EXPIRE_MS: u64 = 10 * 60_000;
 /// `<data>/job-runs/busy.json`: the core's view, for the worker. Older than this, ignored.
 pub const PUBLISHED: &str = "busy.json";
 pub const PUBLISHED_FRESH_MS: u64 = 3 * 60_000;
@@ -51,7 +59,8 @@ struct Pool {
 
 #[derive(Clone, Debug, Default)]
 struct Own {
-    slow: Option<(u64, String)>,
+    /// (since, reason, the last slow answer).
+    slow: Option<(u64, String, u64)>,
     quick: u32,
     held_429: Option<(u64, u64, String)>,
 }
@@ -78,8 +87,10 @@ impl LoadView {
     }
 
     /// One answer from the cluster: its HTTP status (0 when none), how long it took, and its
-    /// `Retry-After` in ms.
-    pub fn note_answer(&self, cluster: &str, status: u64, took_ms: u64, retry_after_ms: Option<u64>, now: u64) {
+    /// `Retry-After` in ms. `own_job`: the request was a job's own (sent from its lane): a 429
+    /// still holds the cluster and a quick answer still counts, but its slowness is the job's
+    /// heavy search, not the cluster's load, and marks nothing.
+    pub fn note_answer(&self, cluster: &str, status: u64, took_ms: u64, retry_after_ms: Option<u64>, own_job: bool, now: u64) {
         if cluster.is_empty() {
             return;
         }
@@ -90,11 +101,16 @@ impl LoadView {
             let since = o.held_429.as_ref().filter(|(_, u, _)| *u > now).map(|(s, _, _)| *s).unwrap_or(now);
             o.held_429 = Some((since, until, "the cluster answered 429 Too Many Requests".into()));
         }
-        if took_ms > SLOW_MS {
-            let since = o.slow.as_ref().map(|(s, _)| *s).unwrap_or(now);
-            o.slow = Some((since, format!("an answer took {:.1} s (over {} s)", took_ms as f64 / 1000.0, SLOW_MS / 1000)));
+        // Gone stale: a slow answer now starts a new spell, not the old one's.
+        if o.slow.as_ref().is_some_and(|(_, _, last)| now.saturating_sub(*last) > SLOW_EXPIRE_MS) {
+            o.slow = None;
             o.quick = 0;
-        } else if status != 0 && status != 429 && o.slow.is_some() {
+        }
+        if took_ms > SLOW_MS && !own_job {
+            let since = o.slow.as_ref().map(|(s, _, _)| *s).unwrap_or(now);
+            o.slow = Some((since, format!("an answer took {:.1} s (over {} s)", took_ms as f64 / 1000.0, SLOW_MS / 1000), now));
+            o.quick = 0;
+        } else if took_ms <= SLOW_MS && status != 0 && status != 429 && o.slow.is_some() {
             o.quick += 1;
             if o.quick >= QUICK_TO_RECOVER {
                 o.slow = None;
@@ -123,7 +139,7 @@ impl LoadView {
                     out.push(Busy { cluster: c.clone(), signal: "429".into(), reason: r.clone(), since: Some(*since) });
                 }
             }
-            if let Some((since, r)) = &o.slow {
+            if let Some((since, r, _)) = o.slow.as_ref().filter(|(_, _, last)| now.saturating_sub(*last) <= SLOW_EXPIRE_MS) {
                 out.push(Busy { cluster: c.clone(), signal: "slow".into(), reason: r.clone(), since: Some(*since) });
             }
         }
@@ -131,10 +147,11 @@ impl LoadView {
     }
 }
 
-/// The one definition: every busy cluster, from the poller's `Slowed` and `Throttle` (a
-/// backoff only: a spent budget is the poller's own appetite, not the cluster's load), and
-/// from `others` (this process's own lines, the other process's published ones). One line
-/// per cluster: the first signal in the order pool, 429, slow; the earliest `since` known.
+/// The one definition: every busy cluster, from the poller's `Slowed` (while its last slow
+/// answer is under `SLOW_EXPIRE_MS` old) and `Throttle` (a backoff only: a spent budget is the
+/// poller's own appetite, not the cluster's load), and from `others` (this process's own lines,
+/// the other process's published ones). One line per cluster: the first signal in the order
+/// pool, 429, slow; the earliest `since` known.
 pub fn busy(slowed: &HashMap<String, Slowed>, throttle: &HashMap<String, Throttle>, others: &[Busy], now: u64) -> BTreeMap<String, Busy> {
     let mut all: Vec<Busy> = others.to_vec();
     for (c, t) in throttle {
@@ -142,7 +159,7 @@ pub fn busy(slowed: &HashMap<String, Slowed>, throttle: &HashMap<String, Throttl
             all.push(Busy { cluster: c.clone(), signal: "429".into(), reason: t.reason.clone(), since: None });
         }
     }
-    for (c, s) in slowed {
+    for (c, s) in slowed.iter().filter(|(_, s)| now.saturating_sub(s.last_at) <= SLOW_EXPIRE_MS) {
         all.push(Busy { cluster: c.clone(), signal: "slow".into(), reason: s.reason.clone(), since: Some(s.since) });
     }
     let rank = |s: &str| match s {
@@ -183,13 +200,13 @@ mod tests {
     fn one_definition_of_busy() {
         let v = LoadView::default();
         let now = 1_000_000;
-        v.note_answer("a", 429, 50, Some(1_000), now);
-        v.note_answer("b", 200, 9_000, None, now);
+        v.note_answer("a", 429, 50, Some(1_000), false, now);
+        v.note_answer("b", 200, 9_000, None, false, now);
         v.note_pool("c", Some("n1's search queue is 600 of 1000".into()), now);
         v.note_pool("d", None, now);
         let own = v.own_busy(now);
         let mut slowed = HashMap::new();
-        slowed.insert("e".to_string(), Slowed { since: 5, reason: "a request took 9.2 s".into(), level: 1, quick: 0 });
+        slowed.insert("e".to_string(), Slowed { since: 5, reason: "a request took 9.2 s".into(), level: 1, quick: 0, last_at: now });
         let mut throttle = HashMap::new();
         throttle.insert("f".to_string(), Throttle { kind: ThrottleKind::Backoff, until: now + 5, level: 1, reason: "the cluster answered 429 Too Many Requests; backing off 60 s".into() });
         throttle.insert("g".to_string(), Throttle { kind: ThrottleKind::Budget, until: now + 5, level: 0, reason: "budget".into() });
@@ -202,10 +219,58 @@ mod tests {
         // The 429 passes with its Retry-After; the slow one after three quick answers.
         assert!(!busy(&HashMap::new(), &HashMap::new(), &v.own_busy(now + 1_001), now + 1_001).contains_key("a"));
         for _ in 0..3 {
-            v.note_answer("b", 200, 10, None, now);
+            v.note_answer("b", 200, 10, None, false, now);
         }
         assert!(v.own_busy(now).iter().all(|x| x.cluster != "b"));
         // A pool reading too old says nothing.
         assert!(v.own_busy(now + POOL_FRESH_MS + 1).iter().all(|x| x.cluster != "c"));
+    }
+
+    /// 0.3.103: production's daytime clusters stayed "busy" all day. A slow spell ends by itself
+    /// after `SLOW_EXPIRE_MS` with no fresh slow answer, whether this process's own or the poller's.
+    #[test]
+    fn slow_expires_without_fresh_evidence() {
+        let v = LoadView::default();
+        let t0 = 5_000_000;
+        v.note_answer("b", 200, 9_000, None, false, t0);
+        assert!(v.own_busy(t0 + SLOW_EXPIRE_MS).iter().any(|x| x.cluster == "b" && x.signal == "slow"), "still fresh at the limit");
+        assert!(v.own_busy(t0 + SLOW_EXPIRE_MS + 1).iter().all(|x| x.cluster != "b"), "no quick answer came, and it passed anyway");
+        // Fresh evidence keeps it, and its `since` is the spell's start.
+        v.note_answer("c", 200, 9_000, None, false, t0);
+        v.note_answer("c", 200, 9_500, None, false, t0 + 9 * 60_000);
+        let c = v.own_busy(t0 + 15 * 60_000).into_iter().find(|x| x.cluster == "c").expect("still slow");
+        assert_eq!(c.since, Some(t0));
+        // After it lapsed, a slow answer starts a new spell.
+        v.note_answer("c", 200, 9_000, None, false, t0 + 40 * 60_000);
+        assert_eq!(v.own_busy(t0 + 40 * 60_000).into_iter().find(|x| x.cluster == "c").and_then(|x| x.since), Some(t0 + 40 * 60_000));
+        // The poller's Slowed lapses the same way in the one definition.
+        let mut slowed = HashMap::new();
+        slowed.insert("p".to_string(), Slowed { since: t0, reason: "a request took 9.2 s".into(), level: 1, quick: 0, last_at: t0 });
+        assert!(busy(&slowed, &HashMap::new(), &[], t0 + SLOW_EXPIRE_MS).contains_key("p"));
+        assert!(!busy(&slowed, &HashMap::new(), &[], t0 + SLOW_EXPIRE_MS + 1).contains_key("p"));
+    }
+
+    /// A job's own heavy search (volume, log delay, a report) never marks its cluster slow; a 429
+    /// it gets still holds the cluster, and its quick answers still end a spell.
+    #[test]
+    fn a_jobs_own_searches_do_not_mark_slow() {
+        let v = LoadView::default();
+        let now = 7_000_000;
+        v.note_answer("j", 200, 45_000, None, true, now);
+        assert!(v.own_busy(now).is_empty(), "a 45 s job search is the job's, not the cluster's load");
+        v.note_answer("j", 429, 50, None, true, now);
+        assert_eq!(v.own_busy(now).first().map(|b| b.signal.as_str()), Some("429"), "a 429 is the cluster's own word");
+        // A page's slow answer marks it; the job's quick ones end it.
+        v.note_answer("k", 200, 9_000, None, false, now);
+        for _ in 0..QUICK_TO_RECOVER {
+            v.note_answer("k", 200, 300, None, true, now);
+        }
+        assert!(v.own_busy(now).iter().all(|b| b.cluster != "k"));
+        // And a slow job answer does not count as a quick one either.
+        v.note_answer("m", 200, 9_000, None, false, now);
+        for _ in 0..QUICK_TO_RECOVER {
+            v.note_answer("m", 200, 20_000, None, true, now);
+        }
+        assert!(v.own_busy(now).iter().any(|b| b.cluster == "m"));
     }
 }
