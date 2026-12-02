@@ -132,15 +132,15 @@ test('periods: runs of one state, boundaries, day counts, and the gap at the end
     ['2026-11-04', '2026-11-05', 2, 'live'],
     ['2026-11-06', '2026-11-09', 4, 'none'],
     ['2026-11-10', '2026-11-15', 6, 'live'],
-    ['2026-11-16', TODAY, 11, 'none'],
+    ['2026-11-16', '2026-11-25', 10, 'none'], // today, with nothing yet, is not over: not Missing
   ]);
-  assert.equal(av.periods.reduce((n, p) => n + p.days, 0), 33, 'every day from the first to today is in one period');
+  assert.equal(av.periods.reduce((n, p) => n + p.days, 0), 32, 'every day from the first to yesterday is in one period (today, with nothing yet, is not over)');
   // The counts, the tiles and the periods are one result.
   for (const s of A.STATES) assert.equal(av.counts[s], av.periods.filter((p) => p.state === s).reduce((n, p) => n + p.days, 0), s);
   assert.deepEqual(av.ranges.live, { days: 11, from: '2026-11-01', to: '2026-11-15' });
   assert.deepEqual(av.ranges.backed, { days: 10, from: '2026-10-25', to: '2026-11-03' });
   assert.deepEqual(av.ranges.both, { days: 3, from: '2026-11-01', to: '2026-11-03' });
-  assert.deepEqual(av.ranges.none, { days: 15, from: '2026-11-06', to: TODAY });
+  assert.deepEqual(av.ranges.none, { days: 14, from: '2026-11-06', to: '2026-11-25' });
   assert.equal(av.periods[0].held.length, 2);
   assert.equal(A.heldText(av.periods[0].held), 's1, s2');
   assert.equal(A.heldText([]), '—');
@@ -199,7 +199,7 @@ test('families: the name without its date, rest kept; the menu and the family ta
   const acme = rows[1];
   assert.deepEqual(acme.live, { days: 1, from: '2026-11-20', to: '2026-11-20' });
   assert.deepEqual(acme.backed, { days: 1, from: '2026-11-20', to: '2026-11-20' });
-  assert.equal(acme.missing, 6, 'its own gap to today');
+  assert.equal(acme.missing, 5, 'its own gap up to yesterday (today is not over)');
   assert.equal(acme.newest, '2026-11-20');
   // The shown row is the page's own result, not a second count.
   const av = av0({ indices, data: d });
@@ -249,7 +249,7 @@ test('future-dated days are counted apart and kept off the periods', () => {
   assert.equal(av.ahead, 1);
   assert.equal(av.stateOf('2026-12-01'), 'future');
   assert.equal(av.stateOf('2026-12-10'), 'live');
-  assert.equal(av.periods.at(-1).to, TODAY);
+  assert.equal(av.periods.at(-1).to, '2026-11-25', 'today with nothing yet is in no period');
   assert.match(av.describe('2026-12-10'), /Dated after today/);
 });
 
@@ -280,4 +280,25 @@ test('the day panel: live indices, the snapshots that hold them (N of M), names 
   assert.equal(blue.state, 'ok');
   assert.deepEqual(blue.heldOnly, ['logstash-2026.11.18']);
   assert.deepEqual(blue.snaps.map((s) => [s.holds, s.of]), [[1, 1]]);
+});
+
+test('review 0.3.103: "Backed up" counts only fully backed-up days, the same days the map colours', () => {
+  // 11-22 has two live indices and only one is in a snapshot: light green, so not backed up.
+  const live = [...idx(['2026-11-21', '2026-11-22']), { index: 'logstash-app-2026.11.22', day: '2026-11-22' }];
+  const av = av0({ indices: live, data: data([snapDays('s', 'SUCCESS', ['2026-11-20', '2026-11-21', '2026-11-22'])]) });
+  assert.equal(av.stateOf('2026-11-22'), 'live');
+  assert.equal(av.ranges.backed.days, 2, '11-20 (blue) and 11-21 (dark green); not the partly backed 11-22');
+  assert.equal(av.ranges.backed.to, '2026-11-21');
+});
+
+test('review 0.3.103: today with nothing yet is not over, never Missing', () => {
+  const av = av0({ indices: idx(['2026-11-24', '2026-11-25']), data: data([snapDays('s', 'SUCCESS', ['2026-11-24', '2026-11-25'])]) });
+  assert.equal(av.stateOf(TODAY), 'pending');
+  assert.equal(av.counts.none, 0, 'today is not counted as a Missing day');
+  assert.ok(!av.periods.some((p) => p.state === 'none'), 'no Missing period ending today');
+  assert.ok(!av.periods.some((p) => p.to === TODAY), 'today is in no period until something holds it');
+  const nov = A.mapMonths(av, 1).find((r) => r.ym === '2026-11');
+  assert.equal(nov.cells.find((c) => c.day === TODAY).state, 'pending');
+  const withToday = av0({ indices: idx(['2026-11-25', TODAY]), data: data([]) });
+  assert.equal(withToday.stateOf(TODAY), 'live', 'once today has an index it is a day like any other');
 });

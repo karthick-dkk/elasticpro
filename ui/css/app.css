@@ -3798,7 +3798,7 @@ tr.slow-task > td { vertical-align: top; }
 .la-s-none { background: var(--avail-none); color: var(--text-primary); }
 .la-s-unknown { background: repeating-linear-gradient(135deg, var(--avail-none) 0 3px, transparent 3px 7px); box-shadow: inset 0 0 0 1px var(--avail-none); color: var(--text-primary); }
 .la-s-pre { background: transparent; outline: 1px dashed var(--border-strong); outline-offset: -1px; }
-.la-s-future { background: transparent; box-shadow: inset 0 0 0 1px var(--grid); }
+.la-s-future, .la-s-pending { background: transparent; box-shadow: inset 0 0 0 1px var(--grid); }
 .la-sw { display: inline-block; width: 12px; height: 12px; border-radius: 3px; vertical-align: -2px; margin-right: 6px; flex: none; }
 .la { display: grid; gap: 10px; min-width: 0; }
 .la-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }

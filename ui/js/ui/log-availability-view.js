@@ -80,7 +80,11 @@ export function availabilityInput(c, pattern) {
 /* ------------------------------------ shared pieces ------------------------------------ */
 
 const sw = (s) => h(`i.la-sw.la-s-${s}`, { 'aria-hidden': 'true' });
-const rangeText = (r) => (r && r.from ? `${r.from} → ${r.to}` : 'none');
+// First → last day of a state. When fewer days are counted than the span holds, it says so: the
+// range is where the days lie, not one unbroken run.
+const spanDays = (a, b) => Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86400000) + 1;
+const rangeText = (r) => (r && r.from
+  ? `${r.from} → ${r.to}${r.days && r.days < spanDays(r.from, r.to) ? ' (not every day between)' : ''}` : 'none');
 
 /** The five tiles: Live, Backed up, Live + backup, Missing, Not known — each with from → to and days. */
 export function tilesView(av) {
@@ -91,7 +95,7 @@ export function tilesView(av) {
   return h('div.la-tiles',
     t('live', av.pattern === ALL_DATED ? 'Live' : `Live · ${av.pattern}`, av.ranges.live,
       `${plural(av.liveIndices, 'index', 'indices')}${g && g.newest ? ` · newest ${g.newest === av.today ? 'today' : g.newest}` : ''}`),
-    t('ok', 'Backed up', av.ranges.backed, `in successful snapshots${av.counts.unknown ? ` · ${plural(av.counts.unknown, 'day')} not known` : ''}`),
+    t('ok', 'Backed up', av.ranges.backed, `every index of the day in a successful snapshot${av.counts.unknown ? ` · ${plural(av.counts.unknown, 'day')} not known` : ''}`),
     t('both', 'Live + backup', { days: av.counts.both, from: av.ranges.both.from, to: av.ranges.both.to }, 'every live index also in a successful snapshot'),
     t('none', 'Missing', { days: av.counts.none, from: av.ranges.none.from, to: av.ranges.none.to },
       missingPeriods > 1 ? `in ${missingPeriods} periods · no live index, no successful snapshot` : 'no live index, no successful snapshot', av.counts.none ? '.bad' : ''),
@@ -129,7 +133,7 @@ export function dayMapView(av, { range, onRange, onDay }) {
   const grid = h('div.la-grid', { role: 'group', 'aria-label': `Days of the last ${range} months` },
     h('div.la-mrow.la-head', h('span.la-ym'), ...HEAD.map((n) => h('span.la-dn', n === 1 || n % 5 === 0 ? String(n) : ''))),
     ...rows.map((r) => h('div.la-mrow', { dataset: { ym: r.ym } }, h('span.la-ym', r.ym),
-      ...r.cells.map((cell) => (cell.state === 'pre' || cell.state === 'future')
+      ...r.cells.map((cell) => (cell.state === 'pre' || cell.state === 'future' || cell.state === 'pending')
         ? h(`span.la-c.la-s-${cell.state}`, { title: `${cell.day} · ${CELL_WORD[cell.state]}` })
         : h(`button.la-c.la-s-${cell.state}${cell.day === av.today ? '.la-today' : ''}`, {
           type: 'button', dataset: { day: cell.day }, 'aria-label': `${cell.day}: ${CELL_WORD[cell.state]}`,

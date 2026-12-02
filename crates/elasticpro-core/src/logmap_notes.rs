@@ -139,6 +139,9 @@ pub struct Draft<'a> {
 pub struct LogmapNotes {
     path: Option<PathBuf>,
     list: RwLock<Vec<Note>>,
+    /// Set when the file exists but could not be read (permissions, I/O): writes are refused,
+    /// so a save never replaces notes that are there but unread.
+    unreadable: Option<String>,
 }
 
 fn now_ms() -> u64 {
@@ -175,6 +178,7 @@ impl LogmapNotes {
     /// Opens the file. One that cannot be read as notes is moved aside (`.bad-<ms>`), never
     /// overwritten: what people wrote is evidence.
     pub fn open(path: Option<PathBuf>) -> LogmapNotes {
+        let mut unreadable = None;
         let list = match path.as_ref().map(|p| (p, std::fs::read_to_string(p))) {
             Some((p, Ok(s))) => match serde_json::from_str::<Vec<Note>>(&s) {
                 Ok(l) => l,
@@ -185,9 +189,15 @@ impl LogmapNotes {
                     vec![]
                 }
             },
-            _ => vec![],
+            Some((_, Err(e))) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+            Some((p, Err(e))) => {
+                tracing::error!(file = %p.display(), error = %e, "log availability notes could not be read; comments are read-only until it can");
+                unreadable = Some(format!("{FILE} could not be read ({e}); comments cannot be changed until it can"));
+                vec![]
+            }
+            None => vec![],
         };
-        LogmapNotes { path, list: RwLock::new(list) }
+        LogmapNotes { path, list: RwLock::new(list), unreadable }
     }
 
     /// The live notes of one cluster, oldest period first.
@@ -270,6 +280,9 @@ impl LogmapNotes {
     }
 
     fn save(&self, list: &[Note]) -> Result<(), String> {
+        if let Some(why) = &self.unreadable {
+            return Err(why.clone());
+        }
         match &self.path {
             Some(p) => save_to(p, list),
             None => Ok(()),
@@ -287,6 +300,21 @@ mod tests {
 
     fn tmp(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!("ep-logmap-{tag}-{}-{}", std::process::id(), crate::auth::random_hex(3)))
+    }
+
+    #[test]
+    fn a_file_that_exists_but_cannot_be_read_is_never_written_over() {
+        // A directory where the file should be: reading it fails with something other than
+        // "not found", as a permission or I/O error would. The store opens empty and refuses
+        // every write, so nothing is saved over notes that are there but unread.
+        let p = tmp("unreadable");
+        std::fs::create_dir_all(&p).unwrap();
+        let s = LogmapNotes::open(Some(p.clone()));
+        assert!(s.list("c").is_empty());
+        assert!(matches!(s.set("c", None, d("fw", "2026-01-01", "2026-01-02", "t"), "a"), Err(NoteError::Io(_))));
+        assert!(s.list("c").is_empty(), "the refused note is not kept in memory either");
+        assert!(p.is_dir(), "what is there is left alone");
+        let _ = std::fs::remove_dir_all(&p);
     }
 
     #[test]

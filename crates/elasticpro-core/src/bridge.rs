@@ -6280,7 +6280,15 @@ impl Core {
         let prefix = if to_history {
             match self.history_delay_prefix() {
                 Ok(p) => p,
-                Err(e) => return (SinkRun { body: json!({ "ok": false }), skipped: Some(SinkNote::write(None, None, e)), error: None }, vec![]),
+                Err(e) => {
+                    // The destination cannot be named: a write failure. The slot is ended so the
+                    // next tick does not run it again as an unfinished one.
+                    if slot.is_some() {
+                        self.delay_sink.write().state.schedule.end(true, every_ms, &[], false, delay_sink::now_ms());
+                        self.delay_sink_save_schedule();
+                    }
+                    return (SinkRun { body: json!({ "ok": false }), skipped: Some(SinkNote::write(None, None, e)), error: None }, vec![]);
+                }
             }
         } else {
             cfg.index_prefix.clone()

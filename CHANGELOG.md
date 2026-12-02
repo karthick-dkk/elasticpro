@@ -5,6 +5,8 @@
 - **Indices › Log availability (new tab).** Shows, per day, where a cluster's logs are: dark green "Live + backup" (every live index of the day is in a successful snapshot), light green "Live only" (the day says "N of M backed up"), blue (only in successful snapshots), grey "Missing" (nothing holds the day) and hatched "Not known" (not every snapshot could be read; never counted as missing). Future days are blank.
   - Only SUCCESS snapshots with no failed shard count as backup. The red partial state is gone: a day held only in PARTIAL snapshots is Missing, and those snapshots are named as not counted.
   - A day is the date in the index name, never the snapshot run date; undated indices are counted apart.
+  - "Backed up" counts only fully backed-up days, the same days the map shows dark green or blue; a light-green day (some of its indices not in a successful snapshot) is not counted as backed up. A from → to range with days missing in between says "not every day between".
+  - Today, before its first index exists, is blank and not counted as Missing; it is a day like any other once something holds it.
   - Follows the top-bar cluster (on All clusters it asks for one). Pattern select: logstash-* by default, each index family, All dated indices. Tiles with from → to, a timeline, a day map (6 months by default; 12 months, 2, 4 or 5 years from a menu that opens on hover), a Periods table with Copy and CSV, a Missing days card and a By index family table.
   - Day panel: live indices, successful snapshots with "holds N of M", partial snapshots named as not counted, previous/next day, Copy list, Open in Indices.
   - People's comments on periods, kept on the server (`<data dir>/logmap-notes.json`): operators and admins write, everyone who sees the cluster reads, with name and time. An edit keeps the earlier text; a removed comment is kept for audit. Comments are in the CSV. A comment whose period has since changed is marked so.
@@ -17,6 +19,8 @@
 - **Jobs: "slow" no longer sticks all day.** The mark clears after 10 minutes without new slow answers, and ElasticPro's own heavy searches no longer count as the cluster being slow. The Jobs page says why a job waited or was tried again, and when it next runs.
 - **Deleting indices no longer ties you to the page.** The deletes carry on when you leave; no error appears on the next page, and one notice gives the result. Before, leaving the page cancelled the delete in flight and counted it as failed although the cluster may have deleted it.
 - **Index templates: an edit is no longer lost.** Two causes, both fixed: a mouse press that began in the editor and ended outside it (selecting text, dragging the resize corner) closed the editor without a word; and after a save that changed only settings or mappings, View / Edit still opened the text from before the save, so a second Save wrote the old text back.
+- **Comments file:** if `logmap-notes.json` exists but cannot be read (permissions, disk error), comments become read-only instead of a save replacing the file.
+- **Security: curve25519-dalek 5.0.0 → 5.1.0** (RUSTSEC-2026-0620, scalar multiplication bug in the AVX-512 backend).
 
 ## 0.3.102
 

@@ -1661,6 +1661,9 @@ impl Core {
             if store.update_state(&id, |st| {
                 let mut t = schedule::DayTries::for_day(st.day_tries.as_ref(), &today);
                 t.begin(now);
+                // A busy wait ends when a run begins: a later busy spell waits its own 4 h, not
+                // what is left of one from hours before.
+                t.busy_since = None;
                 st.day_tries = Some(t);
             }).is_err() {
                 if let Some(r) = self.volume.runs.lock().get_mut(&id) {

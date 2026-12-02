@@ -8,6 +8,7 @@
  *   ok        no live index; a successful snapshot holds the day                  blue
  *   none      no live index and no successful snapshot holds the day: Missing     grey
  *   unknown   no live index, and not every snapshot could be read                 hatched — never Missing
+ *   pending   today, and nothing holds it yet (the day is not over): not Missing    blank
  *   future    after today, nothing dated there                                    blank
  *
  * Backup is the indices inside SUCCESS snapshots only (state SUCCESS and no failed shard).
@@ -61,6 +62,7 @@ export const STATE_LABEL = {
   ok: 'Only in successful snapshots',
   none: 'Missing',
   unknown: 'Not known',
+  pending: 'Today, no index yet',
   future: 'After today',
   pre: 'Before the first day',
 };
@@ -248,6 +250,8 @@ export function logAvailability({ indices, data, dayOf, pattern = ALL_DATED, ulm
     if (lv) s = backedOf(day) === lv.length ? 'both' : 'live';
     else if (okNames.has(day)) s = 'ok';
     else if (day > today) s = 'future';
+    // Today before its first index exists is not over yet: never counted as Missing.
+    else if (day === today) s = 'pending';
     else s = reasons.length ? 'unknown' : 'none';
     memo.set(day, s);
     return s;
@@ -259,8 +263,10 @@ export function logAvailability({ indices, data, dayOf, pattern = ALL_DATED, ulm
   const gap = trailingGap(mine, today);
 
   // One walk up to today: the counts, the ranges the tiles show, and the periods. `ranges.live`
-  // and `ranges.backed` are the days with a live index / held in a successful snapshot; the
-  // others are the days of that state.
+  // and `ranges.backed` are the days with a live index / FULLY backed up (every live index of
+  // the day in a successful snapshot, or no live index and a successful one holds the day: the
+  // map's dark green and blue — a light-green day is not backed up); the others are the days of
+  // that state.
   const counts = { both: 0, live: 0, ok: 0, none: 0, unknown: 0 };
   const span = () => ({ days: 0, from: null, to: null });
   const ranges = { live: span(), backed: span(), both: span(), ok: span(), none: span(), unknown: span() };
@@ -272,12 +278,13 @@ export function logAvailability({ indices, data, dayOf, pattern = ALL_DATED, ulm
     for (let day = from; day <= to; day = addDay(day)) {
       const s = stateOf(day);
       if (day > today) { if (s !== 'future') ahead++; continue; }
+      if (s === 'pending') continue;
       counts[s]++;
       // ranges.live is "has a live index" (both and live days), counted just below.
       if (s !== 'live') hit(ranges[s], day);
       const lv = live.get(day);
       if (lv) { hit(ranges.live, day); liveIndices += lv.length; }
-      if (okNames.has(day)) hit(ranges.backed, day);
+      if (s === 'both' || s === 'ok') hit(ranges.backed, day);
       if (!cur || cur.state !== s) {
         cur = { from: day, to: day, days: 0, state: s, live: 0, backed: 0, held: new Map(), notCounted: new Map(), why: '' };
         periods.push(cur);
@@ -289,12 +296,14 @@ export function logAvailability({ indices, data, dayOf, pattern = ALL_DATED, ulm
     }
   }
   const lastDay = to && to > today ? today : to;
+  // The end of the walk: the last period's last day — yesterday while today has nothing yet.
+  const walkEnd = periods.length ? periods[periods.length - 1].to : lastDay;
   for (const p of periods) {
     const held = [...p.held.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)).map((e) => ({ name: e.name, repo: e.repo }));
     const notCounted = [...p.notCounted.values()].sort((a, b) => (a.name < b.name ? -1 : 1)).map((e) => ({ name: e.name, repo: e.repo, state: e.state }));
     p.held = held;
     p.notCounted = notCounted;
-    p.why = whyOf(p, { reasons, gap, lastDay });
+    p.why = whyOf(p, { reasons, gap, lastDay: walkEnd });
   }
   periods.forEach((p, i) => { p.n = i; });
 
