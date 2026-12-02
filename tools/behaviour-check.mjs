@@ -6086,7 +6086,9 @@ consolePanels: {
 // Editing an index template saves (owner, 0.3.103: "after edit not saving"). Through the page as a
 // person does it: View / Edit, change the body, Save, allow writes, confirm. The PUT must carry a
 // body Elasticsearch takes — nothing the GET answered that a PUT refuses — and the cluster's
-// template must be the edited one afterwards, as must the list the page re-reads.
+// template must be the edited one afterwards, and View / Edit must open the edited body: the
+// Indices page keeps an element whose markup is unchanged, and an edit to settings alone leaves
+// the row looking the same, so its button used to open the body from before the save.
 {
   const stx = await load('core/state.js');
   const esm = await load('core/es.js');

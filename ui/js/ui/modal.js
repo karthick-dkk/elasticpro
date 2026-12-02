@@ -11,7 +11,8 @@ export function modal(title, sub, bodyNodes, actions, { width = '640px', cls = '
     // click of a press that began inside the dialog and ended on the backdrop — selecting text
     // in an editor past its edge, dragging a textarea's resize corner — to the backdrop (the
     // nearest element holding both ends), which closed the dialog and threw the typing away
-    // without a word: the template editor's "I edited it and it did not save" (0.3.103).
+    // without a word — one of the two ways the template editor lost an edit (0.3.103; the other
+    // was a stale row, templates-view.js latestRow).
     let pressedOnBackdrop = false;
     const overlay = h(/\bdrawer\b/.test(cls) ? 'div.modal-overlay.drawer-overlay' : 'div.modal-overlay',
       { onmousedown: (e) => { pressedOnBackdrop = e.target === overlay; },
