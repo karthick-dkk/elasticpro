@@ -15,7 +15,7 @@ import { bytes, toCsv, download, plural } from '../lib/fmt.js';
 import { state, client, fetchIndices, ensureFullSnapshots, demandDataset, fleetMode, isOnDemand, clusterRev } from '../core/state.js';
 import { runBounded } from '../core/fleet.js';
 import { card, snapshotStatusByKey } from '../pages/common.js';
-import { volumeReport, reportRows, SHEET_COLUMNS, CLIENT_COLUMNS, sheetCell, measureRepoBytes, repoMeasureText, liveHeldDays, parseRetention, leftOutText, leftOutShort, repoShareData } from '../core/volume.js';
+import { volumeReport, reportRows, SHEET_COLUMNS, CLIENT_COLUMNS, sheetCell, measureRepoBytes, repoMeasureText, liveHeldDays, parseRetention, leftOutText, leftOutShort, repoShareData, repoShareable } from '../core/volume.js';
 import { utcDay } from '../core/volume-daily.js';
 import { popover } from '../ui/menu.js';
 import { seededSizeCache } from '../core/repo-size.js';
@@ -89,7 +89,8 @@ async function measureRepos(c) {
     keepRepoMeasure(c.id, m);
     // Play gets the same: the size, or "at least" in place of any exact one shared before.
     // Every listed snapshot is measured (or asked) as of now.
-    sharePut('repoSize', c.id, Date.now(), repoShareData(m, Date.now())).catch(() => {});
+    // Only from listings read in full: an unread or cut one is no news of the size.
+    if (repoShareable(d, m)) sharePut('repoSize', c.id, Date.now(), repoShareData(m, Date.now())).catch(() => {});
     await cache.flush((key) => snapshotStatusByKey(d, key));
   } finally {
     ui.measuring.delete(c.id);

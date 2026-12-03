@@ -26,7 +26,7 @@ import { slmExempt, ulmLabel, ULM_WHY, clusterKindRev } from '../core/cluster-ki
 import { takeFocus, revealFocus } from '../core/focus.js';
 import { isOff, offText } from '../core/collection.js';
 import { listingTitle, listingEmptyText, repoOverview, openRepo, spanTitle, repoEmptyFacts } from '../core/snapshot-evidence.js';
-import { leftOutShort, leftOutText, repoBytesOf, repoMeasureText, repoMeasureLeft, repoShareData, sameLocation, REPO_SIZE_INFO } from '../core/volume.js';
+import { leftOutShort, leftOutText, repoBytesOf, repoMeasureText, repoMeasureLeft, repoShareData, repoShareable, sameLocation, REPO_SIZE_INFO } from '../core/volume.js';
 import { backupDisk, capacityBytes, levelClass, whenText, objectStorage, RATE_DAYS } from '../core/backup-disk.js';
 import { seededSizeCache, sizesFrom, measureNow, getRepoSizes, EVERY_DAYS } from '../core/repo-size.js';
 import { diskLines } from '../core/alert-tuning.js';
@@ -501,8 +501,10 @@ function backupCard(c, d) {
   // least" (or none), shared whenever it changes, so Play never keeps an exact size this page no
   // longer has. The record's time is now, when this figure was worked out against the listing
   // read now (the share keeps 48 h; the sizes are measured every few days); when the sizes
-  // themselves were measured goes with it, `sizesAt`, and Play says that one.
-  if (!e.loading && store && store.measuredAt) {
+  // themselves were measured goes with it, `sizesAt`, and Play says that one. Only from listings
+  // read in full (repoShareable): one not read yet, switched off, failed or cut is no news of the
+  // size and never replaces what Reports or another page shared.
+  if (!e.loading && store && store.measuredAt && repoShareable(d, f.m)) {
     const data = repoShareData(f.m, Number(store.measuredAt));
     const key = `${data.bytes}|${data.atLeast}|${data.sizesAt}`;
     if (e.shared !== key) {
@@ -533,7 +535,7 @@ function backupBody(c, d, f, e, lines) {
   switch (f.state) {
     case 'unread': return line(h('span.muted', 'Not known: the repositories have not been read yet'));
     case 'none': return line(h('span.muted', 'No snapshot repository: nothing is backed up'));
-    case 'notMeasured': return line(f.m.failed || f.m.unlisted.length
+    case 'notMeasured': return line(f.m.failed || f.m.unlisted.length || f.m.counted
       ? notMeasured(repoMeasureText(f.m, bytes), MEASURE_FIX)
       : h('span', `Repository size not measured · one request per snapshot, ${plural(f.m.of, 'snapshot')}${f.m.more ? ' and more not listed' : ''}${running}`));
     case 'part': return h('div',
@@ -759,8 +761,10 @@ function repoSizeCell(d, r, l, sz, unknown, notKnown, twin = '') {
   const m = repoBytesOf(d, sz.inc, failedSet(sz), { only: r.name, totals: sz.total });
   const same = twin ? ` Same location as ${twin}: counted once on Backup disk.` : '';
   if (m.total !== null) return h('span', { title: `${num(m.counted)} snapshots measured${m.running ? `; ${m.running} running, not counted` : ''}.${same}` }, bytes(m.total), twin ? h('span.muted', ' (same location)') : null);
-  if (m.counted) return notMeasured(`≥ ${bytes(m.atLeast)}`, `${repoMeasureText(m, bytes)}.${repoMeasureLeft(m) ? ` ${MEASURE_FIX}` : ''}`);
+  if (m.atLeast !== null) return notMeasured(`≥ ${bytes(m.atLeast)}`, `${repoMeasureText(m, bytes)}.${repoMeasureLeft(m) ? ` ${MEASURE_FIX}` : ''}`);
   if (m.failed) return notMeasured('not known', `${repoMeasureText(m, bytes)}. ${MEASURE_FIX}`);
+  // Measured, but nothing that adds to the size (the base not yet): not "≥ 0 B".
+  if (m.counted) return notMeasured('not measured', `${repoMeasureText(m, bytes)}. ${MEASURE_FIX}`);
   return notMeasured('not measured', `Not measured yet. ${MEASURE_FIX}`);
 }
 

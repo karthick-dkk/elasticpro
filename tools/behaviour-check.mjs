@@ -1398,6 +1398,50 @@ await goOne('snapshots');
     }
   }
 
+  // Play's size from Snapshots (0.3.104): shared only from listings read in full. The page's own
+  // share path, with a measurement kept on the server (REPO_SIZE_GET answered with one): opened
+  // on the whole listing it shares; a listing cut short or not read is no news of the size, so a
+  // good exact size Reports shared stays.
+  {
+    const st = await load('core/state.js');
+    const api = await load('play/api.js');
+    const DEF = (await load('core/volume.js')).REPO_SIZE_DEF;
+    const id = st.state.selected;
+    const was = st.state.data.get(id);
+    const repos = (was && was.repos) || [];
+    const realFetch = globalThis.fetch;
+    const puts = [];
+    globalThis.fetch = async (input, init) => {
+      const body = init && typeof init.body === 'string' ? (() => { try { return JSON.parse(init.body); } catch (_) { return {}; } })() : {};
+      if (body.type === 'REPO_SIZE_GET') return stubReply({ ok: true, clusterId: body.clusterId, measuredAt: Date.now() - 60000, running: false, queued: false, repos: {} });
+      if (body.type === 'PLAY_SHARE_PUT' && body.kind === 'repoSize') puts.push(body);
+      return realFetch(input, init);
+    };
+    try {
+      await go('reports'); await goOne('snapshots'); await settleFor(1200);
+      ok(repos.length === 0 || puts.some((m) => m.clusterId === id && m.data && m.data.def === DEF),
+        'snapshots: opened on a listing read in full, Backup disk does not share its figure with Play');
+      // Reports shares a good, exact size afterwards.
+      await api.sharePut('repoSize', id, Date.now(), { def: DEF, bytes: 9 * 1024 ** 3, atLeast: null, counted: 3, failed: 0, sizesAt: Date.now() });
+      const n = puts.length;
+      const cut = { ...was, snapshotTotals: Object.fromEntries(repos.map((r) => [r.name, { total: ((was.snapshots || {})[r.name] || []).length + 1000 }])) };
+      for (const [why, data] of [['cut short', cut], ['not read', { ...was, snapshots: {} }]]) {
+        st.state.data.set(id, data);
+        st.bus.emit('data', id);
+        await settleFor(400);
+        ok(puts.length === n, `snapshots: a listing ${why} replaced the size shared with Play (${JSON.stringify(puts.slice(n).map((m) => m.data))})`);
+      }
+      const got = await api.shareGet('repoSize', [id]);
+      const kept = got.ok && got.byCluster.get(id);
+      ok(!!kept && kept.data && kept.data.bytes === 9 * 1024 ** 3, `snapshots: the good size shared with Play did not stay (${JSON.stringify(kept && kept.data)})`);
+    } finally {
+      globalThis.fetch = realFetch;
+      st.state.data.set(id, was);
+      st.bus.emit('data', id);
+      await settleFor(200);
+    }
+  }
+
   // Log availability: one row below Policies, closed each time the page opens; ▸ shows tiles and band.
   const laBtn = () => doc.querySelector('button[data-act="log-avail"]');
   ok(!!laBtn() && laBtn().getAttribute('aria-expanded') === 'false', 'snapshots: the Log availability row is not there, closed');
@@ -7734,9 +7778,11 @@ if (viaFleet) {
     data: M.shareData({ records: devices, truncated: 0 }) });
   ok(putD.ok && putD.kept, `play: the core refused the page's own delay payload: ${JSON.stringify(putD)}`);
   const REPO_SIZE_DEF = (await load('core/volume.js')).REPO_SIZE_DEF;
-  const putR = await core({ type: 'PLAY_SHARE_PUT', kind: 'repoSize', clusterId: shown.id, measuredAt: Date.now() - 600000,
-    data: { def: REPO_SIZE_DEF, bytes: 5 * 1024 ** 3, sizesAt: Date.now() - 3 * 86400000 } });
-  ok(putR.ok, `play: the core refused a repository size: ${JSON.stringify(putR)}`);
+  // Worked out now, as Reports' Measure does: the core keeps the newest per cluster, and the
+  // Snapshots page earlier in this run shared its own (not whole) figure for this cluster.
+  const putR = await core({ type: 'PLAY_SHARE_PUT', kind: 'repoSize', clusterId: shown.id, measuredAt: Date.now(),
+    data: { def: REPO_SIZE_DEF, bytes: 5 * 1024 ** 3, atLeast: null, sizesAt: Date.now() - 3 * 86400000 } });
+  ok(putR.ok && putR.kept === true, `play: the core refused, or did not keep, a repository size: ${JSON.stringify(putR)}`);
   // A size shared before 0.3.104 (the added bytes alone, too low) carries no definition: not shown.
   const legacy = list.find((c) => c !== shown && c !== hidden);
   if (legacy) await core({ type: 'PLAY_SHARE_PUT', kind: 'repoSize', clusterId: legacy.id, measuredAt: Date.now() - 600000, data: { bytes: 7 * 1024 ** 3 } });
@@ -7927,7 +7973,7 @@ if (viaFleet) {
     {
       const putL = await core({ type: 'PLAY_SHARE_PUT', kind: 'repoSize', clusterId: shown.id, measuredAt: Date.now(),
         data: { def: REPO_SIZE_DEF, bytes: null, atLeast: 3 * 1024 ** 3, counted: 4, failed: 0, sizesAt: Date.now() - 86400000 } });
-      ok(putL.ok, `play: the core refused an "at least" repository size: ${JSON.stringify(putL)}`);
+      ok(putL.ok && putL.kept === true, `play: the core refused, or did not keep, an "at least" repository size: ${JSON.stringify(putL)}`);
       await go('overview'); await go('play'); await settleFor(3200);   // the sizes are read 2.5 s after opening
       for (let i = 0; i < 14 && titleText() !== 'Backups'; i++) { key('ArrowRight'); await settleFor(100); }
       ok(/≥ 3\.00 GB/.test(viewText()), `play: Backups does not show a shared "at least" size as "≥ …" (${titleText()})`);

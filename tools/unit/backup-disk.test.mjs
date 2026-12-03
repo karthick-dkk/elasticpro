@@ -398,7 +398,7 @@ test('the server\'s measurements seed the browser cache, keyed as it keys them, 
   assert.match(RS.repoSizeError({ ok: false, kind: 'rate_limited', message: 'once a minute' }), /once a minute/);
 });
 
-test('Reports: a measurement that is not whole takes the place of an exact one, in the table and the CSV', async () => {
+test('keepRepoMeasure keeps one figure per cluster: a measurement that is not whole clears the exact one Reports kept', async () => {
   const R = await at('ui/js/reports/record.js');
   R.keepRepoMeasure('prod', { total: 1500 });
   assert.deepEqual([R.repoBytes.get('prod'), R.repoPartial.has('prod')], [1500, false]);
@@ -425,4 +425,39 @@ test('"at least" because the oldest kept snapshot failed says so, and does not s
   assert.match(VOL.repoMeasureText(m, String), /measured 2 of 2 snapshots: at least 150 · the oldest kept snapshot is not successful/);
   const short = VOL.repoBytesOf(d, new Map([['daily/S', 50]]), undefined, { totals: new Map([['daily/S', 150]]) });
   assert.equal(VOL.repoMeasureLeft(short), true, 'P not measured yet');
+});
+
+test('Snapshots and Reports share with Play only from listings read in full: unread, failed, switched off or cut is no news', () => {
+  const d = dataOf({ days: 3 });
+  const all = sizesFor(d, () => 100);
+  const totals = oldestTotals(d, 500);
+  const read = VOL.repoBytesOf(d, all, undefined, { totals });
+  assert.equal(VOL.repoShareable(d, read), true, 'read in full: shared, whole or not');
+  const none = VOL.repoBytesOf(d, new Map(), undefined, { totals: new Map() });
+  assert.equal(VOL.repoShareable(d, none), true, 'read in full and nothing measured: shared, so an old exact size goes');
+  const cases = {
+    'not read yet': { ...d, snapshots: {} },
+    'switched off': { ...d, switchedOff: { snapshots: true } },
+    'could not be read': { ...d, repos: [{ ...d.repos[0], error: 'timeout' }] },
+    'cut short': { ...d, snapshotTotals: { daily: { total: 900 } } },
+    'repositories not read': { ...d, reposRead: false },
+  };
+  for (const [why, x] of Object.entries(cases)) {
+    assert.equal(VOL.repoShareable(x, VOL.repoBytesOf(x, all, undefined, { totals })), false, `${why}: not shared`);
+  }
+  assert.equal(VOL.repoShareable(d, null), false);
+});
+
+test('an unread base with only older snapshots measured is "not measured", never "≥ 0 B"', () => {
+  const d = { ...dataOf(), snapshots: { daily: [{ id: 'S', status: 'SUCCESS', start: NOW - DAY }, { id: 'P', status: 'PARTIAL', start: NOW - 2 * DAY }] } };
+  const m = VOL.repoBytesOf(d, new Map([['daily/P', 100]]), undefined, { totals: new Map() });
+  assert.deepEqual([m.total, m.atLeast, m.counted, m.oldestUnknown], [null, null, 1, 1], 'P is measured but adds nothing; S is not measured');
+  assert.match(VOL.repoMeasureText(m, String), /^measured 1 of 2 snapshots · the oldest snapshot's full size not measured/);
+  assert.ok(!/snapshots: at least \d/.test(VOL.repoMeasureText(m, String)), 'no "at least" figure, only why');
+  assert.equal(VOL.repoMeasureLeft(m), true);
+  const f = B.backupDisk({ data: d, sizes: new Map([['daily/P', 100]]), totals: new Map(), capacity: 10000, lines: LINES, now: NOW });
+  assert.deepEqual([f.state, f.size, f.atLeast], ['notMeasured', null, null]);
+  // S's added bytes alone: "at least" those, a real figure.
+  const s = VOL.repoBytesOf(d, new Map([['daily/P', 100], ['daily/S', 40]]), undefined, { totals: new Map() });
+  assert.equal(s.atLeast, 40);
 });

@@ -933,6 +933,15 @@ export function baseSnapshot(kept) {
 export const REPO_SIZE_DEF = 2;
 
 /**
+ * Whether a repoBytesOf answer (`m`, over `data`) may be shared with Play: only one worked out
+ * from listings read in full. A listing not read (yet, switched off, failed) or cut short is no
+ * evidence the size changed, so it never replaces what another page shared.
+ */
+export function repoShareable(data, m) {
+  return !!m && reposRead(data) && !m.more && !(m.unlisted && m.unlisted.length);
+}
+
+/**
  * What Snapshots and Reports share with Play for one cluster (PLAY_SHARE_PUT `repoSize`), from a
  * repoBytesOf answer: the size when it is whole; else `bytes` null and "at least" (or null, when
  * nothing is measured). Shared either way, so an exact figure shared earlier never outlives the
@@ -985,7 +994,7 @@ export const REPO_SIZE_INFO = "The oldest kept successful snapshot's full size p
  * `{total, atLeast, counted, failed, of, more, unlisted, running, oldestUnknown, notBase}`:
  * `total` only when every figure it needs is measured and every base is sound, else null —
  * `atLeast` is then what was measured (the base's incremental standing in for its unknown total;
- * null when nothing was).
+ * null when nothing that adds to it was — snapshots older than the base are counted, add nothing).
  * `of` is how many finished snapshots the listings name, `more` that a listing was cut (there are
  * snapshots not listed), `unlisted` the repositories with no listing, `running` the snapshots
  * still running — not asked and not counted: their size is not final — `oldestUnknown` the
@@ -995,6 +1004,7 @@ export const REPO_SIZE_INFO = "The oldest kept successful snapshot's full size p
  */
 export function repoBytesOf(data, sizes, failed = new Set(), { only = null, totals = null } = {}) {
   let sum = 0, low = 0, counted = 0, nFailed = 0, of = 0, more = false, running = 0, seen = 0, oldestUnknown = 0, notBase = 0;
+  let got = false;   // a figure went into "at least" (older-than-base ones are counted but add nothing)
   const unlisted = [];
   const num = (m, k) => (m && m.has(k) ? Number(m.get(k)) : NaN);
   const repos = (data && data.repos) || [];
@@ -1019,9 +1029,9 @@ export function repoBytesOf(data, sizes, failed = new Set(), { only = null, tota
         beforeBase = false;
         // The base: everything it needs, the files other ones share with it included.
         const all = num(totals, id);
-        if (isFinite(all)) { sum += all; low += all; counted++; continue; }
+        if (isFinite(all)) { sum += all; low += all; counted++; got = true; continue; }
         oldestUnknown++;
-        if (isFinite(inc)) low += inc; else if (failed && failed.has(id)) nFailed++;
+        if (isFinite(inc)) { low += inc; got = true; } else if (failed && failed.has(id)) nFailed++;
         continue;
       }
       if (beforeBase) {
@@ -1030,19 +1040,20 @@ export function repoBytesOf(data, sizes, failed = new Set(), { only = null, tota
         if (isFinite(inc)) counted++; else if (failed && failed.has(id)) nFailed++;
         continue;
       }
-      if (isFinite(inc)) { sum += inc; low += inc; counted++; } else if (failed && failed.has(id)) nFailed++;
+      if (isFinite(inc)) { sum += inc; low += inc; counted++; got = true; } else if (failed && failed.has(id)) nFailed++;
     }
   }
   // Repositories read and holding no snapshot: 0, measured. A list nobody read: not known.
   const whole = (only !== null ? seen > 0 : reposRead(data)) && counted === of && !more && !unlisted.length && !notBase;
-  return { total: whole ? sum : null, atLeast: low > 0 || counted ? low : null, counted, failed: nFailed, of, more, unlisted, running, oldestUnknown, notBase };
+  // Nothing that adds measured (only snapshots older than an unread base): not "at least 0 B".
+  return { total: whole ? sum : null, atLeast: got ? low : null, counted, failed: nFailed, of, more, unlisted, running, oldestUnknown, notBase };
 }
 
 /** "measured 60 of 212 snapshots: at least 4.1 TB", for a measurement that is not whole; '' when it is. */
 export function repoMeasureText(m, fmt) {
   if (!m || m.total !== null) return '';
   if (!m.of && !m.more && !m.unlisted.length) return 'not measured: the repositories have not been read';
-  const parts = [m.atLeast === null ? `measured 0 of ${m.of}${m.more ? '+' : ''} snapshots` : `measured ${m.counted} of ${m.of}${m.more ? '+' : ''} snapshots: at least ${fmt(m.atLeast)}`];
+  const parts = [m.atLeast === null ? `measured ${m.counted} of ${m.of}${m.more ? '+' : ''} snapshots` : `measured ${m.counted} of ${m.of}${m.more ? '+' : ''} snapshots: at least ${fmt(m.atLeast)}`];
   if (m.failed) parts.push(`${m.failed} could not be read`);
   if (m.oldestUnknown) parts.push(m.oldestUnknown === 1 ? "the oldest snapshot's full size not measured" : `the oldest snapshot's full size not measured in ${m.oldestUnknown} repositories`);
   if (m.notBase) parts.push(m.notBase === 1 ? 'the oldest kept snapshot is not successful, so the size is only "at least"' : `the oldest kept snapshot is not successful in ${m.notBase} repositories, so the size is only "at least"`);

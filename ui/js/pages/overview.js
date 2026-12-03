@@ -1590,9 +1590,9 @@ function repoSection(c, d) {
       // with why (the Snapshots page's Size column says the same), else not measured.
       // Its finished snapshots only (repoBytesOf): one still running is not in the figure.
       size: () => h('td.num', size !== null ? h('span.mono', { title: `${REPO_SIZE_INFO} ${sized.counted} finished snapshot(s)${sized.running ? `; ${sized.running} running, not counted` : ''}.` }, bytes(size))
-        : sized && sized.counted && sized.atLeast !== null
+        : sized && sized.atLeast !== null
           ? h('span.muted', { title: `${repoMeasureText(sized, bytes)}.${repoMeasureLeft(sized) ? ` ${MEASURE_HINT}` : ''}` }, `≥ ${bytes(sized.atLeast)}`)
-          : h('span.muted', { title: `Not every snapshot is measured yet. ${MEASURE_HINT}` }, 'not measured')),
+          : h('span.muted', { title: `${sized && sized.counted ? `${repoMeasureText(sized, bytes)}.` : 'Not every snapshot is measured yet.'} ${MEASURE_HINT}` }, 'not measured')),
       actions: () => h('td.num', h('div.cl-acts',
         canOpenPage('snapshots')
           ? h('a.cl-lnk', { href: '#/snapshots', title: 'Open Snapshots: list, take, restore, delete, SLM policies',

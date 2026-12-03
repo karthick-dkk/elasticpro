@@ -314,7 +314,9 @@ late; none when none is) — about 54–58, from about 95.
   the figure was worked out; `sizesAt` when the snapshot sizes it rests on were measured.
   `bytes` is the size when it is whole, else null with `atLeast` (null when nothing is
   measured): Snapshots and Reports share that too, so a size that turned "at least" replaces the
-  exact one, and Play shows "≥ …" or "not measured", never the older exact figure.
+  exact one, and Play shows "≥ …" or "not measured", never the older exact figure. Only a figure
+  worked out from listings read in full is shared (`repoShareable`): a listing not read yet,
+  switched off, failed or cut short is no news of the size and leaves the shared one as it is.
 
 ### PLAY_STATE
 
