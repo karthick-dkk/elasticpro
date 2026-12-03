@@ -169,6 +169,12 @@ pub struct Day {
     /// longer size: the figures are the recorded ones.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub gone_indices: u64,
+    /// Of the indices dated on this day, how many were deleted before a final read (0.3.104).
+    /// What they held is in no read that can still be taken: the day is never final again and is
+    /// not searched again (a read now would count only what is left); its figures stay the last
+    /// ones measured, while every index was there. Once above 0 it never goes back.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub gone_before_final: u64,
     /// The sizes are of every index dated on the day. A record of before 0.3.89 does not say so:
     /// a closed index was 0 bytes in its sum.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -193,6 +199,79 @@ impl Day {
     pub fn sizes(&self) -> (Option<u64>, Option<u64>) {
         whole(self.pri_bytes, self.total_bytes, self.unmeasured_size_indices + self.unreadable_indices)
     }
+
+    /// Why this day's figures cannot be final, whatever is read now — `None` when nothing in the
+    /// record stands in the way (docs/VOLUME.md "Final means complete"). The one rule for the
+    /// collector (`collect::apply_search` never makes such a day final) and for records kept by
+    /// an older version (`settle`):
+    ///
+    /// * indices deleted before a final read (`gone_before_final`);
+    /// * indices closed when it was read (`closed_indices`): their documents are in no figure;
+    /// * indices `_cat` could not size or that are red (`unreadable_indices`): the read did not
+    ///   reach them, or not all of them;
+    /// * a size of 0 bytes kept before 0.3.89: its indices were closed, and summed as 0.
+    ///
+    /// Documents that carry no event size are not here: that is what the data holds, and the
+    /// sum over the ones that carry it is exact (`event_missing_docs`, said beside the figure).
+    /// Nor is `live: false` — a final day's indices may go after its final read; one that went
+    /// before is never made final (`collect::apply_totals`).
+    pub fn final_blocked(&self) -> Option<String> {
+        let dated = self.indices.saturating_sub(self.unmeasured_size_indices);
+        if self.gone_before_final > 0 {
+            return Some(deleted_before_final_note(Some((self.gone_before_final, dated))));
+        }
+        if self.closed_indices > 0 {
+            return Some(closed_note(self.closed_indices, dated));
+        }
+        if self.unreadable_indices > 0 {
+            return Some(format!("{} of its {} indices could not be read (closed or red): their documents may be in no \
+                                 figure; asked again on the next run", self.unreadable_indices, dated));
+        }
+        if !self.sized_whole && self.pri_bytes == Some(0) && self.total_bytes == Some(0) && dated > 0 {
+            return Some("its indices were closed when it was read: their documents are in no figure; asked again on the next run".into());
+        }
+        None
+    }
+
+    /// Read a kept day by the rule in force: a day an older version marked final although its
+    /// figures leave indices out (`final_blocked`) is **not final**, says why, and — while its
+    /// indices are on the cluster — is read again by the next run. Applied wherever a day is read
+    /// (`store::Store::read_month`, the history store's read-back) and after the collector's
+    /// listing is applied, so no view, file or sum counts such a day as final. A day whose
+    /// indices all went before it was final gets the words of 0.3.104. `true` when it changed.
+    pub fn settle(&mut self) -> bool {
+        if !self.is_final {
+            let old = self.error.as_deref().is_some_and(|e| e.starts_with("its indices went before"));
+            if !self.live && old {
+                self.error = Some(deleted_before_final_note(None));
+                return true;
+            }
+            return false;
+        }
+        let Some(why) = self.final_blocked() else { return false };
+        self.is_final = false;
+        self.error = Some(if self.live { why } else { format!("{}; {why}", deleted_before_final_note(None)) });
+        true
+    }
+}
+
+/// Why a day whose indices were deleted before a final read is not final: `Some((gone, of))`
+/// when some of them went, `None` when all did. The figures are the last ones measured.
+pub fn deleted_before_final_note(some: Option<(u64, u64)>) -> String {
+    match some {
+        Some((gone, of)) => format!("{DELETED_BEFORE_FINAL}: {gone} of its {of} indices; the figures are the last ones measured, \
+                                     and a read now would count only what is left"),
+        None => format!("{DELETED_BEFORE_FINAL}: the figures are the last ones measured"),
+    }
+}
+
+/// The words every note about indices deleted before a final read starts with.
+pub const DELETED_BEFORE_FINAL: &str = "not final: indices deleted before the final read";
+
+/// Why a day read with closed indices is not final, and what makes it so.
+pub fn closed_note(closed: u64, of: u64) -> String {
+    format!("{closed} of its {of} indices closed: their documents are in no figure; open the index to have the day \
+             measured (asked again when it is open)")
 }
 
 fn is_zero(n: &u64) -> bool {

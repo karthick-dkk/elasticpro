@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **Daily volume: "final" now means the figures are complete.** No day reads "final · incomplete" any more. A day is final only when a read at least 24 hours after it ended reached every index of the day and answered whole. Otherwise it is not final, says why, and is never counted as final in totals, monthly sums or files:
+  - A red index (a primary shard with no copy) keeps the day from being final. The index listing gives a partly red index the size of only the shards it still has, so before, a day read from sizes alone could be final and short; now the listing's health decides. Status: "not final · 1 of 2 indices unreadable · asked again"; it is read again on every run until the index is green. Failed shards and time-outs: "not final · N of M shards failed · asked again", as before.
+  - A closed index keeps the day from being final. Status: "not final · 1 of 2 indices closed — open it to measure"; the day is read again as soon as the index is open.
+  - Indices deleted before the final read (retention): the day is never final. Status: "not final · indices deleted before the final read (last read 21 Nov 06:00)". Before, when only some of a day's indices were deleted, the final read counted what was left and called the day final; now the day keeps the figures measured while all its indices were there and is not read again.
+  - A final day that later shows an index its final read did not have is read again.
+  - Documents without event_logsize are what the data holds, not a short read: the sum over the documents that have it is exact. Such a day is final and says so plainly: "final · 3 documents have no event_logsize". The note column in the CSV and .xlsx says the same ("3 of 10 documents have no event_logsize: the sum is over the ones that carry it"). Nothing is estimated.
+  - Days an older version marked final with closed or unreadable indices are read as not final straight away, with the reason, and read again on the next run while their indices are still on the cluster. Monthly figures count them the same way at once.
+  - The index listing now asks Elasticsearch for each index's health (one more column, no extra request).
+
 ## 0.3.103
 
 - **Indices › Log availability (new tab).** Shows, per day, where a cluster's logs are: dark green "Live + backup" (every live index of the day is in a successful snapshot), light green "Live only" (the day says "N of M backed up"), blue (only in successful snapshots), grey "Missing" (nothing holds the day) and hatched "Not known" (not every snapshot could be read; never counted as missing). Future days are blank.

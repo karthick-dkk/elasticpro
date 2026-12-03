@@ -378,7 +378,7 @@ async fn the_legacy_index_format_keeps_its_requests() {
     assert_eq!(r["started"], json!(["prod"]), "{r}");
     let daily = settle(&c, "prod").await;
     let hits = srv.hits();
-    assert!(hits.iter().any(|h| h.path == "/_cat/indices/logstash-*-*?format=json&bytes=b&h=index,status,docs.count,pri.store.size,store.size"));
+    assert!(hits.iter().any(|h| h.path == "/_cat/indices/logstash-*-*?format=json&bytes=b&h=index,status,health,docs.count,pri.store.size,store.size"));
     let search = hits.iter().find(|h| h.path.contains("/_search")).unwrap();
     assert_eq!(search.path, format!("/logstash-*-{}/_search?ignore_unavailable=true&allow_no_indices=true&request_cache=true", dot(t - Duration::days(1))),
                "yesterday is closed: the request cache");
@@ -892,4 +892,94 @@ async fn a_window_that_ends_before_collect_at_runs_the_day_when_it_opens() {
     settle(&c, "prod").await;
     assert!(c.volume_tick_at(local(t, "03:00")).await.is_empty(), "once a day");
     assert!(c.volume_tick_at(local(t, "06:00")).await.is_empty(), "nor at collectAt, outside the window");
+}
+
+/// One index of the fake cluster below: name, documents, `status`, `health`.
+type Index = (String, u64, &'static str, &'static str);
+
+/// A cluster whose indices may be closed or red. Every search answers whole (`failed: 0`) for
+/// the open indices it names, so only the listing can tell the read is short: the listing's
+/// `health` must decide on its own. (Elasticsearch 8.15.3 also counts a red index's missing
+/// shards as failed, but gives a partly red index the `_cat` size of the shards it still has,
+/// and skips a closed index with no failure at all.)
+async fn cluster_health(listing: Arc<Mutex<Vec<Index>>>) -> TestServer {
+    TestServer::with(move |hit| {
+        let all = listing.lock().unwrap().clone();
+        if hit.path.starts_with("/_cat/indices/") {
+            let rows: Vec<Value> = all.iter().map(|(n, docs, status, health)| {
+                let size = (*status == "open").then(|| docs.to_string());
+                json!({ "index": n, "status": status, "health": health, "docs.count": size, "pri.store.size": size, "store.size": size })
+            }).collect();
+            return (200, Value::Array(rows).to_string());
+        }
+        if hit.path.contains("/_field_caps") {
+            return (200, json!({ "indices": [], "fields": {
+                "event_logsize": { "long": { "type": "long", "searchable": true, "aggregatable": true } } } }).to_string());
+        }
+        if let Some(s) = support::day_search(hit) {
+            let mine: Vec<&Index> = all.iter().filter(|(n, _, status, _)| s.dated.contains(n) && *status == "open").collect();
+            let docs: u64 = mine.iter().map(|i| i.1).sum();
+            let buckets: Vec<Value> = mine.iter().map(|(n, d, _, _)| json!({ "key": n, "doc_count": d, "ev": { "value": (*d * 3) as f64 }, "ev_n": { "value": d } })).collect();
+            return (200, json!({ "_shards": { "total": mine.len(), "successful": mine.len(), "skipped": 0, "failed": 0 },
+                "hits": { "total": { "value": docs, "relation": "eq" } }, "aggregations": {
+                "ev": { "value": (docs * 3) as f64 }, "ev_n": { "value": docs },
+                "by_index": { "sum_other_doc_count": 0, "buckets": buckets } } }).to_string());
+        }
+        (404, r#"{"error":"not here"}"#.into())
+    })
+    .await
+}
+
+/// "Final" means the figures are complete (0.3.104): a read that could not reach every index of
+/// the day — one red, one closed, one deleted before the final read — is never final, says why,
+/// and is read again when it can be whole; one deleted before the final read is never final.
+#[tokio::test]
+async fn a_day_is_final_only_when_its_read_reaches_every_index() {
+    let t = today();
+    let (d1, d2, d3) = (t - Duration::days(1), t - Duration::days(2), t - Duration::days(3));
+    let ix = |src: &str, d: NaiveDate, docs: u64, status: &'static str, health: &'static str| (format!("logstash-{src}-{}", dot(d)), docs, status, health);
+    let listing = Arc::new(Mutex::new(vec![
+        ix("a", d1, 10, "open", "green"), ix("b", d1, 20, "open", "green"),
+        ix("a", d2, 30, "open", "green"), ix("red", d2, 40, "open", "red"),
+        ix("a", d3, 50, "open", "green"), ix("shut", d3, 60, "close", "green"),
+    ]));
+    let srv = cluster_health(listing.clone()).await;
+    let dir = TempDir::new("volume-final-complete");
+    let c = portable(&dir, &srv.url()).await;
+    c.handle(json!({ "type": "VOLUME_RUN" })).await;
+    let daily = settle(&c, "prod").await;
+    // d2 is over by 24 hours, its answer has no failed shard — and one of its indices is red.
+    let r2 = row(&daily, d2);
+    assert_eq!((r2["final"].as_bool(), r2["unreadableIndices"].as_u64()), (Some(false), Some(1)), "{r2}");
+    assert!(r2["error"].as_str().unwrap().contains("red"), "{r2}");
+    // d3: one of its two indices closed: not final, and the fix is said.
+    let r3 = row(&daily, d3);
+    assert_eq!((r3["final"].as_bool(), r3["closedIndices"].as_u64(), r3["docs"].as_u64()), (Some(false), Some(1), Some(50)), "{r3}");
+    assert!(r3["error"].as_str().unwrap().contains("open the index"), "{r3}");
+
+    // The red index recovers, the closed one is opened, and before d1 is final one of its
+    // indices is deleted (retention).
+    {
+        let mut l = listing.lock().unwrap();
+        for i in l.iter_mut() {
+            (i.2, i.3) = ("open", "green");
+        }
+        l.retain(|i| i.0 != format!("logstash-b-{}", dot(d1)));
+    }
+    assert_eq!(c.volume_tick_at(local(t, "06:00")).await, vec!["prod".to_string()]);
+    let daily = settle(&c, "prod").await;
+    assert_eq!((searches_for(&srv, d2), searches_for(&srv, d3)), (2, 2), "asked again, whole this time");
+    let (r2, r3) = (row(&daily, d2), row(&daily, d3));
+    assert_eq!((r2["final"].as_bool(), r2["docs"].as_u64(), r2["error"].is_null()), (Some(true), Some(70), true), "{r2}");
+    assert_eq!((r3["final"].as_bool(), r3["docs"].as_u64(), r3["closedIndices"].as_u64()), (Some(true), Some(110), Some(0)), "{r3}");
+    // d1 lost an index before its final read: what was measured with both stays, it is not
+    // searched again (that would count only what is left), and it is never final.
+    assert_eq!(searches_for(&srv, d1), 1, "not read again once an index went before the final read");
+    let r1 = row(&daily, d1);
+    assert_eq!((r1["final"].as_bool(), r1["goneBeforeFinal"].as_u64(), r1["docs"].as_u64()), (Some(false), Some(1), Some(30)), "{r1}");
+    assert!(r1["error"].as_str().unwrap().starts_with("not final: indices deleted before the final read"), "{r1}");
+    // The month counts it as not final, never as final.
+    let m = c.handle(json!({ "type": "VOLUME_MONTHLY", "clusterId": "prod" })).await;
+    let finals: u64 = m["months"].as_array().unwrap().iter().filter_map(|r| r["finalDays"].as_u64()).sum();
+    assert_eq!(finals, 2, "d2 and d3 only: {m}");
 }

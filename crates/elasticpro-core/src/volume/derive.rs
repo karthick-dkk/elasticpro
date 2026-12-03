@@ -107,7 +107,6 @@ pub fn change_vs_avg_pct(v: Option<u64>, avg: Option<f64>) -> Option<f64> {
 /// page shows beside the figures. Empty: whole and final.
 pub fn day_notes(d: &Day) -> Vec<String> {
     let at = crate::report::about::utc;
-    let of = |n: Option<u64>| n.map_or("its".to_string(), |n| format!("{n}"));
     let mut out = vec![];
     if d.aggregated_at.is_none() && d.docs.is_none() {
         out.push("documents and event bytes not measured: not searched yet".to_string());
@@ -134,12 +133,21 @@ pub fn day_notes(d: &Day) -> Vec<String> {
     if !d.live {
         out.push("kept from the record: its indices are no longer on the cluster".to_string());
     }
-    for (n, what) in [(d.event_missing_docs, "event size"), (d.sub_missing_docs, "sub size")] {
+    // What the data holds, not a read that fell short: the sum over the documents that carry
+    // the field is exact, and the rest are counted (docs/VOLUME.md "Final means complete").
+    for (n, what) in [(d.event_missing_docs, "event_logsize"), (d.sub_missing_docs, "sub size")] {
         if let Some(n) = n.filter(|n| *n > 0) {
-            out.push(format!("{n} of {} documents without {what}: not in its sum", of(d.docs)));
+            out.push(missing_field_note(n, d.docs, what));
         }
     }
     out
+}
+
+/// "N of M documents have no event_logsize: the sum is over the ones that carry it" — the one
+/// wording for documents without a size field, on the day and in every file.
+pub fn missing_field_note(n: u64, docs: Option<u64>, field: &str) -> String {
+    let of = docs.map_or(String::new(), |d| format!(" of {d}"));
+    format!("{n}{of} documents have no {field}: the sum is over the ones that carry it")
 }
 
 /// When a day's figures were read: its search, else its sizes. `None`: never.
@@ -184,6 +192,7 @@ pub fn daily_row(d: &Day, t: &Totals, history: &BTreeMap<NaiveDate, Totals>, avg
         // Days the average was really taken over, of the days in its window that have a record.
         "avgDays": avg_n, "earlierDays": earlier,
         "unreadableIndices": d.unreadable_indices, "closedIndices": d.closed_indices, "goneIndices": d.gone_indices,
+        "goneBeforeFinal": d.gone_before_final,
         "eventMissingDocs": d.event_missing_docs, "subMissingDocs": d.sub_missing_docs,
         "readAt": read_at(d), "notes": day_notes(d),
         "top": top,
@@ -308,11 +317,19 @@ pub struct MonthSummary {
     pub peak_event_size: Option<Peak>,
     #[serde(default)]
     pub top: BTreeMap<String, Option<TopSum>>,
+    /// The rule of "final" the summary was made under (`SUMMARY_RULE`). One made before 0.3.104
+    /// (0) may count as final a day whose figures leave indices out: the views work such a
+    /// month out again from its file (`Day::settle`) until the next run writes it again.
+    #[serde(default)]
+    pub rule: u32,
 }
+
+/// `MonthSummary::rule` of this version: "final" is complete (docs/VOLUME.md "Final means complete").
+pub const SUMMARY_RULE: u32 = 1;
 
 /// Summarise one month's days. Recomputed whenever the month file is written.
 pub fn month_summary(month: &str, days: &BTreeMap<String, Day>) -> MonthSummary {
-    let mut s = MonthSummary { month: month.into(), ..MonthSummary::default() };
+    let mut s = MonthSummary { month: month.into(), rule: SUMMARY_RULE, ..MonthSummary::default() };
     let peak = |cur: &mut Option<Peak>, day: &str, v: Option<u64>| {
         if let Some(v) = v {
             if cur.as_ref().is_none_or(|p| v > p.bytes) {

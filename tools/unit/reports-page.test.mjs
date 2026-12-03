@@ -219,13 +219,13 @@ test('a day\'s status: final, today so far, shards failed, not measured', () => 
   assert.equal(V.dayStatus({ day: TODAY }, { today: TODAY }).text, 'today so far');
   assert.equal(V.dayStatus({ day: '2026-11-01', final: true, eventBytes: 1 }, { today: TODAY }).text, 'final');
   assert.equal(V.dayStatus({ day: '2026-11-01', final: false, error: '2 of 28 shards failed (timeout): figures may be short; asked again on the next run' }, { today: TODAY }).text,
-    '2 of 28 shards failed · asked again');
+    'not final · 2 of 28 shards failed · asked again');
   assert.equal(V.dayStatus({ day: '2026-11-01', final: true, eventBytes: null }, { today: TODAY }).text, 'not measured');
   assert.equal(V.dayStatus({ day: '2026-11-01', final: false }, { today: TODAY }).text, 'not aggregated yet');
   const nf = V.dayStatus({ day: '2026-11-23', final: false, docs: 5, eventBytes: 9, notes: ['not final: read 2026-11-24 02:00 UTC'] }, { today: TODAY });
   assert.deepEqual([nf.text, nf.kind, nf.title], ['not final', 'today', 'not final: read 2026-11-24 02:00 UTC'], 'read, but the day was not 24 h over');
-  const inc = V.dayStatus({ day: '2026-11-01', final: true, eventBytes: 1, eventMissingDocs: 3, notes: ['3 of 9 documents without event size: not in its sum'] }, { today: TODAY });
-  assert.deepEqual([inc.text, inc.kind, /3 of 9/.test(inc.title)], ['final · incomplete', 'warn', true]);
+  const inc = V.dayStatus({ day: '2026-11-01', final: true, eventBytes: 1, eventMissingDocs: 3, notes: ['3 of 9 documents have no event_logsize: the sum is over the ones that carry it'] }, { today: TODAY });
+  assert.deepEqual([inc.text, inc.kind, /3 of 9/.test(inc.title)], ['final · 3 documents have no event_logsize', 'ok', true]);
   assert.equal(V.dayStatus({ day: '2026-11-01', final: true, eventBytes: 1, notes: ['kept from the record'] }, { today: TODAY }).text, 'final · note');
 });
 

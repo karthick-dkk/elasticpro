@@ -641,7 +641,7 @@ pub fn volume_doc(cluster: &str, name: &str, d: &Day, now_ms: u64) -> Value {
         "clusterId": cluster, "clusterName": name, "day": d.day, "final": d.is_final, "live": d.live,
         "indices": d.indices, "docs": d.docs, "eventBytes": d.event_bytes, "subBytes": d.sub_bytes,
         "priBytes": pri, "totalBytes": total, "unmeasuredSizeIndices": d.unmeasured_size_indices,
-        "unreadableIndices": d.unreadable_indices, "closedIndices": d.closed_indices, "goneIndices": d.gone_indices, "sizedWhole": d.sized_whole,
+        "unreadableIndices": d.unreadable_indices, "closedIndices": d.closed_indices, "goneIndices": d.gone_indices, "goneBeforeFinal": d.gone_before_final, "sizedWhole": d.sized_whole,
         "eventMissingDocs": d.event_missing_docs, "subMissingDocs": d.sub_missing_docs,
         "sources": sources, "error": d.error, "aggregatedAt": d.aggregated_at, "totalsAt": d.totals_at,
         "writtenAt": now_ms,
@@ -649,8 +649,15 @@ pub fn volume_doc(cluster: &str, name: &str, d: &Day, now_ms: u64) -> Value {
 }
 
 /// A volume document read back as a day of the record (no top values: the stream does not
-/// keep them). `None` for a document that is not one.
+/// keep them), by the rule in force (`Day::settle`: one an older version sent as final with
+/// indices left out of its figures is not final). `None` for a document that is not one.
 pub fn day_from_doc(v: &Value) -> Option<(String, Day)> {
+    let (cluster, mut day) = day_from_doc_as_sent(v)?;
+    day.settle();
+    Some((cluster, day))
+}
+
+fn day_from_doc_as_sent(v: &Value) -> Option<(String, Day)> {
     let cluster = v.get("clusterId")?.as_str()?.to_string();
     let day = v.get("day")?.as_str()?;
     parse_day(day)?;
@@ -674,6 +681,7 @@ pub fn day_from_doc(v: &Value) -> Option<(String, Day)> {
         unreadable_indices: u("unreadableIndices").unwrap_or(0),
         closed_indices: u("closedIndices").unwrap_or(0),
         gone_indices: u("goneIndices").unwrap_or(0),
+        gone_before_final: u("goneBeforeFinal").unwrap_or(0),
         sized_whole: v.get("sizedWhole").and_then(Value::as_bool).unwrap_or(false),
         event_missing_docs: u("eventMissingDocs"),
         sub_missing_docs: u("subMissingDocs"),
@@ -2193,6 +2201,23 @@ mod tests {
         assert_eq!(back.sources["linux"].docs, Some(4));
         let whole = volume_doc("prod", "Prod", &day("2026-11-02"), 1);
         assert_eq!(day_from_doc(&whole).unwrap().1.sizes(), (Some(100), Some(200)));
+    }
+
+    /// A document an older version sent as final with indices left out of its figures reads back
+    /// as not final, by the rule in force (`Day::settle`); one deleted before its final read
+    /// keeps the count.
+    #[test]
+    fn a_volume_document_kept_final_but_short_reads_back_as_not_final() {
+        let mut v = volume_doc("prod", "Prod", &day("2026-11-03"), 1);
+        assert_eq!(v["final"], true);
+        v["unreadableIndices"] = json!(1);
+        let (_, back) = day_from_doc(&v).unwrap();
+        assert!(!back.is_final && back.error.is_some(), "{back:?}");
+        let mut d = day("2026-11-04");
+        (d.is_final, d.gone_before_final) = (false, 1);
+        let (_, back) = day_from_doc(&volume_doc("prod", "Prod", &d, 1)).unwrap();
+        assert_eq!((back.is_final, back.gone_before_final), (false, 1));
+        assert!(day_from_doc(&volume_doc("prod", "Prod", &day("2026-11-02"), 1)).unwrap().1.is_final, "a whole final day stays final");
     }
 
     #[test]

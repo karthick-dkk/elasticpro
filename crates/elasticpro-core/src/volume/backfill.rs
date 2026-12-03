@@ -45,7 +45,8 @@ pub enum Kind {
     Done,
     /// Not done, and its indices are on the cluster and open: the backfill searches it.
     Fillable,
-    /// Not done, and its indices went (`live: false`): kept as last measured, not asked again.
+    /// Not done, and its indices went (`live: false`), or some of them before its final read
+    /// (`Day::gone_before_final`): kept as last measured, not asked again.
     Gone,
     /// No record: the cluster has no index on it (the listing gives every day that has one a
     /// record), so there is nothing to fill it from.
@@ -61,7 +62,8 @@ pub fn classify(day: Option<&Day>, group: Option<&DayGroup>, in_split: bool) -> 
     match day {
         None => Kind::NoIndex,
         Some(d) if !wanted(d) => Kind::Done,
-        Some(d) if !d.live => Kind::Gone,
+        // All its indices went, or some of them before the final read: nothing whole is left to read.
+        Some(d) if !d.live || d.gone_before_final > 0 => Kind::Gone,
         Some(d) if super::collect::waits_for_closed(d, group) => Kind::Waiting,
         Some(_) if in_split || group.is_some_and(|g| g.open > 0) => Kind::Fillable,
         Some(_) => Kind::Waiting,
