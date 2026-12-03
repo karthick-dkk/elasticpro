@@ -36,12 +36,15 @@ import { nodeFreeBytes, isDataNode, roleChips, nodesSummary, problemIndices, pro
          unassignedByIndex, unassignedText, explainLine, reasonFor, donutSegments, shardCard, ilmCard, slmCard } from '../core/cluster-boxes.js';
 import { sumKnown } from '../core/index-figures.js';
 import { repoOverview, spanTitle } from '../core/snapshot-evidence.js';
-import { leftOutShort, repoBytesOf, REPO_SIZE_INFO } from '../core/volume.js';
+import { leftOutShort, repoBytesOf, repoMeasureText, repoMeasureLeft, REPO_SIZE_INFO } from '../core/volume.js';
 import { logMapButton } from '../ui/log-map.js';
 import { repoListing, cutText, spanText, reposRead, noRepository } from '../core/snapshot-restorable.js';
 // Clusters › Overview, the page's other section (#/clusters/overview): one cluster on one screen.
 import * as board from './cluster-overview.js';
 import { clustersSection, overviewHash, OVERVIEW, LIST } from '../core/cluster-overview.js';
+
+/** Where a repository size not measured yet gets measured. */
+const MEASURE_HINT = `Press Measure on Snapshots › Backup disk; the server also measures new snapshots every ${EVERY_DAYS} days.`;
 
 let host = null;
 /** The section on screen: the List (this file) or the Overview (pages/cluster-overview.js). */
@@ -1583,10 +1586,13 @@ function repoSection(c, d) {
       last: () => h('td', unlisted ? unlisted() : newest
         ? [statusPill(newest), ' ', h('span.muted', { title: `Snapshot ${newest.id} started ${dt(newest.start)}` }, `${clock(newest.start)} · ${ago(newest.start)}`)]
         : h('span.muted', 'none')),
-      // Unknown is not a figure: a size is shown only once every snapshot has been measured.
+      // Unknown is not a figure: the size once everything it needs is measured, else "at least"
+      // with why (the Snapshots page's Size column says the same), else not measured.
       // Its finished snapshots only (repoBytesOf): one still running is not in the figure.
       size: () => h('td.num', size !== null ? h('span.mono', { title: `${REPO_SIZE_INFO} ${sized.counted} finished snapshot(s)${sized.running ? `; ${sized.running} running, not counted` : ''}.` }, bytes(size))
-        : h('span.muted', { title: `Not every snapshot is measured yet. Press Measure on Snapshots › Backup disk; the server also measures new snapshots every ${EVERY_DAYS} days.` }, 'not measured')),
+        : sized && sized.counted && sized.atLeast !== null
+          ? h('span.muted', { title: `${repoMeasureText(sized, bytes)}.${repoMeasureLeft(sized) ? ` ${MEASURE_HINT}` : ''}` }, `≥ ${bytes(sized.atLeast)}`)
+          : h('span.muted', { title: `Not every snapshot is measured yet. ${MEASURE_HINT}` }, 'not measured')),
       actions: () => h('td.num', h('div.cl-acts',
         canOpenPage('snapshots')
           ? h('a.cl-lnk', { href: '#/snapshots', title: 'Open Snapshots: list, take, restore, delete, SLM policies',

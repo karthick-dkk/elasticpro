@@ -7,7 +7,7 @@
  *   - the listing the page holds (`data`, core/state.js) and the measured snapshot sizes (`sizes`,
  *     `repo/snapshot` → incremental bytes, and `totals` → total bytes; the server's,
  *     core/repo-size.js) — the size itself is core/volume.js repoBytesOf (the oldest kept
- *     successful snapshot's total plus what each other one added), the one definition the Clusters page
+ *     successful snapshot's total plus what each later one added), the one definition the Clusters page
  *     and Reports use too; a repository registered twice at one place counts once;
  *   - `capacity`, core/volume.js parseSize(cluster.backupCapacity), or null when it is not set;
  *   - `lines`, the node disk levels (core/alert-tuning.js diskLines: High 80 / Critical 90).

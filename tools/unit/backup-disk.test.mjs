@@ -1,7 +1,7 @@
 /**
  * Snapshots › Repositories › Backup disk (0.3.104): every figure on the card, from one place
  * (core/backup-disk.js over core/volume.js repoBytesOf: the oldest kept snapshot's total plus
- * what each other one added; the oldest successful one), and the server's measurements seeding the browser's cache
+ * what each later one added; the oldest successful one), and the server's measurements seeding the browser's cache
  * (core/repo-size.js). Unknown is never 0: a part sum is "at least", and free, used % and
  * "lasts" stay blank until the size and the capacity are both known.
  */
@@ -134,8 +134,8 @@ test('the base is the oldest SUCCESS snapshot: a partial or failed oldest one ma
   for (const state of ['PARTIAL', 'FAILED']) {
     const d = { ...dataOf(), snapshots: { daily: rows(state) } };
     const m = VOL.repoBytesOf(d, sizes, undefined, { totals });
-    // The base is s1 (the oldest SUCCESS); s2 adds its incremental.
-    assert.deepEqual([m.total, m.atLeast, m.notBase, m.counted, m.of], [null, 1000 + 300 + 100, 1, 3, 3], `${state} oldest: at least, never the size`);
+    // The base is s1 (the oldest SUCCESS); s2, older, is measured but not added: s1 usually holds what it wrote.
+    assert.deepEqual([m.total, m.atLeast, m.notBase, m.counted, m.of], [null, 1000 + 100, 1, 3, 3], `${state} oldest: at least, never the size`);
     assert.match(VOL.repoMeasureText(m, String), /the oldest kept snapshot is not successful/);
     const f = B.backupDisk({ data: d, sizes, totals, capacity: 10000, lines: LINES, now: NOW });
     assert.deepEqual([f.state, f.size, f.free, f.lasts], ['part', null, null, null], `${state} oldest: free and lasts blank`);
@@ -149,8 +149,86 @@ test('the base is the oldest SUCCESS snapshot: a partial or failed oldest one ma
     const cl = { snapshotStatus: async (_, id) => { asked.push(id); return { snapshots: [{ stats: { incremental: { size_in_bytes: 1 }, total: { size_in_bytes: 10 } } }] }; } };
     const cache = new Map([['daily/s0', 1], ['daily/s1', 1], ['daily/s2', 1]]);
     const m = await VOL.measureRepoBytes(cl, { ...dataOf(), snapshots: { daily: rows('PARTIAL') } }, { cache });
-    assert.deepEqual([asked, m.total, m.atLeast], [['s1'], null, 12]);
+    assert.deepEqual([asked, m.total, m.atLeast], [['s1'], null, 10 + 1], "s1's total and s0's added; s2's not");
   })();
+});
+
+test('the review\'s case: a partial snapshot whose file the next successful one reuses is not counted twice', () => {
+  // P (PARTIAL) wrote a = 100; S (SUCCESS) references a and b, 150 in all, adding b = 50. The repository holds 150.
+  const d = { ...dataOf(), snapshots: { daily: [{ id: 'S', status: 'SUCCESS', start: NOW - DAY }, { id: 'P', status: 'PARTIAL', start: NOW - 2 * DAY }] } };
+  const m = VOL.repoBytesOf(d, new Map([['daily/P', 100], ['daily/S', 50]]), undefined, { totals: new Map([['daily/P', 100], ['daily/S', 150]]) });
+  assert.deepEqual([m.total, m.atLeast, m.notBase], [null, 150, 1], 'at least 150, never 250');
+});
+
+/**
+ * A model repository with shards, partial and failed snapshots: every shard has its current files
+ * (new ones appear, merged ones go between snapshots); a snapshot of some indices references every
+ * file of each of their shards that it saved, and saves a shard unless that shard fails — all of
+ * them: SUCCESS; some: PARTIAL; none: FAILED. What it ADDED is the bytes of its files no kept
+ * snapshot had; deleting one frees the files no kept snapshot references. The real size is the
+ * bytes of the files the kept snapshots reference (files a failed delete leaves behind would only
+ * make it bigger).
+ */
+function shardModel(seed) {
+  let x = seed >>> 0;
+  const rnd = () => { x = (x + 0x6D2B79F5) >>> 0; let t = x; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  const pick = (n) => Math.floor(rnd() * n);
+  const bytes = new Map();
+  let next = 0;
+  const fresh = () => { const f = `f${next++}`; bytes.set(f, 1 + pick(1000)); return f; };
+  const SHARDS = 4;
+  const shards = Array.from({ length: SHARDS }, () => [fresh(), fresh()]);
+  const kept = [];
+  const held = () => new Set(kept.flatMap((s) => s.files));
+  const sum = (fs) => fs.reduce((t, f) => t + bytes.get(f), 0);
+  let start = 0, ids = 0;
+  const step = () => {
+    // The data moves on: new files, and sometimes a merge that replaces a shard's files.
+    for (let i = 0; i < SHARDS; i++) {
+      if (rnd() < 0.5) shards[i].push(fresh());
+      if (rnd() < 0.2) shards[i] = [fresh()];
+    }
+    const r = rnd();
+    if (r < 0.65 || !kept.length) {
+      // Two policies in one repository half the time (shards 0–1 and 2–3), else every index.
+      const set = rnd() < 0.5 ? [0, 1, 2, 3] : rnd() < 0.5 ? [0, 1] : [2, 3];
+      const saved = set.filter(() => rnd() >= 0.25);
+      const files = [...new Set(saved.flatMap((i) => shards[i]))];
+      const status = saved.length === set.length ? 'SUCCESS' : saved.length ? 'PARTIAL' : 'FAILED';
+      const there = held();
+      kept.push({ id: `s${ids++}`, start: ++start, status, files, inc: sum(files.filter((f) => !there.has(f))), total: sum(files) });
+    } else {
+      kept.splice(pick(kept.length), 1);     // deleted in any order, not only the oldest
+    }
+  };
+  return {
+    step,
+    truth: () => sum([...held()]),
+    formula: () => {
+      const data = { reposRead: true, repos: [{ name: 'r', type: 'fs', location: '/m' }], snapshotTotals: { r: { whole: true } },
+        snapshots: { r: kept.map((s) => ({ id: s.id, status: s.status, start: s.start })) } };
+      return VOL.repoBytesOf(data, new Map(kept.map((s) => [`r/${s.id}`, s.inc])), undefined,
+        { totals: new Map(kept.map((s) => [`r/${s.id}`, s.total])) });
+    },
+    kept,
+  };
+}
+
+test('across random sequences of snapshots, partial and failed ones and deletions: the size and "at least" never pass the real bytes', () => {
+  let exact = 0, atLeast = 0, noBase = 0;
+  for (let seed = 1; seed <= 400; seed++) {
+    const r = shardModel(seed);
+    for (let i = 0; i < 30; i++) {
+      r.step();
+      const m = r.formula(), real = r.truth();
+      const at = `seed ${seed} step ${i}: ${r.kept.map((s) => `${s.id}:${s.status}`).join(' ')}`;
+      if (m.total !== null) { exact++; assert.ok(m.total <= real, `${at}: size ${m.total} > real ${real}`); }
+      if (m.atLeast !== null) { atLeast++; assert.ok(m.atLeast <= real, `${at}: at least ${m.atLeast} > real ${real}`); }
+      if (r.kept.length && !r.kept.some((s) => s.status === 'SUCCESS')) noBase++;
+    }
+  }
+  // The paths were all taken: whole figures, "at least" ones, and repositories with no successful snapshot.
+  assert.ok(exact > 100 && atLeast > exact && noBase > 10, `exact ${exact}, at least ${atLeast}, no base ${noBase}`);
 });
 
 test('snapshots of different indices in one repository: the figure is lower, never higher', () => {
@@ -318,4 +396,33 @@ test('the server\'s measurements seed the browser cache, keyed as it keys them, 
   assert.equal(RS.seedSizes(map, null), 0);
   assert.match(RS.repoSizeError({ ok: false, kind: 'bad_message' }), /older than this page/);
   assert.match(RS.repoSizeError({ ok: false, kind: 'rate_limited', message: 'once a minute' }), /once a minute/);
+});
+
+test('Reports: a measurement that is not whole takes the place of an exact one, in the table and the CSV', async () => {
+  const R = await at('ui/js/reports/record.js');
+  R.keepRepoMeasure('prod', { total: 1500 });
+  assert.deepEqual([R.repoBytes.get('prod'), R.repoPartial.has('prod')], [1500, false]);
+  const part = { total: null, atLeast: 1100, notBase: 1 };
+  R.keepRepoMeasure('prod', part);
+  assert.deepEqual([R.repoBytes.has('prod'), R.repoPartial.get('prod')], [false, part], 'the old exact 1500 does not survive');
+  R.keepRepoMeasure('prod', { total: 1600 });
+  assert.deepEqual([R.repoBytes.get('prod'), R.repoPartial.has('prod')], [1600, false]);
+});
+
+test('what is shared with Play: the size, or "at least" in its place, or nothing measured', () => {
+  const whole = VOL.repoShareData({ total: 1500, atLeast: 1500, counted: 3, failed: 0 }, 1000);
+  assert.deepEqual(whole, { def: VOL.REPO_SIZE_DEF, bytes: 1500, atLeast: null, counted: 3, failed: 0, sizesAt: 1000 });
+  const part = VOL.repoShareData({ total: null, atLeast: 1100, counted: 3, failed: 0, notBase: 1 }, 1000);
+  assert.deepEqual([part.bytes, part.atLeast], [null, 1100], 'an "at least" is shared, so it replaces an exact size shared before');
+  const none = VOL.repoShareData({ total: null, atLeast: null, counted: 0, failed: 2 }, NaN);
+  assert.deepEqual([none.bytes, none.atLeast, none.sizesAt], [null, null, null]);
+});
+
+test('"at least" because the oldest kept snapshot failed says so, and does not send anyone to Measure', () => {
+  const d = { ...dataOf(), snapshots: { daily: [{ id: 'S', status: 'SUCCESS', start: NOW - DAY }, { id: 'P', status: 'FAILED', start: NOW - 2 * DAY }] } };
+  const m = VOL.repoBytesOf(d, new Map([['daily/P', 100], ['daily/S', 50]]), undefined, { totals: new Map([['daily/S', 150]]) });
+  assert.equal(VOL.repoMeasureLeft(m), false, 'every snapshot is measured: measuring again changes nothing');
+  assert.match(VOL.repoMeasureText(m, String), /measured 2 of 2 snapshots: at least 150 · the oldest kept snapshot is not successful/);
+  const short = VOL.repoBytesOf(d, new Map([['daily/S', 50]]), undefined, { totals: new Map([['daily/S', 150]]) });
+  assert.equal(VOL.repoMeasureLeft(short), true, 'P not measured yet');
 });

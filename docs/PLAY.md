@@ -307,11 +307,14 @@ late; none when none is) — about 54–58, from about 95.
   allowed for "delay") / `PLAY_SHARE_GET {kind, clusterIds?}` → newest per cluster.
   Size-capped (delay records ≤ 2,000 per cluster), kept 48 h, memory-light (on disk,
   `<data>/play/share/`). Cluster visibility applies.
-  A `repoSize` record's data is `{def, bytes, counted, failed, sizesAt}`: `def` is the
+  A `repoSize` record's data is `{def, bytes, atLeast, counted, failed, sizesAt}`: `def` is the
   definition the size was worked out by (`ui/js/core/volume.js` `REPO_SIZE_DEF`, 2 since
-  0.3.104: the oldest kept successful snapshot's total plus what each other snapshot added);
+  0.3.104: the oldest kept successful snapshot's total plus what each later snapshot added);
   Play shows no record without it (an older sum of the added bytes alone). `measuredAt` is when
   the figure was worked out; `sizesAt` when the snapshot sizes it rests on were measured.
+  `bytes` is the size when it is whole, else null with `atLeast` (null when nothing is
+  measured): Snapshots and Reports share that too, so a size that turned "at least" replaces the
+  exact one, and Play shows "≥ …" or "not measured", never the older exact figure.
 
 ### PLAY_STATE
 

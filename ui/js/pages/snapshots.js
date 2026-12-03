@@ -26,7 +26,7 @@ import { slmExempt, ulmLabel, ULM_WHY, clusterKindRev } from '../core/cluster-ki
 import { takeFocus, revealFocus } from '../core/focus.js';
 import { isOff, offText } from '../core/collection.js';
 import { listingTitle, listingEmptyText, repoOverview, openRepo, spanTitle, repoEmptyFacts } from '../core/snapshot-evidence.js';
-import { leftOutShort, leftOutText, repoBytesOf, repoMeasureText, sameLocation, REPO_SIZE_INFO, REPO_SIZE_DEF } from '../core/volume.js';
+import { leftOutShort, leftOutText, repoBytesOf, repoMeasureText, repoMeasureLeft, repoShareData, sameLocation, REPO_SIZE_INFO } from '../core/volume.js';
 import { backupDisk, capacityBytes, levelClass, whenText, objectStorage, RATE_DAYS } from '../core/backup-disk.js';
 import { seededSizeCache, sizesFrom, measureNow, getRepoSizes, EVERY_DAYS } from '../core/repo-size.js';
 import { diskLines } from '../core/alert-tuning.js';
@@ -497,14 +497,18 @@ function backupCard(c, d) {
   const repos = d.repos || [];
   const queued = e.measuring ? !!e.queued : !!(store && store.queued && !store.running);
   const running = e.measuring || !!(store && (store.running || store.queued));
-  // Play's backups slide shows the same figure (play/backups.js), shared when it is whole. The
-  // record's time is now, when this figure was worked out against the listing read now (the
-  // share keeps 48 h; the sizes are measured every few days); when the sizes themselves were
-  // measured goes with it, `sizesAt`, and Play says that one.
-  if (f.size !== null && store && store.measuredAt && !e.shared) {
-    e.shared = true;
-    sharePut('repoSize', c.id, Date.now(), { def: REPO_SIZE_DEF, bytes: f.size, counted: f.m.counted, failed: f.m.failed,
-      sizesAt: Number(store.measuredAt) }).catch(() => {});
+  // Play's backups slide shows the same figure (play/backups.js): the size when whole, else "at
+  // least" (or none), shared whenever it changes, so Play never keeps an exact size this page no
+  // longer has. The record's time is now, when this figure was worked out against the listing
+  // read now (the share keeps 48 h; the sizes are measured every few days); when the sizes
+  // themselves were measured goes with it, `sizesAt`, and Play says that one.
+  if (!e.loading && store && store.measuredAt) {
+    const data = repoShareData(f.m, Number(store.measuredAt));
+    const key = `${data.bytes}|${data.atLeast}|${data.sizesAt}`;
+    if (e.shared !== key) {
+      e.shared = key;
+      sharePut('repoSize', c.id, Date.now(), data).catch(() => {});
+    }
   }
   const sub = [repos.length > 1 ? `all ${repos.length} repositories together` : '',
     e.loading ? 'reading the measurements…' : store ? whenText(store) : e.why,
@@ -558,7 +562,7 @@ function backupBody(c, d, f, e, lines) {
     : f.added.perDay <= 0 ? `nothing was added in the last ${RATE_DAYS} days` : `estimate, at the last ${RATE_DAYS} days' rate`;
   return h('div',
     h('div.bk-tiles',
-      tileTitled(statTile(infoLabel('Repository size'), bytes(f.size), "oldest successful snapshot's full size + what the others added"), REPO_SIZE_INFO),
+      tileTitled(statTile(infoLabel('Repository size'), bytes(f.size), "oldest successful snapshot's full size + what later ones added"), REPO_SIZE_INFO),
       statTile('Capacity', bytes(f.capacity), 'Edit cluster › backupCapacity'),
       statTile('Free', f.free <= 0 ? 'none' : bytes(f.free), f.free < 0 ? `over by ${bytes(-f.free)}` : 'capacity − repository size'),
       tileTitled(statTile(`Added, last ${RATE_DAYS} days`, f.added.bytes === null ? 'not known' : bytes(f.added.bytes),
@@ -755,7 +759,7 @@ function repoSizeCell(d, r, l, sz, unknown, notKnown, twin = '') {
   const m = repoBytesOf(d, sz.inc, failedSet(sz), { only: r.name, totals: sz.total });
   const same = twin ? ` Same location as ${twin}: counted once on Backup disk.` : '';
   if (m.total !== null) return h('span', { title: `${num(m.counted)} snapshots measured${m.running ? `; ${m.running} running, not counted` : ''}.${same}` }, bytes(m.total), twin ? h('span.muted', ' (same location)') : null);
-  if (m.counted) return notMeasured(`≥ ${bytes(m.atLeast)}`, `${repoMeasureText(m, bytes)}. ${MEASURE_FIX}`);
+  if (m.counted) return notMeasured(`≥ ${bytes(m.atLeast)}`, `${repoMeasureText(m, bytes)}.${repoMeasureLeft(m) ? ` ${MEASURE_FIX}` : ''}`);
   if (m.failed) return notMeasured('not known', `${repoMeasureText(m, bytes)}. ${MEASURE_FIX}`);
   return notMeasured('not measured', `Not measured yet. ${MEASURE_FIX}`);
 }

@@ -1371,7 +1371,7 @@ await goOne('snapshots');
   ok(!heads.includes('Location'), 'snapshots: the Repositories table shows a Location column');
   ok(heads.includes('Where'), 'snapshots: the Repositories table has no "Where" column');
   const sizeHead = [...panel('Repositories').querySelectorAll('thead th')].find((x) => /^Size/.test(x.textContent.trim()));
-  ok(!!sizeHead && sizeHead.textContent.includes('ⓘ') && /The oldest kept successful snapshot's full size plus what each other snapshot added/.test(sizeHead.title || ''),
+  ok(!!sizeHead && sizeHead.textContent.includes('ⓘ') && /The oldest kept successful snapshot's full size plus what each later snapshot added/.test(sizeHead.title || ''),
     'snapshots: the Size header does not carry its meaning in its hover, with an ⓘ');
   ok(!/Snapshots share files|Where: /.test(panel('Repositories').textContent), 'snapshots: a footnote under Repositories is back');
 
@@ -7920,6 +7920,18 @@ if (viaFleet) {
       st.state.data.set(shown.id, was);
       st.invalidateAlerts(); st.bus.emit('data', shown.id);
       await settleFor(300);
+    }
+
+    // A size that turned "at least" (Snapshots and Reports share that too, bytes null): Play
+    // shows "≥ …" in place of the exact size shared before, never the old one.
+    {
+      const putL = await core({ type: 'PLAY_SHARE_PUT', kind: 'repoSize', clusterId: shown.id, measuredAt: Date.now(),
+        data: { def: REPO_SIZE_DEF, bytes: null, atLeast: 3 * 1024 ** 3, counted: 4, failed: 0, sizesAt: Date.now() - 86400000 } });
+      ok(putL.ok, `play: the core refused an "at least" repository size: ${JSON.stringify(putL)}`);
+      await go('overview'); await go('play'); await settleFor(3200);   // the sizes are read 2.5 s after opening
+      for (let i = 0; i < 14 && titleText() !== 'Backups'; i++) { key('ArrowRight'); await settleFor(100); }
+      ok(/≥ 3\.00 GB/.test(viewText()), `play: Backups does not show a shared "at least" size as "≥ …" (${titleText()})`);
+      ok(!/5\.00 GB/.test(viewText()), 'play: Backups still shows the exact size shared before it turned "at least"');
     }
 
     // a display link: no Exit, Escape stays

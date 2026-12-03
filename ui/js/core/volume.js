@@ -932,6 +932,18 @@ export function baseSnapshot(kept) {
  */
 export const REPO_SIZE_DEF = 2;
 
+/**
+ * What Snapshots and Reports share with Play for one cluster (PLAY_SHARE_PUT `repoSize`), from a
+ * repoBytesOf answer: the size when it is whole; else `bytes` null and "at least" (or null, when
+ * nothing is measured). Shared either way, so an exact figure shared earlier never outlives the
+ * page's own "at least". `sizesAt`: when the snapshot sizes were measured.
+ */
+export function repoShareData(m, sizesAt) {
+  const whole = !!m && m.total !== null;
+  return { def: REPO_SIZE_DEF, bytes: whole ? m.total : null, atLeast: whole || !m ? null : m.atLeast,
+    counted: m ? m.counted : 0, failed: m ? m.failed : 0, sizesAt: typeof sizesAt === 'number' && isFinite(sizesAt) ? sizesAt : null };
+}
+
 /** Where a repository keeps its data, as one key: its type and location (or bucket/base_path); '' when not said. */
 const placeKey = (r) => (r && r.location ? `${String(r.type || '').toLowerCase()}|${r.location}` : '');
 
@@ -951,17 +963,21 @@ export function sameLocation(repos) {
 }
 
 /** The ⓘ of a repository's size, on the Snapshots page's Size column and Backup disk's tile. */
-export const REPO_SIZE_INFO = "The oldest kept successful snapshot's full size plus what each other snapshot added. Elasticsearch does not report the space a repository uses on disk. Exact when the snapshots cover the same indices and old ones are deleted oldest first, as SLM retention does; otherwise it can only be too low (a snapshot in the middle deleted, or snapshots of different indices in one repository), and it leaves out files a failed delete left behind (Clean up removes them).";
+export const REPO_SIZE_INFO = "The oldest kept successful snapshot's full size plus what each later snapshot added. Elasticsearch does not report the space a repository uses on disk. Exact when the snapshots cover the same indices and old ones are deleted oldest first, as SLM retention does; otherwise it can only be too low (a snapshot in the middle deleted, or snapshots of different indices in one repository), and it leaves out files a failed delete left behind (Clean up removes them).";
 
 /**
  * The one definition of a repository's size, from what is already measured and nothing else (the
  * Clusters page, Reports, Play's backups and the Snapshots page's backup disk all read it): per
- * repository, the TOTAL bytes of its oldest kept SUCCESS snapshot (the base) plus every other
- * kept snapshot's INCREMENTAL bytes; summed over the repositories, a repository registered twice
+ * repository, the TOTAL bytes of its oldest kept SUCCESS snapshot (the base) plus the INCREMENTAL
+ * bytes of every kept snapshot taken after it; summed over the repositories, a repository registered twice
  * at one place counted once (sameLocation). REPO_SIZE_INFO says what that leaves out.
  *
  * When the oldest kept snapshot is not SUCCESS (PARTIAL, FAILED), or none is, the base may miss
- * files only deleted snapshots wrote: the figure is "at least" (`notBase`), never the size.
+ * files only deleted snapshots wrote: the figure is "at least" (`notBase`), never the size. The
+ * ones older than the base are measured but not added: the base usually references what they
+ * wrote, so adding it could pass the real size; "at least" is then a true lower bound. With no
+ * successful snapshot at all, every kept one's incremental is added: what each wrote new, no file
+ * twice, all of it still held.
  *
  * `sizes` is a Map of `repo/snapshot` → incremental bytes, `totals` one → total bytes; `failed`
  * the keys whose measurement failed. `only`, when given, limits it to one repository.
@@ -994,16 +1010,24 @@ export function repoBytesOf(data, sizes, failed = new Set(), { only = null, tota
     running += listing.rows.length - kept.length;
     const base = baseSnapshot(kept);
     if (kept.length && kept[0] !== base) notBase++;
+    let beforeBase = base !== null;
     for (const s of kept) {
       of++;
       const id = `${repo.name}/${s.id}`;
       const inc = num(sizes, id);
       if (s === base) {
+        beforeBase = false;
         // The base: everything it needs, the files other ones share with it included.
         const all = num(totals, id);
         if (isFinite(all)) { sum += all; low += all; counted++; continue; }
         oldestUnknown++;
         if (isFinite(inc)) low += inc; else if (failed && failed.has(id)) nFailed++;
+        continue;
+      }
+      if (beforeBase) {
+        // Older than the base (PARTIAL, FAILED): the base usually still holds what it wrote, so
+        // adding it could say more than the repository holds. Measured, never added.
+        if (isFinite(inc)) counted++; else if (failed && failed.has(id)) nFailed++;
         continue;
       }
       if (isFinite(inc)) { sum += inc; low += inc; counted++; } else if (failed && failed.has(id)) nFailed++;
@@ -1025,6 +1049,14 @@ export function repoMeasureText(m, fmt) {
   if (m.unlisted && m.unlisted.length) parts.push(`${plural(m.unlisted.length, 'repository', 'repositories')} not listed`);
   if (m.running) parts.push(`${plural(m.running, 'snapshot')} running, not counted`);
   return parts.join(' · ');
+}
+/**
+ * Whether measuring again could make a measurement that is not whole whole (something listed is
+ * not measured, or could not be read); false when it is "at least" only for what measuring cannot
+ * change: an oldest kept snapshot that is not successful.
+ */
+export function repoMeasureLeft(m) {
+  return !!m && (m.counted < m.of || m.failed > 0 || m.oldestUnknown > 0);
 }
 function round1(v) { return v === null || v === undefined || !isFinite(v) ? null : Math.round(v * 10) / 10; }
 function floorOrNull(v) { return v === null || v === undefined || !isFinite(v) ? null : Math.floor(v); }

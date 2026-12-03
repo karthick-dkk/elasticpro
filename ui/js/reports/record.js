@@ -127,6 +127,16 @@ export const repoBytes = new Map();
 /** The last measurement that was not whole (core/volume.js measureRepoBytes), per cluster. */
 export const repoPartial = new Map();
 
+/**
+ * Keep a cluster's measurement (core/volume.js measureRepoBytes) as the one figure it is: whole,
+ * the size (and no "at least" with it); not whole, "at least" — and an exact size an earlier
+ * measurement left goes, or the table and the CSV would still show it.
+ */
+export function keepRepoMeasure(id, m) {
+  if (m && m.total !== null) { repoBytes.set(id, m.total); repoPartial.delete(id); }
+  else { repoBytes.delete(id); if (m) repoPartial.set(id, m); else repoPartial.delete(id); }
+}
+
 /* ------------------------------- one row per cluster ------------------------------- */
 
 /**

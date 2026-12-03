@@ -68,9 +68,13 @@ function row(ctx, r, strip) {
   const { c, d, state } = r;
   const repo = ctx.repoSize.get(c.id);
   // The size as worked out (repoBytesOf); when its snapshot sizes were measured, in its hover.
-  const size = repo && repo.bytes !== null && repo.bytes !== undefined
-    ? h('span', { title: repo.sizesAt ? `Snapshot sizes measured ${ago(repo.sizesAt)}` : '' }, bytes(repo.bytes))
-    : unknown('not measured', 'Measured on Snapshots › Backup disk, Reports (Measure size) or by the scraper');
+  // Not whole: "at least", as Snapshots › Backup disk says it, never a figure it no longer has.
+  const when = repo && repo.sizesAt ? `Snapshot sizes measured ${ago(repo.sizesAt)}` : '';
+  const size = repo && typeof repo.bytes === 'number'
+    ? h('span', { title: when }, bytes(repo.bytes))
+    : repo && typeof repo.atLeast === 'number'
+      ? h('span', { title: `At least: not every figure the size needs is known, or the oldest kept snapshot is not successful; Snapshots › Backup disk says which.${when ? ` ${when}.` : ''}` }, `≥ ${bytes(repo.atLeast)}`)
+      : unknown('not measured', 'Measured on Snapshots › Backup disk, Reports (Measure size) or by the scraper');
   if (state === 'ulm') {
     const k = clusterKind(c);
     return h('div.pl-bkrow', { dataset: { cluster: c.id } }, h('b', c.name), h('span.pl-bkwide', h('span.pl-pill.blue', `ULM${k.ulm.bucket ? ` · s3 ${k.ulm.bucket}` : ''}`),

@@ -521,8 +521,10 @@ async function loadRepoSizes() {
     const d = r.data || {};
     // Worked out by another definition (a sum of the added bytes alone, before 0.3.104): too low, not shown.
     if (d.def !== REPO_SIZE_DEF) { repoSize.delete(id); continue; }
+    // The size when whole; else "at least" (or nothing): never an older exact figure.
     const b = typeof d.bytes === 'number' ? d.bytes : null;
-    repoSize.set(id, { measuredAt: r.measuredAt, sizesAt: typeof d.sizesAt === 'number' ? d.sizesAt : null, bytes: b });
+    const low = b === null && typeof d.atLeast === 'number' ? d.atLeast : null;
+    repoSize.set(id, { measuredAt: r.measuredAt, sizesAt: typeof d.sizesAt === 'number' ? d.sizesAt : null, bytes: b, atLeast: low });
   }
   draw();
 }

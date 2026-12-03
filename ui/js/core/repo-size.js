@@ -6,7 +6,7 @@
  * The server keeps per snapshot what it added to the repository (`incremental`) and everything it
  * needs to restore (`total`). It keeps no sum: the pages work the size out against the listing
  * they hold (core/volume.js repoBytesOf — the one definition of a repository's size: the oldest
- * kept successful snapshot's total plus what each other one added). The browser's own per-snapshot cache
+ * kept successful snapshot's total plus what each later one added). The browser's own per-snapshot cache
  * (lib/idb.js repoSizeCache, which the Clusters page and Reports read and fill) is seeded from
  * what the server holds, both figures, so all of them say the same.
  */
