@@ -1371,7 +1371,7 @@ await goOne('snapshots');
   ok(!heads.includes('Location'), 'snapshots: the Repositories table shows a Location column');
   ok(heads.includes('Where'), 'snapshots: the Repositories table has no "Where" column');
   const sizeHead = [...panel('Repositories').querySelectorAll('thead th')].find((x) => /^Size/.test(x.textContent.trim()));
-  ok(!!sizeHead && sizeHead.textContent.includes('ⓘ') && /one snapshot alone is not this big/.test(sizeHead.title || ''),
+  ok(!!sizeHead && sizeHead.textContent.includes('ⓘ') && /The oldest kept snapshot's full size plus what each later snapshot added/.test(sizeHead.title || ''),
     'snapshots: the Size header does not carry its meaning in its hover, with an ⓘ');
   ok(!/Snapshots share files|Where: /.test(panel('Repositories').textContent), 'snapshots: a footnote under Repositories is back');
 
@@ -1391,10 +1391,10 @@ await goOne('snapshots');
       const shownId = (await load('core/state.js')).state.selected;
       ok(asked.length === 1 && asked[0].clusterId === shownId, `snapshots: Measure sent ${asked.length} REPO_SIZE_RUN for ${asked[0] && asked[0].clusterId}, page shows ${shownId}`);
       const after = panel('Backup disk') && panel('Backup disk').querySelector('button[data-act="measure-backup"]');
-      ok(!!after && (after.disabled || /Measuring/.test(after.textContent) || doc.querySelector('.toast')),
+      ok(!!after && (after.disabled || /Measuring|Queued/.test(after.textContent) || doc.querySelector('.toast')),
         'snapshots: Measure neither shows the measurement running nor says why not');
-      await settleFor(1800);   // the card looks at the measurement every 1.5 s
-      ok(sent.slice(n).some((m) => m.type === 'REPO_SIZE_GET'), 'snapshots: Measure does not follow the measurement (REPO_SIZE_GET)');
+      await settleFor(3300);   // the card looks at the measurement every 3 s, in the light form
+      ok(sent.slice(n).some((m) => m.type === 'REPO_SIZE_GET' && m.statusOnly === true), 'snapshots: Measure does not follow the measurement (REPO_SIZE_GET statusOnly)');
     }
   }
 

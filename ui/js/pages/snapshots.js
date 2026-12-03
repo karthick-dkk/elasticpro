@@ -26,7 +26,7 @@ import { slmExempt, ulmLabel, ULM_WHY, clusterKindRev } from '../core/cluster-ki
 import { takeFocus, revealFocus } from '../core/focus.js';
 import { isOff, offText } from '../core/collection.js';
 import { listingTitle, listingEmptyText, repoOverview, openRepo, spanTitle, repoEmptyFacts } from '../core/snapshot-evidence.js';
-import { leftOutShort, leftOutText, repoBytesOf, repoMeasureText } from '../core/volume.js';
+import { leftOutShort, leftOutText, repoBytesOf, repoMeasureText, sameLocation, REPO_SIZE_INFO } from '../core/volume.js';
 import { backupDisk, capacityBytes, levelClass, whenText, objectStorage, RATE_DAYS } from '../core/backup-disk.js';
 import { seededSizeCache, sizesFrom, measureNow, getRepoSizes, EVERY_DAYS } from '../core/repo-size.js';
 import { diskLines } from '../core/alert-tuning.js';
@@ -442,7 +442,7 @@ function sizesOf(c) {
     cache.ready.then(() => {
       if (sized.get(c.id) !== e) return;
       const s = sizesFrom(cache.server);
-      Object.assign(e, { loading: false, store: cache.server, inc: cache.map, total: s.total, failed: s.failed,
+      Object.assign(e, { loading: false, store: cache.server, inc: cache.map, total: cache.totals, failed: s.failed,
         why: cache.server ? '' : cache.serverWhy || 'the measurements kept on the server could not be read' });
       bump();
     });
@@ -452,8 +452,8 @@ function sizesOf(c) {
 
 const failedSet = (e) => new Set(e.failed.keys());
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-/** How often a Measure in progress is looked at, and for how long at most. */
-const MEASURE_POLL_MS = 1500;
+/** How often a Measure in progress is looked at (the light status form), and for how long at most. */
+const MEASURE_POLL_MS = 3000;
 const MEASURE_WAIT_MS = 25 * 60000;
 
 /** Measure: the core measures this cluster's snapshots not measured yet; the card follows it. */
@@ -465,12 +465,14 @@ async function measure(c) {
     toast(`Backup disk: ${r.why}`, r.kind === 'rate_limited' || r.kind === 'already_running' ? 'warn' : 'err', 8000, { meta: c.name });
     if (r.kind !== 'already_running') return;
   }
-  e.measuring = true; bump();
+  e.measuring = true; e.queued = false; bump();
   const until = Date.now() + MEASURE_WAIT_MS;
   while (Date.now() < until && onScreen()) {
     await sleep(MEASURE_POLL_MS);
-    const g = await getRepoSizes(c.id);
-    if (!g.ok || !g.store.running) break;
+    const g = await getRepoSizes(c.id, { statusOnly: true });
+    if (!g.ok || !(g.store.running || g.store.queued)) break;
+    // Queued behind another cluster: said so, not "Measuring…".
+    if (e.queued !== !!g.store.queued) { e.queued = !!g.store.queued; bump(); }
   }
   sized.delete(c.id);
   bump();
@@ -491,9 +493,10 @@ function backupCard(c, d) {
   const e = sizesOf(c);
   const store = e.store;
   const lines = diskLines(state.defaults);
-  const f = backupDisk({ data: d, sizes: e.inc, failed: failedSet(e), capacity: capacityBytes(c), lines });
+  const f = backupDisk({ data: d, sizes: e.inc, totals: e.total, failed: failedSet(e), capacity: capacityBytes(c), lines });
   const repos = d.repos || [];
-  const running = e.measuring || !!(store && store.running);
+  const queued = e.measuring ? !!e.queued : !!(store && store.queued && !store.running);
+  const running = e.measuring || !!(store && (store.running || store.queued));
   // Play's backups slide shows the same figure (play/backups.js), shared when it is whole.
   if (f.size !== null && store && store.measuredAt && !e.shared) {
     e.shared = true;
@@ -503,7 +506,7 @@ function backupCard(c, d) {
     e.loading ? 'reading the measurements…' : store ? whenText(store) : e.why,
     f.m.of ? `${num(f.m.counted)} of ${num(f.m.of)}${f.m.more ? '+' : ''} snapshots` : ''].filter(Boolean).join(' · ');
   const off = isOff(c, 'snapshots');
-  const label = running ? 'Measuring…' : f.state === 'part' ? 'Measure the rest' : f.state === 'notMeasured' ? 'Measure' : 'Measure again';
+  const label = queued ? 'Queued…' : running ? 'Measuring…' : f.state === 'part' ? 'Measure the rest' : f.state === 'notMeasured' ? 'Measure' : 'Measure again';
   const cap = store && store.capPerRun ? store.capPerRun : null;
   const btn = h('button.btn.sm', { type: 'button', 'data-act': 'measure-backup', disabled: running || off || !repos.length,
     title: off ? `${offText('snapshots')}.` : !repos.length ? 'No repository to measure'
@@ -551,11 +554,11 @@ function backupBody(c, d, f, e, lines) {
     : f.added.perDay <= 0 ? `nothing was added in the last ${RATE_DAYS} days` : `estimate, at the last ${RATE_DAYS} days' rate`;
   return h('div',
     h('div.bk-tiles',
-      statTile('Repository size', bytes(f.size), "sum of each snapshot's added data"),
+      tileTitled(statTile(infoLabel('Repository size'), bytes(f.size), "oldest snapshot's full size + what later ones added"), REPO_SIZE_INFO),
       statTile('Capacity', bytes(f.capacity), 'Edit cluster › backupCapacity'),
       statTile('Free', f.free <= 0 ? 'none' : bytes(f.free), f.free < 0 ? `over by ${bytes(-f.free)}` : 'capacity − repository size'),
-      statTile(`Added, last ${RATE_DAYS} days`, f.added.bytes === null ? 'not known' : bytes(f.added.bytes),
-        f.added.perDay !== null ? `about ${bytes(f.added.perDay)} a day` : f.added.why),
+      tileTitled(statTile(`Added, last ${RATE_DAYS} days`, f.added.bytes === null ? 'not known' : bytes(f.added.bytes),
+        f.added.perDay !== null ? `about ${bytes(f.added.perDay)} a day` : f.added.why), [f.added.note, f.added.perDay === null ? f.added.why : ''].filter(Boolean).join(' · ')),
       statTile('Free space lasts', f.lasts === null ? 'not known' : f.lasts === 0 ? 'no free space' : `about ${plural(f.lasts, 'day')}`, lastsWhy)),
     h('div.bk-bar',
       h('div.bk-bar-head', h(`span.bk-used.${levelClass(f.level)}`, `${word}Used ${Math.round(pct)} %${running}`), h('span.muted', levels)),
@@ -627,9 +630,11 @@ function openedRepoLine(c, d, repos, selected) {
   const r = repos.find((x) => x.name === selected);
   if (!r) return null;
   const e = sizesOf(c);
-  const m = repoBytesOf(d, e.inc, failedSet(e), { only: r.name });
+  const m = repoBytesOf(d, e.inc, failedSet(e), { only: r.name, totals: e.total });
   const size = m.total !== null ? `${bytes(m.total)} (all measured)` : m.counted ? repoMeasureText(m, bytes) : '';
-  return h('span.muted.bk-repo-line', { style: { fontSize: '12px' } }, [r.type, r.location, size].filter(Boolean).join(' · '));
+  const twin = sameLocation(repos).get(r.name);
+  return h('span.muted.bk-repo-line', { style: { fontSize: '12px' } },
+    [r.type, r.location, twin ? `same location as ${twin}` : '', size].filter(Boolean).join(' · '));
 }
 
 /** The strip and what it says: days in the server's zone, today not judged, unread days not called missing. */
@@ -659,7 +664,9 @@ function availabilityBody(listing) {
 function repoTable(c, d, repos) {
   const open = (name) => { ui.open[c.id] = name; ui.page[c.id] = 0; draw(); };
   const sz = sizesOf(c);
+  const twins = sameLocation(repos);
   const trs = repos.map((r) => {
+    const twin = twins.get(r.name) || '';
     const l = repoListing(d, r);
     const o = repoOverview(r, l.rows, d.slm || []);
     const st = o.newest ? String(o.newest.status || '').toUpperCase() : '';
@@ -679,10 +686,12 @@ function repoTable(c, d, repos) {
           title: `Open ${r.name}: its snapshots`, onclick: (e) => { e.preventDefault(); open(r.name); } }, r.name),
         r.error ? h('div.muted', { style: { fontSize: '11px', color: 'var(--critical-ink)' }, title: hideAddress(r.error, c) }, 'unreadable') : null),
       h('td', pill(r.type || '?', 'grey')),
-      h('td.mono.trunc.bk-where', { title: r.location ? `${objectStorage(r) ? 'Bucket' : 'Location'}: ${r.location}` : 'Not in the repository settings' }, r.location || '–'),
+      h('td.mono.trunc.bk-where', { title: (r.location ? `${objectStorage(r) ? 'Bucket' : 'Location'}: ${r.location}` : 'Not in the repository settings')
+          + (twin ? `. The same place as ${twin}: the same files, counted once on Backup disk.` : '') },
+        r.location || '–', twin ? h('div.muted', { style: { fontSize: '11px' } }, `same location as ${twin}`) : null),
       h('td.num', o.count === null ? unknown(notKnown)
         : l.cut ? h('span', { title: `The ${cutText(l)} snapshots were read` }, l.total === null ? `${num(o.count)}+` : `${num(o.count)} of ${num(l.total)}`) : num(o.count)),
-      h('td.num.nowrap', repoSizeCell(d, r, l, sz, unknown, notKnown)),
+      h('td.num.nowrap', repoSizeCell(d, r, l, sz, unknown, notKnown, twin)),
       h('td.nowrap', { style: { fontSize: '11.5px' } }, o.newest
         ? h('div', { style: { display: 'flex', gap: '6px', alignItems: 'center' } }, pill(st || '?', cls),
             h('span', { title: dt(o.newest.start) }, ago(o.newest.start)))
@@ -707,7 +716,7 @@ function repoTable(c, d, repos) {
         ], { title: `Actions for ${r.name}` }))));
   });
   return table(['Repository', 'Type', 'Where', 'Snapshots',
-    { label: infoLabel('Size'), num: true, title: "The data this repository's snapshots added. Snapshots share files, so one snapshot alone is not this big." },
+    { label: infoLabel('Size'), num: true, title: REPO_SIZE_INFO },
     'Newest snapshot', 'Data span', 'SLM policies', ''], trs, {
     emptyText: !noRepository(d) ? empty(unreadableReason(c) ? `Repositories not read: ${unreadableReason(c)}`
       : d.reachable === false && d.updatedAt ? 'Repositories not read: the cluster is not answering' : 'Repositories not read yet')
@@ -725,12 +734,23 @@ function infoLabel(text) {
   return h('span', text, ' ', h('span.th-i', { 'aria-hidden': 'true' }, 'ⓘ'));
 }
 
-/** One repository's size: the sum when every finished snapshot is measured, "at least" when some are, else why not. */
-function repoSizeCell(d, r, l, sz, unknown, notKnown) {
+/** Tiles carry their why in their hover. */
+function tileTitled(tile, title) {
+  if (title && tile && tile.setAttribute) tile.setAttribute('title', title);
+  return tile;
+}
+
+/**
+ * One repository's size (core/volume.js repoBytesOf): whole when every figure it needs is
+ * measured, "at least" when some are, else why not. A repository at the same place as another
+ * says so: the same files, counted once on Backup disk.
+ */
+function repoSizeCell(d, r, l, sz, unknown, notKnown, twin = '') {
   if (!l.rows) return unknown(notKnown);
   if (sz.loading) return notMeasured('…', 'Reading the measured sizes');
-  const m = repoBytesOf(d, sz.inc, failedSet(sz), { only: r.name });
-  if (m.total !== null) return h('span', { title: `${num(m.counted)} snapshots measured${m.running ? `; ${m.running} running, not counted` : ''}` }, bytes(m.total));
+  const m = repoBytesOf(d, sz.inc, failedSet(sz), { only: r.name, totals: sz.total });
+  const same = twin ? ` Same location as ${twin}: counted once on Backup disk.` : '';
+  if (m.total !== null) return h('span', { title: `${num(m.counted)} snapshots measured${m.running ? `; ${m.running} running, not counted` : ''}.${same}` }, bytes(m.total), twin ? h('span.muted', ' (same location)') : null);
   if (m.counted) return notMeasured(`≥ ${bytes(m.atLeast)}`, `${repoMeasureText(m, bytes)}. ${MEASURE_FIX}`);
   if (m.failed) return notMeasured('not known', `${repoMeasureText(m, bytes)}. ${MEASURE_FIX}`);
   return notMeasured('not measured', `Not measured yet. ${MEASURE_FIX}`);

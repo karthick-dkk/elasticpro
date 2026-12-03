@@ -126,7 +126,7 @@ test('columns: all eleven by default, Snapshot cannot be hidden, the rest can', 
   assert.equal(shownColumns().length, 11);
   const shown = shownColumns(['ended', 'shards', 'snapshot']);
   assert.deepEqual(shown.map((c) => c.key), ['snapshot', 'status', 'taken', 'duration', 'indices', 'added', 'holds', 'cover', 'failed']);
-  assert.ok(SNAPSHOT_COLUMNS.find((c) => c.key === 'added').title.includes('sum of these'), 'the meaning is in the header, not under the table');
-  assert.ok(SNAPSHOT_COLUMNS.find((c) => c.key === 'holds').title.includes('Not added up'));
+  assert.ok(SNAPSHOT_COLUMNS.find((c) => c.key === 'added').title.includes('after the oldest kept one'), 'the meaning is in the header, not under the table');
+  assert.ok(SNAPSHOT_COLUMNS.find((c) => c.key === 'holds').title.includes("Only the oldest kept snapshot's counts"));
   assert.equal(shown[0].key, 'snapshot', 'the fixed column stays even when asked off');
 });

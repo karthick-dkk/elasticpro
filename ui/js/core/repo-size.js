@@ -4,10 +4,11 @@
  * so every viewer sees the same figure.
  *
  * The server keeps per snapshot what it added to the repository (`incremental`) and everything it
- * needs to restore (`total`). It keeps no sum: the pages add the incremental bytes up against the
- * listing they hold (core/volume.js repoBytesOf — the one definition of a repository's size). The
- * browser's own per-snapshot cache (lib/idb.js repoSizeCache, which the Clusters page and Reports
- * read and fill) is seeded from what the server holds, so all of them say the same.
+ * needs to restore (`total`). It keeps no sum: the pages work the size out against the listing
+ * they hold (core/volume.js repoBytesOf — the one definition of a repository's size: the oldest
+ * kept snapshot's total plus what each later one added). The browser's own per-snapshot cache
+ * (lib/idb.js repoSizeCache, which the Clusters page and Reports read and fill) is seeded from
+ * what the server holds, both figures, so all of them say the same.
  */
 
 import { bridge } from './transport.js';
@@ -25,10 +26,13 @@ export function repoSizeError(res) {
   return res.message || res.kind || 'no answer from the server';
 }
 
-/** `{ok: true, store}` (the core's answer) or `{ok: false, why}` for one cluster. */
-export async function getRepoSizes(clusterId) {
+/**
+ * `{ok: true, store}` (the core's answer) or `{ok: false, why}` for one cluster. `statusOnly`:
+ * the light form a Measure in progress polls — running, queued, measuredAt, lastRun; no sizes.
+ */
+export async function getRepoSizes(clusterId, { statusOnly = false } = {}) {
   let res;
-  try { res = await bridge({ type: 'REPO_SIZE_GET', clusterId }); } catch (e) { res = { ok: false, message: e && e.message }; }
+  try { res = await bridge(statusOnly ? { type: 'REPO_SIZE_GET', clusterId, statusOnly: true } : { type: 'REPO_SIZE_GET', clusterId }); } catch (e) { res = { ok: false, message: e && e.message }; }
   if (res && res.ok) return { ok: true, store: res };
   return { ok: false, why: repoSizeError(res) };
 }
@@ -62,14 +66,16 @@ export function sizesFrom(store) {
 }
 
 /**
- * Put the server's measurements into a browser cache map (`repo/snapshot` → bytes). The server's
- * figure wins over one the browser measured itself (they are the same _status number; the server's
- * is the one everybody sees). Returns how many entries it put.
+ * Put the server's measurements into a browser cache: `map` (`repo/snapshot` → incremental bytes)
+ * and, when given, `totals` (→ total bytes). The server's figure wins over one the browser
+ * measured itself (they are the same _status numbers; the server's is the one everybody sees).
+ * Returns how many incremental entries it put.
  */
-export function seedSizes(map, store) {
-  const { inc } = sizesFrom(store);
+export function seedSizes(map, store, totals = null) {
+  const { inc, total } = sizesFrom(store);
   let n = 0;
   for (const [k, v] of inc) { if (map.get(k) !== v) { map.set(k, v); n++; } }
+  if (totals) for (const [k, v] of total) totals.set(k, v);
   return n;
 }
 
@@ -84,7 +90,7 @@ export function seededSizeCache(clusterId) {
   cache.serverWhy = '';
   const own = cache.ready;
   cache.ready = Promise.all([own, getRepoSizes(clusterId)]).then(([, s]) => {
-    if (s.ok) { cache.server = s.store; seedSizes(cache.map, s.store); } else cache.serverWhy = s.why;
+    if (s.ok) { cache.server = s.store; seedSizes(cache.map, s.store, cache.totals); } else cache.serverWhy = s.why;
   }).catch(() => {});
   return cache;
 }

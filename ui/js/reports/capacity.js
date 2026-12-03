@@ -70,9 +70,9 @@ export function capacityArrive(list, redrawFn) {
 export function capacityReset() { asked = ''; }
 
 /**
- * Repository size is not a number Elasticsearch reports: the sum of each snapshot's
- * incremental bytes, one _status call per snapshot, behind a button and cached per snapshot
- * (core/volume.js measureRepoBytes, the Clusters page's same figure).
+ * Repository size is not a number Elasticsearch reports: the oldest kept snapshot's total
+ * plus what each later one added, one _status call per snapshot, behind a button and cached
+ * per snapshot (core/volume.js measureRepoBytes / repoBytesOf, the Clusters page's same figure).
  */
 async function measureRepos(c) {
   const cl = client(c.id);
@@ -83,7 +83,7 @@ async function measureRepos(c) {
   const cache = seededSizeCache(c.id);
   try {
     await cache.ready;
-    const m = await measureRepoBytes(cl, d, { cache: cache.map });
+    const m = await measureRepoBytes(cl, d, { cache: cache.map, totals: cache.totals });
     ({ counted, failed } = m);
     // Only a whole measurement is the repository's size; a short one is shown as "at least".
     if (m.total !== null) { repoBytes.set(c.id, m.total); repoPartial.delete(c.id); }

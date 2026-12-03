@@ -107,17 +107,26 @@ test('a breakdown with a row nobody measured has no shares', () => {
 });
 
 test('the repository size is whole or it is "at least": the cap limits calls, the cached ones are free', async () => {
-  const snaps = Array.from({ length: 5 }, (_, i) => ({ id: `s${i}`, status: 'SUCCESS' }));
+  // Newest first, as a listing comes; s0 is the oldest.
+  const snaps = Array.from({ length: 5 }, (_, i) => ({ id: `s${i}`, status: 'SUCCESS', start: (i + 1) * 1000 })).reverse();
   const data = { reposRead: true, repos: [{ name: 'r' }], snapshots: { r: snaps }, snapshotTotals: { r: { whole: true } } };
   let calls = 0;
-  const cl = { snapshotStatus: async () => { calls++; return { snapshots: [{ stats: { incremental: { size_in_bytes: 10 } } }] }; } };
-  const cache = new Map();
-  const first = await VOL.measureRepoBytes(cl, data, { cap: 3, cache });
-  assert.deepEqual([first.total, first.atLeast, first.counted, first.of, calls], [null, 30, 3, 5, 3]);
-  assert.equal(VOL.repoMeasureText(first, (n) => `${n} B`), 'measured 3 of 5 snapshots: at least 30 B');
-  const second = await VOL.measureRepoBytes(cl, data, { cap: 3, cache });
-  assert.deepEqual([second.total, second.counted, calls], [50, 5, 5]);
+  const asked = [];
+  const cl = { snapshotStatus: async (_, id) => { calls++; asked.push(id); return { snapshots: [{ stats: { incremental: { size_in_bytes: 10 }, total: { size_in_bytes: 100 } } }] }; } };
+  const cache = new Map(), totals = new Map();
+  const first = await VOL.measureRepoBytes(cl, data, { cap: 3, cache, totals });
+  // The oldest's total (100) and what s1, s2 added.
+  assert.deepEqual([first.total, first.atLeast, first.counted, first.of, calls], [null, 120, 3, 5, 3]);
+  assert.deepEqual(asked, ['s0', 's1', 's2'], 'oldest first: its total is the base of the size');
+  assert.equal(VOL.repoMeasureText(first, (n) => `${n} B`), 'measured 3 of 5 snapshots: at least 120 B');
+  const second = await VOL.measureRepoBytes(cl, data, { cap: 3, cache, totals });
+  assert.deepEqual([second.total, second.counted, calls], [140, 5, 5]);
   assert.equal(VOL.repoMeasureText(second, String), '');
+  // A cache from before totals were kept: every snapshot's added bytes, no total. Only the oldest is asked again.
+  const old = new Map(snaps.map((x) => [`r/${x.id}`, 10]));
+  const before = calls;
+  const again = await VOL.measureRepoBytes(cl, data, { cap: 3, cache: old });
+  assert.deepEqual([again.total, calls - before, asked.at(-1)], [140, 1, 's0']);
   const noSize = await VOL.measureRepoBytes({ snapshotStatus: async () => ({ snapshots: [{}] }) }, data, {});
   assert.deepEqual([noSize.total, noSize.failed], [null, 5], 'an answer without a size is not a size of 0');
   const unlisted = await VOL.measureRepoBytes(cl, { ...data, snapshots: {} }, {});

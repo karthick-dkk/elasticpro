@@ -245,10 +245,18 @@ await runAutomation();
 
 // The Volume report's Client plan, one row per client (cluster), from the same
 // CLIENT_COLUMNS the page draws — a figure in Zabbix and on the page are one calculation.
+// `repo/snapshot` → incremental bytes, and → total bytes (the oldest kept snapshot's total is part
+// of a repository's size, core/volume.js repoBytesOf). On disk {inc, total}; a file from before
+// totals were kept is the flat incremental map.
 const repoCache = new Map();
+const repoTotals = new Map();
 if (repoCachePath) {
-  try { for (const [k, v] of Object.entries(JSON.parse(fs.readFileSync(repoCachePath, 'utf8')))) repoCache.set(k, v); }
-  catch { /* first run, or unreadable: measure afresh */ }
+  try {
+    const kept = JSON.parse(fs.readFileSync(repoCachePath, 'utf8'));
+    const two = kept && typeof kept.inc === 'object' && typeof kept.total === 'object';
+    for (const [k, v] of Object.entries(two ? kept.inc : kept)) repoCache.set(k, v);
+    if (two) for (const [k, v] of Object.entries(kept.total)) repoTotals.set(k, v);
+  } catch { /* first run, or unreadable: measure afresh */ }
 }
 const plan = [];
 for (const c of activeClusters()) {
@@ -256,7 +264,7 @@ for (const c of activeClusters()) {
   let repoBytes = null;
   if (measureRepos && data.reachable) {
     try {
-      const m = await measureRepoBytes(client(c.id), data, { cache: repoCache });
+      const m = await measureRepoBytes(client(c.id), data, { cache: repoCache, totals: repoTotals });
       repoBytes = m.total;
       // A short sum is not the repository's size: the backup figures stay unknown until it is whole.
       if (m.total === null) problems.push(`${c.name}: backup figures not sent, ${repoMeasureText(m, (n) => `${(n / 1024 ** 3).toFixed(1)} GB`)}`);
@@ -303,7 +311,7 @@ if (memoryPath) {
   saveMemory();
 }
 if (repoCachePath) {
-  try { fs.writeFileSync(repoCachePath, JSON.stringify(Object.fromEntries(repoCache))); }
+  try { fs.writeFileSync(repoCachePath, JSON.stringify({ inc: Object.fromEntries(repoCache), total: Object.fromEntries(repoTotals) })); }
   catch (e) { problems.push(`cannot write ${repoCachePath}: ${e.message || e}`); }
 }
 

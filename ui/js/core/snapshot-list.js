@@ -92,8 +92,8 @@ export const SNAPSHOT_COLUMNS = [
   { key: 'indices', label: 'Indices', sort: 'indices' },
   // What each snapshot takes on the backup disk (core/repo-size.js, measured by the core): the
   // meaning is in the header's hover, not in a line under the table (owner, 2026-12-02).
-  { key: 'added', label: 'Added', num: true, title: 'The new data this snapshot wrote to the repository. The repository size is the sum of these.' },
-  { key: 'holds', label: 'Holds in all', num: true, title: 'Everything this snapshot needs to restore, shared files included. Not added up.' },
+  { key: 'added', label: 'Added', num: true, title: 'The new data this snapshot wrote to the repository. The repository size adds this up for every snapshot after the oldest kept one.' },
+  { key: 'holds', label: 'Holds in all', num: true, title: "Everything this snapshot needs to restore, shared files included. Only the oldest kept snapshot's counts toward the repository size; the later ones share it." },
   { key: 'cover', label: 'Data inside covers', sort: 'cover' },
   { key: 'shards', label: 'Shards ok', num: true },
   { key: 'failed', label: 'Failed', num: true },

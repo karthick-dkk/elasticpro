@@ -1155,17 +1155,28 @@ per snapshot `{start, state, incremental, total, measuredAt, error}` — `increm
 snapshot added to the repository (`stats.incremental.size_in_bytes`), `total` everything it needs
 to restore (`stats.total.size_in_bytes`). An answer without a size is an `error`, never 0.
 
-The file keeps **no sum**. A repository's size is the sum of the incremental bytes of its
-finished snapshots, worked out once, in the browser, against the listing the page holds
-(`ui/js/core/volume.js` `repoBytesOf`): whole only when every finished snapshot is measured,
-otherwise "at least". The browser's own cache (IndexedDB `repoSize`) is seeded from the file, so
-the Clusters page, Reports, Play and Snapshots say the same. Not with a desktop core: without a
-data directory both messages answer `not_configured`.
+The file keeps **no sum**. A repository's size is worked out once, in the browser, against the
+listing the page holds (`ui/js/core/volume.js` `repoBytesOf`): the **oldest kept** snapshot's
+`total` plus the `incremental` of every later kept snapshot, by start time, summed over the
+repositories (two registered at the same type and location, or bucket and base path, count once).
+Exact when old snapshots are deleted oldest first, as SLM retention does; lower if one in the
+middle was deleted (what it alone held and later snapshots still share is in no figure), and it
+leaves out files a failed delete left behind (Clean up removes them). Whole only when every figure
+it needs is measured — the oldest snapshot's total included — otherwise "at least". The browser's
+own cache (IndexedDB `repoSize`, both figures) is seeded from the file, so the Clusters page,
+Reports, Play and Snapshots say the same. Not with a desktop core: without a data directory both
+messages answer `not_configured`.
+
+The file is bound to the cluster's address (`url`, userinfo removed): a cluster id that now points
+elsewhere starts afresh. A snapshot listed with another start than the one kept was deleted and
+taken again under its name, and is measured again. A file that cannot be read is never replaced:
+`REPO_SIZE_GET` answers `unreadable` and a run fails without writing until it is readable or
+removed.
 
 | Message | Role | Answer |
 |---|---|---|
-| `REPO_SIZE_GET {clusterId}` | user | `{ok, clusterId, everyDays, capPerRun, measuredAt, lastScheduledDay, lastRun, running, nextDueAt, nextWhy, counts: {of, counted, failed, more, inProgress}, unlisted, repos: {<repo>: {type, where, error, inProgress, snapshots: {<id>: {start, state, incremental, total, measuredAt, error}}}}}`. `lastRun` is `{startedAt, endedAt, trigger, asked, measured, of, counted, failed, more, inProgress, unlisted, stopped, error}` or null; `nextDueAt` null with `nextWhy` when no timer will run it (not hosted, paused, Snapshots switched off). `forbidden` for a cluster the caller cannot see (a display link sees none) |
-| `REPO_SIZE_RUN {clusterId}` | user | `{ok, started: true, clusterId, runId}` — measures that cluster now, a run of `repo.size` by its person; at most once a minute per cluster (`rate_limited`, `retryAfterMs`). Refused: `already_running`, `switched_off` (Snapshots off), `not_now` (outside the cluster's heavy hours), `unreachable`, `stopped` (emergency stop), `forbidden`. Audited |
+| `REPO_SIZE_GET {clusterId, statusOnly?}` | user | `{ok, clusterId, everyDays, capPerRun, measuredAt, lastScheduledDay, lastRun, running, queued, nextDueAt, nextWhy, counts: {of, counted, failed, more, inProgress}, unlisted, repos: {<repo>: {type, where, error, inProgress, snapshots: {<id>: {start, state, incremental, total, measuredAt, error}}}}}`. `lastRun` is `{startedAt, endedAt, trigger, asked, measured, of, counted, failed, more, inProgress, unlisted, stopped, error}` or null; `nextDueAt` null with `nextWhy` when no timer will run it (not hosted, paused, Snapshots switched off). `running`: measuring now; `queued`: started, waiting for the cluster before it (one at a time). `statusOnly: true` answers only `{ok, clusterId, running, queued, measuredAt, lastRun}` (what a Measure in progress polls, every 3 s). `unreadable` when the file cannot be read; `forbidden` for a cluster the caller cannot see (a display link sees none) |
+| `REPO_SIZE_RUN {clusterId}` | user | `{ok, started: true, clusterId, runId}` — measures that cluster now, a run of `repo.size` by its person; at most once a minute per cluster (`rate_limited`, `retryAfterMs`). Refused: `already_running` (measuring or queued), `switched_off` (Snapshots off), `not_now` (outside the cluster's heavy hours), `unreachable`, `stopped` (emergency stop), `forbidden`. Audited |
 
 ## Volume reports and mail — the message contract
 

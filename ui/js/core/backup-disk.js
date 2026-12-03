@@ -5,8 +5,10 @@
  *
  * Every figure is worked out here, once, from:
  *   - the listing the page holds (`data`, core/state.js) and the measured snapshot sizes (`sizes`,
- *     `repo/snapshot` → incremental bytes; the server's, core/repo-size.js) — the size itself is
- *     core/volume.js repoBytesOf, the one definition the Clusters page and Reports use too;
+ *     `repo/snapshot` → incremental bytes, and `totals` → total bytes; the server's,
+ *     core/repo-size.js) — the size itself is core/volume.js repoBytesOf (the oldest kept
+ *     snapshot's total plus what each later one added), the one definition the Clusters page
+ *     and Reports use too; a repository registered twice at one place counts once;
  *   - `capacity`, core/volume.js parseSize(cluster.backupCapacity), or null when it is not set;
  *   - `lines`, the node disk levels (core/alert-tuning.js diskLines: High 80 / Critical 90).
  *
@@ -15,7 +17,7 @@
  * last 7 days' rate is not known or is 0.
  */
 
-import { repoBytesOf, parseSize } from './volume.js';
+import { repoBytesOf, parseSize, keptSnapshots, sameLocation } from './volume.js';
 import { repoListing } from './snapshot-restorable.js';
 import { diskLevel } from './alert-tuning.js';
 
@@ -37,33 +39,67 @@ export function capacityBytes(cluster) {
 
 /**
  * What the successful snapshots started in the last RATE_DAYS days added, and the rate per day.
- * `{bytes, perDay, snapshots, measured, why}`: `bytes` null when one of them is not measured or a
- * repository is not listed; `perDay` null as well when the repositories hold less than RATE_DAYS
- * days of snapshots (the first snapshot holds everything, and would read as one day's growth).
+ * `{bytes, perDay, snapshots, measured, why, note}`: `bytes` null when one of them is not
+ * measured or a repository is not listed.
+ *
+ * Per repository: when its OLDEST kept snapshot started inside the days (a new repository, or
+ * retention that keeps RATE_DAYS days or fewer), that snapshot's incremental is what came before
+ * it — everything, for a first snapshot — not growth; it is left out of `bytes`, and the
+ * repository's rate is what the snapshots after it added over the time from it to the newest of
+ * them. `note` says so. `perDay` (summed over the repositories) is null when such a repository
+ * has no snapshot after its oldest; `why` then says why. A repository registered twice at one
+ * place counts once.
  */
 export function addedLastDays(data, sizes, now = Date.now()) {
   const from = now - RATE_DAYS * DAY_MS;
-  let bytes = 0, snapshots = 0, measured = 0, oldest = Infinity, unlisted = 0, cut = false;
-  for (const repo of (data && data.repos) || []) {
+  let bytes = 0, perDay = 0, snapshots = 0, measured = 0, unlisted = 0;
+  const leftOut = [], noRate = [];
+  const repos = (data && data.repos) || [];
+  const twice = sameLocation(repos);
+  for (const repo of repos) {
+    if (twice.has(repo.name)) continue;
     const l = repoListing(data, repo);
     if (!l.rows) { unlisted++; continue; }
-    if (l.cut) cut = true;
-    for (const s of l.rows) {
-      const st = String(s.status || '').toUpperCase();
-      if (st === 'IN_PROGRESS') continue;
+    const kept = keptSnapshots(l.rows);
+    const oldest = kept.length ? kept[0] : null;
+    const oldestAt = oldest ? Number(oldest.start) : NaN;
+    // A cut listing's oldest row is not the repository's oldest snapshot.
+    const young = !l.cut && isFinite(oldestAt) && oldestAt > from;
+    let rb = 0, newest = -Infinity;
+    for (const s of kept) {
       const start = Number(s.start);
-      if (isFinite(start) && start > 0) oldest = Math.min(oldest, start);
-      if (st !== 'SUCCESS' || !(start >= from && start <= now)) continue;
+      if (String(s.status || '').toUpperCase() !== 'SUCCESS' || !(start >= from && start <= now)) continue;
+      if (young && s === oldest) continue;
       snapshots++;
+      newest = Math.max(newest, start);
       const v = sizes && sizes.has(`${repo.name}/${s.id}`) ? Number(sizes.get(`${repo.name}/${s.id}`)) : NaN;
-      if (isFinite(v)) { bytes += v; measured++; }
+      if (isFinite(v)) { rb += v; measured++; }
     }
+    bytes += rb;
+    if (!young) { perDay += rb / RATE_DAYS; continue; }
+    const spanDays = (newest - oldestAt) / DAY_MS;
+    leftOut.push({ repo: repo.name, at: oldestAt, spanDays: spanDays > 0 ? spanDays : null });
+    if (spanDays > 0) perDay += rb / spanDays; else noRate.push(repo.name);
   }
-  if (unlisted) return { bytes: null, perDay: null, snapshots, measured, why: `${unlisted} repositor${unlisted === 1 ? 'y' : 'ies'} not listed` };
-  if (measured < snapshots) return { bytes: null, perDay: null, snapshots, measured, why: `${measured} of ${snapshots} snapshots of the last ${RATE_DAYS} days measured` };
-  const young = !cut && !(oldest <= from);
-  return { bytes, perDay: young ? null : bytes / RATE_DAYS, snapshots, measured,
-    why: young ? `less than ${RATE_DAYS} days of snapshots: no daily rate yet` : '' };
+  const note = leftOut.map((x) => `${x.repo}: its oldest kept snapshot (${dayText(x.at, now)}) holds what came before it, so it is left out`
+    + (x.spanDays ? `; its rate is over the ${daysText(x.spanDays)} after it` : '')).join(' · ');
+  if (unlisted) return { bytes: null, perDay: null, snapshots, measured, note, why: `${unlisted} repositor${unlisted === 1 ? 'y' : 'ies'} not listed` };
+  if (measured < snapshots) return { bytes: null, perDay: null, snapshots, measured, note, why: `${measured} of ${snapshots} snapshots of the last ${RATE_DAYS} days measured` };
+  if (noRate.length) {
+    return { bytes, perDay: null, snapshots, measured, note,
+      why: `no daily rate yet: ${noRate.join(', ')} keep${noRate.length === 1 ? 's' : ''} no snapshot after its oldest (which holds what came before it)` };
+  }
+  return { bytes, perDay, snapshots, measured, note, why: '' };
+}
+
+function dayText(t, now) {
+  const d = Math.floor(Math.max(0, now - t) / DAY_MS);
+  return d === 0 ? 'today' : d === 1 ? '1 day ago' : `${d} days ago`;
+}
+function daysText(days) {
+  if (days < 1) return `${Math.max(1, Math.round(days * 24))} h`;
+  const r = Math.round(days * 10) / 10;
+  return `${r} day${r === 1 ? '' : 's'}`;
 }
 
 /** Whole days the free space lasts at `perDay`: null when either is not known or nothing is added; 0 when nothing is free. */
@@ -75,15 +111,15 @@ export function lastsDays(free, perDay) {
 }
 
 /**
- * The card's figures. `sizes` Map `repo/snapshot` → incremental bytes; `failed` the keys asked
- * and not measured. Returns `{m, size, atLeast, capacity, free, usedPct, level, added, lasts,
+ * The card's figures. `sizes` Map `repo/snapshot` → incremental bytes, `totals` → total bytes;
+ * `failed` the keys asked and not measured. Returns `{m, size, atLeast, capacity, free, usedPct, level, added, lasts,
  * state, objectOnly, repos}` where `state` is the design's: 'unread' (repositories not read),
  * 'none' (no repository), 'notMeasured' (A), 'part' (B), 'noCapacity' (C), 'object' (D, object
  * storage with no capacity) or 'full' (every figure).
  */
-export function backupDisk({ data, sizes, failed = new Set(), capacity = null, lines = {}, now = Date.now() }) {
+export function backupDisk({ data, sizes, totals = null, failed = new Set(), capacity = null, lines = {}, now = Date.now() }) {
   const repos = (data && data.repos) || [];
-  const m = repoBytesOf(data, sizes || new Map(), failed);
+  const m = repoBytesOf(data, sizes || new Map(), failed, { totals });
   const size = m.total;
   const free = size !== null && capacity !== null ? capacity - size : null;
   const usedPct = size !== null && capacity !== null && capacity > 0 ? (size / capacity) * 100 : null;
@@ -93,7 +129,7 @@ export function backupDisk({ data, sizes, failed = new Set(), capacity = null, l
   const objectOnly = repos.length > 0 && repos.every(objectStorage);
   const read = !!(data && (data.reposRead === true || (data.reposRead === undefined && Array.isArray(data.repos))));
   const state = !read ? 'unread' : !repos.length ? 'none'
-    : size === null ? (m.counted ? 'part' : 'notMeasured')
+    : size === null ? (m.atLeast !== null ? 'part' : 'notMeasured')
     : capacity === null ? (objectOnly ? 'object' : 'noCapacity') : 'full';
   return { m, size, atLeast: m.atLeast, capacity, free, usedPct, level, added, lasts, state, objectOnly, repos: repos.length };
 }
@@ -109,6 +145,7 @@ export function whenText(store, now = Date.now()) {
   else parts.push('not measured yet');
   const next = store && Number(store.nextDueAt);
   if (store && store.running) parts.push('measuring now');
+  else if (store && store.queued) parts.push('queued: measured when the cluster before it is done');
   else if (next > 0) parts.push(next <= now + 60000 ? 'next due now' : `next in ${inDays(next, now)}`);
   return parts.join(' · ');
 }

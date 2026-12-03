@@ -36,7 +36,7 @@ import { nodeFreeBytes, isDataNode, roleChips, nodesSummary, problemIndices, pro
          unassignedByIndex, unassignedText, explainLine, reasonFor, donutSegments, shardCard, ilmCard, slmCard } from '../core/cluster-boxes.js';
 import { sumKnown } from '../core/index-figures.js';
 import { repoOverview, spanTitle } from '../core/snapshot-evidence.js';
-import { leftOutShort, repoBytesOf } from '../core/volume.js';
+import { leftOutShort, repoBytesOf, REPO_SIZE_INFO } from '../core/volume.js';
 import { logMapButton } from '../ui/log-map.js';
 import { repoListing, cutText, spanText, reposRead, noRepository } from '../core/snapshot-restorable.js';
 // Clusters › Overview, the page's other section (#/clusters/overview): one cluster on one screen.
@@ -1561,7 +1561,8 @@ function repoSection(c, d) {
     const snaps = unlisted ? [] : l.rows;
     const newest = snaps[0];
     const policies = slmForRepo(d.slm, rp.name);
-    const size = unlisted ? null : repoBytesOf(d, cache.map, undefined, { only: rp.name }).total;
+    const sized = unlisted ? null : repoBytesOf(d, cache.map, undefined, { only: rp.name, totals: cache.totals });
+    const size = sized ? sized.total : null;
     const span = repoOverview(rp, unlisted ? null : snaps, d.slm || []).span;
     const cell = {
       name: () => h('td', h('span.mono', rp.name)),
@@ -1583,7 +1584,8 @@ function repoSection(c, d) {
         ? [statusPill(newest), ' ', h('span.muted', { title: `Snapshot ${newest.id} started ${dt(newest.start)}` }, `${clock(newest.start)} · ${ago(newest.start)}`)]
         : h('span.muted', 'none')),
       // Unknown is not a figure: a size is shown only once every snapshot has been measured.
-      size: () => h('td.num', size !== null ? h('span.mono', { title: `Sum of the incremental bytes of ${snaps.length} snapshot(s)` }, bytes(size))
+      // Its finished snapshots only (repoBytesOf): one still running is not in the figure.
+      size: () => h('td.num', size !== null ? h('span.mono', { title: `${REPO_SIZE_INFO} ${sized.counted} finished snapshot(s)${sized.running ? `; ${sized.running} running, not counted` : ''}.` }, bytes(size))
         : h('span.muted', { title: `Not every snapshot is measured yet. Press Measure on Snapshots › Backup disk; the server also measures new snapshots every ${EVERY_DAYS} days.` }, 'not measured')),
       actions: () => h('td.num', h('div.cl-acts',
         canOpenPage('snapshots')

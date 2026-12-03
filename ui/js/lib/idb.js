@@ -90,14 +90,18 @@ export const idb = {
  * harmless but pointless, so they are skipped too.
  *
  * `map` holds every entry measureRepoBytes (core/volume.js) has touched, keyed exactly the
- * way it keys its cache: `${repoName}/${snapshotId}`.
+ * way it keys its cache: `${repoName}/${snapshotId}`. `totals`, when given, holds the total
+ * bytes measured with them (the oldest snapshot's is part of a repository's size): an entry
+ * whose total is new since the load is written again, with it.
  */
-export function persistableEntries(map, loadedKeys, statusOf) {
+export function persistableEntries(map, loadedKeys, statusOf, totals = null, loadedTotals = null) {
   const writes = [];
   for (const [id, bytes] of map) {
-    if (loadedKeys && loadedKeys.has(id)) continue;
+    const total = totals && totals.has(id) ? totals.get(id) : null;
+    const newTotal = total !== null && !(loadedTotals && loadedTotals.has(id));
+    if (loadedKeys && loadedKeys.has(id) && !newTotal) continue;
     if (statusOf && statusOf(id) === 'IN_PROGRESS') continue;
-    writes.push({ repoSnap: id, bytes });
+    writes.push(total !== null ? { repoSnap: id, bytes, total } : { repoSnap: id, bytes });
   }
   return writes;
 }
@@ -118,24 +122,33 @@ export function persistableEntries(map, loadedKeys, statusOf) {
  */
 export function repoSizeCache(clusterId) {
   const map = new Map();
+  const totals = new Map();
   const loadedKeys = new Set();
+  const loadedTotals = new Set();
   const ready = tx(STORES.repoSize, 'readonly', (os) => os.index('clusterId').getAll(IDBKeyRange.only(clusterId)))
     .then((rows) => {
-      for (const r of rows || []) { map.set(r.repoSnap, r.bytes); loadedKeys.add(r.repoSnap); }
+      for (const r of rows || []) {
+        map.set(r.repoSnap, r.bytes); loadedKeys.add(r.repoSnap);
+        if (typeof r.total === 'number' && isFinite(r.total)) { totals.set(r.repoSnap, r.total); loadedTotals.add(r.repoSnap); }
+      }
     })
     .catch(() => { /* no IndexedDB, or the store is not there yet — start empty */ });
   return {
     ready,
     map,
+    /** `repo/snapshot` → total bytes, beside `map`'s incremental ones (core/volume.js repoBytesOf). */
+    totals,
     /** Persist whatever `map` gained since `ready` resolved, for snapshots that are done. */
     async flush(statusOf) {
-      const writes = persistableEntries(map, loadedKeys, statusOf);
+      const writes = persistableEntries(map, loadedKeys, statusOf, totals, loadedTotals);
       if (!writes.length) return;
       try {
         await tx(STORES.repoSize, 'readwrite', (os) => {
-          for (const w of writes) os.put({ id: `${clusterId}::${w.repoSnap}`, clusterId, repoSnap: w.repoSnap, bytes: w.bytes });
+          for (const w of writes) {
+            os.put({ id: `${clusterId}::${w.repoSnap}`, clusterId, repoSnap: w.repoSnap, bytes: w.bytes, ...(w.total !== undefined ? { total: w.total } : {}) });
+          }
         });
-        for (const w of writes) loadedKeys.add(w.repoSnap);
+        for (const w of writes) { loadedKeys.add(w.repoSnap); if (w.total !== undefined) loadedTotals.add(w.repoSnap); }
       } catch (_) { /* best-effort; see the doc comment above */ }
     },
   };
