@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.104
 
 - **Snapshots › Repositories: Backup disk.** A card above Repositories for all of the cluster's repositories together: **Repository size** (the sum of what each snapshot added), **Capacity** (the cluster's `backupCapacity`), **Free**, **Added in the last 7 days** with the daily rate, and **Free space lasts about N days**, an estimate at that rate. A used bar with the node disk's levels and colours (High 80 %, Critical 90 %). The head says how old the figure is and when the next one is due ("measured 3 days ago · next in 2 days") and how many snapshots are measured ("212 of 212 snapshots").
   - Nothing is guessed. Until every snapshot is measured the size reads "measured 60 of 212 snapshots: at least 1.20 TB" and free, used and "lasts" stay blank. Without `backupCapacity` there is no bar, and the card says where to set it (Edit cluster). Object storage (S3, GCS, Azure) shows the bucket and draws a bar only when a capacity is set. "Lasts" is blank while there are fewer than 7 days of snapshots or nothing was added; running snapshots are not counted until they end.
