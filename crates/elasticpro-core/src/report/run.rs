@@ -576,7 +576,7 @@ impl Core {
             self.report_progress(job_id, acc.0 + d, acc.1 + t + 1);
         };
         let to = p.to_date().min(today);
-        let opts = CollectOpts { origin: "volume-report", period: Some((p.from_date(), to)), stop: &stop, progress: &progress, prune: false, final_margin_ms: 0 };
+        let opts = CollectOpts { origin: "volume-report", period: Some((p.from_date(), to)), stop: &stop, progress: &progress, prune: false, final_margin_ms: 0, retry_only: false };
         let got = self.volume_collect(cluster, s, &opts).await
             .map_err(|e| Box::new(if self.volume_stopped() { JobEnd::held(e) } else { JobEnd::failed(e) }))?;
         if let Some(why) = got.interrupted {
@@ -1104,14 +1104,16 @@ The files {} ({}) are larger than the {cap_mb} MB a mail may carry (UI_REPORT_MA
                                           "sections": crate::logdelay::report::SECTIONS, "pdf": "not built: no PDF writer in this build" });
         }
         if kind == ReportKind::Hosts {
-            // The collection runs at the hosts schedule's time whether or not its mail is on.
+            // The collection runs in its window whether or not the mail is on (docs/JOBS.md
+            // "Windows"); UI_REPORT_HOSTS_AT is the mail's time only (0.3.104).
             let cfg = self.hosts_config();
             let s = crate::settings::get();
             let keys = ["UI_REPORT_HOSTS_FIELDS", "UI_REPORT_CLIENT_ID_FIELD", "UI_REPORT_BRANCH_FIELD", "UI_REPORT_BRANCH_DEFAULT",
                         "UI_REPORT_HOSTS_AT", "UI_REPORT_HOSTS_KEEP_MONTHS", "UI_REPORT_HOSTS_MAX_PAGES", "UI_REPORT_MAIL_MAX_MB"];
             let locked: Vec<&str> = keys.into_iter().filter(|k| s.text(k).is_some()).collect();
             let mail_max = s.text("UI_REPORT_MAIL_MAX_MB").and_then(|v| v.parse::<u64>().ok()).unwrap_or(MAIL_MAX_MB_DEFAULT);
-            v["config"] = json!({ "collectAt": e.at, "fields": cfg.fields, "keepMonths": cfg.keep_months, "maxPages": cfg.max_pages,
+            let win = self.job_windows();
+            v["config"] = json!({ "collectWindow": format!("{} (retry {})", win.hosts.text(), win.retry.text()), "fields": cfg.fields, "keepMonths": cfg.keep_months, "maxPages": cfg.max_pages,
                                   "clientIdField": cfg.client_id_field, "branchField": cfg.branch_field, "branchDefault": cfg.branch_default,
                                   "mailMaxMb": mail_max, "managed": locked });
         }
@@ -1439,6 +1441,12 @@ The files {} ({}) are larger than the {cap_mb} MB a mail may carry (UI_REPORT_MA
             ReportKind::Indices | ReportKind::LogDelay => true,
             ReportKind::Hosts => self.hosts_collected(s, local),
             ReportKind::Volume => {
+                // Never past the close of today's volume window (docs/JOBS.md "Windows"): after it
+                // nothing collects by itself until the retry window, and the mail keeps its own
+                // schedule — a day not final yet is said so in it.
+                if self.job_windows().main_over_today(crate::jobs::windows::Job::Volume, local) {
+                    return true;
+                }
                 let today = day_key(local.date());
                 self.report_schedule_clusters(s).iter().all(|id| {
                     self.volume_unreachable(id) || (store.read_state(id).tried_on(&today)

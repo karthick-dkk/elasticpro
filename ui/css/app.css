@@ -3300,6 +3300,8 @@ pre.jb-q-full { margin: 0; max-height: 50vh; overflow: auto; padding: 8px; borde
 .jb-ofield { flex: 0 1 auto; }
 .jb-in { display: inline-flex; align-items: center; gap: 4px; }
 input.jb-num { width: 72px; height: 26px; box-sizing: border-box; }
+input.jb-time { width: 92px; height: 26px; box-sizing: border-box; }
+.jb-windows { margin-top: 8px; }
 .jb-auto-note { font-size: 12px; }
 .jb-save { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; }
 tr.jb-focus td { background: var(--accent-soft); }

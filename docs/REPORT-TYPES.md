@@ -65,7 +65,9 @@ every file (docs/VOLUME.md "About").
 
 ### Collection
 
-- Runs **every day at 06:00** server local time (`UI_REPORT_HOSTS_AT`, default `06:00`) for
+- Runs **every day in the hosts window**, 05:00–07:00 server local time, and again in the
+  retry window, 08:00–09:00, for the clusters that still lack a day (0.3.104, docs/JOBS.md
+  "Windows"; set on Jobs › Settings; `UI_REPORT_HOSTS_AT` is now the hosts mail's time only), for
   **every cluster** (user decision: all clusters, not opt-in), for each day of the month so far
   that is not yet held (normally just yesterday; a cluster added mid-month gets its month).
 - A day is collected after it is over (UTC). One read less than 24 hours after it ended
@@ -288,7 +290,7 @@ A report may push more than one request per cluster at a time, under control:
 - `REPORT_SCHEDULE_GET {kind?}` → `{ok, kind, enabled, to, cc, bcc, schedule, at, period:
   "cadence"|"yesterday"|"monthSoFar", clusters, subject, lastSent, managed, timer,
   nextSendAt, mailConfigured, nextPeriod}`, plus `sheets` for volume and, for hosts,
-  `config: {collectAt, fields, keepMonths, maxPages, clientIdField, branchField, branchDefault,
+  `config: {collectWindow, fields, keepMonths, maxPages, clientIdField, branchField, branchDefault,
   mailMaxMb, managed}` (`managed`: the `UI_REPORT_HOSTS_*` keys config.txt locks). In role `core`
   also `worker: {state, heartbeatAt, text, level}` (docs/WORKER.md). `lastSent` comes from
   `report-schedule-state.json` (docs/WORKER.md, "Who owns what").
@@ -303,7 +305,9 @@ A report may push more than one request per cluster at a time, under control:
   fields the held days' mappings did not have). `sort` is a column (`day`, `index`, `source`, `host`, `docs`,
   `eventBytes`, `subBytes`, `clientId`, `branch`), `-` first for descending; `limit` 1–200; a
   sorted view pages at most 100,000 rows deep.
-- The hosts collection's time is the hosts schedule's `at` (locked by `UI_REPORT_HOSTS_AT`).
+- The hosts collection's time is its window (`config.collectWindow`, "05:00–07:00 (retry
+  08:00–09:00)"; docs/JOBS.md "Windows"). The hosts schedule's `at` (locked by
+  `UI_REPORT_HOSTS_AT`) is the mail's time only, since 0.3.104.
 
 ## What the scripts did that is not carried over
 

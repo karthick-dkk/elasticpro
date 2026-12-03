@@ -65,6 +65,14 @@ pub struct ClusterState {
     /// while it is off, and on a record no run has backfilled yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backfill: Option<super::backfill::Status>,
+    /// The run's own days the last scheduled run left not final (`schedule::not_final_own`): what
+    /// the retry window reads again once they may be final (docs/JOBS.md "Windows").
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_final: Vec<String>,
+    /// The session (`YYYY-MM-DD`, the volume window's opening date) whose retry-window run went
+    /// through: the retry window does not read the cluster again for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retried: Option<String>,
 }
 
 impl ClusterState {

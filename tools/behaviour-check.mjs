@@ -1212,7 +1212,7 @@ await go('reports');
   const vDay = (n) => new Date(Date.now() - n * DAYMS).toISOString().slice(0, 10);
   const settings = { sizeBasis: 'primary', extra: { name: 'Dataset', fields: ['event.dataset', 'log_type'] }, eventSize: ['event_logsize'],
     sourceHost: ['src_hostname', 'host.name'], forwarder: ['fwd_tag', 'fwdtag'], tag: ['tag1'], sourceIp: ['src_ip'] };
-  const status = { lastRunAt: Date.now() - 60000, nextRunAt: null, running: false, progress: null, lastError: null, collectAt: '06:00' };
+  const status = { lastRunAt: Date.now() - 60000, nextRunAt: null, running: false, progress: null, lastError: null, window: '03:00–05:00', retryWindow: '08:00–09:00' };
   const row = (n) => ({ day: vDay(n), final: n > 0 && n !== 4, live: true, totalsAt: Date.now() - 60000, aggregatedAt: Date.now() - 60000,
     error: n === 4 ? '2 of 28 shards failed (timeout): figures may be short; asked again on the next run' : null,
     indices: 2, docs: 5800000 - n * 1000, priBytes: n === 1 ? 1.3e10 : 8e9 + n * 1e7, totalBytes: 16e9 + n * 2e7,
@@ -9516,7 +9516,8 @@ await settleFor(300);
     ],
     parts: [{ id: 'core', label: 'Core', level: 'ok', text: '0.3.77 · up 4 h', at: now }, { id: 'worker', label: 'Report worker', level: 'ok', text: 'heartbeat 6 s ago', at: now },
       { id: 'redis', label: 'Redis', level: 'ok', text: 'connected', at: now }, { id: 'mail', label: 'Mail', level: 'off', text: 'not configured', at: null }] };
-  const settings = { ok: true, overall: { mostAtOnce: 4, workerTotal: 16, cpuPct: 85, memoryPct: 85, retryLimit: 3, retryWaitMinutes: 5 },
+  const settings = { ok: true, overall: { mostAtOnce: 4, workerTotal: 16, cpuPct: 85, memoryPct: 85, retryLimit: 3, retryWaitMinutes: 5,
+    windows: { volume: { from: '03:00', to: '05:00' }, hosts: { from: '05:00', to: '07:00' }, retry: { from: '08:00', to: '09:00' } } },
     jobs: jobs().map((j) => ({ jobId: j.id, enabled: true, paused: !!j.state.paused, pausedBy: j.state.pausedBy, auto: true, requests: { ...j.requests }, priority: j.priority,
       defaults: { requests: { ...j.requests }, priority: j.priority } })) };
   globalThis.fetch = async (input, init) => {
@@ -9764,6 +9765,17 @@ await settleFor(300);
       ok(/Most jobs at once must be a whole number from 1 to 32/.test((doc.querySelector('.jb-notice') || {}).textContent || ''), 'jobs: the out-of-range setting is not said');
       doc.getElementById('jb-s-discard').click(); await settleFor(150);
       ok(doc.getElementById('jb-s-mostAtOnce').value === '4', 'jobs: Discard did not put the setting back');
+    }
+    // The collection windows (docs/JOBS.md "Windows"): shown, and a retry window over the volume one refused.
+    const rFrom = doc.getElementById('jb-s-win-retry-from');
+    ok(rFrom && rFrom.value === '08:00' && doc.getElementById('jb-s-win-volume-to').value === '05:00', `jobs: the windows read ${rFrom && rFrom.value}`);
+    if (rFrom) {
+      rFrom.value = '04:00'; rFrom.dispatchEvent(new window.Event('input', { bubbles: true })); await settleFor(50);
+      doc.getElementById('jb-s-save').click(); await settleFor(200);
+      ok(count('JOB_SETTINGS_SET') === 0, 'jobs: a retry window over the volume window was sent');
+      ok(/overlaps the volume window/.test((doc.querySelector('.jb-notice') || {}).textContent || ''), 'jobs: the overlapping windows are not said');
+      doc.getElementById('jb-s-discard').click(); await settleFor(150);
+      ok(doc.getElementById('jb-s-win-retry-from').value === '08:00' && settings.overall.windows.retry.from === '08:00', 'jobs: Discard did not put the window back, or typing changed the saved one');
     }
     // Create job: opens, and checks the form before anything is sent.
     doc.getElementById('jb-create').click(); await settleFor(200);

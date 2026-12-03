@@ -19,7 +19,7 @@ test('the built-in values are the contract', () => {
   assert.equal(d.sizeBasis, 'primary');
   assert.equal(d.topValues, 25);
   assert.equal(d.keepMonths, 13);
-  assert.equal(d.collectAt, '06:00');
+  assert.equal('collectAt' in d, false, 'the once-a-day time is retired: the windows decide (docs/JOBS.md "Windows")');
   assert.deepEqual(V.validateVolume(d), [], 'the built-ins must validate');
 });
 
@@ -43,7 +43,7 @@ test('every VOLUME.md managed name and config.txt key is mapped', () => {
   const managed = V.VOLUME_KEYS.map((k) => k.managed);
   assert.deepEqual(managed, ['volumeIndexFormat', 'volumeIndexPattern', 'volumeDayFrom', 'volumeTimeField', 'volumeTag', 'volumeForwarder', 'volumeSourceHost', 'volumeSourceIp',
     'volumeEventSize', 'volumeSubSize', 'volumeExtraName', 'volumeExtraFields', 'volumeSizeBasis', 'volumeTopValues',
-    'volumeKeepMonths', 'volumeCollectAt', 'volumeBackfillDays', 'volumeBackfillPerRun']);
+    'volumeKeepMonths', 'volumeBackfillDays', 'volumeBackfillPerRun']);
   assert.ok(V.VOLUME_KEYS.every((k) => /^UI_VOLUME_[A-Z_]+$/.test(k.env)));
 });
 
@@ -137,8 +137,7 @@ test('validation: index format, field names, numbers, time', () => {
   assert.equal(V.validateVolume({ ...ok, topValues: 4 }).length, 1);
   assert.equal(V.validateVolume({ ...ok, topValues: 2.5 }).length, 1);
   assert.equal(V.validateVolume({ ...ok, keepMonths: 37 }).length, 1);
-  assert.equal(V.validateVolume({ ...ok, collectAt: '6:00' }).length, 1);
-  assert.equal(V.validateVolume({ ...ok, collectAt: '24:00' }).length, 1);
+  assert.deepEqual(V.validateVolume({ ...ok, collectAt: '6:00' }), [], 'an old collectAt is left alone: it no longer decides anything');
   assert.equal(V.validateVolume({ ...ok, sizeBasis: 'weird' }).length, 1);
   assert.equal(V.validateVolume({ ...ok, extra: { name: ' ', fields: ['a'] } }).length, 1);
 });
@@ -154,9 +153,9 @@ test('the YAML block and the config.txt lines carry the current values', () => {
   assert.match(V.yamlBlock(v), /^defaults:\n {2}volume:\n {4}indexFormat: logstash-\*-YYYY\.MM\.DD/);
   assert.match(V.yamlBlock(v), /tag: {9}\[ tag1, labels\.tag1, tags \]/);
   assert.match(V.yamlBlock(v), /keepMonths: {2}6/);
-  assert.match(V.yamlBlock(v), /collectAt: {3}"06:00"/);
+  assert.doesNotMatch(V.yamlBlock(v), /collectAt/);
   const t = V.configTxtLines(v).split('\n');
-  assert.equal(t.length, 18);
+  assert.equal(t.length, 17);
   assert.ok(t.includes('UI_VOLUME_BACKFILL_DAYS=30') && t.includes('UI_VOLUME_BACKFILL_PER_RUN=7'), 'the backfill keys (docs/VOLUME.md "Backfill")');
   assert.match(V.yamlBlock(v), /backfillDays: {3}30\n {4}backfillPerRun: 7$/);
   assert.equal(V.validateVolume({ ...V.VOLUME_DEFAULTS, backfillDays: 367 }).length, 1, 'backfillDays 0..366');

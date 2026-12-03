@@ -518,6 +518,50 @@ export const OVERALL_FIELDS = Object.freeze([
 ]);
 export const REQUESTS_CEILING = 64;
 
+/**
+ * The collection windows (docs/JOBS.md "Windows"), server local time: key, label. The core's
+ * `overall.windows` is {volume, hosts, retry}, each {from, to} as "HH:MM"; the defaults are the
+ * owner's, 03:00–05:00, 05:00–07:00 and 08:00–09:00.
+ */
+export const WINDOW_FIELDS = Object.freeze([
+  ['volume', 'Daily volume collects'],
+  ['hosts', 'Hosts collection'],
+  ['retry', 'Retry window (only what failed or is not final)'],
+]);
+const minutesOf = (t) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3, 5));
+/** Whether the time of day (minutes) is inside the window, which may cross midnight. */
+const inWindow = (w, m) => {
+  const f = minutesOf(w.from), t = minutesOf(w.to);
+  return f < t ? m >= f && m < t : m >= f || m < t;
+};
+
+/** "03:00–05:00", or '' for a window the core did not send. */
+export function windowText(w) {
+  return w && typeof w.from === 'string' && typeof w.to === 'string' ? `${w.from}–${w.to}` : '';
+}
+
+/** What is wrong with the windows typed, or ''. Mirrors the core's checks (jobs/controls.rs `windows_from`). */
+export function windowsProblem(w) {
+  if (!w || typeof w !== 'object') return '';
+  for (const [key, label] of WINDOW_FIELDS) {
+    const x = w[key];
+    if (!x) continue;
+    for (const f of ['from', 'to']) if (!HHMM.test(String(x[f] || '').trim())) return `${label}: use HH:MM, for example 03:00.`;
+    if (x.from.trim() === x.to.trim()) return `${label}: a window must not start and end at the same time.`;
+  }
+  const r = w.retry;
+  if (r && HHMM.test(r.from) && HHMM.test(r.to)) {
+    for (const key of ['volume', 'hosts']) {
+      const m = w[key];
+      if (!m || !HHMM.test(m.from) || !HHMM.test(m.to)) continue;
+      if (inWindow(m, minutesOf(r.from)) || inWindow(r, minutesOf(m.from))) {
+        return `The retry window (${windowText(r)}) overlaps the ${key} window (${windowText(m)}): a moment is one or the other.`;
+      }
+    }
+  }
+  return '';
+}
+
 const whole = (v) => (typeof v === 'number' ? v : String(v ?? '').trim() === '' ? NaN : Number(v));
 
 /** What is wrong with the overall settings typed, or ''. Mirrors the core's checks (jobs/controls.rs). */
@@ -527,7 +571,7 @@ export function overallProblem(o) {
     const n = whole(o[key]);
     if (!Number.isInteger(n) || n < lo || n > hi) return `${label} must be a whole number from ${lo} to ${hi}.`;
   }
-  return '';
+  return o ? windowsProblem(o.windows) : '';
 }
 
 /** What is wrong with one job's settings typed ({min, max}), or ''. */
@@ -551,6 +595,17 @@ export function settingsChanges(saved, draft) {
   const overall = {};
   for (const [key] of OVERALL_FIELDS) if (key in d && whole(d[key]) !== so[key]) overall[key] = whole(d[key]);
   if ('auto' in d && typeof so.auto === 'boolean' && d.auto !== so.auto) overall.auto = !!d.auto;
+  // Only the windows that changed, each whole ({from, to}): the core keeps the others.
+  if (d.windows && so.windows) {
+    const win = {};
+    for (const [key] of WINDOW_FIELDS) {
+      const dw = d.windows[key], sw = so.windows[key];
+      if (!dw || !sw) continue;
+      const from = String(dw.from || '').trim(), to = String(dw.to || '').trim();
+      if (from !== sw.from || to !== sw.to) win[key] = { from, to };
+    }
+    if (Object.keys(win).length) overall.windows = win;
+  }
   if (Object.keys(overall).length) out.push({ type: 'JOB_SETTINGS_SET', overall });
   const byId = new Map(((saved && saved.jobs) || []).map((j) => [j.jobId, j]));
   for (const [id, dj] of Object.entries((draft && draft.jobs) || {})) {

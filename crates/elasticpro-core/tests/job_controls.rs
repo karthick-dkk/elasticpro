@@ -218,7 +218,7 @@ async fn pause_skips_the_timer_survives_a_restart_and_a_running_run_finishes() {
         let done = ended_run(&c, None, &run).await;
         assert_eq!((done["status"].clone(), done["trigger"].clone()), (json!("completed"), json!("manual:local")), "{done}");
         // The timer starts nothing while paused, and records nothing.
-        assert!(c.volume_tick_at(local(t + Duration::days(1), "06:00")).await.is_empty(), "paused: the timer skips");
+        assert!(c.volume_tick_at(local(t + Duration::days(1), "03:00")).await.is_empty(), "paused: the timer skips");
         let l = c.handle(json!({ "type": "JOBS_LIST" })).await;
         let vd = job(&l, "volume.daily");
         assert_eq!((vd["state"]["paused"].clone(), vd["state"]["pausedBy"].clone()), (json!(true), json!("local")), "{vd}");
@@ -230,13 +230,13 @@ async fn pause_skips_the_timer_survives_a_restart_and_a_running_run_finishes() {
     // The pause is in controls.json: a restart keeps it.
     assert!(dir.join("job-runs/controls.json").exists());
     let c = portable(&dir, vec![("prod", srv.url())]).await;
-    assert!(c.volume_tick_at(local(t + Duration::days(1), "06:00")).await.is_empty(), "still paused after a restart");
+    assert!(c.volume_tick_at(local(t + Duration::days(1), "03:00")).await.is_empty(), "still paused after a restart");
     let g = c.handle(json!({ "type": "JOB_SETTINGS_GET" })).await;
     let vd = g["jobs"].as_array().unwrap().iter().find(|j| j["jobId"] == json!("volume.daily")).unwrap();
     assert_eq!(vd["paused"], json!(true), "{g}");
     let r = c.handle(json!({ "type": "JOB_RESUME", "jobId": "volume.daily" })).await;
     assert_eq!(r["paused"], json!(false), "{r}");
-    assert_eq!(c.volume_tick_at(local(t + Duration::days(1), "06:00")).await, vec!["prod".to_string()], "resumed: the day's run starts");
+    assert_eq!(c.volume_tick_at(local(t + Duration::days(1), "03:00")).await, vec!["prod".to_string()], "resumed: the day's run starts");
 }
 
 /* -------------------------------------------- cancel -------------------------------------------- */
@@ -493,8 +493,8 @@ async fn a_busy_cluster_defers_only_itself_and_resumes_when_it_eases() {
     let calm = volume_cluster(1, 0, Arc::new(AtomicBool::new(false))).await;
     let dir = TempDir::new("jc-busy");
     let c = portable(&dir, vec![("busy", busy.url()), ("calm", calm.url())]).await;
-    // 06:30: both clusters' places around collectAt (06:00 ± 30 min, jobs::spread) have come.
-    let mut started = c.volume_tick_at(local(t, "06:30")).await;
+    // 03:30: both clusters' places in the volume window's first half (03:00, 03:30) have come.
+    let mut started = c.volume_tick_at(local(t, "03:30")).await;
     started.sort();
     assert_eq!(started, vec!["busy".to_string(), "calm".to_string()]);
     // busy answers 429: its part is deferred and its day given back; calm completes.
@@ -517,8 +517,8 @@ async fn a_busy_cluster_defers_only_itself_and_resumes_when_it_eases() {
 
     // Still busy: the next tick leaves it, adding no record a tick.
     let n_runs = list["runs"].as_array().unwrap().len();
-    assert!(c.volume_tick_at(local(t, "06:31")).await.is_empty(), "busy waits; calm is done for the day");
-    assert!(c.volume_tick_at(local(t, "06:32")).await.is_empty());
+    assert!(c.volume_tick_at(local(t, "03:31")).await.is_empty(), "busy waits; calm is done for the day");
+    assert!(c.volume_tick_at(local(t, "03:32")).await.is_empty());
     let l = c.handle(json!({ "type": "JOBS_LIST" })).await;
     assert_eq!(l["runs"].as_array().unwrap().len(), n_runs, "one record for the wait: {l}");
     // A person's own request is never held back: it goes.
@@ -529,7 +529,7 @@ async fn a_busy_cluster_defers_only_itself_and_resumes_when_it_eases() {
     // It eases: the first tick collects it.
     throttled.store(false, Ordering::SeqCst);
     c.load_clear_for_tests("busy");
-    assert_eq!(c.volume_tick_at(local(t, "06:33")).await, vec!["busy".to_string()]);
+    assert_eq!(c.volume_tick_at(local(t, "03:33")).await, vec!["busy".to_string()]);
     wait_for("the busy cluster's run", || busy.hits().iter().any(|h| support::day_search(h).is_some())).await;
 }
 
@@ -558,7 +558,7 @@ async fn a_failed_day_is_retried_and_marked_only_after_success() {
     let srv = volume_cluster_gated(1, 0, Arc::new(AtomicBool::new(false)), refused.clone()).await;
     let dir = TempDir::new("jc-retry-day");
     let c = portable(&dir, vec![("flaky", srv.url())]).await;
-    assert_eq!(c.volume_tick_at(local(t, "06:00")).await, vec!["flaky".to_string()]);
+    assert_eq!(c.volume_tick_at(local(t, "03:00")).await, vec!["flaky".to_string()]);
     let l = volume_settled(&c).await;
     let run = &job(&l, "volume.daily")["state"]["lastRun"];
     assert_eq!(run["status"], json!("failed"), "{run}");
@@ -567,26 +567,27 @@ async fn a_failed_day_is_retried_and_marked_only_after_success() {
     assert!(st["lastScheduledDay"].is_null(), "a failed day is not done: {st}");
     assert_eq!(st["dayTries"]["tries"], json!(1), "{st}");
     // Not before its retry time, and not the next minute as a new run either.
-    assert!(c.volume_tick_at(local(t, "06:01")).await.is_empty());
-    assert!(c.volume_tick_at(local(t, "06:14")).await.is_empty(), "waits for 06:15");
+    assert!(c.volume_tick_at(local(t, "03:01")).await.is_empty());
+    assert!(c.volume_tick_at(local(t, "03:14")).await.is_empty(), "waits for 03:15");
     // A restart keeps the try.
     drop(c);
     let c = portable(&dir, vec![("flaky", srv.url())]).await;
-    assert!(c.volume_tick_at(local(t, "06:14")).await.is_empty(), "still waits after a restart");
-    // 06:15, still refused: try 2, then hourly.
-    assert_eq!(c.volume_tick_at(local(t, "06:15")).await, vec!["flaky".to_string()]);
+    assert!(c.volume_tick_at(local(t, "03:14")).await.is_empty(), "still waits after a restart");
+    // 03:15, still refused: try 2, then hourly.
+    assert_eq!(c.volume_tick_at(local(t, "03:15")).await, vec!["flaky".to_string()]);
     volume_settled(&c).await;
     assert_eq!(volume_state(&dir, "flaky")["dayTries"]["tries"], json!(2));
-    assert!(c.volume_tick_at(local(t, "07:14")).await.is_empty(), "hourly after the second");
-    // It comes back: the retry at 07:15 succeeds and marks the day.
+    assert!(c.volume_tick_at(local(t, "04:14")).await.is_empty(), "hourly after the second");
+    // It comes back: the retry at 04:15 succeeds and marks the day.
     refused.store(false, Ordering::SeqCst);
-    assert_eq!(c.volume_tick_at(local(t, "07:15")).await, vec!["flaky".to_string()]);
+    assert_eq!(c.volume_tick_at(local(t, "04:15")).await, vec!["flaky".to_string()]);
     let l = volume_settled(&c).await;
     assert_eq!(job(&l, "volume.daily")["state"]["lastRun"]["status"], json!("completed"), "{l}");
     let st = volume_state(&dir, "flaky");
     assert_eq!(st["lastScheduledDay"], json!(t.format("%Y-%m-%d").to_string()), "{st}");
     assert!(st.get("dayTries").is_none(), "the tries go with success: {st}");
-    assert!(c.volume_tick_at(local(t, "09:00")).await.is_empty(), "and once a day");
+    assert!(c.volume_tick_at(local(t, "04:59")).await.is_empty(), "once a window");
+    assert!(c.volume_tick_at(local(t, "09:00")).await.is_empty(), "nothing after the windows");
 }
 
 /// 0.3.103: a busy cluster's run waits at most 4 h; then it goes anyway, and says so.
@@ -597,18 +598,21 @@ async fn a_busy_wait_is_capped_at_four_hours() {
     let srv = volume_cluster(1, 0, throttled.clone()).await;
     let dir = TempDir::new("jc-busy-cap");
     let c = portable(&dir, vec![("busy", srv.url())]).await;
+    // The cap speaks only inside a window (docs/JOBS.md "Windows"): a 5 h volume window here.
+    let w = c.handle(json!({ "type": "JOB_SETTINGS_SET", "overall": { "windows": { "volume": { "from": "03:00", "to": "08:00" } } } })).await;
+    assert_eq!(w["ok"], json!(true), "{w}");
     // A person's request meets a 429: the cluster is busy for the next minute (HOLD_429_MS).
     c.handle(json!({ "type": "ES", "clusterId": "busy", "method": "GET", "path": "/_cat/indices/x?format=json" })).await;
     throttled.store(false, Ordering::SeqCst);
-    assert!(c.volume_tick_at(local(t, "06:30")).await.is_empty(), "busy: waits");
+    assert!(c.volume_tick_at(local(t, "03:00")).await.is_empty(), "busy: waits");
     let l = c.handle(json!({ "type": "JOBS_LIST", "limit": 200 })).await;
     let run = &job(&l, "volume.daily")["state"]["lastRun"];
     assert_eq!(run["status"], json!("deferred"), "{run}");
-    assert!(run["error"].as_str().unwrap().contains("10:30 at the latest"), "the wait says how long at most: {run}");
+    assert!(run["error"].as_str().unwrap().contains("07:00 at the latest"), "the wait says how long at most: {run}");
     assert_eq!(volume_state(&dir, "busy")["dayTries"]["tries"], json!(0), "waiting spends no try");
-    assert!(c.volume_tick_at(local(t, "10:29")).await.is_empty(), "still inside the 4 h");
-    // 10:30: four hours, still busy: it runs anyway.
-    assert_eq!(c.volume_tick_at(local(t, "10:30")).await, vec!["busy".to_string()]);
+    assert!(c.volume_tick_at(local(t, "06:59")).await.is_empty(), "still inside the 4 h");
+    // 07:00: four hours, still busy: it runs anyway.
+    assert_eq!(c.volume_tick_at(local(t, "07:00")).await, vec!["busy".to_string()]);
     let l = volume_settled(&c).await;
     let run = &job(&l, "volume.daily")["state"]["lastRun"];
     assert_eq!(run["status"], json!("completed"), "{run}");

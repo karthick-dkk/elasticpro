@@ -195,16 +195,21 @@ async fn finished_days_once_today_every_run_and_a_deleted_day_is_kept() {
     // The oldest day's indices are deleted; the timer runs the next scheduled run.
     listing.lock().unwrap().retain(|(n, _)| !n.ends_with(&dot(d3)));
     let before = srv.connections();
-    assert!(c.volume_tick_at(local(t, "05:59")).await.is_empty(), "before collectAt: not due");
+    assert!(c.volume_tick_at(local(t, "02:59")).await.is_empty(), "before the volume window: not due");
     assert_eq!(srv.connections(), before, "a tick that is not due sends nothing");
-    assert_eq!(c.volume_tick_at(local(t, "06:00")).await, vec!["prod".to_string()]);
+    assert_eq!(c.volume_tick_at(local(t, "03:00")).await, vec!["prod".to_string()]);
     let daily = settle(&c, "prod").await;
     assert_eq!(searches_for(&srv, t), 2, "today is searched every run");
     assert_eq!(searches_for(&srv, d1), 2, "yesterday is not final until 24 h after it ended: read again");
     for d in [d2, d3] {
         assert_eq!(searches_for(&srv, d), 1, "{d} was final: not searched again");
     }
-    assert!(c.volume_tick_at(local(t, "09:00")).await.is_empty(), "no repeat the same local day");
+    assert!(c.volume_tick_at(local(t, "04:59")).await.is_empty(), "no repeat in the same window");
+    // The retry window: the run succeeded and the day it left not final is not final yet at
+    // 08:00 here (it ends 24 h after UTC midnight): nothing to ask.
+    assert!(c.volume_tick_at(local(t, "08:00")).await.is_empty(), "complete: the retry window leaves it alone");
+    assert!(c.volume_tick_at(local(t, "09:00")).await.is_empty(), "nothing after the retry window");
+    assert!(c.volume_tick_at(local(t, "23:59")).await.is_empty());
 
     // What the record says now.
     let gone = row(&daily, d3);
@@ -428,7 +433,7 @@ async fn an_index_without_a_date_is_split_by_its_time_field() {
     assert_eq!(app["days"].as_array().unwrap().len(), 2, "{app}");
     // Finished days are not asked again; the histogram is (it is how new days are found).
     let before = searches_for(&srv, d2);
-    c.volume_tick_at(local(t, "06:00")).await;
+    c.volume_tick_at(local(t, "03:00")).await;
     settle(&c, "prod").await;
     assert_eq!(searches_for(&srv, d2), before, "d2 was final");
 }
@@ -485,8 +490,9 @@ async fn nothing_is_sent_before_a_run_is_due_or_asked() {
         let r = c.handle(m.clone()).await;
         assert_eq!(r["ok"], true, "{m} -> {r}");
     }
-    // A tick before collectAt, with a collectAt the message cannot change on the timer.
+    // A tick outside every window: nothing (docs/JOBS.md "Windows").
     assert!(c.volume_tick_at(local(today(), "00:00")).await.is_empty());
+    assert!(c.volume_tick_at(local(today(), "12:00")).await.is_empty());
     assert_eq!(srv.connections(), start, "nothing reached the cluster");
 
     let daily = c.handle(json!({ "type": "VOLUME_DAILY", "clusterId": "prod" })).await;
@@ -642,10 +648,10 @@ async fn a_scheduled_run_the_stop_ended_is_run_after_the_stop() {
     let r = c.handle(json!({ "type": "PRIME", "readOnly": true, "clusters": clusters })).await;
     assert_eq!(r["ok"], true, "{r}");
 
-    // Four clusters start 7½ min apart in the half hour from collectAt (06:00, jobs::spread):
-    // never before it, and by 06:30 every one's place has come. Volume shows each one's own
-    // start as its next run, the time the tick uses.
-    assert!(c.volume_tick_at(local(t, "05:59")).await.is_empty(), "never before collectAt");
+    // Four clusters start 15 min apart in the first half of the volume window (03:00–04:00,
+    // jobs::windows::place): never before it opens, and by 03:45 every one's place has come.
+    // Volume shows each one's own start as its next run, the time the tick uses.
+    assert!(c.volume_tick_at(local(t, "02:59")).await.is_empty(), "never before the window");
     let mut nexts = vec![];
     for id in ids {
         let d = c.handle(json!({ "type": "VOLUME_DAILY", "clusterId": id })).await;
@@ -654,7 +660,7 @@ async fn a_scheduled_run_the_stop_ended_is_run_after_the_stop() {
     nexts.sort();
     nexts.dedup();
     assert!(nexts.len() == 4 || nexts == vec![None], "four starts, or none shown off hosted: {nexts:?}");
-    assert_eq!(c.volume_tick_at(local(t, "06:30")).await.len(), 4, "all four due");
+    assert_eq!(c.volume_tick_at(local(t, "03:45")).await.len(), 4, "all four due");
     // Two hold the permits and have sent `_cat`; the other two wait. Then the stop.
     wait_for("two runs to reach their cluster", || servers.iter().filter(|s| cats(s) > 0).count() == 2).await;
     stop(&c, true).await;
@@ -669,10 +675,10 @@ async fn a_scheduled_run_the_stop_ended_is_run_after_the_stop() {
         let e = d["status"]["lastError"].as_str().unwrap_or("");
         assert!(e.contains("emergency stop") && e.contains("tried again"), "{id}: {d}");
     }
-    assert!(c.volume_tick_at(local(t, "06:31")).await.is_empty(), "nothing while the stop holds");
+    assert!(c.volume_tick_at(local(t, "03:46")).await.is_empty(), "nothing while the stop holds");
 
     stop(&c, false).await;
-    let mut again = c.volume_tick_at(local(t, "06:32")).await;
+    let mut again = c.volume_tick_at(local(t, "03:47")).await;
     again.sort();
     assert_eq!(again, waited, "the two the stop held back, and not the two that finished");
     for id in ids {
@@ -787,7 +793,7 @@ async fn missing_days_are_backfilled_a_few_a_run_oldest_first_while_the_cluster_
     // Run 2, the timer, under query pressure: the run's own days still go; the backfill stops
     // before its first day and says why. The run is not a failure.
     pressed.store(true, Ordering::SeqCst);
-    assert_eq!(c.volume_tick_at(local(t, "06:00")).await, vec!["prod".to_string()]);
+    assert_eq!(c.volume_tick_at(local(t, "03:00")).await, vec!["prod".to_string()]);
     let daily = settle(&c, "prod").await;
     assert_eq!(searches_for(&srv, t), 2, "today, whatever the pressure");
     for n in 3..=8 {
@@ -807,7 +813,7 @@ async fn missing_days_are_backfilled_a_few_a_run_oldest_first_while_the_cluster_
     pressed.store(false, Ordering::SeqCst);
     c.load_clear_for_tests("prod");
     listing.lock().unwrap().retain(|(n, _)| !n.ends_with(&dot(day(3))));
-    assert_eq!(c.volume_tick_at(local(t + Duration::days(1), "06:00")).await, vec!["prod".to_string()]);
+    assert_eq!(c.volume_tick_at(local(t + Duration::days(1), "03:00")).await, vec!["prod".to_string()]);
     let daily = settle(&c, "prod").await;
     for n in 4..=8 {
         assert_eq!(searches_for(&srv, day(n)), 1, "d{n} filled on the third run");
@@ -843,53 +849,167 @@ async fn backfill_off_asks_every_unfinished_day_at_once() {
     assert_eq!(daily["status"]["backfill"], Value::Null, "off: no backfill status");
 }
 
-/// Heavy-job hours (docs/JOBS.md "Per-cluster switches"), a hard rule: a cluster allowed 22–06
-/// only (across midnight) is not asked at its 06:00 collectAt nor at noon — one deferred run says
-/// it waits for 22:00, however many ticks — and runs at 22:00. A person's Refresh now outside the
+/// Heavy-job hours (docs/JOBS.md "Per-cluster switches"), a hard rule that only narrows the
+/// collection windows: a cluster allowed 04–06 is not asked at 03:00 — one deferred run says it
+/// waits for 04:00, however many ticks — and runs at 04:00. A person's Collect now outside the
 /// hours is skipped with the reason (checked against the real clock, so only when it is closed).
 #[tokio::test]
-async fn the_daily_run_waits_for_its_heavy_hours_across_midnight() {
+async fn heavy_hours_narrow_the_window() {
     let t = today();
     let listing: Listing = Arc::new(Mutex::new(vec![(format!("logstash-linux-{}", dot(t - Duration::days(1))), 100)]));
     let srv = cluster(listing, false).await;
     let dir = TempDir::new("volume-heavy-hours");
     let c = Core::new_with_rounds(Some(dir.0.clone()), Edition::Portable, 1);
     let r = c.handle(json!({ "type": "PRIME", "readOnly": true, "clusters": [
-        { "id": "prod", "url": srv.url(), "collection": { "heavyHours": { "from": 22, "to": 6 } } }] })).await;
+        { "id": "prod", "url": srv.url(), "collection": { "heavyHours": { "from": 4, "to": 6 } } }] })).await;
     assert_eq!(r["ok"], json!(true), "{r}");
-    assert!(c.volume_tick_at(local(t, "06:00")).await.is_empty(), "06:00 is the first hour outside 22–06");
-    assert!(c.volume_tick_at(local(t, "12:00")).await.is_empty());
+    assert!(c.volume_tick_at(local(t, "03:00")).await.is_empty(), "03:00 is outside 04–06");
+    assert!(c.volume_tick_at(local(t, "03:30")).await.is_empty());
     assert_eq!(srv.connections(), 0, "nothing asked outside the hours");
     let l = c.handle(json!({ "type": "JOBS_LIST", "jobId": "volume.daily" })).await;
     let waits: Vec<&Value> = l["runs"].as_array().unwrap().iter().filter(|r| r["status"] == json!("deferred")).collect();
     assert_eq!(waits.len(), 1, "one wait, however many ticks: {l}");
-    assert!(waits[0]["error"].as_str().unwrap_or("").contains("prod waits for 22:00: heavy jobs only 22:00–06:00 for this cluster (Edit cluster › Collection)"), "{}", waits[0]);
+    assert!(waits[0]["error"].as_str().unwrap_or("").contains("prod waits for 04:00: heavy jobs only 04:00–06:00 for this cluster (Edit cluster › Collection)"), "{}", waits[0]);
     let hour = chrono::Timelike::hour(&chrono::Local::now().naive_local());
-    if (6..21).contains(&hour) {
+    if !(4..6).contains(&hour) {
         let now = c.handle(json!({ "type": "VOLUME_RUN", "clusterIds": ["prod"] })).await;
-        assert!(now["skipped"][0]["reason"].as_str().unwrap_or("").contains("heavy jobs only 22:00–06:00"), "{now}");
+        assert!(now["skipped"][0]["reason"].as_str().unwrap_or("").contains("heavy jobs only 04:00–06:00"), "{now}");
         assert_eq!(srv.connections(), 0);
     }
-    assert_eq!(c.volume_tick_at(local(t, "22:00")).await, vec!["prod".to_string()]);
+    assert_eq!(c.volume_tick_at(local(t, "04:00")).await, vec!["prod".to_string()]);
     settle(&c, "prod").await;
     assert!(srv.connections() > 0, "asked once the hours opened");
+    assert!(c.volume_tick_at(local(t, "04:30")).await.is_empty(), "once a window");
 }
 
-/// A window that leaves the cluster's place out without crossing midnight (00–06, collectAt
-/// 06:00): the daily run is due whenever the window is open and it has not run today — so the
-/// 00:00 tick starts it, and it is not asked again that day.
+/// Heavy-job hours that miss every window (22–02 against 03–05 and 08–09): the run is never moved
+/// outside its windows (0.3.104: no more `Shift`). One deferred run says the cluster is not
+/// collected in the window; nothing is asked at 22:00 either. Collect now is the way.
 #[tokio::test]
-async fn a_window_that_ends_before_collect_at_runs_the_day_when_it_opens() {
+async fn heavy_hours_outside_every_window_never_move_the_run() {
     let t = today();
     let listing: Listing = Arc::new(Mutex::new(vec![(format!("logstash-linux-{}", dot(t - Duration::days(1))), 100)]));
     let srv = cluster(listing, false).await;
-    let dir = TempDir::new("volume-heavy-early");
+    let dir = TempDir::new("volume-heavy-outside");
     let c = Core::new_with_rounds(Some(dir.0.clone()), Edition::Portable, 1);
     let r = c.handle(json!({ "type": "PRIME", "readOnly": true, "clusters": [
-        { "id": "prod", "url": srv.url(), "collection": { "heavyHours": { "from": 0, "to": 6 } } }] })).await;
+        { "id": "prod", "url": srv.url(), "collection": { "heavyHours": { "from": 22, "to": 2 } } }] })).await;
     assert_eq!(r["ok"], json!(true), "{r}");
-    assert_eq!(c.volume_tick_at(local(t, "00:00")).await, vec!["prod".to_string()], "the window opened: the day's run");
+    for at in ["03:00", "04:00", "08:00", "08:30", "22:00", "23:00"] {
+        assert!(c.volume_tick_at(local(t, at)).await.is_empty(), "{at}");
+    }
+    assert!(c.volume_tick_at(local(t + Duration::days(1), "00:30")).await.is_empty());
+    assert_eq!(srv.connections(), 0, "nothing asked: the hours and the windows never meet");
+    let l = c.handle(json!({ "type": "JOBS_LIST", "jobId": "volume.daily" })).await;
+    let waits: Vec<&Value> = l["runs"].as_array().unwrap().iter().filter(|r| r["status"] == json!("deferred")).collect();
+    assert_eq!(waits.len(), 1, "{l}");
+    assert!(waits[0]["error"].as_str().unwrap_or("").contains("prod is not collected in this window (03:00–05:00): heavy jobs only 22:00–02:00"), "{}", waits[0]);
+}
+
+/// The retry window (docs/JOBS.md "Windows", 0.3.104): only a cluster whose run failed, or whose
+/// run left a day that is final by now and not yet read as final — never a cluster that is
+/// complete. Nothing after it closes; a person's Collect now at any hour.
+#[tokio::test]
+async fn the_retry_window_asks_only_what_failed() {
+    let t = today();
+    let listing: Listing = Arc::new(Mutex::new((0..=2).map(|n| (format!("logstash-linux-{}", dot(t - Duration::days(n))), 10)).collect()));
+    let good = cluster(listing, false).await;
+    let down = Arc::new(AtomicBool::new(true));
+    let d2 = down.clone();
+    let flaky = GaugedServer::start(move |hit| {
+        if !hit.path.starts_with("/_cat/indices/") {
+            (404, "{}".into(), 0)
+        } else if d2.load(Ordering::SeqCst) {
+            (500, r#"{"error":"boom"}"#.into(), 0)
+        } else {
+            (200, "[]".into(), 0)
+        }
+    }).await;
+    let dir = TempDir::new("volume-retry-window");
+    let c = Core::new_with_rounds(Some(dir.0.clone()), Edition::Portable, 1);
+    let r = c.handle(json!({ "type": "PRIME", "readOnly": true, "clusters": [
+        { "id": "good", "url": good.url() }, { "id": "flaky", "url": flaky.url() }] })).await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+
+    // The volume window: both places (03:00 and 03:30) have come by 03:30.
+    let mut started = c.volume_tick_at(local(t, "03:30")).await;
+    started.sort();
+    assert_eq!(started, vec!["flaky".to_string(), "good".to_string()]);
+    settle(&c, "good").await;
+    settle(&c, "flaky").await;
+    let l = c.handle(json!({ "type": "JOBS_LIST", "jobId": "volume.daily" })).await;
+    assert!(l["runs"].to_string().contains("try 1 failed; tried again at 03:45"), "inside the window, 15 min later: {l}");
+    let asked_good = good.connections();
+
+    // Nothing between the windows: no catch-up, no retry, no backfill.
+    for at in ["05:00", "06:00", "07:59"] {
+        assert!(c.volume_tick_at(local(t, at)).await.is_empty(), "{at}");
+    }
+    // 08:00: the failed cluster only. The complete one's newest days are not final yet at 08:00
+    // here (UTC), so it is not asked anything.
+    down.store(false, Ordering::SeqCst);
+    assert_eq!(c.volume_tick_at(local(t, "08:00")).await, vec!["flaky".to_string()], "only what failed");
+    settle(&c, "flaky").await;
+    assert_eq!(good.connections(), asked_good, "the complete cluster was not asked");
+    let f = c.handle(json!({ "type": "VOLUME_DAILY", "clusterId": "flaky" })).await;
+    assert_eq!(f["status"]["lastError"], Value::Null, "{f}");
+    assert!(c.volume_tick_at(local(t, "08:15")).await.is_empty(), "once a retry window");
+    for at in ["09:00", "12:00", "23:59"] {
+        assert!(c.volume_tick_at(local(t, at)).await.is_empty(), "nothing after the retry window: {at}");
+    }
+    let cats = flaky.hits().iter().filter(|h| h.path.starts_with("/_cat/indices/")).count();
+    assert_eq!(cats, 2, "the volume window's try and the retry window's");
+
+    // A person's run goes at any hour, windows or not.
+    let r = c.handle(json!({ "type": "VOLUME_RUN", "clusterIds": ["good", "flaky"] })).await;
+    assert_eq!(r["started"], json!(["good", "flaky"]), "{r}");
+    settle(&c, "good").await;
+    settle(&c, "flaky").await;
+}
+
+/// A person's Collect now, outside every window: it starts (docs/JOBS.md "Windows").
+#[tokio::test]
+async fn collect_now_runs_at_any_hour() {
+    let t = today();
+    let listing: Listing = Arc::new(Mutex::new(vec![(format!("logstash-linux-{}", dot(t - Duration::days(1))), 10)]));
+    let srv = cluster(listing, false).await;
+    let dir = TempDir::new("volume-any-hour");
+    let c = portable(&dir, &srv.url()).await;
+    assert!(c.volume_tick_at(local(t, "12:00")).await.is_empty(), "the timer: nothing at noon");
+    assert_eq!(srv.connections(), 0);
+    let r = c.handle(json!({ "type": "VOLUME_RUN" })).await;
+    assert_eq!(r["started"], json!(["prod"]), "{r}");
     settle(&c, "prod").await;
-    assert!(c.volume_tick_at(local(t, "03:00")).await.is_empty(), "once a day");
-    assert!(c.volume_tick_at(local(t, "06:00")).await.is_empty(), "nor at collectAt, outside the window");
+    assert!(srv.connections() > 0);
+}
+
+/// An unreachable cluster (docs/JOBS.md "Unreachable clusters"): the timer does not ask it, records
+/// one skipped part a window — "unreachable since HH:MM", never a failure — names it in the run's
+/// `unreachable` and in JOBS_LIST, and tries it in the retry window once it answers again.
+#[tokio::test]
+async fn an_unreachable_cluster_is_skipped_not_failed() {
+    let t = today();
+    let listing: Listing = Arc::new(Mutex::new(vec![(format!("logstash-linux-{}", dot(t - Duration::days(1))), 10)]));
+    let srv = cluster(listing, false).await;
+    let dir = TempDir::new("volume-unreachable");
+    let c = portable(&dir, &srv.url()).await;
+    let since = elasticpro_core::fleet::now_ms() - 3_600_000;
+    c.reach_set_for_tests("prod", Some(since));
+    assert!(c.volume_tick_at(local(t, "03:00")).await.is_empty());
+    assert!(c.volume_tick_at(local(t, "03:30")).await.is_empty());
+    assert_eq!(srv.connections(), 0, "nothing sent to a cluster that does not answer");
+    let l = c.handle(json!({ "type": "JOBS_LIST", "jobId": "volume.daily" })).await;
+    let runs = l["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 1, "one record a window, however many ticks: {l}");
+    assert_eq!(runs[0]["status"], json!("skipped"), "{}", runs[0]);
+    assert!(runs[0]["error"].as_str().unwrap_or("").contains("unreachable since"), "{}", runs[0]);
+    assert_eq!(runs[0]["unreachable"], json!([{ "cluster": "prod", "unreachableSince": since }]), "{}", runs[0]);
+    assert_eq!(l["unreachable"], json!([{ "cluster": "prod", "unreachableSince": since, "skipped": ["volume.daily"] }]), "{l}");
+    let detail = c.handle(json!({ "type": "JOB_RUN_DETAIL", "runId": runs[0]["id"] })).await;
+    assert!(detail.to_string().contains("UNREACHABLE"), "{detail}");
+    // It answers again before the retry window: its run goes there.
+    c.reach_set_for_tests("prod", None);
+    assert_eq!(c.volume_tick_at(local(t, "08:00")).await, vec!["prod".to_string()]);
+    settle(&c, "prod").await;
+    assert!(srv.connections() > 0);
 }

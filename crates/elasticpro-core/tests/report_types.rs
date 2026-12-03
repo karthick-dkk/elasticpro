@@ -502,7 +502,8 @@ async fn schedules_are_per_kind_and_the_daily_collection_runs_from_the_hosts_tim
     let h = c.handle(json!({ "type": "REPORT_SCHEDULE_GET", "kind": "hosts" })).await;
     assert_eq!((h["enabled"].as_bool(), h["schedule"].as_str(), h["at"].as_str(), h["period"].as_str()), (Some(false), Some("daily"), Some("06:00"), Some("monthSoFar")), "{h}");
     assert!(h["config"]["fields"].as_array().unwrap().iter().any(|f| f == "ClientID"));
-    assert_eq!((h["config"]["collectAt"].as_str(), h["config"]["mailMaxMb"].as_u64()), (Some("06:00"), Some(20)));
+    assert_eq!((h["config"]["collectWindow"].as_str(), h["config"]["mailMaxMb"].as_u64()), (Some("05:00–07:00 (retry 08:00–09:00)"), Some(20)));
+    assert!(h["config"].get("collectAt").is_none(), "the mail's `at` no longer times the collection: {h}");
     assert_eq!(h["nextPeriod"]["to"], ms.to.as_str());
     let i = c.handle(json!({ "type": "REPORT_SCHEDULE_GET", "kind": "indices" })).await;
     assert_eq!((i["at"].as_str(), i.get("sheets")), (Some("08:00"), None));
@@ -516,10 +517,12 @@ async fn schedules_are_per_kind_and_the_daily_collection_runs_from_the_hosts_tim
     assert_eq!(file["indices"]["to"], json!(["ops@example.com"]));
     assert_eq!(c.handle(json!({ "type": "REPORT_SCHEDULE_GET", "kind": "pie" })).await["kind"], "bad_request");
 
-    // The daily collection: not before 06:00 local; from then on, the month so far.
+    // The daily collection: in the hosts window, 05:00–07:00 local (docs/JOBS.md "Windows"),
+    // the month so far; never outside its windows.
     let local = |t: &str| chrono::NaiveDateTime::parse_from_str(&format!("{} {t}", chrono::Local::now().date_naive()), "%Y-%m-%d %H:%M").unwrap();
-    assert!(c.hosts_tick_at(local("05:59")).await.is_empty());
-    assert_eq!(c.hosts_tick_at(local("06:00")).await, vec!["prod".to_string()]);
+    assert!(c.hosts_tick_at(local("04:59")).await.is_empty());
+    assert!(c.hosts_tick_at(local("12:00")).await.is_empty(), "nothing between the windows");
+    assert_eq!(c.hosts_tick_at(local("05:00")).await, vec!["prod".to_string()]);
     for _ in 0..400 {
         let q = c.handle(json!({ "type": "HOSTS_QUERY", "clusterId": "prod", "period": "monthSoFar", "limit": 1 })).await;
         if q["days"].as_array().is_some_and(|d| d.iter().all(|x| x["held"] == true)) {
@@ -530,7 +533,7 @@ async fn schedules_are_per_kind_and_the_daily_collection_runs_from_the_hosts_tim
     let q = c.handle(json!({ "type": "HOSTS_QUERY", "clusterId": "prod", "period": "monthSoFar", "limit": 1 })).await;
     assert!(q["days"].as_array().unwrap().iter().all(|x| x["held"] == true), "{q}");
     assert_eq!(q["total"], (ms.days().len() * 2) as u64);
-    assert!(c.hosts_tick_at(local("06:30")).await.is_empty(), "nothing missing: nothing asked");
+    assert!(c.hosts_tick_at(local("05:30")).await.is_empty(), "nothing missing: nothing asked");
 }
 
 /// One cluster answering 429 among two: its own controller halves, the other's does not, and the
@@ -601,8 +604,9 @@ async fn all_held(c: &Arc<Core>, id: &str) -> Value {
 
 /// Per-cluster switches (docs/JOBS.md "Per-cluster switches"): a cluster whose hosts collection is
 /// switched off is never asked — one `skipped` run a day says so, never a failure, and a person's
-/// *Run now* skips it with the same words; a cluster with heavy-job hours 22–06 (across midnight)
-/// is not asked outside them — one `deferred` run says until when — and runs once they open.
+/// *Run now* skips it with the same words; a cluster with heavy-job hours 06–08 is not asked
+/// outside them — one `deferred` run says until when — and runs once they open inside the
+/// hosts window (the hours only narrow it, docs/JOBS.md "Windows").
 #[tokio::test]
 async fn a_switched_off_cluster_is_skipped_and_heavy_hours_across_midnight_hold_the_timer() {
     let ms = elasticpro_core::report::period::month_so_far(today());
@@ -613,11 +617,11 @@ async fn a_switched_off_cluster_is_skipped_and_heavy_hours_across_midnight_hold_
     let c = Core::new_with_rounds(Some(dir.0.clone()), Edition::Portable, 1);
     let p = c.handle(json!({ "type": "PRIME", "readOnly": true, "clusters": [
         { "id": "off", "url": off_es.url(), "collection": { "hosts": false } },
-        { "id": "night", "url": night_es.url(), "collection": { "heavyHours": { "from": 22, "to": 6 } } } ] })).await;
+        { "id": "night", "url": night_es.url(), "collection": { "heavyHours": { "from": 6, "to": 8 } } } ] })).await;
     assert_eq!(p["ok"], true, "{p}");
-    // 08:00 and 08:01: both past their places in 06:00–08:00.
-    assert!(c.hosts_tick_at(local_at("08:00")).await.is_empty());
-    assert!(c.hosts_tick_at(local_at("08:01")).await.is_empty());
+    // 05:30 and 05:31: both past their places in the hosts window's first half (05:00, 05:30).
+    assert!(c.hosts_tick_at(local_at("05:30")).await.is_empty());
+    assert!(c.hosts_tick_at(local_at("05:31")).await.is_empty());
     assert!(off_es.hits().is_empty() && night_es.hits().is_empty(), "nothing asked of either");
     let off = hosts_runs(&c, "off").await;
     assert_eq!(off.len(), 1, "one skipped run a day, not one a tick: {off:?}");
@@ -627,16 +631,16 @@ async fn a_switched_off_cluster_is_skipped_and_heavy_hours_across_midnight_hold_
         let night = hosts_runs(&c, "night").await;
         assert_eq!(night.len(), 1, "one wait, however many ticks: {night:?}");
         assert_eq!(night[0]["status"], "deferred");
-        assert!(night[0]["error"].as_str().unwrap_or("").contains("night waits for 22:00: heavy jobs only 22:00–06:00 for this cluster (Edit cluster › Collection)"), "{}", night[0]);
+        assert!(night[0]["error"].as_str().unwrap_or("").contains("night waits for 06:00: heavy jobs only 06:00–08:00 for this cluster (Edit cluster › Collection)"), "{}", night[0]);
     }
     // A person's Run now is held by the switch too.
     let r = c.handle(json!({ "type": "JOB_RUN", "jobId": "hosts.collect", "clusterIds": ["off"] })).await;
     let why = r["skipped"].as_array().and_then(|a| a.first()).map(|s| s["reason"].clone()).unwrap_or(Value::Null);
     assert!(why.as_str().unwrap_or("").contains("switched off for this cluster"), "{r}");
     assert!(off_es.hits().is_empty());
-    // 23:00, inside 22–06: the night cluster runs; the switched-off one still does not.
+    // 06:00, inside 06–08 and the hosts window: the night cluster runs; the switched-off one still does not.
     if !ms.days().is_empty() {
-        assert_eq!(c.hosts_tick_at(local_at("23:00")).await, vec!["night".to_string()]);
+        assert_eq!(c.hosts_tick_at(local_at("06:00")).await, vec!["night".to_string()]);
         let q = all_held(&c, "night").await;
         assert!(q["days"].as_array().unwrap().iter().all(|x| x["held"] == true), "{q}");
         assert!(off_es.hits().is_empty());
@@ -660,7 +664,7 @@ async fn the_hosts_collection_uses_the_list_and_mapping_the_daily_volume_run_jus
     assert_eq!(p["ok"], true, "{p}");
     let cats = |es: &GaugedServer| es.hits().iter().filter(|h| h.path.starts_with("/_cat/indices/")).count();
     let caps = |es: &GaugedServer| es.hits().into_iter().filter(|h| h.path.contains("/_field_caps")).collect::<Vec<_>>();
-    assert_eq!(c.volume_tick_at(local_at("06:00")).await, vec!["prod".to_string()]);
+    assert_eq!(c.volume_tick_at(local_at("03:00")).await, vec!["prod".to_string()]);
     for _ in 0..400 {
         let r = c.handle(json!({ "type": "VOLUME_DAILY", "clusterId": "prod", "days": 14, "avgDays": 3 })).await;
         if r["status"]["running"] == json!(false) {
@@ -672,7 +676,7 @@ async fn the_hosts_collection_uses_the_list_and_mapping_the_daily_volume_run_jus
     let fc = caps(&es);
     assert_eq!(fc.len(), 1, "and the mapping, once");
     assert!(fc[0].path.contains("ClientID"), "the hosts collection's wider question: {}", fc[0].path);
-    assert_eq!(c.hosts_tick_at(local_at("06:00")).await, vec!["prod".to_string()]);
+    assert_eq!(c.hosts_tick_at(local_at("05:00")).await, vec!["prod".to_string()]);
     let q = all_held(&c, "prod").await;
     assert!(q["days"].as_array().unwrap().iter().all(|x| x["held"] == true), "{q}");
     assert_eq!(q["total"], (ms.days().len() * 2) as u64, "the same rows as from its own reads");

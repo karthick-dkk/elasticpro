@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Jobs: the daily collections run in fixed windows** (server time, Asia/Kolkata on every ElasticPro server). Daily volume collects 03:00–05:00, the hosts collection 05:00–07:00, and 08:00–09:00 is a retry window. From 09:00 until 03:00 nothing collects by itself: no catch-up and no backfill. Collect now and Run now still work at any hour.
+  - The retry window asks only a cluster whose run failed, or whose newest day was not final yet, and only that day. A cluster that is already final and complete is not asked anything. Index days are UTC days and the newest becomes final at 05:30 IST, so the 03:00 run reads it live and the 08:00 window makes it final. A day is still final only 24 hours after it ends.
+  - A run still going when its window closes stops at its next safe point and says "window closed"; the rest waits for the retry window or the next day.
+  - Each cluster starts at a fixed place in the first half of the window (four clusters: 03:00, 03:15, 03:30, 03:45). The emergency stop, pause, a cluster's switches and heavy-job hours, busy clusters and quiet hours still apply, and can only narrow a window.
+  - The windows are set on Jobs › Settings › Overall and shown on Settings and in the Jobs schedule column. The next run time shown is the next window. The old "collect once a day at" time (`collectAt`, `UI_VOLUME_COLLECT_AT`) is still read from older config files but no longer decides anything; `UI_REPORT_HOSTS_AT` is now only the hosts mail's time.
+  - Mailed reports keep their own schedule. A mail sent before 09:00 can carry the newest day before it is final.
+- **Jobs: a cluster that does not answer is not asked.** The timed daily volume, hosts collection and log delay runs skip a cluster the server holds unreachable. Jobs shows it once per window as "skipped — unreachable since HH:MM" (code UNREACHABLE), never as a failure, and the cluster gets its turn in the retry window if it answers by then. Run records carry `unreachable` (cluster and since when), and the job list says which jobs skipped each cluster.
+
 ## 0.3.103
 
 - **Indices › Log availability (new tab).** Shows, per day, where a cluster's logs are: dark green "Live + backup" (every live index of the day is in a successful snapshot), light green "Live only" (the day says "N of M backed up"), blue (only in successful snapshots), grey "Missing" (nothing holds the day) and hatched "Not known" (not every snapshot could be read; never counted as missing). Future days are blank.

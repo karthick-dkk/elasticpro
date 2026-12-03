@@ -26,9 +26,10 @@ pub fn dot(d: NaiveDate) -> String {
 pub fn yesterday() -> NaiveDate {
     today() - Duration::days(1)
 }
-/// Late today, local time: past any `collectAt`, so the daily run is due.
+/// Late in today's volume window, local time (03:00–05:00 by default, docs/JOBS.md "Windows"):
+/// past every cluster's place in its first half, so the daily run is due.
 pub fn local_late() -> chrono::NaiveDateTime {
-    chrono::Local::now().date_naive().and_hms_opt(23, 59, 0).expect("a time")
+    chrono::Local::now().date_naive().and_hms_opt(3, 59, 0).expect("a time")
 }
 
 /// What the fake store holds and how it behaves.

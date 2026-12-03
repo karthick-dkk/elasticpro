@@ -257,7 +257,7 @@ async function loadDaily(c, force) {
   return ent;
 }
 
-/** A run already going is followed; desktop asks for one when the last is older than collectAt. */
+/** A run already going is followed; desktop asks for one when the last is older than the volume window's last opening. */
 async function afterDaily(c, res) {
   const st = res.status || {};
   if (st.running) { if (!collecting(c.id)) adopt([c.id]); poll(c); return; }

@@ -259,6 +259,28 @@ test('settings: the core\'s limits, and only what changed is sent', () => {
   assert.equal(J.lockedSettings({}).size, 0);
 });
 
+test('the collection windows: shown as text, checked like the core, only the changed one sent', () => {
+  const W = { volume: { from: '03:00', to: '05:00' }, hosts: { from: '05:00', to: '07:00' }, retry: { from: '08:00', to: '09:00' } };
+  const copy = () => JSON.parse(JSON.stringify(W));
+  assert.equal(J.windowText(W.retry), '08:00–09:00');
+  assert.equal(J.windowText(undefined), '');
+  assert.equal(J.windowsProblem(W), '');
+  assert.equal(J.windowsProblem({ ...copy(), retry: { from: '22:00', to: '02:00' } }), '', 'a window may cross midnight');
+  assert.match(J.windowsProblem({ ...copy(), retry: { from: '8:00', to: '09:00' } }), /use HH:MM/);
+  assert.match(J.windowsProblem({ ...copy(), hosts: { from: '06:00', to: '06:00' } }), /must not start and end at the same time/);
+  assert.match(J.windowsProblem({ ...copy(), retry: { from: '04:00', to: '06:00' } }), /overlaps the volume window \(03:00–05:00\)/);
+  assert.match(J.windowsProblem({ ...copy(), retry: { from: '02:00', to: '03:30' } }), /overlaps the volume window/, 'the main window opening inside the retry one');
+  assert.match(J.windowsProblem({ ...copy(), retry: { from: '06:30', to: '07:30' } }), /overlaps the hosts window/);
+  assert.equal(J.windowsProblem({ ...copy(), retry: { from: '07:00', to: '08:00' } }), '', 'touching is not overlapping: the hosts window has closed at 07:00');
+  assert.match(J.overallProblem({ mostAtOnce: 4, windows: { ...copy(), retry: { from: '04:00', to: '06:00' } } }), /overlaps/);
+  const saved = { overall: { mostAtOnce: 4, windows: copy() }, jobs: [] };
+  assert.deepEqual(J.settingsChanges(saved, { overall: { mostAtOnce: 4, windows: copy() }, jobs: {} }), []);
+  const typed = { overall: { mostAtOnce: 4, windows: { ...copy(), retry: { from: '08:30', to: '09:30' } } }, jobs: {} };
+  assert.deepEqual(J.settingsChanges(saved, typed), [{ type: 'JOB_SETTINGS_SET', overall: { windows: { retry: { from: '08:30', to: '09:30' } } } }]);
+  // A core older than the windows sends none: nothing about them is sent back.
+  assert.deepEqual(J.settingsChanges({ overall: { mostAtOnce: 4 }, jobs: [] }, typed), []);
+});
+
 test('history filter and truncation', () => {
   const runs = [run({ id: 'a', status: 'failed' }), run({ id: 'b', status: 'completed' })];
   assert.deepEqual(J.filterRuns(runs, 'failed').map((r) => r.id), ['a']);

@@ -46,6 +46,9 @@ impl Core {
         // The governor (docs/JOBS.md "Governor"): its figures, and each running job's allocation.
         let (governor, mut allocations) = self.governor_for_list();
         let mut list = vec![];
+        // The collections' windows (docs/JOBS.md "Windows"): their schedule in words is the windows
+        // in force, not the registry's defaults.
+        let win = self.job_windows();
         let created = self.created_job_entries(view.visible.as_ref(), who.admin);
         let entries = jobs::REGISTRY.iter().map(|d| (d.id.to_string(), d.to_json(), Some(d)))
             .chain(created.into_iter().map(|v| (v["id"].as_str().unwrap_or("").to_string(), v, None)));
@@ -58,6 +61,10 @@ impl Core {
                 Some(d) => self.job_next_run(d).await,
                 None => self.created_next_send(&id),
             };
+            if let Some(job) = jobs::windows::Job::of(&id) {
+                v["schedule"] = json!(win.schedule_text(job));
+                v["windows"] = json!({ "main": win.main(job), "retry": win.retry });
+            }
             let set = controls.job(&id);
             // Paused or off: no time — the note says why, and who paused it.
             let (next, why) = match controls.held(&id) {
@@ -72,6 +79,18 @@ impl Core {
             });
             list.push(v);
         }
+        // Unreachable clusters the caller sees, since when, and the jobs whose runs skipped them
+        // since then (docs/JOBS.md "Unreachable clusters") — from the run records, nothing new kept.
+        let unreachable: Vec<Value> = self.all_specs().iter().filter(|s| view.sees(&s.id))
+            .filter_map(|s| self.cluster_unreachable_since(&s.id).map(|since| (s.id.clone(), since)))
+            .map(|(cluster, since)| {
+                let mut skipped: Vec<&str> = runs.iter()
+                    .filter(|(_, r)| r.unreachable.iter().any(|u| u.cluster == cluster && u.unreachable_since >= since))
+                    .map(|(_, r)| r.job_id.as_str()).collect();
+                skipped.sort();
+                skipped.dedup();
+                json!({ "cluster": cluster, "unreachableSince": since, "skipped": skipped })
+            }).collect();
         let (mut page, next) = jobs::page(runs, &p, who);
         for r in &mut page {
             mark_stale(r, stale);
@@ -82,7 +101,8 @@ impl Core {
         // A run log that could not be read is said (its runs are missing, not none); where it
         // is on disk is an administrator's.
         let problems: Vec<String> = if who.admin { problems } else { problems.iter().map(|_| "a run log could not be read".to_string()).collect() };
-        json!({ "ok": true, "role": self.role.as_str(), "jobs": list, "runs": page, "next": next, "busy": busy,
+        json!({ "ok": true, "role": self.role.as_str(), "jobs": list, "runs": page, "next": next, "busy": busy, "unreachable": unreachable,
+                "windows": win.view(),
                 "governor": governor, "process": self.jobs_process(), "problems": problems })
     }
 

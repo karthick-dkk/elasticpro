@@ -190,6 +190,10 @@ pub fn busy(slowed: &HashMap<String, Slowed>, throttle: &HashMap<String, Throttl
 pub struct Published {
     pub at: u64,
     pub busy: Vec<Busy>,
+    /// The clusters the health check cannot reach, with since when (epoch ms): the worker's timers
+    /// leave them alone too (docs/JOBS.md "Unreachable clusters"). A file from before 0.3.104 has none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unreachable: BTreeMap<String, u64>,
 }
 
 #[cfg(test)]

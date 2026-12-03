@@ -539,10 +539,36 @@ impl Core {
             let st = self.fleet.state.lock();
             load::busy(&st.slowed, &st.throttle, &own, now).into_values().collect()
         };
-        let body = serde_json::to_vec(&load::Published { at: now, busy }).unwrap_or_default();
+        // And the clusters the health check cannot reach, with since when: the worker has no poller
+        // of its own, and its timers must not try them either (docs/JOBS.md "Unreachable clusters").
+        let unreachable = self.fleet.state.lock().reach.iter()
+            .filter(|(_, r)| r.state == crate::fleet::entry::ReachState::Unreachable)
+            .map(|(id, r)| (id.clone(), r.since.unwrap_or(now))).collect();
+        let body = serde_json::to_vec(&load::Published { at: now, busy, unreachable }).unwrap_or_default();
         if let Err(e) = crate::volume::store::write_atomic(&d.join(jobs::DIR).join(load::PUBLISHED), &body) {
             tracing::warn!(error = %e, "jobs: the busy clusters could not be published for the worker");
         }
+    }
+
+    /// Since when `cluster` has been unreachable (epoch ms), by the health check's last answers —
+    /// `None` while it answers, or nobody knows. Role worker has no poller: it reads what the core
+    /// last published (`busy.json`, each minute), and nothing from a file that is not fresh.
+    pub(crate) fn cluster_unreachable_since(&self, cluster: &str) -> Option<u64> {
+        if self.role == ProcessRole::Worker {
+            let d = self.data_dir.as_deref()?;
+            let p = crate::worker::read_json_retry::<load::Published>(&d.join(jobs::DIR).join(load::PUBLISHED)).ok().flatten()?;
+            return (crate::fleet::now_ms().saturating_sub(p.at) <= load::PUBLISHED_FRESH_MS).then(|| p.unreachable.get(cluster).copied()).flatten();
+        }
+        let st = self.fleet.state.lock();
+        st.reach.get(cluster).filter(|r| r.state == crate::fleet::entry::ReachState::Unreachable)
+            .map(|r| r.since.unwrap_or_else(crate::fleet::now_ms))
+    }
+
+    /// When the daily collections run by themselves (docs/JOBS.md "Windows"): `controls.json`'s
+    /// `overall.windows`, the defaults when it says nothing. The one place every timer, every
+    /// "next run" and every page reads them from.
+    pub(crate) fn job_windows(&self) -> crate::jobs::windows::Windows {
+        self.jobs.controls().overall.windows
     }
 
     /* ------------------------------------ collection switches ------------------------------------ */
@@ -653,5 +679,18 @@ impl Core {
     #[doc(hidden)]
     pub fn load_clear_for_tests(&self, cluster: &str) {
         self.load.clear(cluster);
+    }
+
+    /// Hold a cluster unreachable since `since` (`Some`), or reachable again (`None`), as the
+    /// poller would. Tests only.
+    #[doc(hidden)]
+    pub fn reach_set_for_tests(&self, cluster: &str, since: Option<u64>) {
+        use crate::fleet::entry::{Reach, ReachState};
+        let mut st = self.fleet.state.lock();
+        let r = match since {
+            Some(s) => Reach { state: ReachState::Unreachable, since: Some(s), next_probe_at: Some(u64::MAX), ..Reach::default() },
+            None => Reach { state: ReachState::Reachable, ..Reach::default() },
+        };
+        st.reach.insert(cluster.to_string(), r);
     }
 }

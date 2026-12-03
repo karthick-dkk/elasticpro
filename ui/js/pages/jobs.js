@@ -1049,6 +1049,10 @@ async function loadSettings({ again = false } = {}) {
 
 function draftOf(res) {
   const overall = { ...(res.overall || {}) };
+  // The windows are objects: the draft gets its own copies, or typing would change the saved ones.
+  if (overall.windows && typeof overall.windows === 'object') {
+    overall.windows = Object.fromEntries(Object.entries(overall.windows).map(([k, w]) => [k, { ...w }]));
+  }
   const jobs = {};
   for (const j of res.jobs || []) jobs[j.jobId] = { enabled: !!j.enabled, auto: !!j.auto, min: (j.requests || {}).min, max: (j.requests || {}).max, priority: j.priority };
   return { overall, jobs };
@@ -1074,7 +1078,18 @@ function settingsKids() {
       h('span', 'Automatic optimisation (the adaptive governor moves each job\'s requests)'), lockNote('auto'))
     : h('div.muted.jb-auto-note', 'Automatic optimisation is switched per job below (the Auto column)',
       gov && typeof gov.auto === 'boolean' ? ` · the governor is ${gov.auto ? 'on' : 'off'} now` : '', '.');
-  const overall = h('div.jb-overall', autoField, h('div.jb-ofields', ...overallFields));
+  // The collection windows (docs/JOBS.md "Windows"): server local time, from and to.
+  const wins = d.overall.windows && typeof d.overall.windows === 'object' ? d.overall.windows : null;
+  const timeIn = (key, f) => h('input.jb-time', {
+    id: `jb-s-win-${key}-${f}`, type: 'time', step: '60', value: (wins[key] && wins[key][f]) || '',
+    'aria-label': `${f === 'from' ? 'From' : 'To'}, ${key} window`, disabled: locked.has('windows'),
+    oninput: (e) => { wins[key] = { ...(wins[key] || {}), [f]: e.target.value }; syncSave(); },
+  });
+  const windowFields = wins ? h('div.jb-ofields.jb-windows',
+    ...J.WINDOW_FIELDS.map(([key, label]) => h('label.field.jb-ofield', label,
+      h('span.jb-in', timeIn(key, 'from'), h('span.muted', '–'), timeIn(key, 'to'))))) : null;
+  const windowNote = wins ? h('div.muted.jb-auto-note', 'Server time. Outside these windows nothing collects by itself; Collect now and Run now work at any hour.') : null;
+  const overall = h('div.jb-overall', autoField, h('div.jb-ofields', ...overallFields), windowFields, windowNote);
   const changes = J.settingsChanges(sett.res, d).length;
   const acts = h('div.jb-save',
     h('button#jb-s-save.btn.sm.primary', { type: 'button', disabled: !changes || sett.saving, onclick: saveSettings }, sett.saving ? 'Saving…' : 'Save'),
@@ -1140,10 +1155,18 @@ function readOnlySettings() {
   });
   return [
     built.same('sro', h('div.banner.jb-ro-note', 'These settings are an administrator\'s. The overall limits (most jobs at once, CPU and memory thresholds, the retry policy) are read by administrators only.',
-      gov ? ` The adaptive governor: ${gov.text}${gov.auto ? `, ${gov.auto}` : ''}.` : '')),
+      gov ? ` The adaptive governor: ${gov.text}${gov.auto ? `, ${gov.auto}` : ''}.` : '',
+      roWindows(list && list.windows))),
     keptCard(built, 'sro-jobs', 'Per job', 'as JOBS_LIST reports them', keptTable(built, 'sro-jobs', ['Job', 'Automatic runs', 'Auto', 'Requests', 'Priority', 'Paused'], rows,
       { emptyText: list ? 'No jobs listed.' : 'Reading the jobs…' })),
   ];
+}
+
+/** " Collection windows (server time): …" from JOBS_LIST `windows`, or '' when it did not send them. */
+function roWindows(w) {
+  const t = w && w.text;
+  if (!t) return '';
+  return ` Collection windows (server time): daily volume ${t.volume || '?'}, hosts ${t.hosts || '?'}, retry ${t.retry || '?'}; nothing collects by itself outside them.`;
 }
 
 async function saveSettings() {

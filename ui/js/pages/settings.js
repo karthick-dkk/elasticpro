@@ -2355,10 +2355,18 @@ function readVolumeForm() {
   put('sizeBasis', g('vf-basis'));
   put('topValues', n('vf-top'));
   put('keepMonths', n('vf-keep'));
-  put('collectAt', g('vf-at'));
   put('backfillDays', n('vf-backfill'));
   put('backfillPerRun', n('vf-backfill-run'));
   return out;
+}
+
+/**
+ * The daily volume collection's windows as VOLUME_SETTINGS reports them (docs/JOBS.md "Windows"):
+ * "03:00–05:00, retry 08:00–09:00". The old once-a-day time (collectAt) no longer decides it.
+ */
+function windowsText(w) {
+  const t = w && w.text;
+  return t && t.volume ? `${t.volume}, retry ${t.retry || 'not reported'}` : 'not reported by this server';
 }
 
 /** Put values into the form (Reset). Locked inputs stay as config.txt has them. */
@@ -2375,7 +2383,6 @@ function fillVolumeForm(v) {
   set('vf-basis', v.sizeBasis);
   set('vf-top', v.topValues);
   set('vf-keep', v.keepMonths);
-  set('vf-at', v.collectAt);
   set('vf-backfill', v.backfillDays);
   set('vf-backfill-run', v.backfillPerRun);
 }
@@ -2623,8 +2630,8 @@ function volumeCard() {
     cell('Day boundary', fixed('vf-boundary', 'As written in the index name')),
     cell('Top values kept per field', num('vf-top', 'topValues', VOLUME_BOUNDS.topValues[0], VOLUME_BOUNDS.topValues[1]), 'topValues'),
     cell('Keep the daily record for (months)', num('vf-keep', 'keepMonths', VOLUME_BOUNDS.keepMonths[0], VOLUME_BOUNDS.keepMonths[1]), 'keepMonths'),
-    cell('Collect once a day at (server time)', lock('collectAt', h('input.mono', { id: 'vf-at', type: 'time', value: String(start('collectAt')) })), 'collectAt',
-      'Every 24 h. "Collect now" on Reports › Daily & monthly runs it at once.'),
+    cell('When it collects (server time)', h('div#vf-window.mono', windowsText(vol.reply && vol.reply.windows)), null,
+      'Set on Jobs › Settings. "Collect now" on Reports › Daily & monthly runs it at once, at any hour.'),
     cell('Fill missing days of the last (days)', num('vf-backfill', 'backfillDays', VOLUME_BOUNDS.backfillDays[0], VOLUME_BOUNDS.backfillDays[1]), 'backfillDays',
       '0 = off. Days the record lacks while the cluster still has their indices, refilled after the day\'s run.'),
     cell('Missing days filled per run', num('vf-backfill-run', 'backfillPerRun', VOLUME_BOUNDS.backfillPerRun[0], VOLUME_BOUNDS.backfillPerRun[1]), 'backfillPerRun',

@@ -59,7 +59,7 @@ export function volumeAnswer(body, { now = Date.now(), mode = 'full' } = {}) {
   const settings = { sizeBasis: 'primary', tag: ['tag1', 'labels.tag1', 'tags'], eventSize: ['event_logsize'] };
   if (t === 'VOLUME_DAILY') {
     const days = Math.min(Number(body.days) || 30, KEPT_DAYS);
-    const status = { lastRunAt: mode === 'empty' ? null : now - 20 * 60000, nextRunAt: null, running: false, progress: null, lastError: null, collectAt: '06:00' };
+    const status = { lastRunAt: mode === 'empty' ? null : now - 20 * 60000, nextRunAt: null, running: false, progress: null, lastError: null, window: '03:00–05:00', retryWindow: '08:00–09:00' };
     const rows = mode === 'empty' ? [] : Array.from({ length: days }, (_, n) => row(n, now)).filter(Boolean);
     return { ok: true, settings, status, cards: {}, days: rows, totals: {}, sources: [], skipped: [], matched: mode === 'empty' ? 0 : 62,
       timeSplit: 0, newestDay: rows.length ? rows[0].day : null, window: { days } };

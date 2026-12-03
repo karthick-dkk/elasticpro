@@ -77,7 +77,7 @@ defaults:
     sizeBasis:   primary        # primary | total | eventSize: what the graph and cards plot
     topValues:   25             # 5..100, values kept per field per day
     keepMonths:  13             # 1..36
-    collectAt:   "06:00"        # HH:MM, server local time (TZ of the core process)
+    collectAt:   "06:00"        # retired in 0.3.104: still read, decides nothing (docs/JOBS.md "Windows")
     backfillDays:   30          # 0..366, 0 = off: how far back a run fills missing days ("Backfill")
     backfillPerRun: 7           # 1..31: the most such days one run fills for one cluster
     overrides:                  # per cluster, by cluster id; any subset of the keys above
@@ -133,18 +133,21 @@ defaults:
 | `UI_VOLUME_SIZE_BASIS` | enum primary,total,eventSize | `volumeSizeBasis` |
 | `UI_VOLUME_TOP_VALUES` | int 5..100 | `volumeTopValues` |
 | `UI_VOLUME_KEEP_MONTHS` | int 1..36 | `volumeKeepMonths` |
-| `UI_VOLUME_COLLECT_AT` | text HH:MM | `volumeCollectAt` |
+| `UI_VOLUME_COLLECT_AT` | text HH:MM — retired in 0.3.104: still read, decides nothing | `volumeCollectAt` |
 | `UI_VOLUME_BACKFILL_DAYS` | int 0..366 (0 = off) | `volumeBackfillDays` |
 | `UI_VOLUME_BACKFILL_PER_RUN` | int 1..31 | `volumeBackfillPerRun` |
 
 ## Collection (core, `volume_daily`)
 
-- **When**: hosted only, once a day at `collectAt` server local time. A tick every 60 s
-  runs it when local time is past `collectAt` and today's scheduled run has not happened
-  (persisted, so a restart neither repeats it nor skips a missed one). **Refresh now**
-  (`VOLUME_RUN`) runs it at once for whoever asks, at most once per 60 s per cluster. On
-  desktop there is no timer: opening Indices › Summary asks for a run when the last one
-  is older than today's `collectAt`.
+- **When** (0.3.104): hosted only, in the volume window, 03:00–05:00 server local time by
+  default, each cluster at its place in the window's first half; again in the retry window,
+  08:00–09:00, only for a cluster whose run failed or whose newest days are not final yet, and
+  only those days; at no other time by itself (docs/JOBS.md "Windows"; set on Jobs › Settings).
+  A tick every 60 s runs a cluster when its place has come and its window session has not run
+  (persisted, so a restart neither repeats it nor skips a missed one). A run still going when
+  its window closes stops at its next safe point, `deferred` "window closed". **Collect now**
+  (`VOLUME_RUN`) runs it at once at any hour for whoever asks, at most once per 60 s per
+  cluster. `collectAt` is retired: still read from older files, it decides nothing.
 - **Respects** the emergency stop and unreachable clusters. Stopped at the tick: nothing is
   started or marked. A scheduled run the stop ends later — while it waits for a permit
   (checked after the permit is acquired), before `_cat`, or with days left — gives its day
@@ -474,7 +477,9 @@ config file cannot be read, the read-only replies (`VOLUME_SETTINGS`, `VOLUME_DA
 | `VOLUME_LAYOUT_GET` | Guest | `{}` | `{layouts:{daily, monthly, capacity, overview}}` |
 | `VOLUME_LAYOUT_SET` | Operator | `{table:"daily"\|"monthly"\|"capacity"\|"overview", layout:{order:[keys], hidden:[keys], labels:{key:label}}}` | `{layouts}`; any other table, an unknown key, `cluster` hidden or not first (capacity, overview) → `bad_request` |
 
-`status = {lastRunAt|null, nextRunAt|null, running, progress:{done,total}|null, lastError|null, collectAt, backfill|null}`
+`status = {lastRunAt|null, nextRunAt|null, running, progress:{done,total}|null, lastError|null, window, retryWindow, backfill|null}`
+(`window`, `retryWindow`: "03:00–05:00", "08:00–09:00", docs/JOBS.md "Windows"; `collectAt` is no longer sent; the
+`VOLUME_SETTINGS` answer carries `windows`, as `JOBS_LIST` does)
 (`backfill`: "Backfill" above)
 
 `DailyRow = Day totals + {basis, avg, changeVsAvgPct, top:{tag,forwarder,sourceHost,sourceIp,extra: {value, share}|null}}`
