@@ -1411,16 +1411,21 @@ await goOne('snapshots');
     const repos = (was && was.repos) || [];
     const realFetch = globalThis.fetch;
     const puts = [];
+    let gets = 0;
     globalThis.fetch = async (input, init) => {
       const body = init && typeof init.body === 'string' ? (() => { try { return JSON.parse(init.body); } catch (_) { return {}; } })() : {};
+      if (body.type === 'REPO_SIZE_GET') gets++;
       if (body.type === 'REPO_SIZE_GET') return stubReply({ ok: true, clusterId: body.clusterId, measuredAt: Date.now() - 60000, running: false, queued: false, repos: {} });
       if (body.type === 'PLAY_SHARE_PUT' && body.kind === 'repoSize') puts.push(body);
       return realFetch(input, init);
     };
     try {
       await go('reports'); await goOne('snapshots'); await settleFor(1200);
-      ok(repos.length === 0 || puts.some((m) => m.clusterId === id && m.data && m.data.def === DEF),
-        'snapshots: opened on a listing read in full, Backup disk does not share its figure with Play');
+      const now = st.state.data.get(id);
+      const VOL = await load('core/volume.js');
+      const m = VOL.repoBytesOf(now, new Map());
+      ok(repos.length === 0 || puts.some((x) => x.clusterId === id && x.data && x.data.def === DEF),
+        `snapshots: opened on a listing read in full, Backup disk does not share its figure with Play (selected ${st.state.selected}, page cluster ${id}; shareable ${VOL.repoShareable(now, m)}: unlisted ${JSON.stringify(m.unlisted)}, more ${m.more}, of ${m.of}; REPO_SIZE_GET asked ${gets}; puts ${JSON.stringify(puts.map((x) => [x.clusterId, x.data && x.data.def]))}; card: ${((panel('Backup disk') || {}).textContent || 'none').slice(0, 160)})`);
       // Reports shares a good, exact size afterwards.
       await api.sharePut('repoSize', id, Date.now(), { def: DEF, bytes: 9 * 1024 ** 3, atLeast: null, counted: 3, failed: 0, sizesAt: Date.now() });
       const n = puts.length;

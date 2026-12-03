@@ -78,9 +78,12 @@ export function render(el) {
   // Arriving with a view asked for (the Clusters page's "Repo" opens the repositories).
   if (intent.snapshots && intent.snapshots.view === 'summary') ui.open = {};
   intent.snapshots = null;
-  // Log availability is closed each time the page opens; the measured sizes are read afresh.
+  // Log availability is closed each time the page opens; the measured sizes are read afresh —
+  // and the blocks built on the last visit are not reused for them (blockSig carries sizesRev),
+  // or a card from a minute ago (still "Measuring…") would stay and never read or share again.
   ui.logOpen = {};
   sized.clear();
+  sizesRev++;
   laProblems.clear();
   laSettled.clear();
   syncWrites().then(draw).catch(() => {});
