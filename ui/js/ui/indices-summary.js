@@ -41,14 +41,14 @@ import { empty, unreadable, configErrorBanner } from '../pages/common.js';
 import { toast } from './menu.js';
 import {
   volumeDaily, volumeBreakdown, configErrorOf, recordEmptyWhy, utcDay, addDays, hhmm,
-  basisOf, dayBasis, BASIS_LABEL, NEEDS_VERSION, backfillLine,
+  basisOf, dayBasis, BASIS_LABEL, NEEDS_VERSION, backfillLine, keptFiguresNote, withKeptNote,
 } from '../core/volume-daily.js';
 import {
   DAY_CHOICES, DEFAULT_DAYS, AVG_TILES, LINE_AVG_DAYS, TOP_VALUES, RECORD_DAYS, SUMMARY_CSV, TAG_ESTIMATE, tagColumnName,
   dayWindow, avgPerDay, basisPoints, tagShareBytes, valueDocsOn, restDocsOn, rankedValues,
   sizeDayStatus, dayMonth, monthSpans, labelStep, labelledBars, niceScale,
 } from '../core/indices-summary.js';
-import { collectNow, collecting, reportStatus, onCollect, FOLLOW_LIMIT_MS } from '../reports/collect.js';
+import { collectNow, collecting, collectOf, reportStatus, onCollect, FOLLOW_LIMIT_MS } from '../reports/collect.js';
 
 const POLL_MS = 3000;
 /** Values asked per day: every value the record keeps (topValues is 5..100). */
@@ -78,6 +78,23 @@ const parts = nodeCache();
 let pending = false;
 /** The runs followed, per cluster: id → { until, timer }. */
 const polls = new Map();
+/**
+ * Per cluster, the run followed and since when: id → { run, since }. A run is followed for
+ * FOLLOW_LIMIT_MS from the first time it was, however often the view is drawn, left or taken up
+ * again; a new run (Collect now, another run id) counts afresh. After that the view stops reading
+ * and no longer says "Collecting…" (lastKnown).
+ */
+const followed = new Map();
+/** The run collect.js follows for this cluster, else its status: what the limit belongs to. */
+const runKeyOf = (id) => { const e = collectOf(id); return (e && e.runId) || 'status'; };
+function followUntil(id) {
+  const key = runKeyOf(id);
+  let f = followed.get(id);
+  if (!f || f.run !== key) { f = { run: key, since: Date.now() }; followed.set(id, f); }
+  return f.since + FOLLOW_LIMIT_MS;
+}
+/** This cluster's run has been followed for the whole limit. */
+const pastLimit = (id) => { const f = followed.get(id); return !!(f && f.run === runKeyOf(id) && Date.now() >= f.since + FOLLOW_LIMIT_MS); };
 /** When each answer was read (the "figures from" of a line that says they are being read again). */
 const readAt = new WeakMap();
 
@@ -258,13 +275,15 @@ async function collect(c) {
   if (res.noStore) { noStore = true; bump(); return; }
   if (!res.ok) { toast(res.message, res.level === 'warn' ? 'warn' : 'err', 6000); return; }
   if (res.level === 'warn') toast(res.message, 'warn', 6000);
+  // A run asked for now: its limit counts from here.
+  if (res.started.length) followed.delete(c.id);
   if (res.started.length || res.already.length) follow(c);
   bump();
 }
 
 function follow(c) {
-  if (polls.has(c.id)) return;
-  const p = { until: Date.now() + FOLLOW_LIMIT_MS, timer: null };
+  if (polls.has(c.id) || pastLimit(c.id)) return;
+  const p = { until: followUntil(c.id), timer: null };
   polls.set(c.id, p);
   const tick = async () => {
     p.timer = null;
@@ -275,6 +294,9 @@ function follow(c) {
     if (polls.get(c.id) !== p) return;
     if (runningFor(c, ent && ent.reply) && Date.now() < p.until) { p.timer = setTimeout(tick, POLL_MS); return; }
     polls.delete(c.id);
+    // Ended: a later run counts afresh. At the limit the entry stays, so nothing takes the run up again.
+    if (!runningFor(c, ent && ent.reply)) followed.delete(c.id);
+    bump();
     // One last read, so the days the run wrote last are on screen. Nothing is forgotten first:
     // the figures shown stay until these arrive, and only the days that changed are asked again.
     loadDaily(c, true);
@@ -425,8 +447,21 @@ function readFailed(ent) {
     h('div.acts', h('button.btn.sm', { type: 'button', onclick: () => loadDaily(root.c, true) }, 'Try again')));
 }
 
+/**
+ * A run the view can no longer vouch for: followed for the whole limit, or the latest read of the
+ * record failed. "Collecting…" would claim what is not known; this says what was known, and when.
+ */
+function lastKnown(c, reply) {
+  const ent = daily.get(c.id);
+  const failed = !!(ent && ent.error && ent.reply);
+  if (!failed && !pastLimit(c.id)) return null;
+  const at = reply ? hhmm(readAt.get(reply)) : '';
+  return `Last known: collecting at ${at || 'an earlier read'}; ${failed ? 'could not be read since' : `not followed after ${Math.round(FOLLOW_LIMIT_MS / 3600000)} hours`}`;
+}
+
 function toolbar(c, reply, tabs, since = null) {
   const running = runningFor(c, reply);
+  const known = running ? lastKnown(c, reply) : null;
   const dayBtn = (n) => h('button.btn.sm', {
     type: 'button', 'aria-pressed': S.days === n ? 'true' : 'false', dataset: { days: String(n) },
     title: `The ${n} days ending today`,
@@ -435,7 +470,8 @@ function toolbar(c, reply, tabs, since = null) {
   return h('div.isum-toolbar',
     tabs ? tabs() : null,
     h('span.isum-gap'),
-    running ? h('span.vs-progress', { role: 'status' }, 'Collecting…')
+    known ? h('span.vs-progress.isum-last-known', { role: 'status' }, known)
+      : running ? h('span.vs-progress', { role: 'status' }, 'Collecting…')
       : since ? h('span.vs-progress.isum-updating', { role: 'status' }, `Updating… (figures from ${(since.at && hhmm(since.at)) || 'an earlier read'})`) : null,
     h('div.seg', { role: 'group', 'aria-label': 'Days shown' }, ...DAY_CHOICES.map(dayBtn)),
     h('button#isum-csv.btn.sm', { type: 'button', disabled: !(reply && (reply.days || []).length),
@@ -739,9 +775,15 @@ export function summaryCsv(c, today = utcDay()) {
     };
     cols.values.forEach((v, i) => { const x = tagCell(c, row, basis, d, v, null); o[tagHeads[i]] = x.v === null ? null : Math.round(x.v); });
     if (cols.other) { const x = tagCell(c, row, basis, d, null, cols.values); o[tagHeads[tagHeads.length - 1]] = x.v === null ? null : Math.round(x.v); }
+    o.note = null;
     return o;
   });
-  return toCsv(rows, [...SUMMARY_CSV, ...tagHeads]);
+  // Figures kept from an earlier read because the latest one failed: every row says so, and when
+  // they were read (the file goes to auditors). A day whose own breakdown failed is already empty.
+  const kept = withKeptNote(rows,
+    ent.error ? keptFiguresNote(readAt.get(reply), ent.error) : null,
+    rk && rk.error && rk.reply ? keptFiguresNote(readAt.get(rk.reply), rk.error, `${field} values`) : null);
+  return toCsv(kept, [...SUMMARY_CSV, ...tagHeads, 'note']);
 }
 
 function exportCsv(c, today) {

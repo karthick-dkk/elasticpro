@@ -678,7 +678,26 @@ export function daysInMonth(ym) {
 export const REPORT_DAILY_CSV = ['cluster', 'day', 'indices', 'docs', 'event_bytes', 'event_bytes_measured',
   'change_vs_avg_pct', 'avg_days', 'status', 'read_at_utc', 'note'];
 export const REPORT_MONTHLY_CSV = ['cluster', 'month', 'days_with_data', 'days_in_month', 'docs', 'event_bytes',
-  'peak_day', 'peak_event_bytes', 'vs_previous_pct', 'event_bytes_days_measured', 'docs_days_measured', 'final_days'];
+  'peak_day', 'peak_event_bytes', 'vs_previous_pct', 'event_bytes_days_measured', 'docs_days_measured', 'final_days', 'note'];
+
+/**
+ * The note an exported row carries when the figures on screen are kept from an earlier read because
+ * the latest read failed (0.3.104; the files go to auditors, and kept figures never pass as current):
+ * when they were read (UTC) and why the latest read failed. Null when the latest read did not fail.
+ * `what` names the part when it is not the whole file ("tag1 values").
+ */
+export function keptFiguresNote(readAt, error, what = '') {
+  if (!error) return null;
+  const at = toMs(readAt);
+  return `${what ? `${what}: ` : ''}figures from the read at ${at === null ? 'an earlier time' : new Date(at).toISOString()}; latest read failed: ${error}`;
+}
+
+/** These rows with the kept-figures notes added to their `note` (joined with "; "); null notes are skipped. */
+export function withKeptNote(rows, ...notes) {
+  const add = notes.filter(Boolean).join('; ');
+  if (!add) return rows;
+  return rows.map((r) => ({ ...r, note: r.note ? `${r.note}; ${add}` : add }));
+}
 
 const round1 = (x) => (typeof x === 'number' && Number.isFinite(x) ? Math.round(x * 10) / 10 : null);
 
@@ -712,7 +731,7 @@ export function reportMonthlyCsvRows(clusterName, months, peaks = null, { today 
       peak_day: p ? p.day : null, peak_event_bytes: p ? p.value : null,
       vs_previous_pct: round1(monthVsPrevious(m, list[i - 1]).pct),
       event_bytes_days_measured: m.daysMeasured ? v(m.daysMeasured.eventBytes) : null,
-      docs_days_measured: m.daysMeasured ? v(m.daysMeasured.docs) : null, final_days: v(m.finalDays),
+      docs_days_measured: m.daysMeasured ? v(m.daysMeasured.docs) : null, final_days: v(m.finalDays), note: null,
     };
   }).reverse();
 }

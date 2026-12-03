@@ -123,6 +123,19 @@ export function boardsLeave() {
   ctl = null; ctlFor = '';
   // An answer that was cut off is asked again next time, not kept as an error.
   for (const [k, e] of S.cache) if (e.state === 'loading') S.cache.delete(k);
+  dropRereads();
+}
+
+/**
+ * The kept answers being read again were let go of with the view's questions: nothing is read
+ * for them now, so the loading line must not say "Updating…" (boardsUpdating). Done here, not when
+ * the cut-off answers come back: the page's bar may be drawn before them, and nothing would draw
+ * it again. Still stale, so they are read again when next shown.
+ */
+function dropRereads() {
+  let had = false;
+  for (const e of S.cache.values()) if (e.again) { e.again = false; had = true; }
+  if (had) Promise.resolve().then(() => repaint());
 }
 
 /**
@@ -133,6 +146,7 @@ export function boardsLeave() {
 export function boardsForget() {
   if (ctl) ctl.abort();
   ctl = null; ctlFor = '';
+  dropRereads();
   for (const [k, e] of S.cache) { if (e.state === 'loading') S.cache.delete(k); else e.stale = true; }
 }
 
@@ -1410,9 +1424,14 @@ function periodsCard(res, every, age) {
  * card. `ctx.repaint` redraws the page. Leaving a view (another route) lets go of its questions.
  * A device board sits beside the short device list of its cluster (the Devices tab's split).
  */
-export function boardsNode(r, ctx) {
-  repaint = ctx.repaint || repaint;
-  S.tz = r.tz === undefined ? null : r.tz;
+/**
+ * The view a route names takes its own questions; moving to another lets go of the last one's,
+ * and of what they were reading again ("Updating…"). The page calls this before it draws its bar
+ * (pages/log-delay.js draw), so the bar never speaks for a view that is no longer shown — moving
+ * within a tab (another cluster's board, a device) used to leave the last view's "Updating…" up.
+ * The log type a cluster's board is narrowed to, or null.
+ */
+export function boardsEnter(r) {
   const type = r.view === 'cluster' && (r.noType ? { noType: true } : typeof r.logType === 'string' ? { logType: r.logType } : null);
   const vk = `${r.view}|${r.clusterId}|${r.device}|${type ? typeKey(type) : ''}`;
   if (vk !== ctlFor) {
@@ -1420,6 +1439,13 @@ export function boardsNode(r, ctx) {
     ctl = typeof AbortController === 'undefined' ? null : new AbortController();
     ctlFor = vk;
   }
+  return type;
+}
+
+export function boardsNode(r, ctx) {
+  repaint = ctx.repaint || repaint;
+  S.tz = r.tz === undefined ? null : r.tz;
+  const type = boardsEnter(r);
   B.begin();
   try {
     const wrap = B.get(`wrap:${r.view}`, r.view, () => h('div.rp-section.ld', { dataset: { ld: r.view } }));

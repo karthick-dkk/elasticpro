@@ -50,7 +50,7 @@ import { ldRoute, ldHash, ldTab, setDisplayZone, LD_PAGE, timeZoneChipText, zone
 import { BOARD_RANGES, LIVE_RANGES, BOARD_MAX_DAYS, rangeLabel, rangeDays, normaliseRange, browserZone, zonedParts, zonedInputValue, fromZonedInput, offsetText, zoneOffsetMinutes } from '../core/log-range.js';
 import { offsetLabel } from '../core/log-tz.js';
 import {
-  boardsNode, boardsReset, boardsLeave, boardsForget, boardsLoading, boardsUpdating, boardsScope,
+  boardsNode, boardsEnter, boardsReset, boardsLeave, boardsForget, boardsLoading, boardsUpdating, boardsScope,
   pickId, boardsSetWindow, boardsInfo, boardsZoneRows, boardsMajorityPercent,
 } from '../logdelay/boards.js';
 import { watchCard, watchStrip, watchEnter, watchLeave, watchBusy } from '../logdelay/watch.js';
@@ -443,6 +443,8 @@ function body() {
 
 function draw() {
   if (!host || !host.isConnected || isSnapshotMode()) return;
+  // The boards' view first: the bar below says what that view is reading, not the last one's.
+  if (ldTab(route.view) !== 'live') boardsEnter(route);
   P.begin();
   try {
     const off = offNote();

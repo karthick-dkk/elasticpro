@@ -31,6 +31,7 @@ import { configErrorOf,
   addDays, eventBytesOf, perDayEventBytes, eventVsAvgPct, eventYesterday, eventMonthSoFar, eventPeak,
   monthEventPeak, monthVsPrevious, daysInMonth, eventDaysOf, notesOf, dayStatus, breakdownEventShares, eventWindow, vsAvgWords, notFinalDay, notFinalText,
   reportDailyCsvRows, reportMonthlyCsvRows, REPORT_DAILY_CSV, REPORT_MONTHLY_CSV, recordEmptyWhy, backfillLine,
+  keptFiguresNote, withKeptNote,
 } from '../core/volume-daily.js';
 import { forgetRecords } from './record.js';
 import { collectNow, collecting, collectOf, adopt, reportStatus, endText, dismiss, onCollect, FOLLOW_LIMIT_MS } from './collect.js';
@@ -236,8 +237,7 @@ async function loadDaily(c, force) {
   const ent = { loading: true, reply: had && had.reply, error: null };
   daily.set(key, ent);
   const before = had && had.reply && !had.error ? had.reply : null;
-  const shown = c.id === shownId;
-  const updating = shown && !!(had && had.reply) && !runningNow(c, had.reply);
+  const updating = c.id === shownId && !!(had && had.reply) && !runningNow(c, had.reply);
   if (updating) bump();
   const asked = vs.source;
   const res = await volumeDaily(c.id, { days: recordDays(), avgDays: Math.min(180, Math.max(3, vs.avgDays)), source: asked });
@@ -264,6 +264,9 @@ async function loadDaily(c, force) {
   // While a run is followed the record is read every POLL_MS: an answer that reads the same as
   // the one on screen draws nothing, and one that moved only how far the run is changes that
   // line in place (0.3.104 — every answer used to rebuild the section, chart and table).
+  // Whether this cluster is the one on screen is asked now, the answer here: a switch to it while
+  // the read was out drew the answer before this one, and this one must be drawn.
+  const shown = c.id === shownId;
   if (updating || (shown && !(res.ok && before && (sameAnswer(before, res) || showProgress(c, before, res))))) bump();
   if (res.ok) afterDaily(c, res);
   return ent;
@@ -635,7 +638,9 @@ function dailySortCols(reply, today) {
 }
 
 function exportDaily(c, reply) {
-  const rows = reportDailyCsvRows(c.name, reply, vs.avgDays);
+  // The figures on screen kept after a failed read say so on every row (keptFiguresNote).
+  const ent = daily.get(dkey(c));
+  const rows = withKeptNote(reportDailyCsvRows(c.name, reply, vs.avgDays), ent && ent.error ? keptFiguresNote(readAt.get(reply), ent.error) : null);
   download(`reports-daily-${c.name}-${utcDay()}.csv`, toCsv(rows, REPORT_DAILY_CSV), 'text/csv');
 }
 
@@ -790,8 +795,10 @@ function monthlyTable(c, rows, settings, peaks) {
     [columnsButton({ defs, layout, onChange, id: 'vs-cols-monthly' })]);
 }
 
-function exportMonthly(c, ent) {
-  const rows = reportMonthlyCsvRows(c.name, (ent && ent.reply && ent.reply.months) || [], ent && ent.peaks);
+function exportMonthly(c, shown) {
+  const ent = monthly.get(mkey(c)) || shown;
+  const kept = ent && ent.error && ent.reply ? keptFiguresNote(readAt.get(ent.reply), ent.error) : null;
+  const rows = withKeptNote(reportMonthlyCsvRows(c.name, (ent && ent.reply && ent.reply.months) || [], ent && ent.peaks), kept);
   download(`reports-monthly-${c.name}-${utcDay()}.csv`, toCsv(rows, REPORT_MONTHLY_CSV), 'text/csv');
 }
 
@@ -850,8 +857,13 @@ function breakdownCard(c, settings) {
       h('button.btn.sm', {
         type: 'button', disabled: !reply,
         title: 'The breakdown rows as CSV',
-        onclick: () => download(`reports-breakdown-${c.name}-${vs.bd.field}-${p.from}-${p.to}.csv`,
-          toCsv(breakdownCsvRows(c.name, reply, p), BREAKDOWN_CSV), 'text/csv'),
+        onclick: () => {
+          const now = breakdowns.get(bkey(c, p)) || ent;
+          const rep = (now && now.reply) || reply;
+          const kept = now && now.error && rep ? keptFiguresNote(readAt.get(rep), now.error) : null;
+          download(`reports-breakdown-${c.name}-${vs.bd.field}-${p.from}-${p.to}.csv`,
+            toCsv(withKeptNote(breakdownCsvRows(c.name, rep, p), kept), BREAKDOWN_CSV), 'text/csv');
+        },
       }, 'Export CSV')));
 
   let body;
