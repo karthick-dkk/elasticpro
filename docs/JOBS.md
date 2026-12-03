@@ -593,23 +593,36 @@ how much it asks.
 
 ### Snapshot sizes (0.3.104)
 
-`repo.size` measures what each snapshot added to its repository, for Snapshots › Backup disk
-(docs/HANDBOOK.md "Snapshot sizes"). Hosted only, started by the core (role `core` or `all`).
+`repo.size` measures each snapshot's size (what it added, and everything it holds), for Snapshots ›
+Backup disk (docs/HANDBOOK.md "Snapshot sizes"). Hosted only, started by the core (role `core` or `all`).
 
 - **When.** Every 5 days per cluster, at its place in 02:00–04:00 (the spread above). `lastScheduledDay`
-  in the cluster's file is the day of the last scheduled run; the next is due 5 days after it. A
-  repository list that cannot be read is tried again 15 minutes later, three tries that day.
+  in the cluster's file is the day of the last scheduled run that **finished** (or stopped at the
+  300 cap); the next is due 5 days after it. A run cut short leaves the cluster due: cut by a busy
+  cluster, the emergency stop, its heavy hours closing, its Snapshots switch or the cluster going
+  away, the try is given back and it runs again when that passes; failed (the repositories not
+  read, three failures in a row), cancelled or at the time limit, it is tried again 15 minutes
+  later, three tries that day.
+- **One at a time.** A run started while another cluster is measured is *queued* (`queued` in
+  `REPO_SIZE_GET`, "Queued…" on the button); once it is its turn, every gate below is asked again
+  before its first request, and a run whose gate closed ends `skipped` or `deferred` without
+  asking anything. A cluster has at most one run, queued or measuring. A timer run needs room
+  under `mostAtOnce` (the governor; it counts as a collection there, like the hosts job).
 - **What it sends.** GET only, class Background, origin `repo-size`: `/_snapshot?local=false`, one
   `_cat/snapshots/<repo>?format=json&h=id,status,start_epoch` per repository, then one
   `/_snapshot/<repo>/<snapshot>/_status` per snapshot **not measured before** — newest first, then
   those that failed last time — one at a time, 500 ms apart, at most **300 a cluster a run**, at
   most 20 minutes a run. A finished snapshot is never asked twice; a running one (`IN_PROGRESS`)
-  is not asked until it ends; a snapshot no longer listed is dropped from the file.
+  is not asked until it ends; a snapshot no longer listed is dropped from the file; one listed
+  with another start than the one kept (deleted and taken again under its name) is asked again.
+  Three requests in a row the cluster refuses or fails (401, 403, 5xx, no connection, a timeout;
+  a 404 does not count) end the run as `failed` rather than marking every snapshot left.
 - **Obeys** the pause, *Stop*, the emergency stop, the cluster's Snapshots switch (one `skipped`
   run), its heavy hours (one `deferred` run per wait), the quiet hour, an unreachable or red
   cluster (not started), and the busy rule: a busy cluster is `deferred`; a second busy wait the
-  same day moves it to the cluster's quietest hour. A 429 stops the run as busy; what was measured
-  is kept and the rest is asked next time.
+  same day moves it to the cluster's quietest hour. Before every request of a run: the emergency
+  stop, the switch turned off, the heavy hours closing, the cluster going away, busy or a 429 stop
+  it; what was measured is kept and the rest is asked next time.
 - **Run** note: "212 of 212 snapshots measured", or "60 of 212 snapshots measured · 152 left for the
   next run · …". `JOB_RUN` (Run now on Jobs) measures the clusters given, or every one the caller sees.
 

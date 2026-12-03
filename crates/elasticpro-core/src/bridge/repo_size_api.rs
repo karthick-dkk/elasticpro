@@ -7,6 +7,12 @@
 //! and heavy-job hours (Edit cluster › Collection), a busy cluster (deferred, then its quietest
 //! hour), and the job's lane (docs/JOBS.md "Governor"). One cluster at a time, one `_status` at
 //! a time, paced, at most `cap` a run, and a time limit.
+//!
+//! A run started while another cluster is measured is *queued*; once it holds the permit every
+//! gate is asked again before its first request. While it measures, the emergency stop, the
+//! switch, the heavy-job hours closing, the cluster going away, a busy cluster, a cancel, the
+//! time limit, or `FAIL_STOP` failures in a row end it. Only a run that finished (or stopped at
+//! the cap) is the timer's run of the day; one cut short leaves the cluster due.
 
 use super::{Caller, Core};
 use crate::fleet::now_ms;
@@ -27,7 +33,60 @@ fn bad(kind: &str, message: impl Into<String>) -> Value {
 enum Stop {
     Cancelled(String),
     Busy(String),
-    Halt(String),
+    /// The stop, the switch, the hours, the cluster gone (`End::Wait`), or the time limit
+    /// (`End::Spent`).
+    Halt(String, End),
+    /// `FAIL_STOP` requests in a row refused or failed.
+    Failed(String),
+}
+
+/// How a run ended, for the timer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    /// Finished, or stopped at the cap: the timer's run of the day.
+    Done,
+    /// Cut short by a busy cluster: its try is given back; tried again when it eases.
+    Busy,
+    /// Cut short by something that passes (the stop, the hours, the switch, the cluster gone):
+    /// its try is given back.
+    Wait,
+    /// Cut short and it counts as a try (cancelled, the time limit, failures): the timer tries
+    /// again `RETRY_WAIT_MS` later, at most `TICK_TRIES` a day.
+    Spent,
+}
+
+/// A failed request: why in words, and what it says about the cluster.
+struct Fail {
+    why: String,
+    kind: rs::FailKind,
+}
+
+impl Fail {
+    fn answer(why: String) -> Fail {
+        Fail { why, kind: rs::FailKind::Answer }
+    }
+
+    /// Whether the run stops at this failure: busy at once, the cluster's own at the
+    /// `FAIL_STOP`th in a row (`fails` counts them; anything else ends a row).
+    fn stop(&self, fails: &mut u32) -> Option<Stop> {
+        match self.kind {
+            rs::FailKind::Busy => Some(Stop::Busy(format!("it answered {}", self.why))),
+            rs::FailKind::Cluster => {
+                *fails += 1;
+                (*fails >= rs::FAIL_STOP).then(|| Stop::Failed(format!(
+                    "the cluster refused or failed {fails} requests in a row (the last: {}); the rest is asked by a later run", self.why)))
+            }
+            rs::FailKind::Gone | rs::FailKind::Answer => {
+                *fails = 0;
+                None
+            }
+        }
+    }
+}
+
+/// A time limit in words: "20 min", "2 s".
+fn limit_words(ms: u64) -> String {
+    if ms >= 60_000 { format!("{} min", ms / 60_000) } else { format!("{} s", ms.div_ceil(1000)) }
 }
 
 impl Core {
@@ -47,7 +106,14 @@ impl Core {
             return bad("not_configured", "no data directory: repository sizes are kept only on a hosted server");
         };
         if t == "REPO_SIZE_GET" {
-            let f = store.read(&id);
+            let f = match self.repo_size_read(store, &id) {
+                Ok(f) => f,
+                Err(e) => return bad("unreadable", format!("the stored repository sizes could not be read ({e}); they are left as they are and a run measures nothing until the file is readable or removed")),
+            };
+            if msg.get("statusOnly").and_then(Value::as_bool) == Some(true) {
+                return json!({ "ok": true, "clusterId": id, "running": self.repo_size.running(&id), "queued": self.repo_size.queued(&id),
+                               "measuredAt": f.measured_at, "lastRun": f.last_run });
+            }
             return self.repo_size_view(&id, f);
         }
         let by = caller.map(|c| c.name.clone()).unwrap_or_else(|| "local".into());
@@ -68,7 +134,7 @@ impl Core {
         json!({
             "ok": true, "clusterId": id, "everyDays": rs::EVERY_DAYS, "capPerRun": self.repo_size.cap.load(Ordering::Relaxed),
             "measuredAt": f.measured_at, "lastScheduledDay": f.last_scheduled_day, "lastRun": f.last_run,
-            "running": self.repo_size.running(id), "nextDueAt": next, "nextWhy": why,
+            "running": self.repo_size.running(id), "queued": self.repo_size.queued(id), "nextDueAt": next, "nextWhy": why,
             "counts": { "of": c.of, "counted": c.counted, "failed": c.failed, "more": c.more, "inProgress": c.in_progress },
             "unlisted": f.unlisted(), "repos": f.repos,
         })
@@ -87,7 +153,7 @@ impl Core {
             return (None, Some(crate::collection::off_text(crate::collection::Switch::Snapshots)));
         }
         let planned = crate::jobs::spread::scheduled_at(&self.spread_members(), id, rs::at_time(), rs::WINDOW_MS);
-        let mut at = rs::next_due(vsched::local_now(), planned, last);
+        let mut at = rs::next_due(self.repo_size_local(), planned, last);
         if let Some(h) = coll.heavy_hours {
             at = h.next_open(at);
         }
@@ -117,16 +183,42 @@ impl Core {
     }
 
     fn repo_size_last_day(&self, store: &rs::Store, id: &str) -> Option<chrono::NaiveDate> {
-        if let Some(d) = self.repo_size.last_day.lock().get(id) {
-            return *d;
+        let url = self.repo_size_url(id);
+        if let Some((u, d)) = self.repo_size.last_day.lock().get(id) {
+            if *u == url {
+                return *d;
+            }
         }
-        let d = store.read(id).last_day();
-        self.repo_size.last_day.lock().insert(id.to_string(), d);
+        // Unreadable: due (the run then says why it cannot measure).
+        let d = self.repo_size_read(store, id).ok().and_then(|f| f.last_day());
+        self.repo_size.last_day.lock().insert(id.to_string(), (url, d));
         d
     }
 
-    /// Whether a run of `id` may start now; the refusal a person is answered with when not.
-    /// `person`: a person asked (the once-a-minute limit applies, and is then taken).
+    /// The cluster's address as the file keeps it (userinfo removed).
+    fn repo_size_url(&self, id: &str) -> Option<String> {
+        self.spec_for(id).map(|s| crate::config_diff::redact_url(&s.url))
+    }
+
+    /// The cluster's file, or an empty one when it was measured at another address: the id now
+    /// names another cluster, whose snapshots are not those.
+    fn repo_size_read(&self, store: &rs::Store, id: &str) -> Result<ClusterFile, String> {
+        let f = store.read(id)?;
+        match (&f.url, self.repo_size_url(id)) {
+            (Some(was), Some(now)) if *was != now => Ok(ClusterFile::default()),
+            _ => Ok(f),
+        }
+    }
+
+    /// Server local time, as the gates read it.
+    fn repo_size_local(&self) -> NaiveDateTime {
+        (*self.repo_size.clock.lock()).unwrap_or_else(vsched::local_now)
+    }
+
+    /// Whether a run of `id` may start now; the refusal a person is answered with when not. On
+    /// yes the cluster is taken (queued) in the same lock as the check, so two callers never
+    /// both start it. `person`: a person asked (the once-a-minute limit applies, and is then
+    /// taken).
     fn repo_size_may_start(&self, id: &str, person: bool) -> Result<(), Value> {
         if self.volume_stopped() {
             return Err(bad("stopped", "the emergency stop is on: nothing is measured until it is over"));
@@ -135,7 +227,7 @@ impl Core {
         if !coll.on(crate::collection::Switch::Snapshots) {
             return Err(bad("switched_off", crate::collection::off_text(crate::collection::Switch::Snapshots)));
         }
-        if let Some(why) = coll.heavy_closed_why(vsched::local_now()) {
+        if let Some(why) = coll.heavy_closed_why(self.repo_size_local()) {
             return Err(bad("not_now", format!("not now — {why}")));
         }
         if self.volume_unreachable(id) {
@@ -144,8 +236,9 @@ impl Core {
         let now = now_ms();
         let mut runs = self.repo_size.runs.lock();
         let r = runs.entry(id.to_string()).or_default();
-        if r.running {
-            return Err(json!({ "ok": false, "kind": "already_running", "message": "this cluster is being measured now", "running": true }));
+        if r.running || r.queued {
+            let message = if r.running { "this cluster is being measured now" } else { "this cluster is queued: it is measured when the one before it ends" };
+            return Err(json!({ "ok": false, "kind": "already_running", "message": message, "running": r.running, "queued": r.queued }));
         }
         if person {
             if let Some(at) = r.asked_at.filter(|at| now.saturating_sub(*at) < rs::RUN_EVERY_MS) {
@@ -155,6 +248,7 @@ impl Core {
             }
             r.asked_at = Some(now);
         }
+        r.queued = true;
         Ok(())
     }
 
@@ -217,6 +311,11 @@ impl Core {
         if self.volume_stopped() || self.jobs.held(jobs::REPO_SIZE).is_some() {
             return vec![];
         }
+        // Most jobs at once (docs/JOBS.md "Governor"): no new run while as many as `mostAtOnce`
+        // allows already run; the next tick tries again. A run already open takes more in.
+        if !self.governor_room(jobs::REPO_SIZE) {
+            return vec![];
+        }
         if self.repo_size.ticking.swap(true, Ordering::SeqCst) {
             return vec![];
         }
@@ -224,7 +323,8 @@ impl Core {
         let mut specs = self.all_specs();
         specs.sort_by(|a, b| a.id.cmp(&b.id));
         let local_day = vsched::day_key(local.date());
-        let now = now_ms() as i64;
+        // The tick's own time (a test's ticks are minutes apart in a second), for the retry wait.
+        let now = vsched::local_to_ms(local).unwrap_or(now_ms() as i64);
         let mut started = vec![];
         for spec in specs {
             let id = spec.id;
@@ -238,6 +338,8 @@ impl Core {
             }
             let is_due = rs::due(local, planned, last, !place_allowed || quiet.is_some());
             if !is_due {
+                // Measured since: a wait left from a run cut short is over.
+                self.jobs.eased(jobs::REPO_SIZE, &id);
                 continue;
             }
             if !coll.on(crate::collection::Switch::Snapshots) {
@@ -254,7 +356,7 @@ impl Core {
                 continue;
             }
             self.jobs.ease_signal(jobs::REPO_SIZE, &id, "hours");
-            if self.repo_size.running(&id) || self.volume_unreachable(&id) || self.report_cluster_red(&id) {
+            if self.repo_size.taken(&id) || self.volume_unreachable(&id) || self.report_cluster_red(&id) {
                 continue;
             }
             if let Some(b) = self.cluster_busy(&id) {
@@ -277,12 +379,24 @@ impl Core {
                 e.1 += 1;
                 e.2 = now;
             }
+            if !self.repo_size.reserve(&id) {
+                self.repo_size_give_back_try(&id);
+                continue;
+            }
             self.repo_size.quiet.lock().remove(&id);
             self.repo_size_start(id.clone(), Trigger::Timer, RunMeta::default(), Some(local_day.clone()));
             started.push(id);
         }
         self.repo_size.ticking.store(false, Ordering::SeqCst);
         started
+    }
+
+    /// A timer run cut short by something that passes: the try it took is given back, so the
+    /// cluster is tried again (when it eases, when its hours open) rather than counted.
+    fn repo_size_give_back_try(&self, id: &str) {
+        if let Some(e) = self.repo_size.tries.lock().get_mut(id) {
+            e.1 = e.1.saturating_sub(1);
+        }
     }
 
     /// A busy wait begins: from the second of the day the cluster moves to its quietest hour when
@@ -309,39 +423,102 @@ impl Core {
     /* ------------------------------------------- the run ------------------------------------------- */
 
     /// Measure one cluster in the background, as a part of the job's run (one run for the
-    /// clusters started while some still go). `scheduled`: the timer's run, for this local day —
-    /// the day the next one is counted from. Returns the run's id.
+    /// clusters started while some still go). The caller has taken the cluster (`reserve`, or
+    /// `repo_size_may_start`): it is queued until it holds the permit and passes the gates
+    /// again. `scheduled`: the timer's run, for this local day — the day the next one is counted
+    /// from, when it finishes. Returns the run's id.
     pub(crate) fn repo_size_start(self: &Arc<Self>, id: String, trigger: Trigger, meta: RunMeta, scheduled: Option<String>) -> String {
-        self.repo_size.runs.lock().entry(id.clone()).or_default().running = true;
         let part = self.jobs.join_with(jobs::REPO_SIZE, trigger.clone(), &id, now_ms(), meta);
         let run_id = part.id().to_string();
         let core = self.clone();
         tokio::spawn(async move {
             let permit = core.repo_size.permits.clone().acquire_owned().await;
             let key = part.id().to_string();
-            let out = core.governed(&key, jobs::REPO_SIZE, core.repo_size_measure(&id, &trigger, &part, scheduled)).await;
+            let timer = scheduled.is_some();
+            let (mut out, end) = core.governed(&key, jobs::REPO_SIZE, core.repo_size_measure(&id, &trigger, &part, scheduled)).await;
             drop(permit);
-            if let Some(r) = core.repo_size.runs.lock().get_mut(&id) {
-                r.running = false;
+            if timer {
+                match end {
+                    End::Done | End::Spent => {}
+                    End::Wait => core.repo_size_give_back_try(&id),
+                    End::Busy => {
+                        core.repo_size_give_back_try(&id);
+                        // "<id> is busy: <reason>; tried again when it eases" — the reason, for the note.
+                        let err = out.error.clone().unwrap_or_default();
+                        let why = err.strip_prefix(&format!("{id} is busy: ")).unwrap_or(&err).trim_end_matches("; tried again when it eases").to_string();
+                        if let Some(note) = core.repo_size_note_deferral(&id, &why, core.repo_size_local()) {
+                            out.error = Some(note);
+                        }
+                        core.jobs.mark_waiting(jobs::REPO_SIZE, &id, part.id());
+                    }
+                }
             }
-            if matches!(out.status, jobs::RunStatus::Deferred) && out.error.as_deref().is_some_and(|e| e.contains(" is busy: ")) {
-                core.jobs.mark_waiting(jobs::REPO_SIZE, &id, part.id());
-            }
+            // The record first, then the cluster free: whoever sees it free sees the run ended.
             part.end(out);
+            core.repo_size.end(&id);
         });
         run_id
     }
 
-    /// Why the run must stop now, if it must.
-    fn repo_size_halt(&self, id: &str, part: &jobs::Run, began: u64) -> Option<Stop> {
+    /// The gates of a start, asked again once the run holds the permit — a queued run may have
+    /// waited long — before any request. `Some`: the run ends there, nothing asked.
+    fn repo_size_gate(&self, id: &str, timer: bool) -> Option<(Outcome, End)> {
+        use crate::collection::{off_text, Switch};
+        let local = self.repo_size_local();
         if self.volume_stopped() {
-            return Some(Stop::Halt("the emergency stop came on".into()));
+            return Some((Outcome::skipped("the emergency stop is on: nothing measured"), End::Wait));
+        }
+        if timer {
+            if let Some(h) = self.jobs.held(jobs::REPO_SIZE) {
+                return Some((Outcome::skipped(format!("not measured: {}", h.text())), End::Wait));
+            }
+        }
+        let coll = self.collection_for(id);
+        if !coll.on(Switch::Snapshots) {
+            return Some((Outcome::skipped(format!("{id}: {}", off_text(Switch::Snapshots))), End::Wait));
+        }
+        if let Some(why) = coll.heavy_closed_why(local) {
+            return Some((Outcome::deferred(format!("{id} waits for its heavy-job hours: {why}"), Some(0)), End::Wait));
+        }
+        if timer {
+            if let Some(t) = self.repo_size.quiet.lock().get(id).copied().filter(|t| local < *t) {
+                return Some((Outcome::deferred(format!("{id} waits for {}, its quietest hour", t.format("%H:%M")), Some(0)), End::Wait));
+            }
+        }
+        if self.volume_unreachable(id) {
+            return Some((Outcome::deferred(format!("{id} is not answering: measured when it is back"), Some(0)), End::Wait));
+        }
+        if timer && self.report_cluster_red(id) {
+            return Some((Outcome::deferred(format!("{id} is red: measured when it is not"), Some(0)), End::Wait));
+        }
+        if let Some(b) = self.cluster_busy(id) {
+            return Some((Outcome::deferred(format!("{id} is busy: {}; tried again when it eases", b.reason), Some(0)), End::Busy));
+        }
+        None
+    }
+
+    /// Why the run must stop now, if it must: before every request.
+    fn repo_size_halt(&self, id: &str, part: &jobs::Run, began: u64) -> Option<Stop> {
+        use crate::collection::Switch;
+        if self.volume_stopped() {
+            return Some(Stop::Halt("the emergency stop came on".into(), End::Wait));
         }
         if let Some(by) = part.cancel_asked() {
             return Some(Stop::Cancelled(by));
         }
-        if now_ms().saturating_sub(began) > rs::RUN_LIMIT_MS {
-            return Some(Stop::Halt(format!("the run's time limit ({} min) came", rs::RUN_LIMIT_MS / 60_000)));
+        let coll = self.collection_for(id);
+        if !coll.on(Switch::Snapshots) {
+            return Some(Stop::Halt("the cluster's Snapshots switch was turned off".into(), End::Wait));
+        }
+        if let Some(why) = coll.heavy_closed_why(self.repo_size_local()) {
+            return Some(Stop::Halt(format!("its heavy-job hours closed ({why}); goes on when they open"), End::Wait));
+        }
+        if self.volume_unreachable(id) {
+            return Some(Stop::Halt("the cluster stopped answering; goes on when it is back".into(), End::Wait));
+        }
+        let limit = self.repo_size.run_limit_ms.load(Ordering::Relaxed);
+        if now_ms().saturating_sub(began) > limit {
+            return Some(Stop::Halt(format!("the run's time limit ({}) came", limit_words(limit)), End::Spent));
         }
         if let Some(b) = self.cluster_busy(id) {
             return Some(Stop::Busy(b.reason));
@@ -349,7 +526,7 @@ impl Core {
         None
     }
 
-    async fn repo_size_get(self: &Arc<Self>, id: &str, path: String, timeout_ms: u64) -> Result<Value, (Option<u64>, String)> {
+    async fn repo_size_get(self: &Arc<Self>, id: &str, path: String, timeout_ms: u64) -> Result<Value, Fail> {
         let res = self.es_req(EsRequest {
             cluster_id: id.to_string(), method: "GET".into(), path, timeout_ms: Some(timeout_ms),
             origin: Some(rs::ORIGIN.into()), class: crate::gate::Class::Background, ..Default::default()
@@ -357,16 +534,24 @@ impl Core {
         if res.get("ok").and_then(Value::as_bool) == Some(true) {
             return Ok(res.get("json").cloned().unwrap_or(Value::Null));
         }
-        let status = res.get("status").and_then(Value::as_u64);
-        Err((status, rs::failure_reason(&res)))
+        Err(Fail { why: rs::failure_reason(&res), kind: rs::fail_kind(&res) })
     }
 
-    /// The measurement of one cluster: the repositories, each listing, then the snapshots not yet
-    /// measured, one at a time. The file is written as it goes.
-    async fn repo_size_measure(self: &Arc<Self>, id: &str, trigger: &Trigger, part: &jobs::Run, scheduled: Option<String>) -> Outcome {
-        let Some(store) = &self.repo_size.store else { return Outcome::skipped("no data directory") };
+    /// The measurement of one cluster: the gates again, the repositories, each listing, then the
+    /// snapshots not yet measured, one at a time. The file is written as it goes.
+    async fn repo_size_measure(self: &Arc<Self>, id: &str, trigger: &Trigger, part: &jobs::Run, scheduled: Option<String>) -> (Outcome, End) {
+        let Some(store) = &self.repo_size.store else { return (Outcome::skipped("no data directory"), End::Spent) };
+        if let Some(ended) = self.repo_size_gate(id, scheduled.is_some()) {
+            return ended;
+        }
+        // A file that cannot be read is left as it is: never replaced by what this run alone saw.
+        let mut f = match self.repo_size_read(store, id) {
+            Ok(f) => f,
+            Err(e) => return (Outcome::failed(format!("the stored repository sizes could not be read ({e}); nothing asked, the file left as it is"), Some(0)), End::Spent),
+        };
+        self.repo_size.begin(id);
         let began = now_ms();
-        let mut f = store.read(id);
+        f.url = self.repo_size_url(id);
         let mut summary = RunSummary { started_at: began as i64, trigger: trigger.text(), ..Default::default() };
         let save = |f: &ClusterFile| {
             if let Err(e) = store.write(id, f) {
@@ -375,75 +560,103 @@ impl Core {
         };
         // The repositories.
         let repos = match self.repo_size_get(id, crate::fleet::catalogue::REPOS_PATH.into(), rs::LIST_TIMEOUT_MS).await
-            .and_then(|v| rs::parse_repos(&v).map_err(|e| (None, e)))
+            .and_then(|v| rs::parse_repos(&v).map_err(Fail::answer))
         {
             Ok(r) => r,
-            Err((status, why)) => {
-                let why = format!("the repositories could not be read: {why}");
+            Err(fail) => {
+                let why = format!("the repositories could not be read: {}", fail.why);
                 summary.ended_at = now_ms() as i64;
                 summary.error = Some(why.clone());
                 f.last_run = Some(summary);
                 save(&f);
-                if status == Some(429) {
-                    return Outcome::deferred(format!("{id} is busy: it answered 429 Too Many Requests; tried again when it eases"), Some(0));
+                if fail.kind == rs::FailKind::Busy {
+                    return (Outcome::deferred(format!("{id} is busy: it answered {}; tried again when it eases", fail.why), Some(0)), End::Busy);
                 }
-                return Outcome::failed(why, Some(0));
+                return (Outcome::failed(why, Some(0)), End::Spent);
             }
         };
+        let mut stop: Option<Stop> = None;
+        // Requests in a row the cluster refused or failed.
+        let mut fails = 0u32;
         // Each listing; repositories no longer registered are gone from the file.
         f.repos.retain(|name, _| repos.iter().any(|(n, _, _)| n == name));
         let mut pruned = 0usize;
         for (name, kind, w) in &repos {
-            let r = f.repos.entry(name.clone()).or_insert_with(Repo::default);
-            r.kind = kind.clone();
-            r.where_ = w.clone();
-            match self.repo_size_get(id, rs::listing_path(name), rs::LIST_TIMEOUT_MS).await.and_then(|v| rs::parse_listing(&v).map_err(|e| (None, e))) {
-                Ok(rows) => pruned += rs::apply_listing(r, &rows),
-                Err((_, why)) => r.error = Some(why),
-            }
-        }
-        f.measured_at = Some(now_ms() as i64);
-        if let Some(day) = scheduled {
-            f.last_scheduled_day = Some(day);
-            self.repo_size.last_day.lock().insert(id.to_string(), f.last_day());
-        }
-        save(&f);
-        // The snapshots not yet measured, newest first, at most the cap.
-        let cap = self.repo_size.cap.load(Ordering::Relaxed);
-        let pace = self.repo_size.pace_ms.load(Ordering::Relaxed);
-        let todo = rs::plan(&f, cap);
-        let mut stop: Option<Stop> = None;
-        let (mut asked, mut measured) = (0u64, 0u64);
-        for (i, (repo, snap)) in todo.iter().enumerate() {
             if let Some(s) = self.repo_size_halt(id, part, began) {
                 stop = Some(s);
                 break;
             }
+            let r = f.repos.entry(name.clone()).or_insert_with(Repo::default);
+            r.kind = kind.clone();
+            r.where_ = w.clone();
+            match self.repo_size_get(id, rs::listing_path(name), rs::LIST_TIMEOUT_MS).await.and_then(|v| rs::parse_listing(&v).map_err(Fail::answer)) {
+                Ok(rows) => {
+                    fails = 0;
+                    pruned += rs::apply_listing(r, &rows);
+                }
+                Err(fail) => {
+                    r.error = Some(fail.why.clone());
+                    stop = fail.stop(&mut fails);
+                    if stop.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+        f.measured_at = Some(now_ms() as i64);
+        save(&f);
+        // The snapshots not yet measured, newest first, at most the cap.
+        let cap = self.repo_size.cap.load(Ordering::Relaxed);
+        let pace = self.repo_size.pace_ms.load(Ordering::Relaxed);
+        let todo = if stop.is_none() { rs::plan(&f, cap) } else { vec![] };
+        let (mut asked, mut measured) = (0u64, 0u64);
+        for (i, (repo, snap)) in todo.iter().enumerate() {
             if i > 0 && pace > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(pace)).await;
+            }
+            if let Some(s) = self.repo_size_halt(id, part, began) {
+                stop = Some(s);
+                break;
             }
             asked += 1;
             let res = self.repo_size_get(id, rs::status_path(repo, snap), rs::STATUS_TIMEOUT_MS).await;
             let at = now_ms() as i64;
             let Some(s) = f.repos.get_mut(repo).and_then(|r| r.snapshots.get_mut(snap)) else { continue };
-            match res.and_then(|v| rs::parse_status(&v).map_err(|e| (None, e))) {
+            match res.and_then(|v| rs::parse_status(&v).map_err(Fail::answer)) {
                 Ok((inc, total)) => {
                     s.incremental = Some(inc);
                     s.total = Some(total);
                     s.measured_at = Some(at);
                     s.error = None;
                     measured += 1;
+                    fails = 0;
                 }
-                Err((Some(429), _)) => {
-                    stop = Some(Stop::Busy("it answered 429 Too Many Requests".into()));
-                    break;
+                Err(fail) => {
+                    // Busy: not this snapshot's fault, it is asked again unmarked.
+                    if fail.kind != rs::FailKind::Busy {
+                        s.error = Some(fail.why.clone());
+                    }
+                    stop = fail.stop(&mut fails);
+                    if stop.is_some() {
+                        break;
+                    }
                 }
-                Err((_, why)) => s.error = Some(why),
             }
             if (asked as usize).is_multiple_of(rs::SAVE_EVERY) {
                 save(&f);
                 part.records(measured);
             }
+        }
+        let end = match &stop {
+            None => End::Done,
+            Some(Stop::Busy(_)) => End::Busy,
+            Some(Stop::Halt(_, e)) => *e,
+            Some(Stop::Cancelled(_)) | Some(Stop::Failed(_)) => End::Spent,
+        };
+        // Only a run that finished (or stopped at the cap) is the timer's run of the day.
+        if let (End::Done, Some(day)) = (end, scheduled) {
+            f.last_scheduled_day = Some(day);
+            self.repo_size.last_day.lock().insert(id.to_string(), (f.url.clone(), f.last_day()));
         }
         let c = f.counts();
         summary.ended_at = now_ms() as i64;
@@ -458,21 +671,23 @@ impl Core {
         summary.stopped = match &stop {
             Some(Stop::Cancelled(by)) => Some(format!("cancelled by {by}")),
             Some(Stop::Busy(why)) => Some(format!("the cluster is busy: {why}")),
-            Some(Stop::Halt(why)) => Some(why.clone()),
+            Some(Stop::Halt(why, _)) | Some(Stop::Failed(why)) => Some(why.clone()),
             None if c.more > 0 => Some(format!("at most {cap} snapshots are measured a run")),
             None => None,
         };
         let text = rs::note(&c, summary.unlisted.len());
         f.last_run = Some(summary);
         save(&f);
-        tracing::info!(cluster = %id, asked, measured, pruned, of = c.of, counted = c.counted, "repository sizes: measured");
+        tracing::info!(cluster = %id, asked, measured, pruned, of = c.of, counted = c.counted, ?end, "repository sizes: measured");
         let records = Some(measured);
-        match stop {
-            Some(Stop::Cancelled(by)) => Outcome::cancelled(&by, records).with_note(Some(text)),
-            Some(Stop::Busy(why)) => Outcome::deferred(format!("{id} is busy: {why}; tried again when it eases"), records).with_note(Some(text)),
-            Some(Stop::Halt(why)) => Outcome::deferred(why, records).with_note(Some(text)),
-            None => Outcome::completed(records).with_note(Some(text)),
-        }
+        let out = match stop {
+            Some(Stop::Cancelled(by)) => Outcome::cancelled(&by, records),
+            Some(Stop::Busy(why)) => Outcome::deferred(format!("{id} is busy: {why}; tried again when it eases"), records),
+            Some(Stop::Halt(why, _)) => Outcome::deferred(why, records),
+            Some(Stop::Failed(why)) => Outcome::failed(why, records),
+            None => Outcome::completed(records),
+        };
+        (out.with_note(Some(text)), end)
     }
 
     /// Tests: a smaller cap and pace than the product's.
@@ -480,5 +695,17 @@ impl Core {
     pub fn repo_size_tune(&self, cap: usize, pace_ms: u64) {
         self.repo_size.cap.store(cap, Ordering::Relaxed);
         self.repo_size.pace_ms.store(pace_ms, Ordering::Relaxed);
+    }
+
+    /// Tests: a run's time limit.
+    #[doc(hidden)]
+    pub fn repo_size_run_limit_for_tests(&self, ms: u64) {
+        self.repo_size.run_limit_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Tests: the server local time the gates and the halt read (`None`: the clock).
+    #[doc(hidden)]
+    pub fn repo_size_clock_for_tests(&self, at: Option<NaiveDateTime>) {
+        *self.repo_size.clock.lock() = at;
     }
 }

@@ -1,9 +1,10 @@
 //! The size of each snapshot, measured by the core and kept per cluster (docs/HANDBOOK.md
 //! "Backup disk", docs/JOBS.md `repo.size`).
 //!
-//! Elasticsearch does not report how big a snapshot repository is. The honest answer is the
-//! sum of each snapshot's **incremental** bytes — what that snapshot added to the repository —
-//! one `_snapshot/<repo>/<snapshot>/_status` per snapshot. A finished snapshot never changes
+//! Elasticsearch does not report how big a snapshot repository is. The best figure it allows is
+//! worked out per repository from each snapshot's sizes (one `_snapshot/<repo>/<snapshot>/_status`
+//! per snapshot): the oldest kept snapshot's **total** bytes (everything it needs) plus each
+//! later snapshot's **incremental** bytes (what it added). A finished snapshot never changes
 //! size, so each is asked once and kept: the next run asks only about the new ones.
 //!
 //! ```text
@@ -18,9 +19,9 @@
 //! ```
 //!
 //! What is kept is the per-snapshot measurement (incremental and total bytes), never a sum:
-//! the pages add them up against the listing they hold (`ui/js/core/volume.js`
-//! measureRepoBytes — the one definition of the repository size), so a sum is never shown for
-//! snapshots it does not cover. A snapshot still running is not asked (its size is not final)
+//! the pages add them up against the listing they hold (`ui/js/core/volume.js` repoBytesOf —
+//! the one definition of the repository size), so a sum is never shown for snapshots it does
+//! not cover. A snapshot still running is not asked (its size is not final)
 //! and not stored; one that could not be measured is `error`, never 0.
 //!
 //! Pure here: the format, the reading of Elasticsearch's answers, what to ask next and when the
@@ -57,6 +58,10 @@ pub const RUN_EVERY_MS: u64 = 60_000;
 /// cannot be read.
 pub const TICK_TRIES: u32 = 3;
 pub const RETRY_WAIT_MS: i64 = 15 * 60_000;
+/// A run stops after this many requests in a row the cluster refused or failed (401, 403, 5xx,
+/// no connection, a timeout): it is the cluster, not the snapshots, and marking every snapshot
+/// left as failing would say otherwise. A 404 (deleted since listed) does not count.
+pub const FAIL_STOP: u32 = 3;
 /// Written to the file every this many measurements, so a run cut short keeps its work.
 pub const SAVE_EVERY: usize = 20;
 /// Origin of every request (`X-Opaque-Id`, Requests › Cost: `job:repo.size`).
@@ -68,7 +73,7 @@ pub const CAPACITY_WHERE: &str = "Edit cluster › backupCapacity";
 
 /// One snapshot as kept. `incremental`/`total` are both set or both absent.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct Snap {
     /// Start time, epoch ms (`_cat/snapshots` start_epoch). `None` when the listing gave none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -98,7 +103,7 @@ impl Snap {
 
 /// One repository as kept.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct Repo {
     #[serde(rename = "type", default)]
     pub kind: String,
@@ -118,8 +123,9 @@ pub struct Repo {
 }
 
 /// What a run did and found, said on the page ("measured 60 of 212 snapshots") and in Jobs.
+/// Every field has its default, so a file written by another version still reads.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct RunSummary {
     pub started_at: i64,
     pub ended_at: i64,
@@ -149,10 +155,14 @@ pub struct RunSummary {
 
 /// One cluster's file.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct ClusterFile {
     #[serde(default)]
     pub version: u32,
+    /// The cluster's address when it was measured (userinfo removed): a cluster id that now
+    /// points somewhere else starts afresh — another cluster's snapshots are never shown for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     /// When a run last read the repositories (epoch ms); `None`: never.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measured_at: Option<i64>,
@@ -295,6 +305,7 @@ pub fn failure_reason(res: &Value) -> String {
         (_, Some(401)) => "HTTP 401: the cluster refused the credential".into(),
         (_, Some(403)) => "HTTP 403: the credential may not read snapshots (monitor_snapshot)".into(),
         (_, Some(404)) => "HTTP 404: not found (deleted since it was listed?)".into(),
+        (_, Some(429)) => "HTTP 429 Too Many Requests".into(),
         (Some("timeout"), _) => "the request timed out".into(),
         (_, Some(s)) => format!("HTTP {s}"),
         (Some(k), None) => format!("the request failed ({k})"),
@@ -302,11 +313,38 @@ pub fn failure_reason(res: &Value) -> String {
     }
 }
 
+/// What a failed request says about the cluster.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailKind {
+    /// 429, or the core's own request gate is full: busy, tried again when it eases.
+    Busy,
+    /// 404: this one thing is gone; the cluster is fine.
+    Gone,
+    /// The cluster refused or failed (401, 403, 5xx, no connection, a timeout): counted
+    /// towards `FAIL_STOP`.
+    Cluster,
+    /// It answered, but not with what was asked (no sizes before 7.4, a malformed body).
+    Answer,
+}
+
+/// The kind of a failed `es_req` answer.
+pub fn fail_kind(res: &Value) -> FailKind {
+    let status = res.get("status").and_then(Value::as_u64).filter(|s| *s > 0);
+    let kind = res.get("kind").and_then(Value::as_str).unwrap_or("");
+    match (status, kind) {
+        (Some(429), _) | (_, "overloaded" | "queue_timeout") => FailKind::Busy,
+        (Some(404), _) => FailKind::Gone,
+        _ => FailKind::Cluster,
+    }
+}
+
 /* ------------------------------------------ the rules ------------------------------------------ */
 
 /// A repository's listing as read now: what is still listed keeps its measurement, what is gone
-/// is pruned, new finished snapshots are added unmeasured, running ones are counted only.
-/// Returns how many entries were pruned.
+/// is pruned, new finished snapshots are added unmeasured, running ones are counted only. A
+/// snapshot deleted and taken again under the same name (its start differs from the one kept)
+/// is a different snapshot: its entry starts unmeasured. (`_cat/snapshots` has no uuid column,
+/// so the start time is what tells them apart.) Returns how many entries were pruned.
 pub fn apply_listing(repo: &mut Repo, listed: &[Listed]) -> usize {
     let mut next: BTreeMap<String, Snap> = BTreeMap::new();
     let mut running = 0;
@@ -316,6 +354,9 @@ pub fn apply_listing(repo: &mut Repo, listed: &[Listed]) -> usize {
             continue;
         }
         let mut s = repo.snapshots.remove(&l.id).unwrap_or_default();
+        if s.start.is_some() && l.start.is_some() && s.start != l.start {
+            s = Snap::default();
+        }
         s.state = l.state.clone();
         if l.start.is_some() {
             s.start = l.start;
@@ -408,15 +449,16 @@ impl Store {
         self.root.join(format!("{}.json", crate::fleet::store::escape(cluster)))
     }
 
-    /// The cluster's file; empty when there is none. One that cannot be read is said in the log
-    /// and read as empty: the next run measures again, nothing is shown that was not measured.
-    pub fn read(&self, cluster: &str) -> ClusterFile {
+    /// The cluster's file; empty when there is none. Any other failure (unreadable, not this
+    /// format) is an error: the caller says so and writes nothing — a file that cannot be read
+    /// is never replaced by an empty one, which would lose every measurement in it.
+    pub fn read(&self, cluster: &str) -> Result<ClusterFile, String> {
         match crate::worker::read_json_retry::<ClusterFile>(&self.path(cluster)) {
-            Ok(Some(f)) => f,
-            Ok(None) => ClusterFile::default(),
+            Ok(Some(f)) => Ok(f),
+            Ok(None) => Ok(ClusterFile::default()),
             Err(e) => {
-                tracing::warn!(cluster, error = %e, "repository sizes: the file could not be read; measured again");
-                ClusterFile::default()
+                tracing::warn!(cluster, error = %e, "repository sizes: the file could not be read; left as it is");
+                Err(e)
             }
         }
     }
@@ -438,10 +480,16 @@ impl Store {
 /// One cluster's run, in memory (about this process).
 #[derive(Clone, Debug, Default)]
 pub struct RunState {
+    /// Started and waiting for the one permit (another cluster is being measured).
+    pub queued: bool,
+    /// Measuring now: it holds the permit and passed the gates again.
     pub running: bool,
     /// When a person last started it, for the once-a-minute limit.
     pub asked_at: Option<u64>,
 }
+
+/// A cluster's last scheduled day as read from its file, with the address it was read for.
+pub(crate) type LastDay = (Option<String>, Option<NaiveDate>);
 
 /// The core's handle: the store, the runs going, the timer's memory.
 pub struct RepoSize {
@@ -455,11 +503,16 @@ pub struct RepoSize {
     /// Busy waits per cluster today: from the second, it moves to its quietest hour.
     pub(crate) deferrals: parking_lot::Mutex<HashMap<String, (String, u32)>>,
     pub(crate) quiet: parking_lot::Mutex<HashMap<String, NaiveDateTime>>,
-    /// The last scheduled day per cluster, read from its file once and kept.
-    pub(crate) last_day: parking_lot::Mutex<HashMap<String, Option<NaiveDate>>>,
+    /// The last scheduled day per cluster, read from its file once and kept, with the address
+    /// it was read for.
+    pub(crate) last_day: parking_lot::Mutex<HashMap<String, LastDay>>,
     /// Calls per run and the pause between them (tests make them small).
     pub(crate) cap: std::sync::atomic::AtomicUsize,
     pub(crate) pace_ms: std::sync::atomic::AtomicU64,
+    /// A run's time limit (tests make it small).
+    pub(crate) run_limit_ms: std::sync::atomic::AtomicU64,
+    /// Tests: the server local time the gates read, in place of the clock.
+    pub(crate) clock: parking_lot::Mutex<Option<NaiveDateTime>>,
 }
 
 impl RepoSize {
@@ -475,11 +528,50 @@ impl RepoSize {
             last_day: Default::default(),
             cap: std::sync::atomic::AtomicUsize::new(CAP_PER_RUN),
             pace_ms: std::sync::atomic::AtomicU64::new(PACE_MS),
+            run_limit_ms: std::sync::atomic::AtomicU64::new(RUN_LIMIT_MS),
+            clock: Default::default(),
         }
     }
 
+    /// Measuring now (not only queued).
     pub fn running(&self, cluster: &str) -> bool {
         self.runs.lock().get(cluster).is_some_and(|r| r.running)
+    }
+
+    pub fn queued(&self, cluster: &str) -> bool {
+        self.runs.lock().get(cluster).is_some_and(|r| r.queued)
+    }
+
+    /// Queued or measuring: a second run of the cluster is refused.
+    pub fn taken(&self, cluster: &str) -> bool {
+        self.runs.lock().get(cluster).is_some_and(|r| r.queued || r.running)
+    }
+
+    /// Take the cluster for a run, atomically: false when one is queued or measuring already.
+    pub fn reserve(&self, cluster: &str) -> bool {
+        let mut runs = self.runs.lock();
+        let r = runs.entry(cluster.to_string()).or_default();
+        if r.queued || r.running {
+            return false;
+        }
+        r.queued = true;
+        true
+    }
+
+    /// The queued run holds the permit and passed the gates: measuring.
+    pub fn begin(&self, cluster: &str) {
+        let mut runs = self.runs.lock();
+        let r = runs.entry(cluster.to_string()).or_default();
+        r.queued = false;
+        r.running = true;
+    }
+
+    /// The run ended, whichever way.
+    pub fn end(&self, cluster: &str) {
+        if let Some(r) = self.runs.lock().get_mut(cluster) {
+            r.queued = false;
+            r.running = false;
+        }
     }
 }
 
@@ -576,15 +668,44 @@ mod tests {
     fn the_file_round_trips_and_reads_empty_when_missing() {
         let dir = std::env::temp_dir().join(format!("ep-repo-size-{}", std::process::id()));
         let s = Store::new(dir.clone());
-        assert_eq!(s.read("a/b"), ClusterFile::default());
+        assert_eq!(s.read("a/b"), Ok(ClusterFile::default()));
         let mut f = ClusterFile { measured_at: Some(5), last_scheduled_day: Some("2026-12-01".into()), ..Default::default() };
         f.repos.insert("r".into(), Repo { kind: "fs".into(), where_: Some("/x".into()), snapshots: [("s".to_string(), measured(1, 2))].into(), ..Default::default() });
         s.write("a/b", &f).unwrap();
-        let back = s.read("a/b");
+        let back = s.read("a/b").unwrap();
         assert_eq!(back.repos, f.repos);
         assert_eq!(back.version, FORMAT_VERSION);
         assert_eq!(back.last_day(), NaiveDate::from_ymd_opt(2026, 12, 1));
         assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains('/')));
+        // Not this format: an error, never an empty file.
+        std::fs::write(s.path("bad"), b"{ not json").unwrap();
+        assert!(s.read("bad").is_err());
+        // Written by a version with fewer fields: every missing one is its default.
+        std::fs::write(s.path("old"), br#"{"version":1,"lastRun":{"startedAt":5},"repos":{"r":{"snapshots":{"s":{}}}}}"#).unwrap();
+        let old = s.read("old").unwrap();
+        assert_eq!(old.last_run.map(|r| (r.started_at, r.asked)), Some((5, 0)));
+        assert!(!old.repos["r"].snapshots["s"].measured());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_snapshot_taken_again_under_the_same_name_starts_unmeasured() {
+        let mut r = Repo::default();
+        r.snapshots.insert("daily".into(), Snap { start: Some(2_000), ..measured(5, 50) });
+        r.snapshots.insert("same".into(), Snap { start: Some(3_000), ..measured(6, 60) });
+        apply_listing(&mut r, &[listed("daily", "SUCCESS", 9), listed("same", "SUCCESS", 3)]);
+        assert!(!r.snapshots["daily"].measured(), "another start: another snapshot");
+        assert_eq!(r.snapshots["daily"].start, Some(9_000));
+        assert_eq!(r.snapshots["same"].incremental, Some(6), "the same start keeps its size");
+    }
+
+    #[test]
+    fn a_failure_is_busy_gone_or_the_clusters() {
+        assert_eq!(fail_kind(&json!({ "ok": false, "status": 429 })), FailKind::Busy);
+        assert_eq!(fail_kind(&json!({ "ok": false, "status": 0, "kind": "overloaded" })), FailKind::Busy);
+        assert_eq!(fail_kind(&json!({ "ok": false, "status": 404 })), FailKind::Gone);
+        for r in [json!({ "status": 401 }), json!({ "status": 403 }), json!({ "status": 503 }), json!({ "status": 0, "kind": "timeout" }), json!({ "status": 0, "kind": "network" })] {
+            assert_eq!(fail_kind(&r), FailKind::Cluster, "{r}");
+        }
     }
 }

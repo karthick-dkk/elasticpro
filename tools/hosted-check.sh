@@ -474,6 +474,7 @@ check "notes: added, edited and cleared are audited" "$N" "3"
 check "REPO_SIZE_GET needs a caller"              "$(post "$B5" -d '{"type":"REPO_SIZE_GET","clusterId":"hc-es"}' | field kind)" "unauthenticated"
 check "REPO_SIZE_RUN needs a caller"              "$(post "$B5" -d '{"type":"REPO_SIZE_RUN","clusterId":"hc-es"}' | field kind)" "unauthenticated"
 check "sizes: a user reads them, every 5 days"    "$(as_jar "$JUS" -d '{"type":"REPO_SIZE_GET","clusterId":"hc-es"}' | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d.get("ok"),d.get("everyDays"),d.get("measuredAt"),d.get("repos"))')" "True 5 None {}"
+check "sizes: the light form, status only"       "$(as_jar "$JUS" -d '{"type":"REPO_SIZE_GET","clusterId":"hc-es","statusOnly":true}' | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d.get("ok"),d.get("running"),d.get("queued"),"repos" in d)')" "True False False False"
 check "sizes: a display link may not"             "$(as_jar "$JTV" -d '{"type":"REPO_SIZE_GET","clusterId":"hc-es"}' | field kind)" "forbidden"
 check "sizes: nor ask for a measurement"          "$(as_jar "$JTV" -d '{"type":"REPO_SIZE_RUN","clusterId":"hc-es"}' | field kind)" "forbidden"
 check "sizes: a cluster nobody configured is refused" "$(as_jar "$JUS" -d '{"type":"REPO_SIZE_GET","clusterId":"hc-nowhere"}' | field kind)" "forbidden"
@@ -513,8 +514,8 @@ check "the right one previews"                  "$(cookie --data-binary "@$BKF" 
 # Settings files only: the session store, the health samples and the activity log move on their own,
 # and so do the files the minute timers own (the history-store queue retrying the alert queued above,
 # its spool, the in-flight searches' clusters (instance.json), a cluster's volume state, the log delay store its run keeps, the job run log a timer's run
-# writes). A slow sealed preview on CI is wide enough to catch a tick.
-PREVIEW_WROTE=$(find "$D5" -type f -newer "$MARK" \( -name '*.json' -o -path '*/backups/*' -o -path '*/config-history/*' \) ! -name sessions.json ! -name instance.json ! -name history-store-queue.json ! -path '*/history-store-spool/*' ! -path '*/volume/*/state.json' ! -path '*/logdelay/*' ! -path '*/health/*' ! -path '*/worker/*' ! -path '*/cache/*' ! -path '*/job-runs/*')
+# writes, the snapshot sizes the measurement asked for above writes as it goes). A slow sealed preview on CI is wide enough to catch a tick.
+PREVIEW_WROTE=$(find "$D5" -type f -newer "$MARK" \( -name '*.json' -o -path '*/backups/*' -o -path '*/config-history/*' \) ! -name sessions.json ! -name instance.json ! -name history-store-queue.json ! -path '*/history-store-spool/*' ! -path '*/volume/*/state.json' ! -path '*/logdelay/*' ! -path '*/repo-size/*' ! -path '*/health/*' ! -path '*/worker/*' ! -path '*/cache/*' ! -path '*/job-runs/*')
 # Named when it fails, so a timer's file caught in the window can be told from a real write.
 [ -n "$PREVIEW_WROTE" ] && echo "  written during the preview: $(echo "$PREVIEW_WROTE" | sed "s|$D5/||" | tr '\n' ' ')"
 check "and a preview writes nothing"            "$(printf '%s' "$PREVIEW_WROTE" | grep -c . || true)" "0"
