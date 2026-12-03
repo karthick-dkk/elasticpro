@@ -373,7 +373,9 @@ impl Core {
                 if e.0 != local_day {
                     *e = (local_day.clone(), 0, 0);
                 }
-                if e.1 >= rs::TICK_TRIES || (e.1 > 0 && now - e.2 < rs::RETRY_WAIT_MS) {
+                // Spaced from the last try whatever became of it: a try given back (busy, the
+                // core's own gate full) is not one more run and listing every tick.
+                if e.1 >= rs::TICK_TRIES || (e.2 > 0 && now - e.2 < rs::RETRY_WAIT_MS) {
                     continue;
                 }
                 e.1 += 1;
@@ -647,7 +649,10 @@ impl Core {
                 part.records(measured);
             }
         }
+        // A repository whose listing could not be read was not measured: not the day's run.
+        let unlisted = f.unlisted();
         let end = match &stop {
+            None if !unlisted.is_empty() => End::Spent,
             None => End::Done,
             Some(Stop::Busy(_)) => End::Busy,
             Some(Stop::Halt(_, e)) => *e,
@@ -672,6 +677,7 @@ impl Core {
             Some(Stop::Cancelled(by)) => Some(format!("cancelled by {by}")),
             Some(Stop::Busy(why)) => Some(format!("the cluster is busy: {why}")),
             Some(Stop::Halt(why, _)) | Some(Stop::Failed(why)) => Some(why.clone()),
+            None if !unlisted.is_empty() => Some(format!("not listed: {}; tried again later", unlisted.join(", "))),
             None if c.more > 0 => Some(format!("at most {cap} snapshots are measured a run")),
             None => None,
         };
@@ -685,6 +691,8 @@ impl Core {
             Some(Stop::Busy(why)) => Outcome::deferred(format!("{id} is busy: {why}; tried again when it eases"), records),
             Some(Stop::Halt(why, _)) => Outcome::deferred(why, records),
             Some(Stop::Failed(why)) => Outcome::failed(why, records),
+            None if !unlisted.is_empty() => Outcome::failed(format!("{} could not be listed ({}); tried again later",
+                if unlisted.len() == 1 { "1 repository".to_string() } else { format!("{} repositories", unlisted.len()) }, unlisted.join(", ")), records),
             None => Outcome::completed(records),
         };
         (out.with_note(Some(text)), end)

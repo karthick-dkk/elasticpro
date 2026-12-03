@@ -99,6 +99,8 @@ struct Mode {
     status_delay: u64,
     /// `green` (or empty) or `red`.
     health: &'static str,
+    /// The listing answers a body that is not a list.
+    bad_listing: bool,
 }
 type Shared = Arc<Mutex<Mode>>;
 
@@ -115,6 +117,9 @@ async fn fake(listing: Listing, mode: Shared) -> GaugedServer {
             return (200, json!({ "nightly": { "type": "fs", "settings": { "location": "/mnt/backup/es" } } }).to_string(), 0);
         }
         if path.starts_with("/_cat/snapshots/nightly") {
+            if m.bad_listing {
+                return (200, json!({ "not": "a list" }).to_string(), 0);
+            }
             let rows: Vec<Value> = listing.lock().unwrap().iter()
                 .map(|(id, st, s)| json!({ "id": id, "status": st, "start_epoch": s.to_string() })).collect();
             return (200, Value::Array(rows).to_string(), 0);
@@ -348,7 +353,8 @@ async fn a_queued_run_asks_the_gates_again_once_it_is_its_turn_and_the_emergency
 }
 
 /// A 429 cuts the timer's run short: what was asked is kept, the snapshot is not marked failing,
-/// the day is not counted, and once the cluster eases the timer runs it again the same day.
+/// the day is not counted, and once the cluster eases the timer runs it again the same day — 15
+/// minutes after the try, never a run every tick.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_429_cuts_the_timer_run_short_and_it_runs_again_the_same_day_once_the_cluster_eases() {
     let mode: Shared = Arc::new(Mutex::new(Mode { status: 429, ..Default::default() }));
@@ -369,14 +375,18 @@ async fn a_429_cuts_the_timer_run_short_and_it_runs_again_the_same_day_once_the_
     // Still busy (the 429's hold): it waits; no second record for the same wait.
     assert!(tick(&c, at(today, "12:01")).await.is_empty(), "busy: waits");
     assert_eq!(runs(&c).await.len(), 1);
-    // Eased: the same day, no 15-minute wait — the try was given back.
+    // Eased, but less than 15 minutes after the try: not a run (and a listing) every tick.
     mode.lock().unwrap().status = 0;
     c.load_clear_for_tests("prod");
-    assert_eq!(tick(&c, at(today, "12:02")).await, vec!["prod".to_string()]);
+    assert!(tick(&c, at(today, "12:02")).await.is_empty(), "spaced from the last try");
+    assert!(tick(&c, at(today, "12:14")).await.is_empty());
+    assert_eq!(runs(&c).await.len(), 1, "no second run inside the wait");
+    // 15 minutes on, the same day: the try was given back, so it is not the last of the day.
+    assert_eq!(tick(&c, at(today, "12:15")).await, vec!["prod".to_string()]);
     let g = wait_idle(&c, "prod").await;
     assert_eq!(g["counts"]["counted"], json!(6), "{g}");
     assert_eq!(g["lastScheduledDay"], json!(today.format("%Y-%m-%d").to_string()), "finished: the day's run");
-    assert!(tick(&c, at(today, "12:03")).await.is_empty(), "measured: not due");
+    assert!(tick(&c, at(today, "12:16")).await.is_empty(), "measured: not due");
 }
 
 /// A busy cluster's second wait of the day moves it to its quietest hour: not before it, then.
@@ -563,4 +573,29 @@ async fn an_unreadable_file_is_left_as_it_is_and_another_address_starts_afresh()
     assert_eq!(p["ok"], true, "{p}");
     let g = c.handle(json!({ "type": "REPO_SIZE_GET", "clusterId": "prod" })).await;
     assert_eq!((g["measuredAt"].clone(), g["counts"]["of"].clone()), (Value::Null, json!(0)), "another cluster's sizes are not shown: {g}");
+}
+
+/// A repository whose listing could not be read was not measured: the timer's run is not the
+/// day's run, and is tried again 15 minutes later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_listing_that_cannot_be_read_does_not_count_as_the_days_run() {
+    let mode: Shared = Arc::new(Mutex::new(Mode { bad_listing: true, ..Default::default() }));
+    let es = fake(six(), mode.clone()).await;
+    let dir = TempDir::new("repo-size-unlisted");
+    let c = portable(&dir, json!([{ "id": "prod", "url": es.url() }])).await;
+    c.repo_size_tune(10, 0);
+    let today = chrono::Local::now().date_naive();
+    assert_eq!(tick(&c, at(today, "12:00")).await, vec!["prod".to_string()]);
+    let g = wait_idle(&c, "prod").await;
+    assert_eq!(g["unlisted"], json!(["nightly"]), "{g}");
+    assert_eq!(g["lastScheduledDay"], Value::Null, "{g}");
+    let r = last_run(&c, "prod").await;
+    assert_eq!(r["status"], json!("failed"), "{r}");
+    assert!(r["error"].as_str().unwrap_or("").contains("1 repository could not be listed (nightly)"), "{r}");
+    mode.lock().unwrap().bad_listing = false;
+    assert!(tick(&c, at(today, "12:05")).await.is_empty(), "a try spent: 15 minutes");
+    assert_eq!(tick(&c, at(today, "12:16")).await, vec!["prod".to_string()]);
+    let g = wait_idle(&c, "prod").await;
+    assert_eq!(g["counts"]["counted"], json!(6), "{g}");
+    assert_eq!(g["lastScheduledDay"], json!(today.format("%Y-%m-%d").to_string()));
 }
