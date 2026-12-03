@@ -1156,13 +1156,16 @@ snapshot added to the repository (`stats.incremental.size_in_bytes`), `total` ev
 to restore (`stats.total.size_in_bytes`). An answer without a size is an `error`, never 0.
 
 The file keeps **no sum**. A repository's size is worked out once, in the browser, against the
-listing the page holds (`ui/js/core/volume.js` `repoBytesOf`): the **oldest kept** snapshot's
-`total` plus the `incremental` of every later kept snapshot, by start time, summed over the
-repositories (two registered at the same type and location, or bucket and base path, count once).
-Exact when old snapshots are deleted oldest first, as SLM retention does; lower if one in the
-middle was deleted (what it alone held and later snapshots still share is in no figure), and it
-leaves out files a failed delete left behind (Clean up removes them). Whole only when every figure
-it needs is measured — the oldest snapshot's total included — otherwise "at least". The browser's
+listing the page holds (`ui/js/core/volume.js` `repoBytesOf`): the `total` of the **oldest kept
+successful** snapshot (the base) plus the `incremental` of every other kept snapshot, summed over
+the repositories (two registered at the same type and location, or bucket and base path, count
+once). Exact when the snapshots cover the same indices and old ones are deleted oldest first, as
+SLM retention does; otherwise it can only be too low — a snapshot in the middle deleted, or
+snapshots of different indices in one repository (two SLM policies: the second set's oldest adds
+only its incremental) — and it leaves out files a failed delete left behind (Clean up removes
+them). Whole only when every figure it needs is measured — the base's total included — and the
+oldest kept snapshot is the base; when the oldest is PARTIAL or FAILED (its total may miss files
+only deleted snapshots wrote), or none is successful, it is "at least". The browser's
 own cache (IndexedDB `repoSize`, both figures) is seeded from the file, so the Clusters page,
 Reports, Play and Snapshots say the same. Not with a desktop core: without a data directory both
 messages answer `not_configured`.

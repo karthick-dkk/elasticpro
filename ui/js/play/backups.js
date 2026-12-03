@@ -67,8 +67,10 @@ export const phaseKey = (ctx) => String(pageNow(ctx, ctx.clusters.length).index)
 function row(ctx, r, strip) {
   const { c, d, state } = r;
   const repo = ctx.repoSize.get(c.id);
-  const size = repo && repo.bytes !== null && repo.bytes !== undefined ? bytes(repo.bytes)
-    : unknown('not measured', 'Measured from the Volume report (Measure size) or the scraper');
+  // The size as worked out (repoBytesOf); when its snapshot sizes were measured, in its hover.
+  const size = repo && repo.bytes !== null && repo.bytes !== undefined
+    ? h('span', { title: repo.sizesAt ? `Snapshot sizes measured ${ago(repo.sizesAt)}` : '' }, bytes(repo.bytes))
+    : unknown('not measured', 'Measured on Snapshots › Backup disk, Reports (Measure size) or by the scraper');
   if (state === 'ulm') {
     const k = clusterKind(c);
     return h('div.pl-bkrow', { dataset: { cluster: c.id } }, h('b', c.name), h('span.pl-bkwide', h('span.pl-pill.blue', `ULM${k.ulm.bucket ? ` · s3 ${k.ulm.bucket}` : ''}`),

@@ -1371,7 +1371,7 @@ await goOne('snapshots');
   ok(!heads.includes('Location'), 'snapshots: the Repositories table shows a Location column');
   ok(heads.includes('Where'), 'snapshots: the Repositories table has no "Where" column');
   const sizeHead = [...panel('Repositories').querySelectorAll('thead th')].find((x) => /^Size/.test(x.textContent.trim()));
-  ok(!!sizeHead && sizeHead.textContent.includes('ⓘ') && /The oldest kept snapshot's full size plus what each later snapshot added/.test(sizeHead.title || ''),
+  ok(!!sizeHead && sizeHead.textContent.includes('ⓘ') && /The oldest kept successful snapshot's full size plus what each other snapshot added/.test(sizeHead.title || ''),
     'snapshots: the Size header does not carry its meaning in its hover, with an ⓘ');
   ok(!/Snapshots share files|Where: /.test(panel('Repositories').textContent), 'snapshots: a footnote under Repositories is back');
 
@@ -7733,8 +7733,13 @@ if (viaFleet) {
   const putD = await core({ type: 'PLAY_SHARE_PUT', kind: 'delay', clusterId: shown.id, measuredAt: Date.now() - 60000,
     data: M.shareData({ records: devices, truncated: 0 }) });
   ok(putD.ok && putD.kept, `play: the core refused the page's own delay payload: ${JSON.stringify(putD)}`);
-  const putR = await core({ type: 'PLAY_SHARE_PUT', kind: 'repoSize', clusterId: shown.id, measuredAt: Date.now() - 600000, data: { bytes: 5 * 1024 ** 3 } });
+  const REPO_SIZE_DEF = (await load('core/volume.js')).REPO_SIZE_DEF;
+  const putR = await core({ type: 'PLAY_SHARE_PUT', kind: 'repoSize', clusterId: shown.id, measuredAt: Date.now() - 600000,
+    data: { def: REPO_SIZE_DEF, bytes: 5 * 1024 ** 3, sizesAt: Date.now() - 3 * 86400000 } });
   ok(putR.ok, `play: the core refused a repository size: ${JSON.stringify(putR)}`);
+  // A size shared before 0.3.104 (the added bytes alone, too low) carries no definition: not shown.
+  const legacy = list.find((c) => c !== shown && c !== hidden);
+  if (legacy) await core({ type: 'PLAY_SHARE_PUT', kind: 'repoSize', clusterId: legacy.id, measuredAt: Date.now() - 600000, data: { bytes: 7 * 1024 ** 3 } });
   globalThis.fetch = async (input, init) => {
     const body = init && init.body ? JSON.parse(init.body) : {};
     const t = String(body.type || '');
@@ -7833,6 +7838,7 @@ if (viaFleet) {
     }
     for (let i = 0; i < 14 && titleText() !== 'Backups'; i++) { key('ArrowRight'); await settleFor(100); }
     ok(/5\.00 GB/.test(viewText()), 'play: Backups does not show the shared backup size');
+    ok(!/7\.00 GB/.test(viewText()), 'play: Backups shows a size shared by the old definition (no def)');
     ok(/not measured/.test(viewText()) || list.length - 1 === 1, 'play: a cluster with no shared size should read "not measured"');
     for (let i = 0; i < 14 && titleText() !== 'Volume and capacity'; i++) { key('ArrowRight'); await settleFor(100); }
     ok(sent.some((m) => m.type === 'VOLUME_DAILY' && m.days === 30 && m.avgDays === 7), 'play: the volume record was not asked (30 days, 7-day average)');

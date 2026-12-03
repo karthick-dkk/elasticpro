@@ -30,6 +30,7 @@ import { summarise } from '../core/log-delay.js';
 import { ldBoard } from '../core/logdelay-report.js';
 import { statusFor, loadLevels } from '../core/delay-levels.js';
 import { healthState } from '../core/state.js';
+import { REPO_SIZE_DEF } from '../core/volume.js';
 import { playState, readPlayState, defaultPlayState, shareGet, zoomSet } from '../play/api.js';
 import { loadAcks, acksOnServer } from '../core/acks.js';
 import { credentialsKeptOnServer } from '../core/server-credentials.js';
@@ -518,8 +519,10 @@ async function loadRepoSizes() {
   if (!res.ok) return;
   for (const [id, r] of res.byCluster) {
     const d = r.data || {};
-    const b = typeof d.bytes === 'number' ? d.bytes : typeof d.total === 'number' ? d.total : null;
-    repoSize.set(id, { measuredAt: r.measuredAt, bytes: b });
+    // Worked out by another definition (a sum of the added bytes alone, before 0.3.104): too low, not shown.
+    if (d.def !== REPO_SIZE_DEF) { repoSize.delete(id); continue; }
+    const b = typeof d.bytes === 'number' ? d.bytes : null;
+    repoSize.set(id, { measuredAt: r.measuredAt, sizesAt: typeof d.sizesAt === 'number' ? d.sizesAt : null, bytes: b });
   }
   draw();
 }

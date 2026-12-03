@@ -15,7 +15,7 @@ import { bytes, toCsv, download, plural } from '../lib/fmt.js';
 import { state, client, fetchIndices, ensureFullSnapshots, demandDataset, fleetMode, isOnDemand, clusterRev } from '../core/state.js';
 import { runBounded } from '../core/fleet.js';
 import { card, snapshotStatusByKey } from '../pages/common.js';
-import { volumeReport, reportRows, SHEET_COLUMNS, CLIENT_COLUMNS, sheetCell, measureRepoBytes, repoMeasureText, liveHeldDays, parseRetention, leftOutText, leftOutShort } from '../core/volume.js';
+import { volumeReport, reportRows, SHEET_COLUMNS, CLIENT_COLUMNS, sheetCell, measureRepoBytes, repoMeasureText, liveHeldDays, parseRetention, leftOutText, leftOutShort, REPO_SIZE_DEF } from '../core/volume.js';
 import { utcDay } from '../core/volume-daily.js';
 import { popover } from '../ui/menu.js';
 import { seededSizeCache } from '../core/repo-size.js';
@@ -70,8 +70,8 @@ export function capacityArrive(list, redrawFn) {
 export function capacityReset() { asked = ''; }
 
 /**
- * Repository size is not a number Elasticsearch reports: the oldest kept snapshot's total
- * plus what each later one added, one _status call per snapshot, behind a button and cached
+ * Repository size is not a number Elasticsearch reports: the oldest kept successful snapshot's
+ * total plus what each other one added, one _status call per snapshot, behind a button and cached
  * per snapshot (core/volume.js measureRepoBytes / repoBytesOf, the Clusters page's same figure).
  */
 async function measureRepos(c) {
@@ -88,7 +88,7 @@ async function measureRepos(c) {
     // Only a whole measurement is the repository's size; a short one is shown as "at least".
     if (m.total !== null) { repoBytes.set(c.id, m.total); repoPartial.delete(c.id); }
     else repoPartial.set(c.id, m);
-    if (m.total !== null) sharePut('repoSize', c.id, Date.now(), { bytes: m.total, counted: m.counted, failed: m.failed }).catch(() => {});
+    if (m.total !== null) sharePut('repoSize', c.id, Date.now(), { def: REPO_SIZE_DEF, bytes: m.total, counted: m.counted, failed: m.failed, sizesAt: Date.now() }).catch(() => {}); // every listed snapshot is measured as of now
     await cache.flush((key) => snapshotStatusByKey(d, key));
   } finally {
     ui.measuring.delete(c.id);
@@ -202,9 +202,9 @@ function backupDiskCell(r) {
   const measuring = ui.measuring.has(r.cluster.id);
   const part = repoMeasureText(repoPartial.get(r.cluster.id), bytes);
   return h('span.rp-measure', amber(part ? `${part} · of ${bytes(r.plan.backupCapacity)}` : `size not measured · of ${bytes(r.plan.backupCapacity)}`,
-    part ? 'At most 60 snapshots of a repository are asked at once; Measure again goes on with the rest' : null),
+    part ? 'Not every figure the size needs is known: Measure again asks the snapshots not measured yet (at most 60 of a repository a press). Some stay "at least" whatever is asked: an oldest kept snapshot that is not successful, a listing that was cut short' : null),
     ' ', h('button.linkish', { type: 'button', disabled: measuring || !repos.length,
-      title: repos.length ? 'Sum the incremental bytes of every snapshot — one call per snapshot' : 'No repository registered on this cluster',
+      title: repos.length ? "Ask each snapshot's size, one call per snapshot, and work out the repository size: the oldest kept successful snapshot's full size plus what each other snapshot added" : 'No repository registered on this cluster',
       onclick: () => measureRepos(r.cluster) }, measuring ? 'Measuring…' : part ? 'Measure the rest' : 'Measure'));
 }
 

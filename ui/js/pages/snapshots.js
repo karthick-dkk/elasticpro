@@ -26,7 +26,7 @@ import { slmExempt, ulmLabel, ULM_WHY, clusterKindRev } from '../core/cluster-ki
 import { takeFocus, revealFocus } from '../core/focus.js';
 import { isOff, offText } from '../core/collection.js';
 import { listingTitle, listingEmptyText, repoOverview, openRepo, spanTitle, repoEmptyFacts } from '../core/snapshot-evidence.js';
-import { leftOutShort, leftOutText, repoBytesOf, repoMeasureText, sameLocation, REPO_SIZE_INFO } from '../core/volume.js';
+import { leftOutShort, leftOutText, repoBytesOf, repoMeasureText, sameLocation, REPO_SIZE_INFO, REPO_SIZE_DEF } from '../core/volume.js';
 import { backupDisk, capacityBytes, levelClass, whenText, objectStorage, RATE_DAYS } from '../core/backup-disk.js';
 import { seededSizeCache, sizesFrom, measureNow, getRepoSizes, EVERY_DAYS } from '../core/repo-size.js';
 import { diskLines } from '../core/alert-tuning.js';
@@ -497,10 +497,14 @@ function backupCard(c, d) {
   const repos = d.repos || [];
   const queued = e.measuring ? !!e.queued : !!(store && store.queued && !store.running);
   const running = e.measuring || !!(store && (store.running || store.queued));
-  // Play's backups slide shows the same figure (play/backups.js), shared when it is whole.
+  // Play's backups slide shows the same figure (play/backups.js), shared when it is whole. The
+  // record's time is now, when this figure was worked out against the listing read now (the
+  // share keeps 48 h; the sizes are measured every few days); when the sizes themselves were
+  // measured goes with it, `sizesAt`, and Play says that one.
   if (f.size !== null && store && store.measuredAt && !e.shared) {
     e.shared = true;
-    sharePut('repoSize', c.id, Number(store.measuredAt), { bytes: f.size, counted: f.m.counted, failed: f.m.failed }).catch(() => {});
+    sharePut('repoSize', c.id, Date.now(), { def: REPO_SIZE_DEF, bytes: f.size, counted: f.m.counted, failed: f.m.failed,
+      sizesAt: Number(store.measuredAt) }).catch(() => {});
   }
   const sub = [repos.length > 1 ? `all ${repos.length} repositories together` : '',
     e.loading ? 'reading the measurements…' : store ? whenText(store) : e.why,
@@ -530,7 +534,7 @@ function backupBody(c, d, f, e, lines) {
       : h('span', `Repository size not measured · one request per snapshot, ${plural(f.m.of, 'snapshot')}${f.m.more ? ' and more not listed' : ''}${running}`));
     case 'part': return h('div',
       line(h('b', repoMeasureText(f.m, bytes)), running),
-      note('Free, used % and "lasts" stay blank until every snapshot is measured: a part sum is not the size.'));
+      note('Free, used % and "lasts" stay blank while the size is only "at least": a part sum is not the size.'));
     case 'noCapacity': return h('div',
       line(h('b', bytes(f.size)), ` in ${plural(f.repos, 'repository', 'repositories')}${added}${running}`),
       note(`Free space not known: Elasticsearch does not report the disk behind a repository. Set backupCapacity in Edit cluster (for example 2.5 TB) to see used, free and how long it lasts.`));
@@ -554,7 +558,7 @@ function backupBody(c, d, f, e, lines) {
     : f.added.perDay <= 0 ? `nothing was added in the last ${RATE_DAYS} days` : `estimate, at the last ${RATE_DAYS} days' rate`;
   return h('div',
     h('div.bk-tiles',
-      tileTitled(statTile(infoLabel('Repository size'), bytes(f.size), "oldest snapshot's full size + what later ones added"), REPO_SIZE_INFO),
+      tileTitled(statTile(infoLabel('Repository size'), bytes(f.size), "oldest successful snapshot's full size + what the others added"), REPO_SIZE_INFO),
       statTile('Capacity', bytes(f.capacity), 'Edit cluster › backupCapacity'),
       statTile('Free', f.free <= 0 ? 'none' : bytes(f.free), f.free < 0 ? `over by ${bytes(-f.free)}` : 'capacity − repository size'),
       tileTitled(statTile(`Added, last ${RATE_DAYS} days`, f.added.bytes === null ? 'not known' : bytes(f.added.bytes),

@@ -869,8 +869,8 @@ export function clientPlanValues(r) {
  * Elasticsearch does not report a repository's size. One _status call per snapshot gives its
  * INCREMENTAL bytes (what it added) and its TOTAL bytes (everything it needs); at most `cap`
  * calls per repository a run (a snapshot already in the cache costs none, so the next run goes
- * on where this one stopped). The oldest kept snapshot of a repository needs its total, so it is
- * asked again when only its incremental is cached. Since 0.3.104 the core measures them too,
+ * on where this one stopped). The base snapshot of a repository (its oldest successful one) needs
+ * its total, so it is asked again when only its incremental is cached. Since 0.3.104 the core measures them too,
  * every few days and on a person's Measure (REPO_SIZE_*, core/repo-size.js), and the cache is
  * seeded from what it holds.
  *
@@ -886,10 +886,11 @@ export async function measureRepoBytes(cl, data, { cap = 60, cache = null, total
     const listing = repoListing(data, repo);
     if (!listing.rows) continue;
     const kept = keptSnapshots(listing.rows);
+    const base = baseSnapshot(kept);
     let calls = 0;
-    for (const [i, s] of kept.entries()) {
+    for (const s of kept) {
       const id = `${repo.name}/${s.id}`;
-      const known = map.has(id) && (i > 0 || tot.has(id));
+      const known = map.has(id) && (s !== base || tot.has(id));
       if (known || calls >= cap) continue;
       calls++;
       try {
@@ -917,6 +918,20 @@ export function keptSnapshots(rows) {
     .sort((a, b) => { const x = at(a), y = at(b); return x !== y ? (x < y ? -1 : 1) : String(a.id).localeCompare(String(b.id)); });
 }
 
+const snapshotOk = (s) => String((s && s.status) || '').toUpperCase() === 'SUCCESS';
+
+/** The snapshot whose total is the base of a repository's size: its oldest SUCCESS one (kept oldest first), or null. */
+export function baseSnapshot(kept) {
+  return (kept || []).find(snapshotOk) || null;
+}
+
+/**
+ * Which definition a shared repository size (Play's `repoSize`, PLAY_SHARE_PUT) was worked out
+ * by. 2: repoBytesOf's (0.3.104). A shared figure without it is an older sum of the added bytes
+ * alone, which was too low, and is not shown.
+ */
+export const REPO_SIZE_DEF = 2;
+
 /** Where a repository keeps its data, as one key: its type and location (or bucket/base_path); '' when not said. */
 const placeKey = (r) => (r && r.location ? `${String(r.type || '').toLowerCase()}|${r.location}` : '');
 
@@ -936,29 +951,34 @@ export function sameLocation(repos) {
 }
 
 /** The ⓘ of a repository's size, on the Snapshots page's Size column and Backup disk's tile. */
-export const REPO_SIZE_INFO = "The oldest kept snapshot's full size plus what each later snapshot added. Elasticsearch does not report the space a repository uses on disk. Exact when old snapshots are deleted oldest first, as SLM retention does; lower if a snapshot in the middle was deleted, and it leaves out files a failed delete left behind (Clean up removes them).";
+export const REPO_SIZE_INFO = "The oldest kept successful snapshot's full size plus what each other snapshot added. Elasticsearch does not report the space a repository uses on disk. Exact when the snapshots cover the same indices and old ones are deleted oldest first, as SLM retention does; otherwise it can only be too low (a snapshot in the middle deleted, or snapshots of different indices in one repository), and it leaves out files a failed delete left behind (Clean up removes them).";
 
 /**
  * The one definition of a repository's size, from what is already measured and nothing else (the
  * Clusters page, Reports, Play's backups and the Snapshots page's backup disk all read it): per
- * repository, the oldest kept snapshot's TOTAL bytes plus every later kept snapshot's
- * INCREMENTAL bytes, by start time; summed over the repositories, a repository registered twice
+ * repository, the TOTAL bytes of its oldest kept SUCCESS snapshot (the base) plus every other
+ * kept snapshot's INCREMENTAL bytes; summed over the repositories, a repository registered twice
  * at one place counted once (sameLocation). REPO_SIZE_INFO says what that leaves out.
+ *
+ * When the oldest kept snapshot is not SUCCESS (PARTIAL, FAILED), or none is, the base may miss
+ * files only deleted snapshots wrote: the figure is "at least" (`notBase`), never the size.
  *
  * `sizes` is a Map of `repo/snapshot` → incremental bytes, `totals` one → total bytes; `failed`
  * the keys whose measurement failed. `only`, when given, limits it to one repository.
  *
- * `{total, atLeast, counted, failed, of, more, unlisted, running, oldestUnknown}`: `total` only
- * when every figure it needs is measured, else null — `atLeast` is then what was measured (the
- * oldest snapshot's incremental standing in for its unknown total; null when nothing was).
+ * `{total, atLeast, counted, failed, of, more, unlisted, running, oldestUnknown, notBase}`:
+ * `total` only when every figure it needs is measured and every base is sound, else null —
+ * `atLeast` is then what was measured (the base's incremental standing in for its unknown total;
+ * null when nothing was).
  * `of` is how many finished snapshots the listings name, `more` that a listing was cut (there are
  * snapshots not listed), `unlisted` the repositories with no listing, `running` the snapshots
- * still running — not asked and not counted: their size is not final — and `oldestUnknown` the
- * repositories whose oldest snapshot's total is not measured. A short sum is never passed off as
+ * still running — not asked and not counted: their size is not final — `oldestUnknown` the
+ * repositories whose base snapshot's total is not measured, and `notBase` those whose oldest kept
+ * snapshot is not successful (or that have no successful one). A short sum is never passed off as
  * a complete one (repoMeasureText).
  */
 export function repoBytesOf(data, sizes, failed = new Set(), { only = null, totals = null } = {}) {
-  let sum = 0, low = 0, counted = 0, nFailed = 0, of = 0, more = false, running = 0, seen = 0, oldestUnknown = 0;
+  let sum = 0, low = 0, counted = 0, nFailed = 0, of = 0, more = false, running = 0, seen = 0, oldestUnknown = 0, notBase = 0;
   const unlisted = [];
   const num = (m, k) => (m && m.has(k) ? Number(m.get(k)) : NaN);
   const repos = (data && data.repos) || [];
@@ -972,12 +992,14 @@ export function repoBytesOf(data, sizes, failed = new Set(), { only = null, tota
     if (listing.cut) more = true;
     const kept = keptSnapshots(listing.rows);
     running += listing.rows.length - kept.length;
-    for (const [i, s] of kept.entries()) {
+    const base = baseSnapshot(kept);
+    if (kept.length && kept[0] !== base) notBase++;
+    for (const s of kept) {
       of++;
       const id = `${repo.name}/${s.id}`;
       const inc = num(sizes, id);
-      if (i === 0) {
-        // The oldest kept: everything it needs, the files later ones share with it included.
+      if (s === base) {
+        // The base: everything it needs, the files other ones share with it included.
         const all = num(totals, id);
         if (isFinite(all)) { sum += all; low += all; counted++; continue; }
         oldestUnknown++;
@@ -988,8 +1010,8 @@ export function repoBytesOf(data, sizes, failed = new Set(), { only = null, tota
     }
   }
   // Repositories read and holding no snapshot: 0, measured. A list nobody read: not known.
-  const whole = (only !== null ? seen > 0 : reposRead(data)) && counted === of && !more && !unlisted.length;
-  return { total: whole ? sum : null, atLeast: low > 0 || counted ? low : null, counted, failed: nFailed, of, more, unlisted, running, oldestUnknown };
+  const whole = (only !== null ? seen > 0 : reposRead(data)) && counted === of && !more && !unlisted.length && !notBase;
+  return { total: whole ? sum : null, atLeast: low > 0 || counted ? low : null, counted, failed: nFailed, of, more, unlisted, running, oldestUnknown, notBase };
 }
 
 /** "measured 60 of 212 snapshots: at least 4.1 TB", for a measurement that is not whole; '' when it is. */
@@ -999,6 +1021,7 @@ export function repoMeasureText(m, fmt) {
   const parts = [m.atLeast === null ? `measured 0 of ${m.of}${m.more ? '+' : ''} snapshots` : `measured ${m.counted} of ${m.of}${m.more ? '+' : ''} snapshots: at least ${fmt(m.atLeast)}`];
   if (m.failed) parts.push(`${m.failed} could not be read`);
   if (m.oldestUnknown) parts.push(m.oldestUnknown === 1 ? "the oldest snapshot's full size not measured" : `the oldest snapshot's full size not measured in ${m.oldestUnknown} repositories`);
+  if (m.notBase) parts.push(m.notBase === 1 ? 'the oldest kept snapshot is not successful, so the size is only "at least"' : `the oldest kept snapshot is not successful in ${m.notBase} repositories, so the size is only "at least"`);
   if (m.unlisted && m.unlisted.length) parts.push(`${plural(m.unlisted.length, 'repository', 'repositories')} not listed`);
   if (m.running) parts.push(`${plural(m.running, 'snapshot')} running, not counted`);
   return parts.join(' · ');

@@ -1,7 +1,7 @@
 /**
  * Snapshots › Repositories › Backup disk (0.3.104): every figure on the card, from one place
  * (core/backup-disk.js over core/volume.js repoBytesOf: the oldest kept snapshot's total plus
- * what each later one added), and the server's measurements seeding the browser's cache
+ * what each other one added; the oldest successful one), and the server's measurements seeding the browser's cache
  * (core/repo-size.js). Unknown is never 0: a part sum is "at least", and free, used % and
  * "lasts" stay blank until the size and the capacity are both known.
  */
@@ -121,6 +121,55 @@ test('against a model repository: exact when deleted oldest first, lower and nev
     const x = modelRepo(); takeFour(x); x.drop(gone);
     assert.ok(x.formula() <= x.truth(), `${gone} deleted: ${x.formula()} ≤ ${x.truth()}`);
   }
+});
+
+test('the base is the oldest SUCCESS snapshot: a partial or failed oldest one makes the size "at least"', () => {
+  // s0 newest … s2 oldest. Added 100, 200, 300; totals 5000 (s0), 1000 (s1), 900 (s2).
+  const rows = (oldest) => [{ id: 's0', status: 'SUCCESS', start: NOW - 3600000 }, { id: 's1', status: 'SUCCESS', start: NOW - DAY },
+    { id: 's2', status: oldest, start: NOW - 2 * DAY }];
+  const sizes = new Map([['daily/s0', 100], ['daily/s1', 200], ['daily/s2', 300]]);
+  const totals = new Map([['daily/s0', 5000], ['daily/s1', 1000], ['daily/s2', 900]]);
+  const ok = VOL.repoBytesOf({ ...dataOf(), snapshots: { daily: rows('SUCCESS') } }, sizes, undefined, { totals });
+  assert.deepEqual([ok.total, ok.notBase], [900 + 200 + 100, 0], 'a successful oldest: the size');
+  for (const state of ['PARTIAL', 'FAILED']) {
+    const d = { ...dataOf(), snapshots: { daily: rows(state) } };
+    const m = VOL.repoBytesOf(d, sizes, undefined, { totals });
+    // The base is s1 (the oldest SUCCESS); s2 adds its incremental.
+    assert.deepEqual([m.total, m.atLeast, m.notBase, m.counted, m.of], [null, 1000 + 300 + 100, 1, 3, 3], `${state} oldest: at least, never the size`);
+    assert.match(VOL.repoMeasureText(m, String), /the oldest kept snapshot is not successful/);
+    const f = B.backupDisk({ data: d, sizes, totals, capacity: 10000, lines: LINES, now: NOW });
+    assert.deepEqual([f.state, f.size, f.free, f.lasts], ['part', null, null, null], `${state} oldest: free and lasts blank`);
+  }
+  // No successful snapshot at all: what each added, at least.
+  const none = VOL.repoBytesOf({ ...dataOf(), snapshots: { daily: rows('FAILED').map((r) => ({ ...r, status: 'FAILED' })) } }, sizes, undefined, { totals });
+  assert.deepEqual([none.total, none.atLeast, none.notBase], [null, 600, 1]);
+  // Reports' own measuring asks the base's total, not the failed oldest's.
+  return (async () => {
+    const asked = [];
+    const cl = { snapshotStatus: async (_, id) => { asked.push(id); return { snapshots: [{ stats: { incremental: { size_in_bytes: 1 }, total: { size_in_bytes: 10 } } }] }; } };
+    const cache = new Map([['daily/s0', 1], ['daily/s1', 1], ['daily/s2', 1]]);
+    const m = await VOL.measureRepoBytes(cl, { ...dataOf(), snapshots: { daily: rows('PARTIAL') } }, { cache });
+    assert.deepEqual([asked, m.total, m.atLeast], [['s1'], null, 12]);
+  })();
+});
+
+test('snapshots of different indices in one repository: the figure is lower, never higher', () => {
+  // Two SLM policies in one repository: set A writes a, b; set B writes c, d, e.
+  for (const gone of ['p1', 'p2', 'p3', 'p4', 'p5']) {
+    const r = modelRepo();
+    r.take('p1', 1, ['a']);          // A
+    r.take('p2', 2, ['c']);          // B
+    r.take('p3', 3, ['a', 'b']);     // A
+    r.take('p4', 4, ['c', 'd']);     // B
+    r.take('p5', 5, ['a', 'b', 'e']); // A
+    r.drop(gone);
+    assert.ok(r.formula() <= r.truth(), `${gone} deleted: ${r.formula()} ≤ ${r.truth()}`);
+  }
+  // B's oldest deleted by its own retention: B's oldest kept adds only its incremental — too low.
+  const r = modelRepo();
+  r.take('p1', 1, ['a']); r.take('p2', 2, ['c']); r.take('p3', 3, ['a', 'b']); r.take('p4', 4, ['c', 'd']);
+  r.drop('p2');
+  assert.ok(r.formula() < r.truth(), `lower: ${r.formula()} < ${r.truth()}`);
 });
 
 test('a repository registered twice at one place counts once, and says which', () => {
