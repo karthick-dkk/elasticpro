@@ -22,7 +22,13 @@
  * read every POLL_MS, and an answer is drawn only when it differs from the one on screen — the
  * days and their figures, not the fact that it arrived. When the run ends nothing is forgotten:
  * the old figures stay until the new ones are here, and only the tag1 breakdowns of days whose
- * figures changed are asked again (changedDays).
+ * figures changed are asked again (changedDays). Figures kept while they are read again say so:
+ * "Updating… (figures from HH:MM)" until the new answer is here, and a read that failed says the
+ * figures on screen are from before it (auditors read this page: old figures never pass as current).
+ *
+ * A run is followed per cluster, for as long as its view is on screen; leaving it (another tab,
+ * another cluster) lets go of the reading, and the view takes the run up again when it is back
+ * (drawView). A run that ended meanwhile is read once more, so the view comes back to its end.
  */
 
 import { h, svg, tooltip, mount } from '../lib/dom.js';
@@ -70,7 +76,10 @@ let root = { id: null, c: null, tabs: null, node: null, sig: null };
 /** The view's pieces, kept while they read the same (lib/keyed.js). */
 const parts = nodeCache();
 let pending = false;
-let poll = null;
+/** The runs followed, per cluster: id → { until, timer }. */
+const polls = new Map();
+/** When each answer was read (the "figures from" of a line that says they are being read again). */
+const readAt = new WeakMap();
 
 const alive = () => !!(root.node && root.node.isConnected);
 /** Something this view shows changed: drawn again on the next tick, once for a burst of answers. */
@@ -90,9 +99,19 @@ let collectingSeen = null;
 onCollect(() => {
   const now = root.id ? collecting(root.id) : null;
   if (now === collectingSeen) return;
+  const ended = collectingSeen === true && !now;
   collectingSeen = now;
-  if (alive()) bump();
+  // Ended while nobody read the record along with it (the view was away): its last days are read
+  // now. Drawn whether or not the view is on screen: one that comes back must not show the run.
+  // On screen the view reads the end itself (its poll's last read); away, a poll is let go of at its
+  // next tick, so it is not waited for. Not when a read is out already: its answer is the end.
+  const ent = daily.get(root.id);
+  if (ended && root.c && !alive() && !(ent && ent.loading)) loadDaily(root.c, true);
+  bump();
 });
+
+/** Whether this cluster's run is going, as collect.js or the record's own status says. */
+const runningFor = (c, reply) => collecting(c.id) || !!(reply && reply.status && reply.status.running);
 
 /** An answer as one string: two answers that read the same draw the same. */
 const answerSig = (ent) => JSON.stringify([ent ? ent.reply : null, ent ? ent.error : null]);
@@ -160,6 +179,11 @@ async function loadDaily(c, force = false) {
   const ent = { loading: true, reply: had ? had.reply : null, error: had ? had.error : null };
   daily.set(c.id, ent);
   const before = answerSig(had);
+  // Figures on screen read again with no run going (the run's last read, Try again): the view
+  // says they are being updated now, and draws again when the answer is here, the same or not.
+  // While a run goes, "Collecting…" already says it, and an answer that reads the same draws nothing.
+  const updating = !!(had && had.reply) && !runningFor(c, had.reply);
+  if (updating) bump();
   let res;
   try { res = await volumeDaily(c.id, { days: RECORD_DAYS, avgDays: LINE_AVG_DAYS }); } catch (e) { res = { ok: false, message: e && e.message }; }
   ent.loading = false;
@@ -168,11 +192,11 @@ async function loadDaily(c, force = false) {
   if (!res.ok) ent.error = res.message || res.kind || 'no answer';
   else {
     const old = ent.reply;
-    ent.reply = res; ent.error = null; reportStatus(c.id, res.status);
+    ent.reply = res; ent.error = null; readAt.set(res, Date.now()); reportStatus(c.id, res.status);
     // Forgotten in between (Refresh, the page opened again): nothing of the old answer is left to keep.
     if (daily.get(c.id) === ent) staleDays(c.id, changedDays(old, res));
   }
-  if (!had || answerSig(ent) !== before) bump();
+  if (updating || !had || answerSig(ent) !== before) bump();
   return ent;
 }
 
@@ -187,9 +211,10 @@ async function loadRanking(c, from, to) {
   try { res = await volumeBreakdown(c.id, { field: 'tag', from, to, top: BREAKDOWN_TOP }); } catch (e) { res = { ok: false, message: e && e.message }; }
   if (ranking.get(key) !== ent) return;
   ent.loading = false;
-  if (res.ok) { ent.reply = res; ent.error = null; } else ent.error = res.message || res.kind || 'no answer';
+  if (res.ok) { ent.reply = res; ent.error = null; readAt.set(res, Date.now()); } else ent.error = res.message || res.kind || 'no answer';
   // Marked stale while it was out: drawn (and so asked again) rather than left waiting for a draw.
-  if (!had || ent.stale || answerSig(ent) !== answerSig(had)) bump();
+  // Old figures were shown meanwhile: drawn again, so the line saying they are updated goes.
+  if (!had || had.reply || ent.stale || answerSig(ent) !== answerSig(had)) bump();
 }
 
 /** One breakdown per day not asked yet (or changed since), four at a time; an answer that reads the same draws nothing. */
@@ -197,10 +222,12 @@ function loadDays(c, days) {
   const want = days.filter((d) => { const e = perDay.get(`${c.id}|${d}`); return !e || (e.stale && !e.loading); });
   if (!want.length) return;
   const was = new Map();
+  const kept = new Set();
   for (const d of want) {
     const key = `${c.id}|${d}`;
     const had = perDay.get(key);
     was.set(d, had ? answerSig(had) : null);
+    if (had && had.reply) kept.add(d);
     perDay.set(key, { loading: true, reply: had ? had.reply : null, error: had ? had.error : null, stale: false });
   }
   runBounded(want, async (d) => {
@@ -209,8 +236,9 @@ function loadDays(c, days) {
     try { res = await volumeBreakdown(c.id, { field: 'tag', from: d, to: d, top: BREAKDOWN_TOP }); } catch (e) { res = { ok: false, message: e && e.message }; }
     if (!ent || perDay.get(`${c.id}|${d}`) !== ent) return;
     ent.loading = false;
-    if (res.ok) { ent.reply = res; ent.error = null; } else ent.error = res.message || res.kind || 'no answer';
-    if (was.get(d) === null || ent.stale || answerSig(ent) !== was.get(d)) bump();
+    if (res.ok) { ent.reply = res; ent.error = null; readAt.set(res, Date.now()); } else ent.error = res.message || res.kind || 'no answer';
+    // Old figures were shown meanwhile: drawn again, so the line saying they are updated goes.
+    if (was.get(d) === null || kept.has(d) || ent.stale || answerSig(ent) !== was.get(d)) bump();
   }, { limit: 4 }).catch(() => {});
 }
 
@@ -235,17 +263,18 @@ async function collect(c) {
 }
 
 function follow(c) {
-  if (poll) return;
-  const p = { id: c.id, until: Date.now() + FOLLOW_LIMIT_MS, timer: null };
-  poll = p;
+  if (polls.has(c.id)) return;
+  const p = { until: Date.now() + FOLLOW_LIMIT_MS, timer: null };
+  polls.set(c.id, p);
   const tick = async () => {
     p.timer = null;
-    if (poll !== p) return;
-    if (!alive()) { poll = null; return; }
+    if (polls.get(c.id) !== p) return;
+    // Not on screen (another tab, another cluster): let go. drawView takes the run up again.
+    if (!alive() || root.id !== c.id) { polls.delete(c.id); return; }
     const ent = await loadDaily(c, true);
-    const st = ent && ent.reply && ent.reply.status;
-    if ((collecting(c.id) || (st && st.running)) && Date.now() < p.until) { p.timer = setTimeout(tick, POLL_MS); return; }
-    poll = null;
+    if (polls.get(c.id) !== p) return;
+    if (runningFor(c, ent && ent.reply) && Date.now() < p.until) { p.timer = setTimeout(tick, POLL_MS); return; }
+    polls.delete(c.id);
     // One last read, so the days the run wrote last are on screen. Nothing is forgotten first:
     // the figures shown stay until these arrive, and only the days that changed are asked again.
     loadDaily(c, true);
@@ -255,8 +284,8 @@ function follow(c) {
 
 /** The page was left: stop reading the record along with a run (the run goes on in the core). */
 export function leaveIndicesSummary() {
-  if (poll && poll.timer) clearTimeout(poll.timer);
-  poll = null;
+  for (const p of polls.values()) if (p.timer) clearTimeout(p.timer);
+  polls.clear();
   tooltip.hide();
 }
 
@@ -271,6 +300,7 @@ export function indicesSummary(c, { tabs }) {
   if (!root.node || root.id !== c.id) {
     root = { id: c.id, c, tabs, node: h('div.isum'), sig: null };
     parts.clear();
+    collectingSeen = collecting(c.id);
   }
   root.c = c;
   root.tabs = tabs;
@@ -289,24 +319,43 @@ function drawView() {
   // Asked here, not only when the page draws: the view also draws itself, and an answer that
   // arrives after its record was forgotten (the page opened again, Refresh) must ask again.
   if (!daily.has(c.id) && !unsupported && !noStore) loadDaily(c);
+  // A run going that nothing reads along with (Collect now pressed before the view was left, or
+  // on another page): followed from here, so the days fill in and the end is seen.
+  const ent = daily.get(c.id);
+  if (!polls.has(c.id) && runningFor(c, ent && ent.reply)) follow(c);
   const today = utcDay();
   const sig = `${S.rev}|${today}`;
   if (root.sig === sig) return;
   root.sig = sig;
   node.dataset.days = String(S.days);
   parts.begin();
-  try { mount(node, ...parts.sameAll('isum', view(c, today, root.tabs))); } finally { parts.end(); }
+  try { mount(node, ...keepSame(view(c, today, root.tabs))); } finally { parts.end(); }
+}
+
+/**
+ * The view's pieces, each swapped for the one on screen when it reads the same. Keyed by what the
+ * piece is (its id, else its class), not its place: a banner that comes or goes above the chart
+ * must not make the chart and the table count as new.
+ */
+function keepSame(nodes) {
+  const n = new Map();
+  return nodes.flat(Infinity).filter((x) => x !== null && x !== undefined && x !== false).map((x) => {
+    if (x.nodeType !== 1) return x;
+    const base = x.id || String(x.className || x.tagName);
+    n.set(base, (n.get(base) || 0) + 1);
+    return parts.same(`isum:${base}:${n.get(base)}`, x);
+  });
 }
 
 function view(c, today, tabs) {
   const ent = daily.get(c.id);
   const reply = ent && ent.reply;
-  const bar = toolbar(c, reply, tabs);
+  let bar = toolbar(c, reply, tabs, updatingSince([ent]));
   if (unsupported) return [bar, empty('This server does not keep a daily volume record yet.', { detail: `The size per day needs ElasticPro ${NEEDS_VERSION} or later on the server.` })];
   if (noStore) return [bar, empty('This server keeps no daily volume record.', { detail: 'It was started without a data directory. Set ELASTICPRO_DATA_DIR (the hosted image sets /app/data) and restart it.' })];
   if (ent && ent.error && !reply) return [bar, unreadable('The daily volume record', ent.error, [h('button.btn.sm', { type: 'button', onclick: () => refresh(root.c) }, 'Try again')])];
   if (!reply) return [bar, h('div.tbl-empty', 'Reading the daily record…')];
-  const out = [bar, configErrorBanner(configErrorOf(reply))];
+  const out = [bar, configErrorBanner(configErrorOf(reply)), readFailed(ent)];
   const st = reply.status || {};
   const rows = reply.days || [];
   if (st.lastError && rows.length) out.push(h('div.banner.warn', h('div', h('div.ttl', 'The last collection did not finish'), h('div.mono', String(st.lastError)))));
@@ -330,6 +379,8 @@ function view(c, today, tabs) {
   loadDays(c, wanted);
   // A value chosen earlier that this window does not have is let go of.
   if (rk && rk.reply && !rk.error) S.chosen = S.chosen.filter((v) => ranked.values.includes(v));
+  // The breakdowns are asked above: the toolbar says so when kept figures are being read again.
+  out[0] = bar = toolbar(c, reply, tabs, updatingSince([ent, rk, ...wanted.map((d) => perDay.get(`${c.id}|${d}`))]));
   const series = seriesFor(c, points, rowOf, basis, today, wanted);
   out.push(tiles(reply, points, basis, today));
   out.push(chartCard(c, reply, days, series, basis, ranked, rk, today));
@@ -348,8 +399,34 @@ function emptyWhy(c, why) {
   return h('div.isum-empty', empty(why.reason, { detail: why.detail, actions }));
 }
 
-function toolbar(c, reply, tabs) {
-  const running = collecting(c.id) || !!(reply && reply.status && reply.status.running);
+/**
+ * Figures on screen whose new answer is not here yet: `{ at }`, when the oldest of them was read
+ * (null if not known), or null when there are none. Null too while a run goes ("Collecting…" says it).
+ */
+function updatingSince(ents) {
+  if (root.c && runningFor(root.c, (daily.get(root.c.id) || {}).reply)) return null;
+  let kept = false;
+  let at = null;
+  for (const e of ents) {
+    if (!e || !e.loading || !e.reply) continue;
+    kept = true;
+    const t = readAt.get(e.reply);
+    if (t && (at === null || t < at)) at = t;
+  }
+  return kept ? { at } : null;
+}
+
+/** A read of the record that failed while older figures stay on screen: said, with when those are from. */
+function readFailed(ent) {
+  if (!ent || !ent.error || !ent.reply) return null;
+  const at = hhmm(readAt.get(ent.reply));
+  return h('div.banner.err#isum-read-failed', { role: 'status' },
+    h('div', h('div.ttl', `Could not read the daily record: the figures below are from ${at || 'an earlier read'}`), h('div.mono', String(ent.error))),
+    h('div.acts', h('button.btn.sm', { type: 'button', onclick: () => loadDaily(root.c, true) }, 'Try again')));
+}
+
+function toolbar(c, reply, tabs, since = null) {
+  const running = runningFor(c, reply);
   const dayBtn = (n) => h('button.btn.sm', {
     type: 'button', 'aria-pressed': S.days === n ? 'true' : 'false', dataset: { days: String(n) },
     title: `The ${n} days ending today`,
@@ -358,7 +435,8 @@ function toolbar(c, reply, tabs) {
   return h('div.isum-toolbar',
     tabs ? tabs() : null,
     h('span.isum-gap'),
-    running ? h('span.vs-progress', { role: 'status' }, 'Collecting…') : null,
+    running ? h('span.vs-progress', { role: 'status' }, 'Collecting…')
+      : since ? h('span.vs-progress.isum-updating', { role: 'status' }, `Updating… (figures from ${(since.at && hhmm(since.at)) || 'an earlier read'})`) : null,
     h('div.seg', { role: 'group', 'aria-label': 'Days shown' }, ...DAY_CHOICES.map(dayBtn)),
     h('button#isum-csv.btn.sm', { type: 'button', disabled: !(reply && (reply.days || []).length),
       title: 'The days shown as CSV, one row per day, with the tag1 values shown',
@@ -377,6 +455,8 @@ function seriesFor(c, points, rowOf, basis, today, wanted) {
     const row = rowOf.get(d) || null;
     const ent = perDay.get(`${c.id}|${d}`);
     if (waiting(ent)) return { day: d, value: null, row, pending: true };
+    // Its last read failed: a gap, as the table says — never the figures of the read before it.
+    if (ent.error) return { day: d, value: null, row, pending: false, failed: String(ent.error) };
     let sum = 0;
     for (const v of S.chosen) {
       const b = tagShareBytes(valueDocsOn(ent.reply, v), row && row.docs, row && dayBasis(row, basis));
@@ -479,7 +559,7 @@ function dayTip(p, today, avgOf) {
   const est = p.value !== null && S.chosen.length ? ' (estimated)' : '';
   return h('div',
     h('b', `${dayMonth(p.day)} ${p.day.slice(0, 4)} · ${st}`),
-    r('Size', p.value !== null ? `${bytes(p.value)}${est}` : p.pending ? 'Loading…' : 'not recorded'),
+    r('Size', p.value !== null ? `${bytes(p.value)}${est}` : p.pending ? 'Loading…' : p.failed ? `could not be read: ${p.failed}` : 'not recorded'),
     p.row ? r('Indices', num(p.row.indices)) : null,
     r(`${LINE_AVG_DAYS}-day avg`, avg !== null ? bytes(avg) : 'no earlier day'));
 }
@@ -514,7 +594,7 @@ function columnsChart(shown, today, avgOf) {
   }
   shown.forEach((p, i) => {
     if (p.value === null) {
-      s.append(svg('line', { x1: xc(i), x2: xc(i), y1: padT + ih - 14, y2: padT + ih, class: 'isum-nobar', 'data-day': p.day }));
+      s.append(svg('line', { x1: xc(i), x2: xc(i), y1: padT + ih - 14, y2: padT + ih, class: `isum-nobar${p.failed ? ' failed' : ''}`, 'data-day': p.day }));
       return;
     }
     s.append(svg('rect', { x: xc(i) - bw / 2, y: y(p.value), width: bw, height: Math.max(0.5, padT + ih - y(p.value)), rx: Math.min(3, bw / 4),
@@ -550,7 +630,8 @@ function rowsChart(shown, today, avgOf) {
     ...shown.map((p) => h(`div.isum-row${p.day === today ? '.today' : ''}`, { role: 'listitem', dataset: { day: p.day }, ...hover(p) },
       h('span.isum-row-d', dayMonth(p.day)),
       h('span.isum-track', p.value !== null ? h('i', { style: { width: `${Math.max(0.3, (p.value / max) * 100).toFixed(2)}%` } }) : null),
-      h('span.isum-row-v', p.value !== null ? bytes(p.value) : p.pending ? '…' : h('span.vs-notm', 'not recorded')))));
+      h('span.isum-row-v', p.value !== null ? bytes(p.value) : p.pending ? '…'
+        : p.failed ? h('span.vs-notm', { title: `could not be read: ${p.failed}` }, 'could not be read') : h('span.vs-notm', 'not recorded')))));
 }
 
 /* -------------------------------------- per tag1 --------------------------------------- */

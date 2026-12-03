@@ -26,7 +26,7 @@ import { toast } from '../ui/menu.js';
 import { fromHistory, historyMarkText, historyLine } from '../core/history-store.js';
 import { configErrorOf,
   volumeDaily, volumeMonthly, volumeBreakdown, volumeRun, volumeLayoutGet, volumeLayoutSet, isHosted,
-  NEEDS_VERSION, collectDue, utcDay, monthName, daysCoverText,
+  NEEDS_VERSION, collectDue, utcDay, monthName, daysCoverText, hhmm,
   lastMonths, breakdownPeriods, breakdownLabel, breakdownCsvRows, BREAKDOWN_CSV, shortDay,
   addDays, eventBytesOf, perDayEventBytes, eventVsAvgPct, eventYesterday, eventMonthSoFar, eventPeak,
   monthEventPeak, monthVsPrevious, daysInMonth, eventDaysOf, notesOf, dayStatus, breakdownEventShares, eventWindow, vsAvgWords, notFinalDay, notFinalText,
@@ -59,6 +59,8 @@ const monthly = new Map();
 const breakdowns = new Map();
 /** The last daily reply per cluster: drawn while a new choice loads, so nothing jumps. */
 const lastDaily = new Map();
+/** When each answer was read: figures kept on screen while they are read again say how old they are. */
+const readAt = new WeakMap();
 /** Polls in flight, per cluster: { until, timer }. Every one ends by itself. */
 const polls = new Map();
 /** Desktop asks for a run once per cluster per session, on opening the section. */
@@ -227,11 +229,16 @@ async function loadDaily(c, force) {
   const key = dkey(c);
   const had = daily.get(key);
   if (!force && had && (had.loading || had.reply || had.error)) return had;
-  // No redraw here: this is called while the view is being drawn, and that draw already
-  // shows the loading state. The answer redraws.
+  // No redraw here when called while the view is being drawn: that draw already shows the
+  // loading state, and the answer redraws. Figures on screen read again with no run going (the
+  // run's last read) are the exception: the toolbar says they are being updated until the answer
+  // is here, the same or not. Another cluster's answer draws nothing: the section is not its.
   const ent = { loading: true, reply: had && had.reply, error: null };
   daily.set(key, ent);
   const before = had && had.reply && !had.error ? had.reply : null;
+  const shown = c.id === shownId;
+  const updating = shown && !!(had && had.reply) && !runningNow(c, had.reply);
+  if (updating) bump();
   const asked = vs.source;
   const res = await volumeDaily(c.id, { days: recordDays(), avgDays: Math.min(180, Math.max(3, vs.avgDays)), source: asked });
   ent.loading = false;
@@ -251,12 +258,13 @@ async function loadDaily(c, force) {
       return ent;
     }
     ent.reply = res;
+    readAt.set(res, Date.now());
     lastDaily.set(c.id, res);
   }
   // While a run is followed the record is read every POLL_MS: an answer that reads the same as
   // the one on screen draws nothing, and one that moved only how far the run is changes that
   // line in place (0.3.104 — every answer used to rebuild the section, chart and table).
-  if (!(res.ok && before && (sameAnswer(before, res) || showProgress(c, before, res)))) bump();
+  if (updating || (shown && !(res.ok && before && (sameAnswer(before, res) || showProgress(c, before, res))))) bump();
   if (res.ok) afterDaily(c, res);
   return ent;
 }
@@ -265,13 +273,27 @@ async function loadDaily(c, force) {
 const sameAnswer = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 /** An answer without how far a run is: `status.progress`. */
 const withoutProgress = (r) => ({ ...r, status: r.status ? { ...r.status, progress: null } : r.status });
+/** Whether this cluster's run is going, as collect.js or the record's own status says. */
+const runningNow = (c, reply) => collecting(c.id) || !!(reply && reply.status && reply.status.running);
+
+/**
+ * "Updating… (figures from HH:MM)": the figures drawn (`reply`) are kept while `ent` reads them
+ * again, so they are never taken for the new answer. Null when nothing is being read again, or
+ * while a run goes (its progress says so).
+ */
+function updatingLine(c, ent, reply = ent && ent.reply) {
+  if (!ent || !ent.loading || !reply || runningNow(c, lastDaily.get(c.id))) return null;
+  const at = readAt.get(reply);
+  return h('span.vs-progress.vs-updating', { role: 'status' }, `Updating… (figures from ${(at && hhmm(at)) || 'an earlier read'})`);
+}
 
 /**
  * The new answer differs from the one drawn only in the run's progress: the progress line on
  * screen says it, nothing else is touched. False when there is no such line to change.
  */
 function showProgress(c, before, after) {
-  if (!sameAnswer(withoutProgress(before), withoutProgress(after))) return false;
+  // Only the cluster on screen: another one's run (polls are per cluster) is not this toolbar's.
+  if (c.id !== shownId || !sameAnswer(withoutProgress(before), withoutProgress(after))) return false;
   const el = alive() ? built.node.querySelector('.vs-progress') : null;
   const text = progressText(after.status, c);
   if (!el || !text) return false;
@@ -377,7 +399,7 @@ function collectNote(c) {
   return null;
 }
 
-function dailyToolbar(c, reply, picker) {
+function dailyToolbar(c, reply, picker, updating = null) {
   const st = reply && reply.status;
   const sources = (reply && reply.sources) || [];
   const prog = progressText(st, c);
@@ -389,7 +411,7 @@ function dailyToolbar(c, reply, picker) {
     h('label.field', 'Average over', select('vs-avg-days', vs.avgDays, AVG_CHOICES.map((d) => [d, `${d} days`]),
       (v) => { vs.avgDays = Number(v); bump(); })),
     h('div.vs-right',
-      prog ? h('span.vs-progress', { role: 'status' }, prog) : null,
+      prog ? h('span.vs-progress', { role: 'status' }, prog) : updating,
       collectButton(c),
       h('button.btn.sm.primary', {
         type: 'button', disabled: !reply,
@@ -423,7 +445,7 @@ function dailyView(c, picker) {
   const ent = daily.get(dkey(c));
   if (!ent) loadDaily(c);
   const reply = (ent && ent.reply) || lastDaily.get(c.id) || null;
-  const out = [dailyToolbar(c, reply, picker), collectNote(c), sourceNote(c)];
+  const out = [dailyToolbar(c, reply, picker, updatingLine(c, daily.get(dkey(c)), reply)), collectNote(c), sourceNote(c)];
   // A run followed while the page was away: read the record along with it again (after this draw).
   if (collecting(c.id) && !polls.has(c.id)) setTimeout(() => poll(c), 0);
   if (reply) out.push(configErrorBanner(configErrorOf(reply)));
@@ -436,7 +458,11 @@ function dailyView(c, picker) {
   if (st.lastError && !(why && why.detail && why.detail.startsWith(String(st.lastError)))) {
     out.push(h('div.banner.warn', h('div', h('div.ttl', 'The last collection did not finish'), h('div.mono', String(st.lastError)))));
   }
-  if (ent && ent.error) out.push(h('div.banner.err', h('div', h('div.ttl', 'Could not read the daily record'), h('div.mono', ent.error))));
+  // The figures below are from an earlier read: said, with when (they never pass as current).
+  if (ent && ent.error) {
+    const at = readAt.get(reply);
+    out.push(h('div.banner.err', h('div', h('div.ttl', `Could not read the daily record: the figures below are from ${(at && hhmm(at)) || 'an earlier read'}`), h('div.mono', ent.error))));
+  }
   // Why a gap may remain (docs/VOLUME.md "Backfill"): one line, only when there is something to say.
   const bf = backfillLine(st);
   if (bf) out.push(h('div.muted.vs-backfill', { role: 'status', title: bf.title }, bf.text));
@@ -634,9 +660,10 @@ async function loadMonthly(c) {
   if (res.unsupported) { unsupported = true; bump(); return; }
   if (res.kind === 'no_store') { noStore = true; bump(); return; }
   if (!res.ok) ent.error = res.message || res.kind || 'no answer';
-  else ent.reply = res;
+  else { ent.reply = res; readAt.set(res, Date.now()); }
   if (days && days.ok) ent.peaks = days;
-  if (!had || ent.stale || JSON.stringify([had.reply, had.error, had.peaks]) !== JSON.stringify([ent.reply, ent.error, ent.peaks])) bump();
+  // Old months were shown meanwhile (had.reply): drawn again, so "Updating…" goes.
+  if (!had || had.reply || ent.stale || JSON.stringify([had.reply, had.error, had.peaks]) !== JSON.stringify([ent.reply, ent.error, ent.peaks])) bump();
 }
 
 /** The months the view shows, oldest first; a month the core has no row for is a gap. */
@@ -654,7 +681,7 @@ function monthlyToolbar(c, ent, picker) {
     modeSeg(),
     picker,
     h('div.vs-right',
-      prog ? h('span.vs-progress', { role: 'status' }, prog) : null,
+      prog ? h('span.vs-progress', { role: 'status' }, prog) : updatingLine(c, ent),
       collectButton(c),
       h('button.btn.sm.primary', {
         type: 'button', disabled: !(ent && ent.reply),
@@ -666,8 +693,9 @@ function monthlyToolbar(c, ent, picker) {
 function monthlyView(c, picker) {
   if (unsupported) return [modeSeg(), needsNewer()];
   if (noStore) return [modeSeg(), noRecordKept()];
+  if (!monthly.get(mkey(c)) || monthly.get(mkey(c)).stale) loadMonthly(c);
+  // The entry as loadMonthly left it: a re-read keeps the months on screen and says so.
   const ent = monthly.get(mkey(c));
-  if (!ent || ent.stale) loadMonthly(c);
   const reply = ent && ent.reply;
   const out = [monthlyToolbar(c, ent, picker), collectNote(c)];
   // A run followed while the page was away: read the record along with it again (after this draw).
@@ -800,14 +828,14 @@ async function loadBreakdown(c, p) {
   if (res.unsupported) { unsupported = true; bump(); return; }
   if (res.kind === 'no_store') { noStore = true; bump(); return; }
   if (!res.ok) ent.error = res.message || res.kind || 'no answer';
-  else ent.reply = res;
-  if (!had || ent.stale || JSON.stringify([had.reply, had.error]) !== JSON.stringify([ent.reply, ent.error])) bump();
+  else { ent.reply = res; readAt.set(res, Date.now()); }
+  if (!had || had.reply || ent.stale || JSON.stringify([had.reply, had.error]) !== JSON.stringify([ent.reply, ent.error])) bump();
 }
 
 function breakdownCard(c, settings) {
   const p = periodNow();
+  if (!breakdowns.get(bkey(c, p)) || breakdowns.get(bkey(c, p)).stale) loadBreakdown(c, p);
   const ent = breakdowns.get(bkey(c, p));
-  if (!ent || ent.stale) loadBreakdown(c, p);
   const reply = ent && ent.reply;
   const set = (k) => (v) => { vs.bd[k] = k === 'top' ? Number(v) : v; bump(); };
   const field = eventField(settings);
@@ -818,6 +846,7 @@ function breakdownCard(c, settings) {
     h('label.field', 'Period', select('vs-bd-period', p.id, breakdownPeriods().map((x) => [x.id, x.label]), set('period'))),
     h('label.field', 'Top', select('vs-bd-top', vs.bd.top, TOP_CHOICES.map((n) => [n, String(n)]), set('top'))),
     h('div.vs-right',
+      updatingLine(c, ent),
       h('button.btn.sm', {
         type: 'button', disabled: !reply,
         title: 'The breakdown rows as CSV',

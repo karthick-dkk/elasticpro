@@ -50,7 +50,7 @@ import { ldRoute, ldHash, ldTab, setDisplayZone, LD_PAGE, timeZoneChipText, zone
 import { BOARD_RANGES, LIVE_RANGES, BOARD_MAX_DAYS, rangeLabel, rangeDays, normaliseRange, browserZone, zonedParts, zonedInputValue, fromZonedInput, offsetText, zoneOffsetMinutes } from '../core/log-range.js';
 import { offsetLabel } from '../core/log-tz.js';
 import {
-  boardsNode, boardsReset, boardsLeave, boardsForget, boardsLoading, boardsScope,
+  boardsNode, boardsReset, boardsLeave, boardsForget, boardsLoading, boardsUpdating, boardsScope,
   pickId, boardsSetWindow, boardsInfo, boardsZoneRows, boardsMajorityPercent,
 } from '../logdelay/boards.js';
 import { watchCard, watchStrip, watchEnter, watchLeave, watchBusy } from '../logdelay/watch.js';
@@ -240,7 +240,10 @@ function fetchControl() {
  */
 function bar() {
   const b = busy();
-  const status = P.get('busy', `${b}`, () => (b ? h('span.muted.ld-busy', { role: 'status' }, h('span.spin'), ' Loading…') : h('span.ld-busy', { role: 'status' })));
+  // Figures kept on screen while they are read again (after Fetch now): said, with how old they are.
+  const up = b || ldTab(route.view) === 'live' ? null : boardsUpdating();
+  const status = P.get('busy', `${b}|${up || ''}`, () => (b ? h('span.muted.ld-busy', { role: 'status' }, h('span.spin'), ' Loading…')
+    : up ? h('span.muted.ld-busy.ld-updating', { role: 'status' }, h('span.spin'), ` ${up}`) : h('span.ld-busy', { role: 'status' })));
   // No "Log Delay" heading: the page's name is in the menu, once (the owner, 2026-11-14).
   const top = P.get('bar', '', () => h('div.rp-head.ld-bar', h('div.ld-bar-tabs'), h('div.ld-bar-right')));
   mount(top.children[0], tabs());

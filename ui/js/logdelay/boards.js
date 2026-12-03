@@ -142,6 +142,23 @@ export function boardsLoading() {
   return false;
 }
 
+/**
+ * "Updating… (figures from 11:40)" while answers on screen are being read again (after Fetch now or
+ * Measure again), the time the oldest of them was read; null when none is. Kept figures are never
+ * shown as the new ones: the page's loading line says so until every new answer is here.
+ */
+export function boardsUpdating() {
+  let kept = false;
+  let at = null;
+  for (const e of S.cache.values()) {
+    if (!e.again) continue;
+    kept = true;
+    if (finite(e.at) && (at === null || e.at < at)) at = e.at;
+  }
+  if (!kept) return null;
+  return `Updating… (figures from ${at === null ? 'an earlier read' : zonedText(at, S.zone, { seconds: false }).slice(11)})`;
+}
+
 /* ------------------------------ what the page's tools row reads and sets ------------------------------ */
 
 /**
@@ -282,13 +299,15 @@ function need(key, fn) {
   const hit = S.cache.get(key);
   if (hit && (!hit.stale || hit.again)) return hit;
   const ent = { state: 'loading', res: null, seq: ++seq };
-  if (hit) hit.again = true; else S.cache.set(key, ent);
+  // A kept answer read again: the page's loading line says so (boardsUpdating), drawn after this draw.
+  if (hit) { hit.again = true; Promise.resolve().then(() => repaint()); } else S.cache.set(key, ent);
   const signal = ctl ? ctl.signal : undefined;
   const settle = () => {
     if (hit) {
       hit.again = false;
       if (S.cache.get(key) !== hit) return;
-      if (ent.state === hit.state && JSON.stringify(ent.res) === JSON.stringify(hit.res)) { hit.stale = false; return; }
+      // The same answer: the card stays as it is; only the loading line goes (the read time is the new one).
+      if (ent.state === hit.state && JSON.stringify(ent.res) === JSON.stringify(hit.res)) { hit.stale = false; hit.at = ent.at; repaint(); return; }
       S.cache.set(key, ent);
     }
     if (S.cache.get(key) === ent) repaint();
@@ -296,11 +315,12 @@ function need(key, fn) {
   Promise.resolve().then(() => fn(signal)).then((res) => {
     if (res && res.kind === 'aborted') { if (hit) hit.again = false; else if (S.cache.get(key) === ent) S.cache.delete(key); return; }
     ent.res = res;
+    ent.at = Date.now();
     ent.state = res && res.ok ? 'ok' : 'error';
     ent.seq = ++seq;
     if (res && res.ok) rememberLevels(res);
     settle();
-  }, (e) => { ent.state = 'error'; ent.res = { ok: false, message: e.message || String(e) }; ent.seq = ++seq; settle(); });
+  }, (e) => { ent.state = 'error'; ent.res = { ok: false, message: e.message || String(e) }; ent.seq = ++seq; ent.at = Date.now(); settle(); });
   return hit || ent;
 }
 const entSig = (ent) => `${ent.state}:${ent.seq}`;
