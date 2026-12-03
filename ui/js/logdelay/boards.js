@@ -125,11 +125,15 @@ export function boardsLeave() {
   for (const [k, e] of S.cache) if (e.state === 'loading') S.cache.delete(k);
 }
 
-/** Forget every answer (a Fetch Now finished: the store has a new measurement). */
+/**
+ * A Fetch Now finished: the store has a new measurement, so every answer is asked again. The
+ * answers on screen stay until the new ones arrive (0.3.104 — the boards used to go back to
+ * "Reading…" at the end of every run), and one that reads the same draws nothing.
+ */
 export function boardsForget() {
   if (ctl) ctl.abort();
   ctl = null; ctlFor = '';
-  S.cache.clear();
+  for (const [k, e] of S.cache) { if (e.state === 'loading') S.cache.delete(k); else e.stale = true; }
 }
 
 /** Whether the view on screen is still waiting for an answer (the page's loading line). */
@@ -270,23 +274,34 @@ const sortSig = (s) => (s.sort ? `${s.sort.key}:${s.sort.dir}` : '-');
 
 /**
  * Read `key` once with `fn(signal)`. The answer redraws the page; one for a view that has been
- * left (aborted) is dropped and asked again on the next visit.
+ * left (aborted) is dropped and asked again on the next visit. An answer marked `stale`
+ * (boardsForget) is asked again and stays the one drawn until the new one is here; the new one
+ * replaces it only when it reads differently.
  */
 function need(key, fn) {
   const hit = S.cache.get(key);
-  if (hit) return hit;
+  if (hit && (!hit.stale || hit.again)) return hit;
   const ent = { state: 'loading', res: null, seq: ++seq };
-  S.cache.set(key, ent);
+  if (hit) hit.again = true; else S.cache.set(key, ent);
   const signal = ctl ? ctl.signal : undefined;
+  const settle = () => {
+    if (hit) {
+      hit.again = false;
+      if (S.cache.get(key) !== hit) return;
+      if (ent.state === hit.state && JSON.stringify(ent.res) === JSON.stringify(hit.res)) { hit.stale = false; return; }
+      S.cache.set(key, ent);
+    }
+    if (S.cache.get(key) === ent) repaint();
+  };
   Promise.resolve().then(() => fn(signal)).then((res) => {
-    if (res && res.kind === 'aborted') { if (S.cache.get(key) === ent) S.cache.delete(key); return; }
+    if (res && res.kind === 'aborted') { if (hit) hit.again = false; else if (S.cache.get(key) === ent) S.cache.delete(key); return; }
     ent.res = res;
     ent.state = res && res.ok ? 'ok' : 'error';
     ent.seq = ++seq;
     if (res && res.ok) rememberLevels(res);
-    if (S.cache.get(key) === ent) repaint();
-  }, (e) => { ent.state = 'error'; ent.res = { ok: false, message: e.message || String(e) }; ent.seq = ++seq; repaint(); });
-  return ent;
+    settle();
+  }, (e) => { ent.state = 'error'; ent.res = { ok: false, message: e.message || String(e) }; ent.seq = ++seq; settle(); });
+  return hit || ent;
 }
 const entSig = (ent) => `${ent.state}:${ent.seq}`;
 

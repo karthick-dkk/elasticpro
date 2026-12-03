@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Indices › Summary: Collect now no longer makes the page flicker.** While a collection runs the record is read every 3 seconds. Each answer used to draw the whole Summary again (tiles, chart and table), so hover, tooltips and scrolling were lost each time. When the run ended, every answer was thrown away: the page went back to "Reading the daily record…" and then read every day's tag1 figures again.
+  - Now only what changed is drawn. An answer with the same days and figures changes nothing on screen. The "Collecting…" line and the Collect now button change on their own, and the chart and the table are drawn again only when their figures move.
+  - When the run ends, the figures on screen stay until the new ones arrive. Only the tag1 figures of days that changed are read again.
+  - The page also lost track of a run when one answer looked the same as the one before. It stopped reading the record and kept saying "Collecting…" until something else redrew the page. It now follows the run to the end.
+- **Reports › Daily & monthly: the same, during Collect now.** An answer with the same figures draws nothing, and one that only moves the progress changes "Collecting 5/15 days" in place. At the end of a run the monthly table and the breakdown keep their figures until the new ones arrive, instead of going back to "Reading…". The section also stays in place when the page redraws, so hover and a table's scroll are kept.
+- **Log Delay: the boards no longer go blank after Fetch now or Measure again.** When the run ended, every board went back to "Reading…" before the new figures came. Now the figures on screen stay until the new ones arrive, and a board whose figures did not change is left as it is.
+- **Reports › Overview, Capacity and Measure size** are drawn again during Measure size only when a cluster's record changed, not on every 3-second read. After a collection a cluster's figures stay on screen until its record has been read again.
+
 ## 0.3.103
 
 - **Indices › Log availability (new tab).** Shows, per day, where a cluster's logs are: dark green "Live + backup" (every live index of the day is in a successful snapshot), light green "Live only" (the day says "N of M backed up"), blue (only in successful snapshots), grey "Missing" (nothing holds the day) and hatched "Not known" (not every snapshot could be read; never counted as missing). Future days are blank.

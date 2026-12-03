@@ -231,6 +231,7 @@ async function loadDaily(c, force) {
   // shows the loading state. The answer redraws.
   const ent = { loading: true, reply: had && had.reply, error: null };
   daily.set(key, ent);
+  const before = had && had.reply && !had.error ? had.reply : null;
   const asked = vs.source;
   const res = await volumeDaily(c.id, { days: recordDays(), avgDays: Math.min(180, Math.max(3, vs.avgDays)), source: asked });
   ent.loading = false;
@@ -252,9 +253,30 @@ async function loadDaily(c, force) {
     ent.reply = res;
     lastDaily.set(c.id, res);
   }
-  bump();
+  // While a run is followed the record is read every POLL_MS: an answer that reads the same as
+  // the one on screen draws nothing, and one that moved only how far the run is changes that
+  // line in place (0.3.104 — every answer used to rebuild the section, chart and table).
+  if (!(res.ok && before && (sameAnswer(before, res) || showProgress(c, before, res)))) bump();
   if (res.ok) afterDaily(c, res);
   return ent;
+}
+
+/** Two answers of the record that read the same, figure for figure. */
+const sameAnswer = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+/** An answer without how far a run is: `status.progress`. */
+const withoutProgress = (r) => ({ ...r, status: r.status ? { ...r.status, progress: null } : r.status });
+
+/**
+ * The new answer differs from the one drawn only in the run's progress: the progress line on
+ * screen says it, nothing else is touched. False when there is no such line to change.
+ */
+function showProgress(c, before, after) {
+  if (!sameAnswer(withoutProgress(before), withoutProgress(after))) return false;
+  const el = alive() ? built.node.querySelector('.vs-progress') : null;
+  const text = progressText(after.status, c);
+  if (!el || !text) return false;
+  if (el.textContent !== text) el.textContent = text;
+  return true;
 }
 
 /** A run already going is followed; desktop asks for one when the last is older than collectAt. */
@@ -295,8 +317,9 @@ function poll(c) {
   const stop = () => {
     if (p.timer) clearTimeout(p.timer);
     polls.delete(c.id);
-    // What was asked before the run is older than what it wrote.
-    for (const m of [monthly, breakdowns]) for (const k of [...m.keys()]) if (k.startsWith(`${c.id}|`)) m.delete(k);
+    // What was asked before the run is older than what it wrote: asked again when next drawn,
+    // its answer shown until the new one is here (never "Reading…" again over the months).
+    for (const m of [monthly, breakdowns]) for (const [k, e] of m) if (k.startsWith(`${c.id}|`)) e.stale = true;
     for (const k of [...daily.keys()]) if (k.startsWith(`${c.id}|`) && k !== dkey(c)) daily.delete(k);
     // …and the fleet sections' copy of this cluster's record (reports/record.js).
     forgetRecords([c.id]);
@@ -596,8 +619,10 @@ const mkey = (c) => `${c.id}|${MONTHS}`;
 
 async function loadMonthly(c) {
   const key = mkey(c);
-  if (monthly.has(key)) return;
-  const ent = { loading: true, reply: null, error: null, peaks: null };
+  const had = monthly.get(key);
+  if (had && (had.loading || !had.stale)) return;
+  // Asked again after a run (`stale`): the months on screen stay until the new answer is here.
+  const ent = { loading: true, reply: had ? had.reply : null, error: null, peaks: had ? had.peaks : null };
   monthly.set(key, ent);
   // The months (VOLUME_MONTHLY) and, for each month's heaviest day on event_logsize, the
   // record's days over the same months (VOLUME_DAILY, its widest window).
@@ -611,7 +636,7 @@ async function loadMonthly(c) {
   if (!res.ok) ent.error = res.message || res.kind || 'no answer';
   else ent.reply = res;
   if (days && days.ok) ent.peaks = days;
-  bump();
+  if (!had || ent.stale || JSON.stringify([had.reply, had.error, had.peaks]) !== JSON.stringify([ent.reply, ent.error, ent.peaks])) bump();
 }
 
 /** The months the view shows, oldest first; a month the core has no row for is a gap. */
@@ -642,7 +667,7 @@ function monthlyView(c, picker) {
   if (unsupported) return [modeSeg(), needsNewer()];
   if (noStore) return [modeSeg(), noRecordKept()];
   const ent = monthly.get(mkey(c));
-  if (!ent) loadMonthly(c);
+  if (!ent || ent.stale) loadMonthly(c);
   const reply = ent && ent.reply;
   const out = [monthlyToolbar(c, ent, picker), collectNote(c)];
   // A run followed while the page was away: read the record along with it again (after this draw).
@@ -766,8 +791,9 @@ function periodNow() {
 
 async function loadBreakdown(c, p) {
   const key = bkey(c, p);
-  if (breakdowns.has(key)) return;
-  const ent = { loading: true, reply: null, error: null };
+  const had = breakdowns.get(key);
+  if (had && (had.loading || !had.stale)) return;
+  const ent = { loading: true, reply: had ? had.reply : null, error: null };
   breakdowns.set(key, ent);
   const res = await volumeBreakdown(c.id, { field: vs.bd.field, from: p.from, to: p.to, top: vs.bd.top });
   ent.loading = false;
@@ -775,13 +801,13 @@ async function loadBreakdown(c, p) {
   if (res.kind === 'no_store') { noStore = true; bump(); return; }
   if (!res.ok) ent.error = res.message || res.kind || 'no answer';
   else ent.reply = res;
-  bump();
+  if (!had || ent.stale || JSON.stringify([had.reply, had.error]) !== JSON.stringify([ent.reply, ent.error])) bump();
 }
 
 function breakdownCard(c, settings) {
   const p = periodNow();
   const ent = breakdowns.get(bkey(c, p));
-  if (!ent) loadBreakdown(c, p);
+  if (!ent || ent.stale) loadBreakdown(c, p);
   const reply = ent && ent.reply;
   const set = (k) => (v) => { vs.bd[k] = k === 'top' ? Number(v) : v; bump(); };
   const field = eventField(settings);

@@ -222,7 +222,10 @@ function drawPage() {
   // Documents: the whole page is theirs; the list waits underneath with its state intact.
   if (ui.view === 'docs' && ui.docs.target) return mount(host, docsPanel(c));
   // Summary: its own toolbar, with these tabs at its left.
-  if (ui.view === 'summary') return mount(host, ...built.sameAll('ixs', [indicesSummary(c, { tabs: viewSeg, redraw: draw })]));
+  // Mounted as it is, like Log availability below: the view is one element that fills itself in
+  // place (0.3.104). Through `built`, a view that read the same as the last one was swapped for
+  // that one, and the view then took itself for gone and stopped following a Collect now.
+  if (ui.view === 'summary') return mount(host, indicesSummary(c, { tabs: viewSeg }));
   // Log availability: its own toolbar too, following the top-bar cluster.
   // Mounted as it is (not through `built`): the view keeps its own node between redraws, and a
   // node swapped for an equal-looking one would no longer be the one it redraws.

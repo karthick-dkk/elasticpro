@@ -10534,6 +10534,112 @@ async function backToList() {
   await go('overview');
 }
 
+/* ---------- Indices › Summary, Collect now followed (0.3.104, the owner: "the page flickers") ---------- */
+// A record never collected; Collect now; the run stays "running" for three reads of the record,
+// then ends. Twice:
+//   steady  — the same 15 days on every read, only the run's progress moving: the view, its chart
+//             and its tag1 table stay the same elements throughout (an answer that reads the same
+//             draws nothing), and no tag1 breakdown is asked again.
+//   growing — today's figures move on every read (a run still writing today): the view stays the
+//             one element, and only today's breakdown is asked again.
+// Neither goes back to "Reading the daily record…" or "Reading the tag1 values…", and the run is
+// followed to its end. Before 0.3.104 every answer rebuilt the view; one that drew the same left
+// the view taking itself for gone, so the run stopped being followed ("Collecting…" for good);
+// and the end of a run forgot every answer and read them all again.
+{
+  const { volumeAnswer } = await import(pathToFileURL(path.join(ROOT, 'tools/lib/volume-fixture.mjs')).href);
+  const realFetch = globalThis.fetch;
+  const now = Date.now();
+  const today = new Date(now).toISOString().slice(0, 10);
+  const RUN = 'run-isum-follow';
+  const RUNNING_READS = 3;
+  const sim = { scenario: 'steady', started: false, k: 0, asked: [] };
+  const ended = () => sim.started && sim.k > RUNNING_READS;
+  globalThis.fetch = async (input, init) => {
+    const body = init && init.body ? JSON.parse(init.body) : {};
+    if (body.type === 'VOLUME_RUN') { sim.started = true; sim.k = 0; return stubReply({ ok: true, started: body.clusterIds, already: [], tooSoon: [], skipped: [], runId: RUN }); }
+    if (body.type === 'JOBS_LIST') {
+      const r = { id: RUN, jobId: 'volume.daily', status: ended() ? 'completed' : 'running', done: ended() ? 1 : 0, total: 1, records: ended() ? 15 : null };
+      return stubReply({ ok: true, role: 'core', jobs: [{ id: 'volume.daily', state: { current: ended() ? null : r } }], runs: sim.started ? [r] : [], next: null });
+    }
+    if (body.type === 'VOLUME_DAILY') {
+      if (!sim.started) return stubReply(volumeAnswer(body, { now, mode: 'empty' }));
+      sim.k++;
+      const a = volumeAnswer({ ...body, days: 100 }, { now });
+      const grow = sim.scenario === 'growing' ? 1 + 0.04 * sim.k : 1;
+      const days = a.days.slice(0, 15).map((r, i) => (i === 0 && grow !== 1
+        ? { ...r, docs: Math.round(r.docs * grow), priBytes: Math.round(r.priBytes * grow), totalBytes: Math.round(r.totalBytes * grow), basis: Math.round(r.basis * grow) } : r));
+      const running = !ended();
+      return stubReply({ ...a, days, newestDay: days[0].day, status: { ...a.status, running, progress: running ? { done: 5 * sim.k, total: 15 } : null, lastRunAt: running ? null : now } });
+    }
+    if (body.type === 'VOLUME_BREAKDOWN') { sim.asked.push(`${body.from}..${body.to}`); return stubReply(volumeAnswer(body, { now })); }
+    return realFetch(input, init);
+  };
+  const view = () => doc.getElementById('view');
+  const seen = { readingDaily: 0, readingTags: 0, full: false };
+  const mo = new window.MutationObserver(() => {
+    const v = view();
+    if (!v) return;
+    if (v.querySelector('svg.isum-cols') && v.querySelector('#isum-tag-table')) seen.full = true;
+    if (!seen.full) return;
+    if (/Reading the daily record/.test(v.textContent)) seen.readingDaily++;
+    if (/Reading the tag1 values/.test(v.textContent)) seen.readingTags++;
+  });
+  try {
+    try { window.localStorage.removeItem('elasticpro.indices.summary.chart'); } catch (_) { /* no storage */ }
+    await go('indices');
+    const tab = [...doc.querySelectorAll('.ix-views .seg .btn')].find((b) => b.textContent.trim() === 'Summary');
+    if (tab) tab.click();
+    for (const scenario of ['steady', 'growing']) {
+      const say = (m) => `summary follow (${scenario}): ${m}`;
+      Object.assign(sim, { scenario, started: false, k: 0, asked: [] });
+      Object.assign(seen, { readingDaily: 0, readingTags: 0, full: false });
+      // The second pass starts from a record never collected again: Refresh reads it as it is now.
+      if (scenario !== 'steady') { const r = view().querySelector('#isum-refresh'); if (r) r.click(); }
+      const btn = await waitFor(() => view().querySelector('#isum-collect'), say('a record never collected does not offer Collect now'), 60000);
+      if (!btn) break;
+      mo.observe(view(), { childList: true, subtree: true, characterData: true });
+      btn.click();
+      // The first read of the run: the days and the tag1 values are drawn.
+      const filled = await waitFor(() => (sim.k >= 1 && view().querySelector('svg.isum-cols') && [...view().querySelectorAll('#isum-tag-table tbody tr td:nth-child(3)')].some((td) => /\d (KB|MB|GB|TB)$/.test(td.textContent)) ? true : null),
+        say('the days the run collected were not drawn'), 60000);
+      if (!filled) { mo.disconnect(); break; }
+      await settleFor(400);
+      const first = { isum: view().querySelector('.isum'), chart: view().querySelector('svg.isum-cols'), table: view().querySelector('#isum-tag-table') };
+      const askedBefore = sim.asked.length;
+      ok(/Collecting…/.test(view().querySelector('.isum-toolbar').textContent), say('the toolbar does not say Collecting… while the run goes'));
+      // The rest of the run and its end: three reads every 3 s, then one more.
+      const until = Date.now() + 60000;
+      while (Date.now() < until && !(ended() && sim.k >= RUNNING_READS + 2)) await settleFor(100);
+      ok(ended() && sim.k >= RUNNING_READS + 2, say(`the run was not followed to its end: the record was read ${sim.k} time(s) after Collect now, and the page says "${view().querySelector('.isum-toolbar').textContent.includes('Collecting…') ? 'Collecting…' : 'nothing'}"`));
+      await settleFor(800);
+      mo.disconnect();
+      const v = view();
+      const again = sim.asked.slice(askedBefore);
+      ok(v.querySelector('.isum') === first.isum && first.isum.isConnected, say('the Summary view was replaced while the run was followed'));
+      ok(seen.readingDaily === 0, say(`"Reading the daily record…" came back ${seen.readingDaily} time(s) during or after the run`));
+      ok(seen.readingTags === 0, say(`"Reading the tag1 values…" came back ${seen.readingTags} time(s) during or after the run`));
+      ok(!/Collecting…/.test(v.querySelector('.isum-toolbar').textContent), say('the toolbar still says Collecting… after the run ended'));
+      if (scenario === 'steady') {
+        ok(v.querySelector('svg.isum-cols') === first.chart && first.chart.isConnected, say('the chart was drawn again although its days did not change'));
+        ok(v.querySelector('#isum-tag-table') === first.table && first.table.isConnected, say('the tag1 table was drawn again although its days did not change'));
+        ok(!again.length, say(`tag1 breakdowns asked again for days that did not change: ${again.join(', ')}`));
+      } else {
+        // Today moved: its own breakdown and the window's ranking (which holds today) are asked again; no other day.
+        const other = again.filter((r) => r !== `${today}..${today}` && !r.endsWith(`..${today}`));
+        ok(again.includes(`${today}..${today}`), say(`today's breakdown was not asked again after its figures moved (${again.join(', ') || 'nothing asked'})`));
+        ok(!other.length, say(`breakdowns asked again for days that did not change: ${other.join(', ')}`));
+        const cell = v.querySelector(`#isum-tag-table tr[data-day="${today}"] td:nth-child(2)`);
+        ok(cell && /\d (KB|MB|GB|TB)$/.test(cell.textContent), say(`today's row does not show its size after the run (${cell && cell.textContent})`));
+      }
+    }
+  } finally {
+    mo.disconnect();
+    globalThis.fetch = realFetch;
+  }
+  await go('overview');
+}
+
 // Edit cluster › Collection (0.3.82, docs/JOBS.md "Per-cluster switches"): every switch on and no
 // hours by default; unticking ILM and Hosts collection and choosing 22–06 (the "to" hour follows
 // the "from" one, two equal hours are refused in the dialog) writes only what is off into the

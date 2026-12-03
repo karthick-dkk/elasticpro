@@ -13,10 +13,20 @@
  * offers Collect now.
  *
  * Kept between redraws: the Indices page draws on every push from the core, and rebuilding this
- * would close the tooltip under the mouse. It is rebuilt when its own state changes (`rev`).
+ * would close the tooltip under the mouse. The view is one element for as long as the cluster is
+ * the same; when its own state changes (`rev`) its pieces are built again and only the ones that
+ * read differently are put in place (lib/keyed.js), so the chart and the table stay where they
+ * are unless their figures moved.
+ *
+ * Collect now (0.3.104, the owner: "the page flickers"): while a run is followed the record is
+ * read every POLL_MS, and an answer is drawn only when it differs from the one on screen — the
+ * days and their figures, not the fact that it arrived. When the run ends nothing is forgotten:
+ * the old figures stay until the new ones are here, and only the tag1 breakdowns of days whose
+ * figures changed are asked again (changedDays).
  */
 
-import { h, svg, tooltip } from '../lib/dom.js';
+import { h, svg, tooltip, mount } from '../lib/dom.js';
+import { nodeCache } from '../lib/keyed.js';
 import { bytes, num, toCsv, download } from '../lib/fmt.js';
 import { refreshButton } from '../lib/freshness.js';
 import { runBounded } from '../core/fleet.js';
@@ -32,7 +42,7 @@ import {
   dayWindow, avgPerDay, basisPoints, tagShareBytes, valueDocsOn, restDocsOn, rankedValues,
   sizeDayStatus, dayMonth, monthSpans, labelStep, labelledBars, niceScale,
 } from '../core/indices-summary.js';
-import { collectNow, collecting, reportStatus, FOLLOW_LIMIT_MS } from '../reports/collect.js';
+import { collectNow, collecting, reportStatus, onCollect, FOLLOW_LIMIT_MS } from '../reports/collect.js';
 
 const POLL_MS = 3000;
 /** Values asked per day: every value the record keeps (topValues is 5..100). */
@@ -42,24 +52,79 @@ const DIR_KEY = 'elasticpro.indices.summary.chart';
 const S = { days: DEFAULT_DAYS, chosen: [], more: false, rev: 0 };
 /** id → { loading, reply, error } */
 const daily = new Map();
-/** `${id}|${from}|${to}` → { loading, reply, error }: the window's ranking. */
+/**
+ * `${id}|${from}|${to}` → { loading, reply, error, stale }: the window's ranking. `stale`: a day
+ * of the window changed in the record since it was asked; it is asked again, and its old answer
+ * is shown until the new one is here.
+ */
 const ranking = new Map();
-/** `${id}|${day}` → { loading, reply, error }: one day's documents per value. */
+/** `${id}|${day}` → { loading, reply, error, stale }: one day's documents per value. */
 const perDay = new Map();
 let unsupported = false;
 let noStore = false;
-let redrawPage = () => {};
-let built = { sig: null, node: null };
+/**
+ * The view on screen: one element per cluster, filled in place. `sig` is the state it was last
+ * drawn from; `c` and `tabs` what the page last handed it, read by its buttons when pressed.
+ */
+let root = { id: null, c: null, tabs: null, node: null, sig: null };
+/** The view's pieces, kept while they read the same (lib/keyed.js). */
+const parts = nodeCache();
 let pending = false;
 let poll = null;
 
-const alive = () => !!(built.node && built.node.isConnected);
+const alive = () => !!(root.node && root.node.isConnected);
 /** Something this view shows changed: drawn again on the next tick, once for a burst of answers. */
 function bump() {
   S.rev++;
   if (pending) return;
   pending = true;
-  setTimeout(() => { pending = false; if (alive()) redrawPage(); }, 30);
+  setTimeout(() => { pending = false; if (alive()) drawView(); }, 30);
+}
+
+/**
+ * Whether the cluster on screen is collecting, as reports/collect.js follows its run: the
+ * toolbar's "Collecting…" and the Collect now button follow it the moment it changes, not only
+ * when the record's answer does (a run's last answer often reads the same as the one before).
+ */
+let collectingSeen = null;
+onCollect(() => {
+  const now = root.id ? collecting(root.id) : null;
+  if (now === collectingSeen) return;
+  collectingSeen = now;
+  if (alive()) bump();
+});
+
+/** An answer as one string: two answers that read the same draw the same. */
+const answerSig = (ent) => JSON.stringify([ent ? ent.reply : null, ent ? ent.error : null]);
+
+/**
+ * The days whose row differs between two answers of the record (a day added, gone or with any
+ * figure moved), or null when every day must be taken as changed (no earlier answer, or the
+ * settings the breakdowns are read with changed).
+ */
+function changedDays(before, after) {
+  if (!before || !after) return null;
+  if (JSON.stringify(before.settings || null) !== JSON.stringify(after.settings || null)) return null;
+  const rowsOf = (r) => new Map((r.days || []).filter((d) => d && d.day).map((d) => [d.day, JSON.stringify(d)]));
+  const a = rowsOf(before);
+  const b = rowsOf(after);
+  const out = new Set();
+  for (const [d, s] of a) if (b.get(d) !== s) out.add(d);
+  for (const d of b.keys()) if (!a.has(d)) out.add(d);
+  return out;
+}
+
+/** The breakdowns of these days (null: all of this cluster's) are asked again on the next draw. */
+function staleDays(id, days) {
+  for (const [k, ent] of perDay) {
+    if (!k.startsWith(`${id}|`)) continue;
+    if (!days || days.has(k.slice(id.length + 1))) ent.stale = true;
+  }
+  for (const [k, ent] of ranking) {
+    if (!k.startsWith(`${id}|`)) continue;
+    const [from, to] = k.slice(id.length + 1).split('|');
+    if (!days || [...days].some((d) => d >= from && d <= to)) ent.stale = true;
+  }
 }
 
 /** Columns or Rows, remembered in this browser (a private window may refuse: then this visit only). */
@@ -84,49 +149,73 @@ export function resetIndicesSummary(id = null) {
 
 /* --------------------------------------- loading --------------------------------------- */
 
+/**
+ * Read the record. The answer on screen stays while the next one is asked; the view is drawn
+ * again only when the new one reads differently, and then the tag1 breakdowns of the days that
+ * changed are marked to be asked again.
+ */
 async function loadDaily(c, force = false) {
   const had = daily.get(c.id);
   if (!force && had) return had;
-  const ent = { loading: true, reply: had ? had.reply : null, error: null };
+  const ent = { loading: true, reply: had ? had.reply : null, error: had ? had.error : null };
   daily.set(c.id, ent);
+  const before = answerSig(had);
   let res;
   try { res = await volumeDaily(c.id, { days: RECORD_DAYS, avgDays: LINE_AVG_DAYS }); } catch (e) { res = { ok: false, message: e && e.message }; }
   ent.loading = false;
-  if (res.unsupported) unsupported = true;
-  else if (res.kind === 'no_store') noStore = true;
-  else if (!res.ok) ent.error = res.message || res.kind || 'no answer';
-  else { ent.reply = res; ent.error = null; reportStatus(c.id, res.status); }
-  bump();
+  if (res.unsupported) { unsupported = true; bump(); return ent; }
+  if (res.kind === 'no_store') { noStore = true; bump(); return ent; }
+  if (!res.ok) ent.error = res.message || res.kind || 'no answer';
+  else {
+    const old = ent.reply;
+    ent.reply = res; ent.error = null; reportStatus(c.id, res.status);
+    // Forgotten in between (Refresh, the page opened again): nothing of the old answer is left to keep.
+    if (daily.get(c.id) === ent) staleDays(c.id, changedDays(old, res));
+  }
+  if (!had || answerSig(ent) !== before) bump();
   return ent;
 }
 
+/** The window's ranking: asked once, and again when a day of the window changed (its old answer shown meanwhile). */
 async function loadRanking(c, from, to) {
   const key = `${c.id}|${from}|${to}`;
-  if (ranking.has(key)) return;
-  const ent = { loading: true, reply: null, error: null };
+  const had = ranking.get(key);
+  if (had && (had.loading || !had.stale)) return;
+  const ent = { loading: true, reply: had ? had.reply : null, error: had ? had.error : null, stale: false };
   ranking.set(key, ent);
   let res;
   try { res = await volumeBreakdown(c.id, { field: 'tag', from, to, top: BREAKDOWN_TOP }); } catch (e) { res = { ok: false, message: e && e.message }; }
+  if (ranking.get(key) !== ent) return;
   ent.loading = false;
-  if (res.ok) ent.reply = res; else ent.error = res.message || res.kind || 'no answer';
-  bump();
+  if (res.ok) { ent.reply = res; ent.error = null; } else ent.error = res.message || res.kind || 'no answer';
+  // Marked stale while it was out: drawn (and so asked again) rather than left waiting for a draw.
+  if (!had || ent.stale || answerSig(ent) !== answerSig(had)) bump();
 }
 
-/** One breakdown per day not asked yet, four at a time. */
+/** One breakdown per day not asked yet (or changed since), four at a time; an answer that reads the same draws nothing. */
 function loadDays(c, days) {
-  const want = days.filter((d) => !perDay.has(`${c.id}|${d}`));
+  const want = days.filter((d) => { const e = perDay.get(`${c.id}|${d}`); return !e || (e.stale && !e.loading); });
   if (!want.length) return;
-  for (const d of want) perDay.set(`${c.id}|${d}`, { loading: true, reply: null, error: null });
+  const was = new Map();
+  for (const d of want) {
+    const key = `${c.id}|${d}`;
+    const had = perDay.get(key);
+    was.set(d, had ? answerSig(had) : null);
+    perDay.set(key, { loading: true, reply: had ? had.reply : null, error: had ? had.error : null, stale: false });
+  }
   runBounded(want, async (d) => {
     const ent = perDay.get(`${c.id}|${d}`);
     let res;
     try { res = await volumeBreakdown(c.id, { field: 'tag', from: d, to: d, top: BREAKDOWN_TOP }); } catch (e) { res = { ok: false, message: e && e.message }; }
-    if (!ent) return;
+    if (!ent || perDay.get(`${c.id}|${d}`) !== ent) return;
     ent.loading = false;
-    if (res.ok) ent.reply = res; else ent.error = res.message || res.kind || 'no answer';
-    bump();
+    if (res.ok) { ent.reply = res; ent.error = null; } else ent.error = res.message || res.kind || 'no answer';
+    if (was.get(d) === null || ent.stale || answerSig(ent) !== was.get(d)) bump();
   }, { limit: 4 }).catch(() => {});
 }
+
+/** Not answered yet, and nothing earlier to show meanwhile. */
+const waiting = (ent) => !ent || (ent.loading && !ent.reply && !ent.error);
 
 function refresh(c) {
   resetIndicesSummary(c.id);
@@ -157,7 +246,8 @@ function follow(c) {
     const st = ent && ent.reply && ent.reply.status;
     if ((collecting(c.id) || (st && st.running)) && Date.now() < p.until) { p.timer = setTimeout(tick, POLL_MS); return; }
     poll = null;
-    resetIndicesSummary(c.id);
+    // One last read, so the days the run wrote last are on screen. Nothing is forgotten first:
+    // the figures shown stay until these arrive, and only the days that changed are asked again.
     loadDaily(c, true);
   };
   p.timer = setTimeout(tick, 1000);
@@ -174,26 +264,47 @@ export function leaveIndicesSummary() {
 
 /**
  * The Summary for one cluster. `tabs()` draws the page's Indices | Templates | Summary switch,
- * which sits at the left of this view's toolbar; `redraw` draws the page again.
+ * which sits at the left of this view's toolbar. The same element comes back for as long as the
+ * cluster is the same: the page mounts it as it is.
  */
-export function indicesSummary(c, { tabs, redraw }) {
-  redrawPage = redraw || (() => {});
-  const today = utcDay();
-  const sig = `${c.id}|${S.rev}|${today}`;
-  if (built.sig === sig && built.node && built.node.isConnected) return built.node;
+export function indicesSummary(c, { tabs }) {
+  if (!root.node || root.id !== c.id) {
+    root = { id: c.id, c, tabs, node: h('div.isum'), sig: null };
+    parts.clear();
+  }
+  root.c = c;
+  root.tabs = tabs;
+  drawView();
+  return root.node;
+}
+
+/**
+ * Fill the view in place: its pieces are built again only when this view's state changed, and
+ * a piece that reads the same as the one on screen is left exactly where it is (mount keeps an
+ * element that is already in place).
+ */
+function drawView() {
+  const { c, node } = root;
+  if (!c || !node) return;
+  // Asked here, not only when the page draws: the view also draws itself, and an answer that
+  // arrives after its record was forgotten (the page opened again, Refresh) must ask again.
   if (!daily.has(c.id) && !unsupported && !noStore) loadDaily(c);
-  const node = h('div.isum', { dataset: { days: String(S.days) } }, view(c, today, tabs));
-  built = { sig, node };
-  return node;
+  const today = utcDay();
+  const sig = `${S.rev}|${today}`;
+  if (root.sig === sig) return;
+  root.sig = sig;
+  node.dataset.days = String(S.days);
+  parts.begin();
+  try { mount(node, ...parts.sameAll('isum', view(c, today, root.tabs))); } finally { parts.end(); }
 }
 
 function view(c, today, tabs) {
   const ent = daily.get(c.id);
   const reply = ent && ent.reply;
-  const bar = toolbar(c, reply, tabs, today);
+  const bar = toolbar(c, reply, tabs);
   if (unsupported) return [bar, empty('This server does not keep a daily volume record yet.', { detail: `The size per day needs ElasticPro ${NEEDS_VERSION} or later on the server.` })];
   if (noStore) return [bar, empty('This server keeps no daily volume record.', { detail: 'It was started without a data directory. Set ELASTICPRO_DATA_DIR (the hosted image sets /app/data) and restart it.' })];
-  if (ent && ent.error && !reply) return [bar, unreadable('The daily volume record', ent.error, [h('button.btn.sm', { type: 'button', onclick: () => refresh(c) }, 'Try again')])];
+  if (ent && ent.error && !reply) return [bar, unreadable('The daily volume record', ent.error, [h('button.btn.sm', { type: 'button', onclick: () => refresh(root.c) }, 'Try again')])];
   if (!reply) return [bar, h('div.tbl-empty', 'Reading the daily record…')];
   const out = [bar, configErrorBanner(configErrorOf(reply))];
   const st = reply.status || {};
@@ -231,13 +342,13 @@ const settingsButton = (field) => h('button.btn.sm', { type: 'button', onclick: 
 function emptyWhy(c, why) {
   const actions = [];
   if (why.fix === 'collect') {
-    actions.push(h('button#isum-collect.btn.sm', { type: 'button', disabled: collecting(c.id), onclick: () => collect(c) }, collecting(c.id) ? 'Collecting…' : '↻ Collect now'));
+    actions.push(h('button#isum-collect.btn.sm', { type: 'button', disabled: collecting(c.id), onclick: () => collect(root.c) }, collecting(c.id) ? 'Collecting…' : '↻ Collect now'));
   }
   if (why.fix === 'pattern' || why.fix === 'collect') actions.push(settingsButton('indexFormat'));
   return h('div.isum-empty', empty(why.reason, { detail: why.detail, actions }));
 }
 
-function toolbar(c, reply, tabs, today) {
+function toolbar(c, reply, tabs) {
   const running = collecting(c.id) || !!(reply && reply.status && reply.status.running);
   const dayBtn = (n) => h('button.btn.sm', {
     type: 'button', 'aria-pressed': S.days === n ? 'true' : 'false', dataset: { days: String(n) },
@@ -251,8 +362,8 @@ function toolbar(c, reply, tabs, today) {
     h('div.seg', { role: 'group', 'aria-label': 'Days shown' }, ...DAY_CHOICES.map(dayBtn)),
     h('button#isum-csv.btn.sm', { type: 'button', disabled: !(reply && (reply.days || []).length),
       title: 'The days shown as CSV, one row per day, with the tag1 values shown',
-      onclick: () => exportCsv(c, today) }, 'Export CSV'),
-    refreshButton(() => refresh(c), { id: 'isum-refresh', title: 'read the daily record again' }));
+      onclick: () => exportCsv(root.c, utcDay()) }, 'Export CSV'),
+    refreshButton(() => refresh(root.c), { id: 'isum-refresh', title: 'read the daily record again' }));
 }
 
 /**
@@ -265,7 +376,7 @@ function seriesFor(c, points, rowOf, basis, today, wanted) {
   return wanted.map((d) => {
     const row = rowOf.get(d) || null;
     const ent = perDay.get(`${c.id}|${d}`);
-    if (!ent || ent.loading) return { day: d, value: null, row, pending: true };
+    if (waiting(ent)) return { day: d, value: null, row, pending: true };
     let sum = 0;
     for (const v of S.chosen) {
       const b = tagShareBytes(valueDocsOn(ent.reply, v), row && row.docs, row && dayBasis(row, basis));
@@ -322,7 +433,7 @@ function dirButtons() {
 }
 
 function chips(ranked, rk, field) {
-  if (!rk || rk.loading) return [h('span.muted.isum-chips-wait', `${field}…`)];
+  if (waiting(rk)) return [h('span.muted.isum-chips-wait', `${field}…`)];
   if (rk.error || ranked.error || !ranked.values.length) return [];
   const all = ranked.values;
   const top = all.slice(0, TOP_VALUES);
@@ -345,6 +456,7 @@ function chartCard(c, reply, days, series, basis, ranked, rk, today) {
   const byDay = new Map(series.map((p) => [p.day, p]));
   const shown = days.map((d) => byDay.get(d) || { day: d, value: null, row: null, pending: false });
   const avgOf = (d) => avgPerDay(series, LINE_AVG_DAYS, { today, before: d }).value;
+  tipFrom = { byDay: new Map(shown.map((p) => [p.day, p])), today, avgOf };
   // No day of the window recorded: said in words, never an empty axis (unknown is not zero).
   const none = !shown.some((p) => p.value !== null || p.pending);
   const newest = [...series].reverse().find((p) => p.value !== null);
@@ -371,8 +483,16 @@ function dayTip(p, today, avgOf) {
     p.row ? r('Indices', num(p.row.indices)) : null,
     r(`${LINE_AVG_DAYS}-day avg`, avg !== null ? bytes(avg) : 'no earlier day'));
 }
-const hover = (p, today, avgOf) => ({
-  onmousemove: (e) => tooltip.show(dayTip(p, today, avgOf), e.clientX, e.clientY),
+/**
+ * What the chart was last drawn from, read when a tooltip opens: a chart left in place because it
+ * draws the same still tells the figures of the newest answer (a day's indices are not drawn).
+ */
+let tipFrom = { byDay: new Map(), today: '', avgOf: () => null };
+const hover = (p) => ({
+  onmousemove: (e) => {
+    const q = tipFrom.byDay.get(p.day);
+    if (q) tooltip.show(dayTip(q, tipFrom.today, tipFrom.avgOf), e.clientX, e.clientY);
+  },
   onmouseleave: () => tooltip.hide(),
 });
 
@@ -418,7 +538,7 @@ function columnsChart(shown, today, avgOf) {
     s.append(svg('text', { x: Math.min(W - padR - 50, Math.max(padL + 50, mid)), y: H - 8, 'text-anchor': 'middle', class: 'isum-month' }, m.label));
   }
   // Hover: the whole height of each day.
-  shown.forEach((p, i) => s.append(svg('rect', { x: padL + slot * i, y: padT, width: slot, height: ih, class: 'isum-hit', 'data-day': p.day, ...hover(p, today, avgOf) })));
+  shown.forEach((p, i) => s.append(svg('rect', { x: padL + slot * i, y: padT, width: slot, height: ih, class: 'isum-hit', 'data-day': p.day, ...hover(p) })));
   return h('div.isum-plot', s,
     h('div.legend.vs-legend', h('span', h('i.isum-sw-bar'), 'size per day'), h('span', h('i.isum-sw-avg'), `${LINE_AVG_DAYS}-day average`),
       h('span', h('i.isum-sw-bar.today'), 'today, not final')));
@@ -427,7 +547,7 @@ function columnsChart(shown, today, avgOf) {
 function rowsChart(shown, today, avgOf) {
   const max = Math.max(1, ...shown.map((p) => p.value || 0));
   return h('div.isum-rows', { role: 'list', 'aria-label': `Index size per day, last ${shown.length} days` },
-    ...shown.map((p) => h(`div.isum-row${p.day === today ? '.today' : ''}`, { role: 'listitem', dataset: { day: p.day }, ...hover(p, today, avgOf) },
+    ...shown.map((p) => h(`div.isum-row${p.day === today ? '.today' : ''}`, { role: 'listitem', dataset: { day: p.day }, ...hover(p) },
       h('span.isum-row-d', dayMonth(p.day)),
       h('span.isum-track', p.value !== null ? h('i', { style: { width: `${Math.max(0.3, (p.value / max) * 100).toFixed(2)}%` } }) : null),
       h('span.isum-row-v', p.value !== null ? bytes(p.value) : p.pending ? '…' : h('span.vs-notm', 'not recorded')))));
@@ -462,7 +582,7 @@ function tagColumns(ranked) {
 function tagCell(c, row, basis, d, value, named) {
   const ent = perDay.get(`${c.id}|${d}`);
   if (!row) return { v: null, why: 'not recorded' };
-  if (!ent || ent.loading) return { v: null, why: 'reading', pending: true };
+  if (waiting(ent)) return { v: null, why: 'reading', pending: true };
   if (ent.error) return { v: null, why: `could not be read: ${ent.error}` };
   if (ent.reply && ent.reply.error) return { v: null, why: String(ent.reply.error) };
   const docs = value === null ? restDocsOn(ent.reply, named) : valueDocsOn(ent.reply, value);
@@ -475,7 +595,7 @@ function tagCard(c, reply, days, rowOf, basis, ranked, rk, today) {
   const field = tagField(reply, rk);
   const head = h('header', h('h2', `Per day by ${field} · ${TAG_ESTIMATE}`), infoButton(field));
   let body;
-  if (!rk || rk.loading) body = h('div.tbl-empty', `Reading the ${field} values…`);
+  if (waiting(rk)) body = h('div.tbl-empty', `Reading the ${field} values…`);
   else if (rk.error) body = unreadable(`The ${field} values`, rk.error);
   else if (ranked.error || !ranked.values.length) {
     const tried = reply.settings && Array.isArray(reply.settings.tag) && reply.settings.tag.length ? reply.settings.tag.join(', ') : 'tag1';
