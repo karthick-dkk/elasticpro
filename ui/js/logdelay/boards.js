@@ -123,19 +123,54 @@ export function boardsLeave() {
   ctl = null; ctlFor = '';
   // An answer that was cut off is asked again next time, not kept as an error.
   for (const [k, e] of S.cache) if (e.state === 'loading') S.cache.delete(k);
+  dropRereads();
 }
 
-/** Forget every answer (a Fetch Now finished: the store has a new measurement). */
+/**
+ * The kept answers being read again were let go of with the view's questions: nothing is read
+ * for them now, so the loading line must not say "Updating…" (boardsUpdating). Done here, not when
+ * the cut-off answers come back: the page's bar may be drawn before them, and nothing would draw
+ * it again. Still stale, so they are read again when next shown.
+ */
+function dropRereads() {
+  let had = false;
+  for (const e of S.cache.values()) if (e.again) { e.again = false; had = true; }
+  if (had) Promise.resolve().then(() => repaint());
+}
+
+/**
+ * A Fetch Now finished: the store has a new measurement, so every answer is asked again. The
+ * answers on screen stay until the new ones arrive (0.3.104 — the boards used to go back to
+ * "Reading…" at the end of every run), and one that reads the same draws nothing.
+ */
 export function boardsForget() {
   if (ctl) ctl.abort();
   ctl = null; ctlFor = '';
-  S.cache.clear();
+  dropRereads();
+  for (const [k, e] of S.cache) { if (e.state === 'loading') S.cache.delete(k); else e.stale = true; }
 }
 
 /** Whether the view on screen is still waiting for an answer (the page's loading line). */
 export function boardsLoading() {
   for (const e of S.cache.values()) if (e.state === 'loading') return true;
   return false;
+}
+
+/**
+ * "Updating… (figures from 11:40)" while answers on screen are being read again (after Fetch now or
+ * Measure again), the time the oldest of them was read; null when none is. Kept figures are never
+ * shown as the new ones: the page's loading line says so until every new answer is here.
+ */
+export function boardsUpdating() {
+  let kept = false;
+  let at = null;
+  for (const e of S.cache.values()) {
+    if (!e.again) continue;
+    kept = true;
+    if (finite(e.at) && (at === null || e.at < at)) at = e.at;
+  }
+  if (!kept) return null;
+  return `Updating… (figures from ${at === null ? 'an earlier read' : zonedText(at, S.zone, { seconds: false }).slice(11)})`;
 }
 
 /* ------------------------------ what the page's tools row reads and sets ------------------------------ */
@@ -270,23 +305,37 @@ const sortSig = (s) => (s.sort ? `${s.sort.key}:${s.sort.dir}` : '-');
 
 /**
  * Read `key` once with `fn(signal)`. The answer redraws the page; one for a view that has been
- * left (aborted) is dropped and asked again on the next visit.
+ * left (aborted) is dropped and asked again on the next visit. An answer marked `stale`
+ * (boardsForget) is asked again and stays the one drawn until the new one is here; the new one
+ * replaces it only when it reads differently.
  */
 function need(key, fn) {
   const hit = S.cache.get(key);
-  if (hit) return hit;
+  if (hit && (!hit.stale || hit.again)) return hit;
   const ent = { state: 'loading', res: null, seq: ++seq };
-  S.cache.set(key, ent);
+  // A kept answer read again: the page's loading line says so (boardsUpdating), drawn after this draw.
+  if (hit) { hit.again = true; Promise.resolve().then(() => repaint()); } else S.cache.set(key, ent);
   const signal = ctl ? ctl.signal : undefined;
+  const settle = () => {
+    if (hit) {
+      hit.again = false;
+      if (S.cache.get(key) !== hit) return;
+      // The same answer: the card stays as it is; only the loading line goes (the read time is the new one).
+      if (ent.state === hit.state && JSON.stringify(ent.res) === JSON.stringify(hit.res)) { hit.stale = false; hit.at = ent.at; repaint(); return; }
+      S.cache.set(key, ent);
+    }
+    if (S.cache.get(key) === ent) repaint();
+  };
   Promise.resolve().then(() => fn(signal)).then((res) => {
-    if (res && res.kind === 'aborted') { if (S.cache.get(key) === ent) S.cache.delete(key); return; }
+    if (res && res.kind === 'aborted') { if (hit) hit.again = false; else if (S.cache.get(key) === ent) S.cache.delete(key); return; }
     ent.res = res;
+    ent.at = Date.now();
     ent.state = res && res.ok ? 'ok' : 'error';
     ent.seq = ++seq;
     if (res && res.ok) rememberLevels(res);
-    if (S.cache.get(key) === ent) repaint();
-  }, (e) => { ent.state = 'error'; ent.res = { ok: false, message: e.message || String(e) }; ent.seq = ++seq; repaint(); });
-  return ent;
+    settle();
+  }, (e) => { ent.state = 'error'; ent.res = { ok: false, message: e.message || String(e) }; ent.seq = ++seq; ent.at = Date.now(); settle(); });
+  return hit || ent;
 }
 const entSig = (ent) => `${ent.state}:${ent.seq}`;
 
@@ -1375,9 +1424,14 @@ function periodsCard(res, every, age) {
  * card. `ctx.repaint` redraws the page. Leaving a view (another route) lets go of its questions.
  * A device board sits beside the short device list of its cluster (the Devices tab's split).
  */
-export function boardsNode(r, ctx) {
-  repaint = ctx.repaint || repaint;
-  S.tz = r.tz === undefined ? null : r.tz;
+/**
+ * The view a route names takes its own questions; moving to another lets go of the last one's,
+ * and of what they were reading again ("Updating…"). The page calls this before it draws its bar
+ * (pages/log-delay.js draw), so the bar never speaks for a view that is no longer shown — moving
+ * within a tab (another cluster's board, a device) used to leave the last view's "Updating…" up.
+ * The log type a cluster's board is narrowed to, or null.
+ */
+export function boardsEnter(r) {
   const type = r.view === 'cluster' && (r.noType ? { noType: true } : typeof r.logType === 'string' ? { logType: r.logType } : null);
   const vk = `${r.view}|${r.clusterId}|${r.device}|${type ? typeKey(type) : ''}`;
   if (vk !== ctlFor) {
@@ -1385,6 +1439,13 @@ export function boardsNode(r, ctx) {
     ctl = typeof AbortController === 'undefined' ? null : new AbortController();
     ctlFor = vk;
   }
+  return type;
+}
+
+export function boardsNode(r, ctx) {
+  repaint = ctx.repaint || repaint;
+  S.tz = r.tz === undefined ? null : r.tz;
+  const type = boardsEnter(r);
   B.begin();
   try {
     const wrap = B.get(`wrap:${r.view}`, r.view, () => h('div.rp-section.ld', { dataset: { ld: r.view } }));

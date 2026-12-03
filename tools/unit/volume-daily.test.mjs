@@ -82,6 +82,23 @@ test('monthly and breakdown CSV: the contract\'s columns, picked from the core\'
   assert.equal(b[1].event_bytes, null);
 });
 
+test('kept figures after a failed read: every exported row says when they were read and why the latest read failed', () => {
+  // 0.3.104: the files go to auditors; figures kept on screen are never passed off as the latest.
+  const at = Date.parse('2026-12-03T09:05:00Z');
+  assert.equal(V.keptFiguresNote(at, null), null, 'no failure, no note');
+  assert.equal(V.keptFiguresNote(at, 'the core did not answer'), 'figures from the read at 2026-12-03T09:05:00.000Z; latest read failed: the core did not answer');
+  assert.equal(V.keptFiguresNote(undefined, 'boom', 'tag1 values'), 'tag1 values: figures from the read at an earlier time; latest read failed: boom');
+  const rows = [{ day: 'a', note: 'server note' }, { day: 'b', note: null }];
+  assert.deepEqual(V.withKeptNote(rows, null), rows, 'nothing kept: the rows as they are');
+  assert.deepEqual(V.withKeptNote(rows, 'kept 1', null, 'kept 2').map((r) => r.note), ['server note; kept 1; kept 2', 'kept 1; kept 2']);
+  assert.equal(rows[0].note, 'server note', 'the rows given are not changed');
+  // The monthly file has the note column too, empty when nothing is kept.
+  assert.equal(V.REPORT_MONTHLY_CSV.at(-1), 'note');
+  const m = V.reportMonthlyCsvRows('prod', [{ month: '2026-11', daysWithData: 30, docs: 9, eventBytes: 10, finalDays: 30 }]);
+  assert.deepEqual(Object.keys(m[0]), V.REPORT_MONTHLY_CSV);
+  assert.equal(m[0].note, null);
+});
+
 test('all clusters by month: a column per month any cluster has, empty where there is no record', () => {
   const { headers, rows } = V.monthlyAllCsvRows({ clusters: [
     { clusterId: 'a', name: 'A', months: [{ month: '2026-09', daysWithData: 30, priBytes: 5 }, { month: '2026-10', daysWithData: 29, priBytes: 6 }] },

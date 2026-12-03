@@ -33,9 +33,10 @@ export function onRecords(fn) { listeners.push(fn); return () => { listeners = l
 export function recordOf(id) { const e = records.get(id); return e ? e.reply : null; }
 export function recordEntry(id) { return records.get(id) || null; }
 
+/** Read one cluster's record; true when its answer reads differently from the one kept before. */
 async function loadOne(id, force) {
   const had = records.get(id);
-  if (!force && had && (had.loading || had.reply || had.error)) return;
+  if (!force && had && !had.stale && (had.loading || had.reply || had.error)) return false;
   const ent = { loading: true, reply: had ? had.reply : null, error: null, at: had ? had.at : 0 };
   records.set(id, ent);
   let res;
@@ -45,11 +46,12 @@ async function loadOne(id, force) {
   else if (res.kind === 'no_store') recordState.noStore = true;
   else if (!res.ok) ent.error = res.message || res.kind || 'no answer';
   else { ent.reply = res; ent.at = Date.now(); reportStatus(id, res.status); }
+  return !had || JSON.stringify([had.reply, had.error]) !== JSON.stringify([ent.reply, ent.error]);
 }
 
 /** Ask for the records of these clusters that are not here yet. Redraws through onRecords. */
 export async function ensureRecords(ids, { force = false } = {}) {
-  const want = ids.filter((id) => force || !records.has(id));
+  const want = ids.filter((id) => force || !records.has(id) || (records.get(id).stale && !records.get(id).loading));
   if (!want.length) return;
   for (const id of want) if (!records.has(id)) records.set(id, { loading: true, reply: null, error: null, at: 0 });
   changed();
@@ -79,9 +81,12 @@ function follow(ids) {
   const tick = async () => {
     p.timer = null;
     if (recordState.polling !== p) return;
-    await runBounded(ids, (id) => loadOne(id, true), { limit: 4 });
+    // Drawn again only when an answer moved: a poll that brought the same records is not a change
+    // (0.3.104 — every poll used to redraw the sections that read them).
+    let moved = false;
+    await runBounded(ids, async (id) => { if (await loadOne(id, true)) moved = true; }, { limit: 4 });
     const running = ids.some((id) => { const r = recordOf(id); return collecting(id) || (r && r.status && r.status.running); });
-    if (running && Date.now() < p.until) { p.timer = setTimeout(tick, POLL_MS); changed(); return; }
+    if (running && Date.now() < p.until) { p.timer = setTimeout(tick, POLL_MS); if (moved) changed(); return; }
     recordState.polling = null;
     changed();
   };
@@ -97,9 +102,12 @@ export function resetRecords() {
   recordState.noStore = false;
   recordState.rev++;
 }
-/** A collection ran for these clusters (Collect now on Daily & monthly): their records are asked again. */
+/**
+ * A collection ran for these clusters (Collect now on Daily & monthly): their records are asked
+ * again when next wanted, and the ones kept are shown until then (never "loading" over figures).
+ */
 export function forgetRecords(ids) {
-  for (const id of ids || []) records.delete(id);
+  for (const id of ids || []) { const e = records.get(id); if (e) e.stale = true; }
   recordState.rev++;
 }
 
