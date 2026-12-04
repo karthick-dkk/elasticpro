@@ -136,6 +136,25 @@ impl Collected {
         });
         self.interrupted = Some(reason);
     }
+
+    /// Its window closed during the backfill, the run's own days all read and no error before
+    /// the close: the session's run is done, only the backfill is left for the next window.
+    fn backfill_cut(&self) -> bool {
+        self.interrupted.as_deref() == Some(crate::jobs::windows::WINDOW_CLOSED) && self.own_left == Some(0) && self.failed_before_stop.is_none()
+    }
+
+    /// The stop (or the window's close) came before `what` answered: said, and the first error
+    /// before it kept as `stopped_after` keeps it (review round 4) — never overwritten, so a run
+    /// with no own day left is not taken for a clean backfill cut.
+    fn stopped_before(&mut self, reason: String, what: &str) {
+        let stop = format!("{reason} before {what} answered");
+        self.failed_before_stop = self.error.take();
+        self.error = Some(match &self.failed_before_stop {
+            Some(first) => format!("{first}; {stop}"),
+            None => stop,
+        });
+        self.interrupted = Some(reason);
+    }
 }
 
 /// The daily run's next time and, without one, why — from the clusters the caller sees only
@@ -1048,8 +1067,7 @@ impl Core {
             // Its window closed during the backfill, the run's own days all read without an error:
             // the session's run is done (the retry window does not read them again); only the
             // backfill is left, for the next volume window.
-            let backfill_cut = scheduled.is_some() && matches!(&result, Ok(c) if c.interrupted.as_deref() == Some(crate::jobs::windows::WINDOW_CLOSED)
-                && c.own_left == Some(0) && c.failed_before_stop.is_none());
+            let backfill_cut = scheduled.is_some() && matches!(&result, Ok(c) if c.backfill_cut());
             let interrupted = matches!(&result, Ok(c) if c.interrupted.is_some()) && !backfill_cut;
             let mut day_after: Option<schedule::DayTries> = None;
             if let (Some(sch), Some(store)) = (&scheduled, &core.volume.store) {
@@ -1480,8 +1498,7 @@ impl Core {
                                     None => Split::Known { days: collect::read_histogram(res), complete: listing.split_closed() == 0 },
                                 }
                             } else if let Some(reason) = (opts.stop)() {
-                                out.error = Some(format!("{reason} before the time split answered"));
-                                out.interrupted = Some(reason.clone());
+                                out.stopped_before(reason.clone(), "the time split");
                                 halted = true;
                                 Split::Unknown(reason)
                             } else {
@@ -1490,8 +1507,7 @@ impl Core {
                         }
                     }
                 } else if let Some(reason) = (opts.stop)() {
-                    out.error = Some(format!("{reason} before _field_caps answered"));
-                    out.interrupted = Some(reason.clone());
+                    out.stopped_before(reason.clone(), "_field_caps");
                     halted = true;
                     Split::Unknown(reason)
                 } else {
@@ -1599,8 +1615,7 @@ impl Core {
             if ok(&fc) {
                 Some(collect::resolve_rows(fc.get("json").unwrap_or(&Value::Null), s))
             } else if let Some(reason) = (opts.stop)() {
-                out.error = Some(format!("{reason} before _field_caps answered"));
-                out.interrupted = Some(reason);
+                out.stopped_before(reason, "_field_caps");
                 None
             } else {
                 // The days stay unfinished and say why; the next run asks again.
@@ -2194,6 +2209,27 @@ mod tests {
         let none = pattern_preview(&json!([]), &ind(settings::DayFrom::Name));
         assert_eq!(none, json!({ "ok": true, "matched": 0, "dated": 0, "undated": 0, "datedExample": null, "undatedExample": null }),
                    "matching nothing is an answer");
+    }
+
+    /// Review round 4: the window closing before `_field_caps` answered (step 2) overwrote an
+    /// earlier error — the time split's `_field_caps` failing — and with no own day to search the
+    /// run counted as a clean backfill cut. The states as `collect` builds them on that path.
+    /// (Through a cluster it takes the close landing between the split's failed `_field_caps` and
+    /// step 2's check, with no request between them: not reachable on time from a test server.)
+    #[test]
+    fn a_close_before_field_caps_keeps_the_first_error() {
+        let closed = crate::jobs::windows::WINDOW_CLOSED.to_string();
+        let mut c = Collected { own_left: Some(0), ..Default::default() };
+        c.error.get_or_insert_with(|| "indices split by time not counted: _field_caps: 500".into());
+        c.stopped_before(closed.clone(), "_field_caps");
+        assert_eq!(c.error.as_deref(), Some(format!("indices split by time not counted: _field_caps: 500; {closed} before _field_caps answered").as_str()));
+        assert_eq!(c.failed_before_stop.as_deref(), Some("indices split by time not counted: _field_caps: 500"));
+        assert!(!c.backfill_cut(), "an error before the close: not a finished run, the retry window reads it");
+        // Without one, it is the clean cut.
+        let mut clean = Collected { own_left: Some(0), ..Default::default() };
+        clean.stopped_before(closed.clone(), "_field_caps");
+        assert_eq!(clean.error.as_deref(), Some(format!("{closed} before _field_caps answered").as_str()));
+        assert!(clean.backfill_cut());
     }
 
     #[test]
