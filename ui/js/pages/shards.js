@@ -371,6 +371,8 @@ export function barTools() {
 }
 
 const isReachable = (id) => !!(state.data.get(id) || {}).reachable;
+/** A read let go because the page was left (EP-208) says nothing about the cluster: not kept, read again on the next visit. */
+const wasLeft = (err) => !!(err && err.res && err.res.kind === 'aborted');
 
 /**
  * Each node's processor count, per cluster — the scale the Load column's bar is drawn on
@@ -389,7 +391,10 @@ async function loadCores(c) {
   if (!cl || (e && (e.inflight || Date.now() - e.at < CORES_MAX_AGE_MS))) return;
   cores.set(c.id, { byName: e ? e.byName : null, sizes: e ? e.sizes : null, at: e ? e.at : 0, inflight: true });
   let byName = null, sizes = null;
-  try { const ans = await cl.nodesOs(); byName = coresByNode(ans); sizes = queueSizes(ans); } catch (_) { /* not reported: the load stays text */ }
+  try { const ans = await cl.nodesOs(); byName = coresByNode(ans); sizes = queueSizes(ans); } catch (err) {
+    if (wasLeft(err)) { cores.set(c.id, { byName: e ? e.byName : null, sizes: e ? e.sizes : null, at: e ? e.at : 0, inflight: false }); return; }
+    /* not reported: the load stays text */
+  }
   cores.set(c.id, { byName, sizes, at: Date.now(), inflight: false });
   draw();
 }
@@ -409,7 +414,7 @@ async function readRates(c) {
   if (!cl || e.inflight || typeof cl.nodesRates !== 'function') return;
   e.inflight = true;
   try { recordReading(c.id, await cl.nodesRates(), Date.now()); e.error = null; }
-  catch (err) { e.error = err.message || String(err); }
+  catch (err) { if (!wasLeft(err)) e.error = err.message || String(err); }
   e.inflight = false;
   draw();
 }
@@ -446,7 +451,10 @@ async function loadAllocation(c, force = false) {
   // A forced read (after the switch was pressed) asks the cluster itself: the core's short read
   // cache could still hold the value from before the write, and the switch would seem not to move.
   try { setting = allocationSetting(await (force ? withFreshReads(() => cl.allocationEnable()) : cl.allocationEnable())); if (!setting) error = 'the answer carries no cluster.routing.allocation.enable'; }
-  catch (err) { error = err.message || String(err); }
+  catch (err) {
+    if (wasLeft(err)) { if (e) alloc.set(c.id, { ...e, inflight: false }); else alloc.delete(c.id); return; }
+    error = err.message || String(err);
+  }
   alloc.set(c.id, { setting, at: Date.now(), inflight: false, error });
   draw();
 }
@@ -468,7 +476,10 @@ async function loadDiskInfo(c, force = false) {
   try {
     answer = danglingAnswer(await (force ? withFreshReads(() => cl.danglingIndices()) : cl.danglingIndices()));
     if (!answer) problem = danglingProblem(0, 'the answer to GET /_dangling is not a list of dangling indices');
-  } catch (err) { problem = danglingProblem(err.res && err.res.status, err.message || String(err)); }
+  } catch (err) {
+    if (wasLeft(err)) { diskInfo.set(c.id, { ...e, inflight: false }); return; }
+    problem = danglingProblem(err.res && err.res.status, err.message || String(err));
+  }
   setDangling(c.id, answer ? { ...answer, at: Date.now() } : null);
   diskInfo.set(c.id, { at: Date.now(), inflight: false, problem });
   draw();
@@ -765,7 +776,8 @@ function panel(c, d, all, raw, idx) {
         if (to) { e.preventDefault(); setTab(to.id); }
       },
     }, t.label, h(`span.ns-tab-n${t.id === 'shards' && mix.split.unassigned ? '.bad' : ''}`, counts[t.id])))));
-  const body = tab === 'nodes' ? (nodes.length ? nodesBody(c, d) : empty('The cluster did not return a node list.'))
+  // The Nodes tab's body is the place a link to the nodes lands (data-focus="nodes"), drawn or not yet.
+  const body = tab === 'nodes' ? (nodes.length ? nodesBody(c, d) : focusable(h('div.ns-nodes', empty(d.nodes ? 'The cluster did not return a node list.' : 'The node list has not been read yet')), 'nodes'))
     : tab === 'shards' ? shardsCard(c, d, all, raw)
     : tab === 'indices' ? indicesBody(c, idx)
     : tasksBody ? tasksBody.node : empty('No tasks, thread pools or pending cluster tasks were reported.', { detail: loading.has(c.id) ? 'Loading…' : null });
