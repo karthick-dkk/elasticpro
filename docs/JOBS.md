@@ -598,7 +598,8 @@ Backup disk (docs/HANDBOOK.md "Snapshot sizes"). Hosted only, started by the cor
 - **When.** Only when a person presses *Measure* (Snapshots › Backup disk, Reports › Capacity) or
   *Run now* on Jobs (owner 2026-12-04). There is no timer: nothing measures on its own, and the
   figure stays as the last Measure left it, with when (`size.at`) and by whom (`size.by`). Until
-  someone presses Measure the size reads "not measured yet". A run cut short (busy, the emergency
+  someone presses Measure the size reads "not measured yet". `size.by` is the person who pressed
+  Measure, Run now or Retry. A run cut short (busy, the emergency
   stop, the heavy hours closing, the Snapshots switch, the cluster going away, the time limit)
   keeps what it measured; the next Measure asks the rest.
 - **One at a time.** A Measure pressed while another cluster is measured is *queued* (`queued` in
@@ -620,9 +621,13 @@ Backup disk (docs/HANDBOOK.md "Snapshot sizes"). Hosted only, started by the cor
   run: the emergency stop, the switch turned off, the heavy hours closing, the cluster going away,
   the time limit, busy or a 429 stop it; what was measured is kept and the rest is asked next time.
 - **The figure.** At the end of every run the core works out the size (repo_size.rs `size_of`, the
-  one definition: the space used by the kept snapshots, from the per-shard statistics) and keeps
-  it in the cluster's file; every page, the scraper and Play show that figure. The per-shard sizes
-  are kept beside it in `<data>/repo-size/shards/<cluster>.json`, read only during a run.
+  one definition: the space used by the kept snapshots, worked out from Elasticsearch's snapshot
+  statistics for the kept snapshots) and keeps it in the cluster's file; every page, the scraper
+  and Play show that figure. The per-shard sizes are kept beside it in
+  `<data>/repo-size/shards/<cluster>.json`, read only during a run and on the blocking pool, at
+  most 1,000,000 shard figures a cluster: a run that reaches the bound stops counting there and
+  the figure reads "at least". A repository registered at the same place as another is not
+  listed or asked; it shows the other's figure.
 - **Run** note: "212 of 212 snapshots measured", or "60 of 212 snapshots measured · 152 left for the
   next Measure · …". `JOB_RUN` (Run now on Jobs) measures the clusters given, or every one the caller sees.
 
