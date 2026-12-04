@@ -10230,7 +10230,7 @@ for (const id of ['snapshots', 'indices', 'shards', 'jobs', 'console']) {
   };
   {
     await pinFirst();
-    for (const cls of ['modal', 'menu-pop', 'popover']) {
+    for (const cls of ['modal', 'menu-pop', 'pop', 'popover']) {
       const layer = doc.createElement('div'); layer.className = cls; doc.body.append(layer);
       doc.body.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await settleFor(120);
       ok(!!panel(), `keyboard: Esc with a .${cls} open closed the pinned hover view under it`);
@@ -10288,6 +10288,20 @@ for (const id of ['snapshots', 'indices', 'shards', 'jobs', 'console']) {
     ok(!panel() && !!note && note.textContent.includes(name) && /filtered out/.test(note.textContent),
       `hover: a pinned view whose row was filtered out closed without a word (${note ? note.textContent : 'no note'})`);
     search().value = ''; redraw(); await settleFor(200);
+    // Stopped answering: the pinned view closes and the list says so.
+    {
+      await pinFirst();
+      const sid = first().dataset.cluster;
+      const sname = (st.clusters().find((c) => c.id === sid) || {}).name || sid;
+      const d1 = st.state.data.get(sid);
+      st.state.data.set(sid, { ...d1, reachable: false, updatedAt: d1.updatedAt || Date.now() });
+      redraw(); await settleFor(200);
+      const n2 = doc.querySelector('#view .cl-hv-closed');
+      ok(!panel() && !!n2 && n2.textContent.includes(sname) && /stopped answering/.test(n2.textContent),
+        `hover: a pinned view whose cluster stopped answering closed without a word (${n2 ? n2.textContent : 'no note'})`);
+      st.state.data.set(sid, d1);
+      redraw(); await settleFor(200);
+    }
     const x = doc.querySelector('#view .cl-hv-closed button');
     if (x) { x.click(); await settleFor(150); }
     ok(!doc.querySelector('#view .cl-hv-closed'), 'hover: the closed-view note does not go away');
