@@ -73,6 +73,15 @@ every file (docs/VOLUME.md "About").
   read <time>" — and is collected once more after that: at most one such day per cluster per run,
   the oldest first. Then it is kept: never asked again unless someone presses *Run now* with
   *Collect again*.
+- **Final** follows the Daily record's rule too (docs/VOLUME.md "Final means complete";
+  `volume::Reach::short_of`, the one rule): a day file read with an index of the day closed or
+  red, an index split by time closed or red, or indices missing that the daily record has — by
+  name: indices its final read had and that are deleted since, or all of them where the record
+  has figures and the listing none — is not final, says why (`notFinalCause`, `notFinalWhy`),
+  and is never an empty final day beside a record with figures. A held day file with rows is
+  never replaced by an empty one (*Collect again* on a day whose indices went). A day file
+  written before 0.3.104 has no `reach` in its header: final, read by an older version, and said
+  in the daily record's words (`readByOlder`, `finalNote`).
 - **The day** follows the Daily record's rule (`collect::day_query`: dated indices by name
   day, time-split ones by their time field's UTC day), so a host table's totals for a day equal
   Reports › Daily & monthly for that day — one definition. (The script bucketed by

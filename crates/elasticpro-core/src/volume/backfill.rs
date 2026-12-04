@@ -38,6 +38,18 @@ pub fn wanted(day: &Day) -> bool {
     !day.is_final || day.docs.is_none()
 }
 
+/// A final day an older version read whose read can be proven now: still there, nothing of it
+/// gone or appeared since (`collect::Diff`, by name or source by source), every index of it open and
+/// not red, and no index split by time red, closed or uncounted. `group` is what its search covers
+/// (`Listing::group_for`).
+pub fn provable(day: &Day, group: Option<&DayGroup>) -> bool {
+    day.live && day.gone_indices == 0 && day.appeared_after_final == 0 && group.is_some_and(|g| {
+        let diff = super::collect::Diff::of(day, Some(g));
+        diff == super::collect::Diff::default() && g.indices > 0 && g.open == g.indices && g.unreadable == 0
+            && g.split_red == 0 && g.split_missing.is_none() && g.split_closed.is_empty()
+    })
+}
+
 /// What one day of the window is, after this run's listing was applied to the record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -58,9 +70,14 @@ pub enum Kind {
 
 /// One day of the window: its record (if any), what the listing has dated on it, and whether
 /// this run's time split has documents on it — the same inputs `collect::needs_search` reads.
+///
+/// A final day an older version read (`Day::read_by_older`) is the backfill's too when it can be
+/// proven (`provable`): read again through the copy kept only when whole (`collect::apply_search`),
+/// so the label goes. One that cannot be proven stays as it is: done.
 pub fn classify(day: Option<&Day>, group: Option<&DayGroup>, in_split: bool) -> Kind {
     match day {
         None => Kind::NoIndex,
+        Some(d) if d.read_by_older() && d.docs.is_some() => if provable(d, group) { Kind::Fillable } else { Kind::Done },
         Some(d) if !wanted(d) => Kind::Done,
         // All its indices went, or some of them before the final read, or some its final read had:
         // nothing whole is left to read.

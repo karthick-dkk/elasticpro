@@ -206,6 +206,7 @@ pub fn daily_row(d: &Day, t: &Totals, history: &BTreeMap<NaiveDate, Totals>, avg
         // The one wording of it, in the server's zone: the status line says it as the notes do.
         "deletedNote": (d.deleted_indices > 0).then(|| super::deleted_early_note(d.deleted_indices, d.deleted_at)),
         "appearedAfterFinal": d.appeared_after_final, "readByOlder": d.read_by_older(),
+        "finalNote": d.read_by_older().then(super::read_by_older_status), "notFinalCause": d.not_final_cause(),
         "eventMissingDocs": d.event_missing_docs, "subMissingDocs": d.sub_missing_docs,
         "readAt": read_at(d), "notes": day_notes(d),
         "top": top,

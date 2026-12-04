@@ -389,9 +389,10 @@ pub struct DayHeader {
     pub resolved: Resolved,
     pub started_at: i64,
     /// What the collection's read could reach of the day (0.3.104): judged by the daily
-    /// record's rule (`header_final`). A file of before 0.3.104 has none, read as whole.
+    /// record's rule (`header_final`). A file of before 0.3.104 has none: final, read by an older
+    /// version (`header_read_by_older`), as a daily record of then is.
     #[serde(default)]
-    pub reach: Reach,
+    pub reach: Option<Reach>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -931,7 +932,13 @@ pub fn header_not_final(h: &DayHeader) -> Option<NotFinal> {
     if !parse_day(&h.day).is_some_and(|d| h.started_at >= final_from(d)) {
         return Some(NotFinal::Early(h.started_at));
     }
-    h.reach.short_of().map(|(s, why)| NotFinal::Short(s, why))
+    h.reach.and_then(|r| r.short_of()).map(|(s, why)| NotFinal::Short(s, why))
+}
+
+/// A day file written before 0.3.104, which kept no reach: whether its read had every index of the
+/// day is not recorded. Final, and said so in the daily record's words (`volume::read_by_older_status`).
+pub fn header_read_by_older(h: &DayHeader) -> bool {
+    h.reach.is_none()
 }
 
 /// One day of a period as a cluster holds it.
@@ -943,6 +950,8 @@ pub struct DayFlag {
     pub is_final: bool,
     /// Why a held day is not final (`header_not_final`).
     pub not_final: Option<NotFinal>,
+    /// A held final day an older version collected (`header_read_by_older`).
+    pub read_by_older: bool,
     /// The fields its mapping did not have, as the file's header says it.
     pub unresolved: Vec<String>,
 }
@@ -952,11 +961,13 @@ pub fn day_flags(c: &ClusterHosts, p: &Period) -> Vec<DayFlag> {
     p.days().into_iter().map(|d| {
         let k = day_key(d);
         let r = c.dir.read(&k);
-        let (not_final, unresolved) = r.as_ref().map(|r| (header_not_final(&r.header), r.header.resolved.notes.clone())).unwrap_or_default();
+        let (not_final, unresolved, older) = r.as_ref().map(|r| (header_not_final(&r.header), r.header.resolved.notes.clone(),
+                                                                   header_read_by_older(&r.header))).unwrap_or_default();
         let end = r.and_then(DayReader::finish);
         let cp = if end.is_none() { c.dir.checkpoint(&k) } else { None };
         let held = end.is_some();
-        DayFlag { day: k, is_final: held && not_final.is_none(), not_final: not_final.filter(|_| held), end, cp, unresolved }
+        let is_final = held && not_final.is_none();
+        DayFlag { day: k, is_final, not_final: not_final.filter(|_| held), read_by_older: is_final && older, end, cp, unresolved }
     }).collect()
 }
 
@@ -1534,7 +1545,8 @@ pub fn query(c: &ClusterHosts, cfg: &HostsConfig, p: &Period, q: &str, sort: Opt
             }
             json!({ "day": f.day, "held": true, "incomplete": e.incomplete, "rows": e.rows, "notes": e.notes, "failed": null,
                     "final": f.is_final, "notFinalWhy": f.not_final.as_ref().and_then(NotFinal::why),
-                    "notFinalCause": f.not_final.as_ref().map(NotFinal::cause), "readAt": e.collected_at })
+                    "notFinalCause": f.not_final.as_ref().map(NotFinal::cause), "readAt": e.collected_at,
+                    "readByOlder": f.read_by_older, "finalNote": f.read_by_older.then(crate::volume::read_by_older_status) })
         }
         None => json!({ "day": f.day, "held": false, "incomplete": false, "rows": null, "notes": [], "final": false, "readAt": null,
                         "failed": f.cp.as_ref().and_then(|c| c.failed.clone()), "collecting": f.cp.is_some_and(|c| c.failed.is_none()) }),
@@ -1678,7 +1690,7 @@ mod tests {
     }
 
     fn header(day: &str) -> DayHeader {
-        DayHeader { v: 1, day: day.into(), fields: vec!["ClientID".into(), "zone".into(), "branch".into()], resolved: resolved(), started_at: 1, reach: Reach::default() }
+        DayHeader { v: 1, day: day.into(), fields: vec!["ClientID".into(), "zone".into(), "branch".into()], resolved: resolved(), started_at: 1, reach: Some(Reach::default()) }
     }
 
     #[test]
@@ -1782,7 +1794,7 @@ mod tests {
         let day = parse_day("2026-11-01").unwrap();
         let late = DayHeader { started_at: final_from(day), ..header("2026-11-01") };
         assert!(header_final(&late));
-        let short = |reach: Reach| DayHeader { reach, ..late.clone() };
+        let short = |reach: Reach| DayHeader { reach: Some(reach), ..late.clone() };
         for (reach, why) in [
             (Reach { dated: 2, closed: 1, unreadable: 1, ..Reach::default() }, "1 of its 2 indices closed"),
             (Reach { dated: 2, unreadable: 1, ..Reach::default() }, "1 of its 2 indices could not be read (closed or red)"),

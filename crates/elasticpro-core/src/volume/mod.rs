@@ -232,6 +232,7 @@ impl Day {
             gone_before_final: self.gone_before_final,
             all_gone: !self.live && !self.is_final,
             split_red: 0,
+            split_closed: 0,
         }
     }
 
@@ -261,6 +262,30 @@ impl Day {
     /// never overwritten nor taken for complete — and says so (`derive::day_notes`).
     pub fn read_by_older(&self) -> bool {
         self.is_final && !self.read_whole && self.indices > 0
+    }
+
+    /// Why the day is not final, as a word the pages switch on (`notFinalCause` in the daily rows,
+    /// as the Volume by host days send theirs): `gone` (indices deleted before the final read —
+    /// never clears), `closed`, `unreadable` (red or not sized), `failed` (the answer had failed
+    /// shards, timed out, or the time split was not counted), `early` (read too soon after the day
+    /// ended, or not read yet). `None` when final.
+    pub fn not_final_cause(&self) -> Option<&'static str> {
+        if self.is_final {
+            return None;
+        }
+        if !self.live || self.gone_before_final > 0 {
+            return Some("gone");
+        }
+        if self.closed_indices > 0 || self.error.as_deref().is_some_and(|e| e.contains("split by time closed")) {
+            return Some("closed");
+        }
+        if self.unreadable_indices > 0 || self.error.as_deref().is_some_and(|e| e.contains("split by time red")) {
+            return Some("unreadable");
+        }
+        if self.error.is_some() {
+            return Some("failed");
+        }
+        Some("early")
     }
 
     /// Read a kept day by the rule in force. A day whose indices all went before it was final
@@ -325,6 +350,9 @@ pub struct Reach {
     /// Indices split by time that the read covered and that are red: they may lack documents of
     /// any day they hold. Known only to the read that saw it (`collect::DayGroup::split_red`).
     pub split_red: u64,
+    /// Indices split by time that are closed: they may hold documents of any day, and no read
+    /// counts them (`collect::DayGroup::split_closed`).
+    pub split_closed: u64,
 }
 
 /// Why a read fell short (`Reach::short_of`).
@@ -360,6 +388,10 @@ impl Reach {
             return Some((Short::Unreadable, format!("{} of the indices split by time red (a primary shard with no copy): their \
                                                      documents may be in no figure", self.split_red)));
         }
+        if self.split_closed > 0 {
+            return Some((Short::Closed, format!("{} of the indices split by time closed: their documents may be in no figure",
+                                                self.split_closed)));
+        }
         None
     }
 }
@@ -369,6 +401,19 @@ const CLOSED_THEN: &str = "open the index to have the day measured (asked again 
 
 /// The note on a final day an older version read (`Day::read_by_older`).
 pub const READ_BY_OLDER: &str = "read by an older version; whether every index was read is not recorded";
+
+/// The status of a final day, or day file, an older version read: the one wording the daily rows
+/// and the Volume by host days send (`finalNote`), so the pages keep no copy of it.
+pub fn read_by_older_status() -> String {
+    format!("final ({READ_BY_OLDER})")
+}
+
+/// Why a day read while indices split by time were closed is not final, naming them, and the fix.
+pub fn split_closed_note(names: &[String]) -> String {
+    let (them, its, it) = if names.len() == 1 { ("index", "its", "it") } else { ("indices", "their", "them") };
+    format!("not final: the {them} {} split by time closed: {its} documents may be in no figure; open {it} to have the day \
+             measured (asked again on the next run)", names.join(", "))
+}
 
 /// "N indices of this day were deleted (04 Dec 14:05 server time)": a day that lost indices before
 /// it was over by 24 hours (`Day::deleted_indices`, `Day::deleted_at`). The one wording: the notes

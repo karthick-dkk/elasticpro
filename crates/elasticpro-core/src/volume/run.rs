@@ -1284,7 +1284,10 @@ impl Core {
                 if !in_period(date) {
                     continue;
                 }
-                let group = listing.days.get(&date);
+                // What the day's search would cover, the time split included (as `apply_search`
+                // is given it): whether a final day's read could be kept is judged on that.
+                let full = listing.days.get(&date).map(|_| listing.group_for(date, &split));
+                let group = full.as_ref();
                 if in_window(date) {
                     let kind = backfill::classify(Some(d), group, split.has(date));
                     kinds.insert(date, kind);
@@ -1349,7 +1352,9 @@ impl Core {
                 out.interrupted = Some(reason);
                 None
             } else {
-                // The days stay unfinished and say why; the next run asks again.
+                // The days stay unfinished and say why; the next run asks again. A final day read
+                // again (an index appeared, or the backfill proving an older version's read) keeps
+                // its final read's figures and words: its error comes only from a whole re-read.
                 let e = fc_failed.clone().unwrap_or_else(|| format!("_field_caps: {}", why(&fc)));
                 let note = format!("not aggregated: {e}; asked again on the next run");
                 let mut by_month: BTreeMap<String, Vec<NaiveDate>> = BTreeMap::new();
@@ -1359,7 +1364,7 @@ impl Core {
                 for (m, dates) in by_month {
                     let mut file = store.read_month(id, &m);
                     for date in dates {
-                        if let Some(day) = file.days.get_mut(&day_key(date)) {
+                        if let Some(day) = file.days.get_mut(&day_key(date)).filter(|d| !d.is_final) {
                             day.error = Some(note.clone());
                             out.changed_days.insert(day_key(date));
                         }
@@ -1433,7 +1438,7 @@ impl Core {
                     }
                     if is_back {
                         bf_searched += 1;
-                        bf_filled += !backfill::wanted(day) as u64;
+                        bf_filled += (!backfill::wanted(day) && !day.read_by_older()) as u64;
                     }
                 }
                 done += 1;

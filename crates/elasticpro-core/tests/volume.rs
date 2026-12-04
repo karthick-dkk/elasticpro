@@ -999,3 +999,219 @@ async fn a_day_is_final_only_when_its_read_reaches_every_index() {
     let finals: u64 = m["months"].as_array().unwrap().iter().filter_map(|r| r["finalDays"].as_u64()).sum();
     assert_eq!(finals, 1, "d3 only: {m}");
 }
+
+/* ---------------------- round 3: final days through the real listing → run path ---------------------- */
+
+/// A cluster as `cluster_health` answers it, with indices split by time (`split`: index, day,
+/// documents — an index of the listing without a date in its name) and requests that can fail.
+#[derive(Clone, Default)]
+struct Fake {
+    /// (name, documents, status, health)
+    idx: Vec<Index>,
+    split: Vec<(String, String, u64)>,
+    /// `_field_caps` answers 500.
+    fc_fail: bool,
+    /// The time split's `date_histogram` answers 500.
+    hist_fail: bool,
+}
+
+async fn cluster_fake(fake: Arc<Mutex<Fake>>) -> TestServer {
+    TestServer::with(move |hit| {
+        let f = fake.lock().unwrap().clone();
+        let open = |n: &String| f.idx.iter().any(|i| &i.0 == n && i.2 == "open");
+        if hit.path.starts_with("/_cat/indices/") {
+            let rows: Vec<Value> = f.idx.iter().map(|(n, docs, status, health)| {
+                let size = (*status == "open").then(|| docs.to_string());
+                json!({ "index": n, "status": status, "health": health, "docs.count": size, "pri.store.size": size, "store.size": size })
+            }).collect();
+            return (200, Value::Array(rows).to_string());
+        }
+        if hit.path.contains("/_field_caps") {
+            if f.fc_fail {
+                return (500, r#"{"error":{"type":"illegal_state_exception"},"status":500}"#.into());
+            }
+            return (200, json!({ "indices": [], "fields": {
+                "event_logsize": { "long": { "type": "long", "searchable": true, "aggregatable": true } },
+                "@timestamp": { "date": { "type": "date", "searchable": true, "aggregatable": true } } } }).to_string());
+        }
+        if let Some(names) = support::histogram_indices(hit) {
+            if f.hist_fail {
+                return (500, r#"{"error":{"type":"search_phase_execution_exception"},"status":500}"#.into());
+            }
+            let mut days: Vec<&String> = f.split.iter().filter(|(n, _, c)| names.contains(n) && *c > 0 && open(n)).map(|(_, d, _)| d).collect();
+            days.sort();
+            days.dedup();
+            let buckets: Vec<Value> = days.iter().map(|d| json!({ "key_as_string": d, "key": 0, "doc_count": 1 })).collect();
+            return (200, json!({ "hits": { "total": { "value": 0 } }, "aggregations": { "days": { "buckets": buckets } } }).to_string());
+        }
+        if let Some(s) = support::day_search(hit) {
+            let day = s.day.clone().unwrap_or_default();
+            let mut mine: Vec<(String, u64)> = f.idx.iter().filter(|(n, _, st, _)| s.dated.contains(n) && *st == "open").map(|i| (i.0.clone(), i.1)).collect();
+            mine.extend(f.split.iter().filter(|(n, d, _)| s.split.contains(n) && *d == day && open(n)).map(|(n, _, c)| (n.clone(), *c)));
+            let docs: u64 = mine.iter().map(|i| i.1).sum();
+            let buckets: Vec<Value> = mine.iter().map(|(n, d)| json!({ "key": n, "doc_count": d, "ev": { "value": (*d * 3) as f64 }, "ev_n": { "value": d } })).collect();
+            return (200, json!({ "_shards": { "total": mine.len(), "successful": mine.len(), "skipped": 0, "failed": 0 },
+                "hits": { "total": { "value": docs, "relation": "eq" } }, "aggregations": {
+                "ev": { "value": (docs * 3) as f64 }, "ev_n": { "value": docs },
+                "by_index": { "sum_other_doc_count": 0, "buckets": buckets } } }).to_string());
+        }
+        (404, r#"{"error":"not here"}"#.into())
+    })
+    .await
+}
+
+fn ix(src: &str, d: NaiveDate, docs: u64) -> Index {
+    (format!("logstash-{src}-{}", dot(d)), docs, "open", "green")
+}
+
+/// The `n`th run of a test (from 0): Refresh now first (once a minute per cluster), then the
+/// daily timer's run on one day after another.
+async fn run_now(c: &Arc<Core>, n: i64) -> Value {
+    if n == 0 {
+        let r = c.handle(json!({ "type": "VOLUME_RUN" })).await;
+        assert_eq!(r["ok"], json!(true), "{r}");
+    } else {
+        assert_eq!(c.volume_tick_at(local(today() + Duration::days(n - 1), "06:00")).await, vec!["prod".to_string()], "run {n} due");
+    }
+    settle(c, "prod").await
+}
+
+/// A final day read again (an index appeared after its final read) whose `_field_caps` fails
+/// keeps its final read's figures and words: nothing is written on it, it is said in the run's
+/// result. (It was "not aggregated: _field_caps …" on a final day, in every export's notes.)
+#[tokio::test]
+async fn a_failed_field_caps_writes_nothing_on_a_final_day() {
+    let d3 = today() - Duration::days(3);
+    let fake = Arc::new(Mutex::new(Fake { idx: vec![ix("a", d3, 50)], ..Fake::default() }));
+    let srv = cluster_fake(fake.clone()).await;
+    let dir = TempDir::new("volume-r3-fc");
+    let c = portable(&dir, &srv.url()).await;
+    let r3 = row(&run_now(&c, 0).await, d3).clone();
+    assert_eq!((r3["final"].as_bool(), r3["docs"].as_u64(), r3["error"].clone()), (Some(true), Some(50), Value::Null), "{r3}");
+    {
+        let mut f = fake.lock().unwrap();
+        f.idx.push(ix("b", d3, 20));
+        f.fc_fail = true;
+    }
+    let daily = run_now(&c, 1).await;
+    assert!(daily["status"]["lastError"].as_str().is_some_and(|e| e.contains("_field_caps")), "the run says it: {}", daily["status"]);
+    let r3 = row(&daily, d3);
+    assert_eq!((r3["final"].as_bool(), r3["docs"].as_u64(), r3["error"].clone()), (Some(true), Some(50), Value::Null), "{r3}");
+    assert!(!r3["notes"].to_string().contains("not aggregated"), "{r3}");
+}
+
+/// A final day with an index that appeared after its final read is not searched while the read
+/// could not be kept: an index split by time red, or the time split not worked out this run.
+/// Through the real listing (the guard was given the day's dated indices only, and never fired).
+#[tokio::test]
+async fn a_final_day_is_not_read_again_while_the_time_split_is_red_or_unknown() {
+    for unknown in [false, true] {
+        let d3 = today() - Duration::days(3);
+        let fake = Arc::new(Mutex::new(Fake {
+            idx: vec![ix("a", d3, 50), ("logstash-app".into(), 999, "open", "green")],
+            split: vec![("logstash-app".into(), dash(d3), 5)], ..Fake::default() }));
+        let srv = cluster_fake(fake.clone()).await;
+        let dir = TempDir::new(&format!("volume-r3-split-{unknown}"));
+        let c = portable(&dir, &srv.url()).await;
+        let r3 = row(&run_now(&c, 0).await, d3).clone();
+        assert_eq!((r3["final"].as_bool(), r3["docs"].as_u64()), (Some(true), Some(55)), "{r3}");
+        {
+            let mut f = fake.lock().unwrap();
+            f.idx.push(ix("b", d3, 20));
+            if unknown { f.hist_fail = true } else { f.idx[1].3 = "red" }
+        }
+        run_now(&c, 1).await;
+        let daily = run_now(&c, 2).await;
+        assert_eq!(searches_for(&srv, d3), 1, "unknown split {unknown}: a read that could not be kept is not run");
+        let r3 = row(&daily, d3);
+        assert_eq!((r3["final"].as_bool(), r3["docs"].as_u64(), r3["appearedAfterFinal"].as_u64()), (Some(true), Some(55), Some(1)), "{r3}");
+    }
+}
+
+/// A closed index split by time may hold documents of any day: a day read while one is closed is
+/// not final, names it and says to open it; once it is open the day is read again and is final.
+#[tokio::test]
+async fn a_closed_index_split_by_time_keeps_the_day_from_being_final() {
+    let d3 = today() - Duration::days(3);
+    let fake = Arc::new(Mutex::new(Fake {
+        idx: vec![ix("a", d3, 50), ("logstash-app".into(), 999, "open", "green"), ("logstash-shut".into(), 999, "close", "green")],
+        split: vec![("logstash-app".into(), dash(d3), 5), ("logstash-shut".into(), dash(d3), 7)], ..Fake::default() }));
+    let srv = cluster_fake(fake.clone()).await;
+    let dir = TempDir::new("volume-r3-split-closed");
+    let c = portable(&dir, &srv.url()).await;
+    let r3 = row(&run_now(&c, 0).await, d3).clone();
+    assert_eq!(r3["final"].as_bool(), Some(false), "{r3}");
+    let e = r3["error"].as_str().unwrap_or_default();
+    assert!(e.contains("logstash-shut") && e.contains("open"), "names the index and the fix: {r3}");
+    fake.lock().unwrap().idx[2].2 = "open";
+    let r3 = row(&run_now(&c, 1).await, d3).clone();
+    assert_eq!((r3["final"].as_bool(), r3["docs"].as_u64(), r3["error"].clone()), (Some(true), Some(62), Value::Null), "{r3}");
+}
+
+/// Final days made final by 0.3.103 (no `readWhole`, no `indexNames` in the month file) are read
+/// again by the backfill, a few a run, through the copy that is kept only when whole: one whose
+/// indices are all there, open and green loses the "read by an older version" label; one that
+/// cannot be proven keeps it and is not searched.
+#[tokio::test]
+async fn final_days_an_older_version_read_are_proven_by_the_backfill() {
+    let (d4, d5) = (today() - Duration::days(4), today() - Duration::days(5));
+    let fake = Arc::new(Mutex::new(Fake { idx: vec![ix("a", d4, 40), ix("a", d5, 50), ix("b", d5, 5)], ..Fake::default() }));
+    let srv = cluster_fake(fake.clone()).await;
+    let dir = TempDir::new("volume-r3-older");
+    let c = portable(&dir, &srv.url()).await;
+    let daily = run_now(&c, 0).await;
+    assert_eq!((row(&daily, d4)["final"].as_bool(), row(&daily, d5)["final"].as_bool()), (Some(true), Some(true)), "{daily}");
+    // The month files as 0.3.103 wrote them: the same days, without what 0.3.104 adds.
+    let mut files = vec![];
+    let mut stack = vec![dir.join("volume")];
+    while let Some(p) = stack.pop() {
+        for e in std::fs::read_dir(&p).unwrap().flatten() {
+            let path = e.path();
+            if path.is_dir() { stack.push(path) } else if path.to_string_lossy().ends_with(".json.gz") && !path.to_string_lossy().contains("hosts") { files.push(path) }
+        }
+    }
+    assert!(!files.is_empty());
+    for p in files {
+        use std::io::{Read, Write};
+        let mut s = String::new();
+        flate2::read::GzDecoder::new(std::fs::File::open(&p).unwrap()).read_to_string(&mut s).unwrap();
+        let mut v: Value = serde_json::from_str(&s).unwrap();
+        for (_, d) in v["days"].as_object_mut().unwrap().iter_mut() {
+            let d = d.as_object_mut().unwrap();
+            d.remove("readWhole");
+            d.remove("indexNames");
+        }
+        let mut gz = flate2::write::GzEncoder::new(std::fs::File::create(&p).unwrap(), flate2::Compression::default());
+        gz.write_all(v.to_string().as_bytes()).unwrap();
+        gz.finish().unwrap();
+    }
+    let daily = c.handle(json!({ "type": "VOLUME_DAILY", "clusterId": "prod", "days": 14, "avgDays": 3 })).await;
+    assert_eq!((row(&daily, d4)["readByOlder"].as_bool(), row(&daily, d5)["readByOlder"].as_bool()), (Some(true), Some(true)), "{daily}");
+    // d5's second index turns red: d5 cannot be proven.
+    fake.lock().unwrap().idx[2].3 = "red";
+    let (s4, s5) = (searches_for(&srv, d4), searches_for(&srv, d5));
+    let daily = run_now(&c, 1).await;
+    let (r4, r5) = (row(&daily, d4), row(&daily, d5));
+    assert_eq!((searches_for(&srv, d4), r4["final"].as_bool(), r4["readByOlder"].as_bool(), r4["docs"].as_u64()), (s4 + 1, Some(true), Some(false), Some(40)), "{r4}");
+    assert!(!r4["notes"].to_string().contains("older version"), "{r4}");
+    assert_eq!((searches_for(&srv, d5), r5["final"].as_bool(), r5["readByOlder"].as_bool(), r5["docs"].as_u64()), (s5, Some(true), Some(true), Some(55)), "{r5}");
+}
+
+/// A late day frozen by indices missing from one listing (a short `_cat`, an index pattern
+/// edited and put back) is not frozen for good: a later listing with every index it recorded
+/// clears it, and the day is read and can be final.
+#[tokio::test]
+async fn indices_back_in_a_later_listing_clear_deleted_before_final() {
+    let d3 = today() - Duration::days(3);
+    let fake = Arc::new(Mutex::new(Fake { idx: vec![ix("a", d3, 50), ("logstash-b-".to_string() + &dot(d3), 20, "open", "red")], ..Fake::default() }));
+    let srv = cluster_fake(fake.clone()).await;
+    let dir = TempDir::new("volume-r3-gbf-reset");
+    let c = portable(&dir, &srv.url()).await;
+    assert_eq!(row(&run_now(&c, 0).await, d3)["final"].as_bool(), Some(false), "a red index");
+    let b = fake.lock().unwrap().idx.remove(1);
+    let r3 = row(&run_now(&c, 1).await, d3).clone();
+    assert_eq!((r3["final"].as_bool(), r3["goneBeforeFinal"].as_u64()), (Some(false), Some(1)), "{r3}");
+    fake.lock().unwrap().idx.push((b.0, b.1, "open", "green"));
+    let r3 = row(&run_now(&c, 2).await, d3).clone();
+    assert_eq!((r3["final"].as_bool(), r3["goneBeforeFinal"].as_u64(), r3["docs"].as_u64(), r3["error"].clone()), (Some(true), Some(0), Some(70), Value::Null), "{r3}");
+}
