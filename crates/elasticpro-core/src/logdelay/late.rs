@@ -904,7 +904,7 @@ mod tests {
         // Outside the IST day: not read.
         b.feed(&line("2026-12-03T18:30:00Z", "fw", "critical", 500.0, Some("firewall"), x.clone()));
         let (dg, masks) = b.finish(true);
-        assert_eq!((dg.lines, dg.measured), (5, 3), "silent measured nothing; the next day's line is not this day's");
+        assert_eq!((dg.lines, dg.measured), (6, 3), "six lines in the day; silent measured nothing; the next day's line is not this day's");
         let fw = dg.late.iter().find(|a| a.device == "fw").unwrap();
         assert_eq!((fw.late, fw.readings), (2, 3));
         assert!((fw.avg() - 55.0).abs() < 1e-9, "average of 40 and 70, the on-time 5 left out: {}", fw.avg());
@@ -942,7 +942,7 @@ mod tests {
         n.insert("a".into(), [1, 0]);
         n.insert("z".into(), [1, 1]);
         assert_eq!(union_count([&m, &n].into_iter()), Count { late: 3, measured: 4 }, "a device late on any day is late in the week, once");
-        assert_eq!(count_parts(&[(&m, hours_mask(2, 1)), (&n, 1)]), Count { late: 3, measured: 3 }, "c at 02:00 from one day, a and z at 00:00 from the other");
+        assert_eq!(count_parts(&[(&m, hours_mask(2, 1)), (&n, 1)]), Count { late: 2, measured: 3 }, "c late at 02:00 from one day; a on time and z late at 00:00 from the other");
         let at = ms("2026-12-03T17:40:00Z"); // 23:10 IST
         assert_eq!(last_hours(at, 2), vec![(d("2026-12-03"), hours_mask(22, 2))]);
         let early = ms("2026-12-02T19:00:00Z"); // 00:30 IST on 3 Dec
