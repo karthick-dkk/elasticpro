@@ -277,3 +277,12 @@ test('heap colour: ONE definition — red at the High alert\'s line on every nod
   assert.match(css, /\.cl-mini i\.over \{ background: var\(--high\); \}/);
   assert.match(css, /\.pl-bar i\.orange \{ background: var\(--pl-orange\)/);
 });
+
+test('health alert: the unassigned count is the one shard split\'s; a health without one says so, never "undefined"', () => {
+  const health = (h) => { st.state.data.get('c1').health = h; return st.alerts().find((x) => x.key === 'c1:health'); };
+  assert.equal(health({ status: 'yellow', unassigned_shards: 3, initializing_shards: 0, relocating_shards: 0 }).detail, '3 unassigned shards');
+  const red = health({ status: 'red' });
+  assert.equal(red.level, 'critical');
+  assert.ok(!/undefined/.test(red.detail), red.detail);
+  assert.equal(red.detail, 'unassigned shards not reported');
+});
