@@ -272,6 +272,11 @@ test('the route: #/reports/<section>, Overview by default, #/volume is an alias'
   assert.deepEqual(R.parseHash('#/logs'), { page: 'log-delay', rest: 'live' }, '#/logs opened the live tail');
   // The Request Centre (app page `requests`) is Jobs › Requests since 0.3.71; its old addresses still open it.
   assert.deepEqual(R.parseHash('#/jobs/requests'), { page: 'requests', rest: '' });
+  // Clusters › Overview is part of Nodes & shards (0.3.107): bookmarks, Play, alerts and the Zabbix menu land there.
+  assert.deepEqual(R.parseHash('#/clusters/overview'), { page: 'shards', rest: '' });
+  assert.deepEqual(R.parseHash('#/clusters/overview/c%201'), { page: 'shards', rest: 'c%201' });
+  assert.deepEqual(R.parseHash('#/overview/overview/x'), { page: 'shards', rest: 'x' });
+  assert.deepEqual(R.parseHash('#/clusters'), { page: 'overview', rest: '' }, 'the list stays the Clusters page');
   assert.deepEqual(R.parseHash('#/jobs/requests/health'), { page: 'requests', rest: 'health' });
   assert.deepEqual(R.parseHash('#/requests/health'), { page: 'requests', rest: 'health' });
   assert.deepEqual(R.parseHash('#/settings/requests/centre'), { page: 'requests', rest: '' });

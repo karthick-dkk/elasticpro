@@ -93,14 +93,14 @@ const LD_MOVED = [['reports/log-delay', 'fleet'], ['reports/log-delay/fixes', 'd
 const CONFIG_TABS = ['clusters/clusters', 'clusters/creds', 'clusters/trust', 'zabbix/zabbix', 'alerts/triggers',
   'requests/policy', 'reports/fields', 'reports/mail', 'reports/templates', 'play/play', 'system/defaults', 'system/file', 'system/backup'];
 const HOSTED = new Set(['automation', 'accounts']);
-// `overview/overview`: Clusters › Overview, one cluster on one screen (the page reads the section from
-// the address and canonicalises it to #/clusters/overview/<cluster>).
+// `shards`: Nodes & shards, one cluster on one screen (0.3.107: Clusters › Overview merged in); drawn on
+// the first cluster, as the shell lends it one, and its address is #/shards/<cluster>.
 // `indices/docs/logstash-*`: Indices › Documents, the documents of every open logstash index (0.3.68),
 // drawn in place of the list from its own address.
 // `indices/summary`: Indices › Summary (0.3.71), the index size per day, its record answered from
 // tools/lib/volume-fixture.mjs (a fresh data directory has no daily record).
 // `indices/availability`: Indices › Log availability (0.3.103), which days are live, backed up or missing.
-const PAGES = ['alerts', 'overview', 'overview/overview', 'indices', 'indices/docs/logstash-*', 'indices/summary', 'indices/availability', 'shards', ...LD_VIEWS, ...LD_MOVED.map(([old]) => `moved:${old}`), 'console', 'snapshots',
+const PAGES = ['alerts', 'overview', 'indices', 'indices/docs/logstash-*', 'indices/summary', 'indices/availability', 'shards', ...LD_VIEWS, ...LD_MOVED.map(([old]) => `moved:${old}`), 'console', 'snapshots',
   ...REPORT_SECTIONS.map((s) => `reports/${s}`), 'reports/log-delay-link',
   // Jobs (docs/JOBS.md "Jobs page"): three tabs, each its own route, drawn from the bridge's own JOBS_LIST,
   // and Requests — the Request Centre, its own app page — with its ElasticPro health tab.
@@ -145,14 +145,24 @@ for (const name of PAGES) {
     }
     // Log availability shows one cluster, as the shell hands the Indices page one (on All clusters it asks for one).
     let unselect = null;
-    if (name === 'indices/availability' && configured) {
+    if ((name === 'indices/availability' || name === 'shards') && configured) {
       const st = await load('core/state.js');
       if (st.state.selected === 'all' && st.clusters()[0]) { unselect = () => { st.state.selected = 'all'; }; st.state.selected = st.clusters()[0].id; }
     }
     mod.render(view);
-    await new Promise((r) => setTimeout(r, section ? (name === 'indices/availability' ? 2500 : 900) : 350));
+    await new Promise((r) => setTimeout(r, section || name === 'shards' ? (name === 'indices/availability' ? 2500 : 900) : 350));
     if (mod.onData) mod.onData();
     await new Promise((r) => setTimeout(r, 150));
+    // Nodes & shards (board 2A): the board, the four tabs, the one ↻ for the top bar; the address names the cluster.
+    if (name === 'shards' && configured) {
+      if (!view.querySelector('.ns-board')) errors.push(`${name}: the board is not drawn`);
+      const tabs = [...view.querySelectorAll('.ns-tabs [data-tab]')].map((b) => b.dataset.tab).join(',');
+      if (tabs !== 'nodes,shards,indices,tasks') errors.push(`${name}: the tabs read ${tabs || 'nothing'}, not nodes,shards,indices,tasks`);
+      if (!mod.barTools || !mod.barTools().querySelector('#ns-refresh')) errors.push(`${name}: no ↻ for the top bar`);
+      if (!/^#\/shards\/./.test(window.location.hash)) errors.push(`${name}: the address ${window.location.hash} does not name the cluster`);
+      for (const k of ['cluster', 'nodes', 'indices', 'watermark', 'search', 'devices', 'slm', 'ilm']) if (!view.querySelector(`[data-card="${k}"]`)) errors.push(`${name}: no ${k} card`);
+    }
+    if (name === 'shards' && mod.onLeave) mod.onLeave();
     // The bottom status strip was removed; no page may bring it back.
     if (window.document.querySelector('#side-foot, .status-strip')) errors.push(`${name}: a bottom status strip is on the page`);
     // Requests › ElasticPro health (docs/HEALTH.md): drawn from the bridge's own SYSTEM_HEALTH.
