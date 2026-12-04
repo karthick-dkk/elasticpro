@@ -39,9 +39,11 @@ disagree, this file wins and the difference is a bug in one of them: fix it.
   file's notes name its days not collected and not final the same way. The scheduled indices mail
   sends the `_cat/indices` listing a volume collection last read of each cluster
   (`<data>/volume/<cluster>/listing.json`) and says when: "\<cluster\>: indices as listed at
-  2026-12-04 03:12 (server time)"; one more than 24 h old ends the job with a warning, and the
-  mail with a line, naming its time; with none held it says "no listing held: …"
-  (`report::indices::NOTHING_HELD`) for that cluster. A person's **Send now**
+  2026-12-04 03:12 (server time)"; one more than 24 h old ends the job with a warning and puts
+  a line naming its time at the top of the mail; with none held it says "no listing held: …"
+  (`report::indices::NOTHING_HELD`) for that cluster, and a listing read at another address,
+  route or index pattern than the cluster's now is not sent ("listing not sent: …",
+  `report::indices::LISTING_MOVED`). A person's **Send now**
   and **Run now** still collect what is missing first.
 
 ## The page

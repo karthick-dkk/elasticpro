@@ -632,6 +632,9 @@ async fn a_scheduled_indices_mail_sends_the_listing_held() {
     let mail = mail_text(smtp.mails.lock().unwrap().last().unwrap());
     assert!(mail.contains(&format!("Production: indices as listed at {when} (server time)")), "{mail}");
     assert!(mail.contains(&format!("Warning: Production: the listing held is from {when} (server time), more than 24 h old.")), "{mail}");
+    // On top (review round 4): the warning comes before the listing a reader might take as current.
+    let warned = mail.find("Warning: Production: the listing held").unwrap();
+    assert!(warned < mail.find("Index store size").unwrap() && warned < mail.find("indices as listed at").unwrap(), "warning on top: {mail}");
     assert_eq!(cats(), read, "still nothing asked");
 
     // The cluster moved (review round 4): its listing was read from the old address, so it is not

@@ -1603,13 +1603,14 @@ impl Core {
         let stale = held.as_ref().map(|(_, st)| st.clone()).unwrap_or_default();
         let warnings: Vec<String> = failed.iter().map(|(c, r)| format!("{c}: {r}")).chain(stale.iter().cloned()).collect();
         let end = JobEnd::done(file, (!warnings.is_empty()).then(|| warnings.join("; ")));
-        let older = if stale.is_empty() { String::new() } else { format!("\n\nWarning: {}.", stale.join("; ")) };
+        // On top of the mail, before anything a reader might take as current (review round 4).
+        let older = if stale.is_empty() { String::new() } else { format!("Warning: {}.\n\n", stale.join("; ")) };
         let held = match held {
             Some((lines, _)) if !lines.is_empty() => format!("A scheduled mail never asks a cluster: these are the listings already held.\n{}\n\n", lines.join("\n")),
             Some(_) => "A scheduled mail never asks a cluster, and no listing is held yet.\n\n".to_string(),
             None => String::new(),
         };
-        let body = format!("ElasticPro indices report · {}\n\nIndex store size (pri.store.size), as listed when read.\n\n{held}{text}{older}", job.period.label);
+        let body = format!("ElasticPro indices report · {}\n\n{older}Index store size (pri.store.size), as listed when read.\n\n{held}{text}", job.period.label);
         self.report_mail_job(job, end, &name, body).await
     }
 
