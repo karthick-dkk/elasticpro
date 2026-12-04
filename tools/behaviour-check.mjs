@@ -10299,13 +10299,43 @@ for (const id of ['snapshots', 'indices', 'shards', 'jobs', 'console']) {
       const sid = first().dataset.cluster;
       const sname = (st.clusters().find((c) => c.id === sid) || {}).name || sid;
       const d1 = st.state.data.get(sid);
+      // The keyboard is inside the view when it closes: it goes to the note's ✕, not to the page.
+      const inside = panel() && panel().querySelector('.cl-hv-pin');
+      if (inside) inside.focus();
       st.state.data.set(sid, { ...d1, reachable: false, updatedAt: d1.updatedAt || Date.now() });
       redraw(); await settleFor(200);
       const n2 = doc.querySelector('#view .cl-hv-closed');
       ok(!panel() && !!n2 && n2.textContent.includes(sname) && /stopped answering/.test(n2.textContent),
         `hover: a pinned view whose cluster stopped answering closed without a word (${n2 ? n2.textContent : 'no note'})`);
+      ok(!!n2 && doc.activeElement === n2.querySelector('button'),
+        `hover: the keyboard was in the view and is now on ${doc.activeElement && (doc.activeElement.className || doc.activeElement.tagName)}, not the note`);
       st.state.data.set(sid, d1);
       redraw(); await settleFor(200);
+    }
+    // A plain hover on another row leaves the note; only ✕ or a pin takes it away.
+    {
+      const other = rowsUp()[1] || rowsUp()[0];
+      const cell = other.querySelector('td:nth-child(4)');
+      over(cell); await settleFor(650);
+      redraw(); await settleFor(150);
+      ok(!!doc.querySelector('#view .cl-hv-closed'), 'hover: resting on another row took the closed-view note away');
+      out(cell); await settleFor(400);
+    }
+    // Closing outside a list redraw (Pin pressed in a view whose cluster has just stopped answering) says so too.
+    {
+      const x0 = doc.querySelector('#view .cl-hv-closed button');
+      if (x0) { x0.click(); await settleFor(150); }
+      const row = first(), cell = row.querySelector('td:nth-child(4)');
+      over(cell); await settleFor(650);
+      const sid2 = row.dataset.cluster, d2 = st.state.data.get(sid2);
+      const pinBtn = panel() && panel().querySelector('.cl-hv-pin');
+      st.state.data.set(sid2, { ...d2, reachable: false, updatedAt: d2.updatedAt || Date.now() });
+      if (pinBtn) { pinBtn.click(); await settleFor(200); }
+      const n3 = doc.querySelector('#view .cl-hv-closed');
+      ok(!!pinBtn && !panel() && !!n3 && /stopped answering/.test(n3.textContent),
+        `hover: pinned from inside the view after its cluster stopped answering, it closed without a word (${n3 ? n3.textContent : 'no note'})`);
+      st.state.data.set(sid2, d2);
+      out(cell); redraw(); await settleFor(200);
     }
     const x = doc.querySelector('#view .cl-hv-closed button');
     if (x) { x.click(); await settleFor(150); }

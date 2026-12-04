@@ -458,7 +458,7 @@ function draw() {
     const open = all.find((x) => x.c.id === hv.id);
     const why = !open ? 'the cluster is no longer listed' : isDown(open) ? 'the cluster stopped answering'
       : !rows.includes(open) ? 'its row is filtered out by the search or a filter' : null;
-    if (why) { hvClosed = { name: open ? open.c.name : hv.id, why }; closeHover(); }
+    if (why) leavePinned(open ? open.c.name : hv.id, why);
   }
   built.begin();
 
@@ -468,6 +468,12 @@ function draw() {
     summaryCard(rows, all),
   );
   built.end();
+  // The keyboard was in a pinned view that had to close: it goes to the note's ✕, not to the page.
+  if (hvClosed && hvClosed.focus) {
+    hvClosed.focus = false;
+    const x = host.querySelector('.cl-hv-closed button');
+    if (x) x.focus({ preventScroll: true });
+  }
   // The open panel follows: its row may have moved, been filtered out, or read something new.
   if (hv.id) fillHover();
   paintOpenMarks();
@@ -1015,7 +1021,8 @@ function openHover(id, { pinned = false, focus = false } = {}) {
   clearTimeout(hv.dwell); hv.dwell = null; hv.dwellId = null;
   clearTimeout(hv.close); hv.close = null;
   if (hv.id !== id) { closeHover(); hv.id = id; hv.sig = ''; hv.print = ''; }
-  hvClosed = null;
+  // A pin is a new choice: the note about the last pinned one goes. A plain hover leaves it.
+  if (pinned) hvClosed = null;
   hv.pinned = pinned || hv.pinned;
   if (!hv.el) {
     hv.body = h('div.cl-hv-body');
@@ -1051,6 +1058,18 @@ function closeHover({ restoreFocus = false } = {}) {
     const b = rowEl(id) && rowEl(id).querySelector('button.cl-chev');
     if (b) b.focus({ preventScroll: true });
   }
+}
+
+/** A pinned view closes for `why`, and the list says so (closedNote); the keyboard, if it was inside, goes to the note. */
+function leavePinned(name, why) {
+  const inside = !!(hv.el && hv.el.contains(document.activeElement));
+  hvClosed = { name, why, focus: inside };
+  closeHover();
+}
+/** The same from outside draw() (a re-place on scroll, a live reading, Pin): the note needs a draw to show. */
+function closePinned(name, why) {
+  leavePinned(name, why);
+  if (host && host.isConnected) draw();
 }
 
 /** Pin the row's details, or close them when they are already pinned. */
@@ -1159,7 +1178,11 @@ function placeHover() {
   const el = hv.el;
   if (!el) return;
   const row = rowEl(hv.id);
-  if (!row) { closeHover(); return; }
+  if (!row) {
+    if (hv.pinned) closePinned((activeClusters().find((x) => x.id === hv.id) || { name: hv.id }).name, 'its row is no longer in the list');
+    else closeHover();
+    return;
+  }
   const rr = row.getBoundingClientRect();
   const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
   const vh = window.innerHeight || document.documentElement.clientHeight || 800;
@@ -1221,7 +1244,11 @@ function fillHover() {
   if (!hv.el) return;
   const c = activeClusters().find((x) => x.id === hv.id);
   const r = c ? { c, d: state.data.get(c.id) || {}, cl: client(c.id) } : null;
-  if (!r || isDown(r) || !rowEl(hv.id)) { closeHover(); return; }
+  if (!r || isDown(r) || !rowEl(hv.id)) {
+    if (!hv.pinned) { closeHover(); return; }
+    closePinned(c ? c.name : hv.id, !r ? 'the cluster is no longer listed' : isDown(r) ? 'the cluster stopped answering' : 'its row is no longer in the list');
+    return;
+  }
   const sig = `${rowSig(r)}|${hv.pinned}`;
   if (sig !== hv.sig) {
     hv.sig = sig;
