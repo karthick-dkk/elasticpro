@@ -193,21 +193,19 @@ const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
 /**
  * The Shard allocation card from `_cluster/health`. → null when health was not read;
- * else { pill: { tone, text }, figure: '99.6%' | null, parts: [{ key, label, n }], total }.
- * Relocating is its own part, listed only when some shard is moving.
+ * else { pill: { tone, text }, figure: '99.4%' | null, parts: [{ key, label, n }], total }.
+ * The split is cluster-detail.js shardAllocation's — Assigned / Moving / Unassigned, one wording
+ * with Nodes & shards (moving is relocating + initializing, blue); the figure is the assigned share.
  */
 export function shardCard(health) {
   const a = shardAllocation(health);
   if (!a) return null;
   let pill;
   if (a.unassigned > 0) pill = { tone: String(health.status) === 'red' ? 'red' : 'yellow', text: `${a.unassigned} unassigned` };
-  else if (a.initializing > 0) pill = { tone: 'yellow', text: `${a.initializing} initializing` };
-  else if (a.relocating > 0) pill = { tone: 'yellow', text: `${a.relocating} relocating` };
-  else pill = { tone: 'green', text: 'Healthy' };
-  const parts = [{ key: 'active', label: 'Active', n: a.active }, { key: 'init', label: 'Initializing', n: a.initializing }];
-  if (a.relocating > 0) parts.splice(1, 0, { key: 'reloc', label: 'Relocating', n: a.relocating });
-  parts.push({ key: 'unas', label: 'Unassigned', n: a.unassigned });
-  return { pill, figure: a.pct === null ? null : pct(a.pct), parts, total: a.total };
+  else if (a.moving > 0) pill = { tone: 'blue', text: `${a.moving} moving` };
+  else pill = { tone: 'green', text: 'All assigned' };
+  const parts = [{ key: 'assigned', label: 'Assigned', n: a.assigned }, { key: 'moving', label: 'Moving', n: a.moving }, { key: 'unassigned', label: 'Unassigned', n: a.unassigned }];
+  return { pill, figure: a.assignedPct === null ? null : pct(a.assignedPct), parts, total: a.total };
 }
 
 /**

@@ -58,15 +58,22 @@ export function roleKind(role) {
 }
 
 /**
- * The shard allocation gauge from `_cluster/health`. `pct` is Elasticsearch's own
- * `active_shards_percent_as_number`; unknown (no health yet) is null, never 0.
+ * The shard allocation from `_cluster/health` — THE split every shard card reads (Nodes & shards,
+ * the Clusters hover view, Play): assigned / moving / unassigned. `active_shards` already counts a
+ * relocating shard (it is active while it moves), so the whole is active + initializing +
+ * unassigned, and the parts are assigned = active − relocating, moving = relocating +
+ * initializing, unassigned. `pct` is Elasticsearch's own `active_shards_percent_as_number`;
+ * `assignedPct` is assigned of the whole. Unknown (no health yet) is null, never 0.
  */
 export function shardAllocation(health) {
   if (!health || !isFinite(Number(health.active_shards))) return null;
   const n = (k) => Number(health[k]) || 0;
-  const active = n('active_shards'), relocating = n('relocating_shards'), initializing = n('initializing_shards'), unassigned = n('unassigned_shards');
+  const active = n('active_shards'), relocating = Math.min(n('relocating_shards'), n('active_shards')), initializing = n('initializing_shards'), unassigned = n('unassigned_shards');
   const pct = isFinite(Number(health.active_shards_percent_as_number)) ? Number(health.active_shards_percent_as_number) : null;
-  return { active, relocating, initializing, unassigned, total: active + relocating + initializing + unassigned, pct,
+  const total = active + initializing + unassigned;
+  const assigned = active - relocating;
+  return { active, relocating, initializing, unassigned, total, pct,
+    assigned, moving: relocating + initializing, assignedPct: total > 0 ? (assigned / total) * 100 : null,
     level: unassigned > 0 && String(health.status) === 'red' ? 'bad' : (pct !== null && pct < 100) ? 'warn' : 'ok' };
 }
 

@@ -28,9 +28,14 @@ test('the tier is the hottest data_* role; plain data is "data"; no data role is
   assert.equal(D.roleKind('ml'), 'other');
 });
 
-test('shard allocation: the counts, the total, the active share; unknown health is null', () => {
+test('shard allocation: the counts, the total, the split; relocating is inside active, never counted twice; unknown health is null', () => {
   const a = D.shardAllocation({ status: 'yellow', active_shards: 40, relocating_shards: 0, initializing_shards: 0, unassigned_shards: 2, active_shards_percent_as_number: 95.2 });
-  assert.deepEqual(a, { active: 40, relocating: 0, initializing: 0, unassigned: 2, total: 42, pct: 95.2, level: 'warn' });
+  assert.deepEqual(a, { active: 40, relocating: 0, initializing: 0, unassigned: 2, total: 42, pct: 95.2,
+    assigned: 40, moving: 0, assignedPct: (40 / 42) * 100, level: 'warn' });
+  // active_shards includes the relocating ones: the whole is active + initializing + unassigned.
+  const m = D.shardAllocation({ status: 'green', active_shards: 10, relocating_shards: 2, initializing_shards: 1, unassigned_shards: 0 });
+  assert.deepEqual([m.total, m.assigned, m.moving, m.unassigned], [11, 8, 3, 0]);
+  assert.equal(m.assigned + m.moving + m.unassigned, m.total, 'the three parts are the whole');
   assert.equal(D.shardAllocation({ status: 'red', active_shards: 10, unassigned_shards: 3, active_shards_percent_as_number: 70 }).level, 'bad');
   assert.equal(D.shardAllocation({ status: 'green', active_shards: 10, active_shards_percent_as_number: 100 }).level, 'ok');
   assert.equal(D.shardAllocation(null), null);
@@ -98,9 +103,9 @@ test('health counts, one bucket per row', () => {
 
 /* ---- the open row's show/hide groups live with the column preferences ---- */
 
-test('the open row: every tile, section and column shown by default except the node id', () => {
+test('the hover view: every box, card, section and column shown by default except the node id', () => {
   const p = V.sanitizePrefs(null);
-  assert.deepEqual(V.detailShown(p, 'tiles').map((x) => x.id), ['health', 'url', 'jump', 'bucket', 'shards', 'ilm', 'slm', 'tasks', 'rate']);
+  assert.deepEqual(V.detailShown(p, 'tiles').map((x) => x.id), ['health', 'url', 'jump', 'bucket', 'shards', 'disk', 'ilm', 'slm', 'tasks', 'rate']);
   assert.deepEqual(V.detailShown(p, 'sections').map((x) => x.id), ['repo', 'nodes']);
   assert.ok(!V.detailShown(p, 'nodes').some((x) => x.id === 'id'), 'the node id starts hidden');
   assert.equal(V.detailItems(p, 'repo')[0].fixed, true, 'the repository name is the row');

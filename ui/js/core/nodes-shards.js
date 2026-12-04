@@ -10,6 +10,7 @@
  */
 
 import { parseRetention } from './volume.js';
+import { HEAP_HIGH_PERCENT } from './alert-rules.js';
 
 /* --------------------------------- shards --------------------------------- */
 
@@ -139,8 +140,14 @@ export function visibleShards(rows, showHidden, indexFilter) {
  * Elasticsearch's own watermarks and is what RAM, CPU and load are read against too, there
  * being no Elasticsearch-defined line for those.
  */
+/**
+ * The ONE definition of a node's usage levels (0.3.107: the Clusters hover view's node table had a
+ * second one, NODE_LOAD_LEVELS, that disagreed — heap red at 90, disk amber at 85). Every node
+ * table reads these through common.js usageBar. Heap turns red at the High alert's line
+ * (alert-rules.js HEAP_HIGH_PERCENT), so a cell and the alert it raises agree.
+ */
 export const USAGE_THRESHOLDS = Object.freeze({
-  heap: Object.freeze({ warn: 75, crit: 85 }),
+  heap: Object.freeze({ warn: 75, crit: HEAP_HIGH_PERCENT }),
   disk: Object.freeze({ warn: 80, crit: 90 }),
 });
 

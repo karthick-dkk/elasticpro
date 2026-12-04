@@ -56,6 +56,35 @@ function readWatermark(settings, name) {
   return null;
 }
 
+/** The setting the Disk watermark card names. */
+export const FLOOD_SETTING = 'cluster.routing.allocation.disk.watermark.flood_stage';
+/** How each scope reads on the card. */
+export const SCOPE_WORDS = { transient: 'transient', persistent: 'persistent', defaults: 'Elasticsearch default' };
+
+/**
+ * The cluster's highest disk watermark — the flood stage — exactly as Elasticsearch has it, for the
+ * Disk watermark card (the owner, 2026-12-03: the cluster's own setting, no ElasticPro level, scale
+ * or colour). `settings` is data.clusterSettings (`_cluster/settings?include_defaults=true`).
+ *   { state: 'unknown', why, fix }       settings not read: never a default passed off as reported
+ *   { state: 'unset', why }              read, but no scope (not even the defaults) names it
+ *   { state: 'set', raw, percent|null, free: bool, scope, scopeText, setting }
+ * `percent` is the setting as a percentage when it is one ("95%", "0.95"); `free` when it is set
+ * as free space ("5gb"), which the card shows as set: "5gb free".
+ */
+export function floodStage(settings) {
+  if (!settings || typeof settings !== 'object') {
+    return { state: 'unknown', setting: FLOOD_SETTING,
+      why: 'The cluster\u2019s settings (_cluster/settings) have not been read yet.',
+      fix: 'They are read with the cluster\u2019s policies: press \u21bb on this page, or allow the "policies" data for this cluster (Edit cluster \u203a Collection).' };
+  }
+  const r = readWatermark(settings, 'flood_stage');
+  if (!r) {
+    return { state: 'unset', setting: FLOOD_SETTING,
+      why: 'The answer names no flood stage in any scope, so Elasticsearch\u2019s built-in default applies; this cluster did not report what that is.' };
+  }
+  return { state: 'set', setting: FLOOD_SETTING, raw: r.raw, percent: r.value, free: !!r.absolute, scope: r.source, scopeText: SCOPE_WORDS[r.source] || r.source };
+}
+
 /** Watermarks as the cluster actually has them, with a note when they are assumed. */
 export function watermarks(settings) {
   const low = readWatermark(settings, 'low'), high = readWatermark(settings, 'high'), flood = readWatermark(settings, 'flood_stage');
