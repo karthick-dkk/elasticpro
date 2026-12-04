@@ -1814,11 +1814,14 @@ impl Core {
     /// After a cluster's scheduled daily run: its capacity document for today, queued — `true`
     /// when it was (the stream on and the routing admitting it). Called once a UTC day per cluster
     /// (`Core::volume_capacity_once`); its id is the cluster and the UTC day, so a repeat replaces it.
-    pub(crate) async fn history_capacity_after_run(&self, cluster: &str) -> bool {
+    ///
+    /// `today`: the UTC day the document is for — the session's (`Core::volume_capacity_day`), so
+    /// the retry window's run, which in IST falls on the next UTC day, fills the day the volume
+    /// window's failed run left without one (review round 3).
+    pub(crate) async fn history_capacity_after_run(&self, cluster: &str, today: NaiveDate) -> bool {
         if !self.history_stream_on("capacity") || !self.routing_admits(crate::data_routing::Kind::History) {
             return false;
         }
-        let today = utc_day(now() as i64);
         let raw = self.volume_config().await.ok().flatten();
         let entry = raw.as_ref().and_then(|r| r.get("clusters")).and_then(Value::as_array).and_then(|list| {
             let ids = crate::cluster_save::config_ids(list);

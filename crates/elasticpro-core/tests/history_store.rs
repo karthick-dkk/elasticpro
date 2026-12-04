@@ -239,7 +239,28 @@ async fn the_retry_window_sends_the_capacity_the_volume_window_did_not() {
     assert_eq!(d["status"]["lastError"], Value::Null, "{d}");
     c.history_tick().await;
     assert_eq!(capacity(&store), 1, "the retry window's run sent it: {:?}", h::writes_of(&store.hits()));
+    // For the session's UTC day — the volume window's opening's — not the clock's: in IST the
+    // retry window is the next UTC day, and the day the failed run left would get none.
+    let opening = { use chrono::TimeZone;
+        chrono::Local.from_local_datetime(&h::local_late().date().and_hms_opt(3, 0, 0).unwrap()).earliest().unwrap().naive_utc().date() };
+    let bulk = store.hits().into_iter().find(|x| x.path == "/_bulk" && x.body.contains("-capacity-")).unwrap();
+    assert!(bulk.body.contains(&format!(r#""_id":"prod|{}""#, h::dash(opening))), "the session's day {opening}: {}", bulk.body);
     assert!(h::writes(&prod).is_empty(), "the monitored cluster is never written");
+}
+
+/// `the_retry_window_sends_the_capacity_the_volume_window_did_not` once more in the hosted stack's
+/// zone, Asia/Kolkata, where the volume window opens on the UTC day before and the retry window
+/// does not (review round 3): the same binary, run again with `TZ` set.
+#[test]
+fn the_retry_window_sends_the_capacity_the_volume_window_did_not_in_ist() {
+    if std::env::var("EP_TZ_CHILD").is_ok() {
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["the_retry_window_sends_the_capacity_the_volume_window_did_not", "--exact", "--test-threads=1"])
+        .env("TZ", "Asia/Kolkata").env("EP_TZ_CHILD", "1").output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.contains("1 passed"), "{text}{}", String::from_utf8_lossy(&out.stderr));
 }
 
 /// F2 / F6: a new store with the same prefix gets its template; a template of that name that is

@@ -1206,9 +1206,19 @@ impl Core {
         if store.read_state(id).capacity_session.as_deref() == Some(session) {
             return;
         }
-        if self.history_capacity_after_run(id).await {
+        let Some(day) = self.volume_capacity_day(session) else { return };
+        if self.history_capacity_after_run(id, day).await {
             let _ = store.update_state(id, |st| st.capacity_session = Some(session.to_string()));
         }
+    }
+
+    /// The UTC day a volume-window session's capacity document is for: the UTC day of that window's
+    /// opening (one definition for the volume window's run and the retry window's; review round 3).
+    /// In IST the 03:00 opening is the UTC day before, as the volume window's own run is; the retry
+    /// window's 08:00 is not, so the clock's day would leave that day without a document.
+    pub(crate) fn volume_capacity_day(&self, session: &str) -> Option<NaiveDate> {
+        let date = NaiveDate::parse_from_str(session, "%Y-%m-%d").ok()?;
+        schedule::local_to_ms(date.and_time(self.job_windows().volume.from)).map(schedule::utc_day)
     }
 
     /// The daily run's backfill paused for query pressure (docs/VOLUME.md "Backfill"): with the
