@@ -281,7 +281,8 @@ only"). Since 0.3.105 it is matched exactly, not as a prefix:
 
 - `/`, `/_cluster/health`, `/_cluster/stats`, `/_cat/health`, `/_cat/nodes`, `/_cat/allocation`,
   `/_cat/master` — no sub-path (`/_cluster/health/<index>` names the index it asks about);
-- `/_nodes/stats[/<metrics>[/<index metrics>]]` with metrics from `indices, thread_pool, breaker,
+- `/_nodes/stats/<metrics>[/<index metrics>]`, metrics named (a bare `/_nodes/stats` answers every
+  metric, transport and http among them, and is refused), from `indices, thread_pool, breaker,
   jvm, fs, os` (index metrics `docs, store, indexing, get, search, merge, refresh, flush,
   fielddata, query_cache, request_cache, segments`), and `/_nodes/_all/os,thread_pool` — not
   `/_nodes` itself (settings, process, plugins, addresses) nor `hot_threads`;

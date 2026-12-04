@@ -176,9 +176,10 @@ const GUEST_READS: &[&str] = &[
     "/_cat/master",
 ];
 
-/// `/_nodes/stats[/<metrics>[/<index metrics>]]`: per-node figures, summed over the node's
-/// indices at the default level (no index is named). The metrics a page asks for, and no
-/// more — not `/_nodes` itself (settings, process, plugins, addresses) nor `hot_threads`.
+/// `/_nodes/stats/<metrics>[/<index metrics>]`, metrics required: per-node figures, summed
+/// over the node's indices at the default level (no index is named). The metrics a page asks
+/// for, and no more — a bare `/_nodes/stats` answers every metric (transport, http with client
+/// addresses, discovery, ingest, script, process …) — not `/_nodes` itself (settings, process, plugins, addresses) nor `hot_threads`.
 const GUEST_NODE_STATS: &[&str] = &["indices", "thread_pool", "breaker", "jvm", "fs", "os"];
 /// The index metrics under `/_nodes/stats/indices/…`, still per node.
 const GUEST_NODE_INDEX_METRICS: &[&str] = &[
@@ -264,9 +265,10 @@ pub fn guest_may_read(path: &str) -> bool {
     let segs: Vec<&str> = bare.split('/').skip(1).collect();
     let path_ok = GUEST_READS.contains(&bare)
         || match segs.as_slice() {
-            ["_nodes", "stats"] => true,
             ["_nodes", "stats", m] => all_in(m, GUEST_NODE_STATS),
-            ["_nodes", "stats", "indices", im] => all_in(im, GUEST_NODE_INDEX_METRICS),
+            // `/_nodes/stats/breaker,indices/fielddata`: the index metrics need `indices` among the metrics.
+            ["_nodes", "stats", m, im] => all_in(m, GUEST_NODE_STATS) && m.split(',').any(|x| x == "indices")
+                && all_in(im, GUEST_NODE_INDEX_METRICS),
             ["_nodes", "_all", m] => all_in(m, GUEST_NODE_INFO),
             _ => false,
         };
@@ -3152,6 +3154,8 @@ mod tests {
             "/_nodes/stats/indices/fielddata?fielddata_fields=*", "/_nodes/stats?groups=_all",
             "/_cluster/health?wait_for_status=green", "/_cat/nodes?h=name&expand_wildcards=all",
             // node info and the rest of _nodes: settings, process, plugins, addresses, threads
+            // and a bare /_nodes/stats: with no metric named it answers every one
+            "/_nodes/stats", "/_nodes/stats/", "/_nodes/stats?filter_path=nodes.*.name",
             "/_nodes", "/_nodes/settings", "/_nodes/_all", "/_nodes/_all/settings", "/_nodes/_all/os,settings",
             "/_nodes/hot_threads", "/_nodes/stats/indices,ingest", "/_nodes/n1/stats", "/_nodes/stats/indices/search,shard_stats",
             "/_nodes/stats/jvm/search", "/_nodes/stats/indices/search/extra",
@@ -3172,7 +3176,9 @@ mod tests {
             "/_cluster/stats?filter_path=indices.docs,indices.store,nodes.count,nodes.jvm.mem,nodes.os.mem,nodes.fs",
             "/_cat/health?v", "/_cat/master?format=json", "/_cat/allocation?v&s=disk.percent:desc&bytes=gb",
             "/_cat/nodes?format=json&bytes=b&h=id%2Cname%2Cip", "/_cat/nodes?v&h=name,heap.percent,heap.max,ram.percent,cpu&s=heap.percent:desc",
-            "/_nodes/stats", "/_nodes/stats/fs", "/_nodes/stats/jvm,fs,os?human",
+            "/_nodes/stats/fs", "/_nodes/stats/jvm,fs,os?human",
+            // the circuit-breaker playbook's request (ui/js/core/alert-playbooks.js)
+            "/_nodes/stats/breaker,indices/fielddata?human&pretty",
             // what the Nodes page and the Clusters row ask (ui/js/core/es.js)
             "/_nodes/stats/indices,thread_pool,breaker?filter_path=nodes.*.name,nodes.*.indices.search.query_total,nodes.*.breakers.*.tripped",
             "/_nodes/_all/os,thread_pool?filter_path=nodes.*.name,nodes.*.os.allocated_processors,nodes.*.thread_pool.search.queue_size,nodes.*.thread_pool.write.queue_size",
