@@ -81,7 +81,7 @@ async fn jobs_list_names_every_job_and_needs_a_user() {
 
     let list = c.handle(json!({ "type": "JOBS_LIST", "session": &u })).await;
     assert_eq!(list["ok"], json!(true), "{list}");
-    assert_eq!(list["jobs"].as_array().unwrap().len(), 13, "{list}");
+    assert_eq!(list["jobs"].as_array().unwrap().len(), 15, "{list}");
     assert_eq!(list["runs"], json!([]));
     assert_eq!(list["next"], Value::Null);
     let ld = job(&list, "logdelay.measure");
@@ -92,6 +92,10 @@ async fn jobs_list_names_every_job_and_needs_a_user() {
     assert_eq!(ld["state"]["nextRunAt"], Value::Null);
     assert!(ld["state"]["nextRunNote"].as_str().unwrap().contains("not armed"), "{ld}");
     assert_eq!(job(&list, "report.run")["state"]["nextRunNote"], json!("runs when a person asks"));
+    // 0.3.106: the log delay reports' fixed IST times (hosted only: not here).
+    let dw = job(&list, "logdelay.report.datewise");
+    assert_eq!((dw["owner"].clone(), dw["pausable"].clone()), (json!("worker"), json!(true)), "{dw}");
+    assert!(job(&list, "logdelay.report.weekly")["schedule"].as_str().unwrap().contains("Fridays at 01:00 IST"));
     assert_eq!(list["process"]["worker"]["state"], json!("not_deployed"), "role all has no worker");
     assert!(list["process"]["core"]["gate"]["queued"].is_u64(), "{list}");
     assert_eq!(c.handle(json!({ "type": "JOBS_LIST", "session": &u, "jobId": "nope" })).await["kind"], json!("bad_request"));

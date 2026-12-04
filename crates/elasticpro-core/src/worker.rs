@@ -266,7 +266,7 @@ pub struct Forward {
 /// Which endpoint a forwarded message goes to.
 pub fn endpoint(t: &str) -> Option<&'static str> {
     match t {
-        "REPORT_RUN" | "VOLUME_RUN" => Some("/run"),
+        "REPORT_RUN" | "VOLUME_RUN" | "LOGDELAY_REPORT_GENERATE" => Some("/run"),
         "REPORT_SEND_NOW" => Some("/send-now"),
         "REPORT_STOP" => Some("/stop"),
         "REPORT_CLEAR" => Some("/queue"),

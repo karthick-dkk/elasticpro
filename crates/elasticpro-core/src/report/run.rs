@@ -1421,6 +1421,7 @@ The files {} ({}) are larger than the {cap_mb} MB a mail may carry (UI_REPORT_MA
                 let clock = Clock::now();
                 core.hosts_tick_at(clock.local).await;
                 core.report_tick(clock).await;
+                core.ldr_tick().await;
             }
         });
         // No `user`: nobody asked. hosted-check counts audit lines that name one.

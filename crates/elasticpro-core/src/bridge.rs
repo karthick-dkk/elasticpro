@@ -1563,6 +1563,9 @@ impl Core {
             // The log delay report (docs/LOGDELAY.md): read from the built-in store; settings an admin's.
             "LOGDELAY_SUMMARY" | "LOGDELAY_CLUSTER" | "LOGDELAY_DEVICE" | "LOGDELAY_LOGTYPE" | "LOGDELAY_SEARCH" | "LOGDELAY_FIXES"
             | "LOGDELAY_BOARD" | "LOGDELAY_SETTINGS_GET" | "LOGDELAY_SETTINGS_SET" => self.logdelay_msg(&t, &msg, caller.as_ref()).await,
+            // Log Delay › Reports (docs/LOGDELAY.md "Reports"): date-wise, weekly, trend, kept files.
+            "LOGDELAY_REPORT_DAY" | "LOGDELAY_REPORT_WEEK" | "LOGDELAY_REPORT_LIST" | "LOGDELAY_REPORT_XLSX" | "LOGDELAY_REPORT_FILE"
+            | "LOGDELAY_REPORT_GENERATE" | "LOGDELAY_TREND" => self.ldr_msg(&t, &msg, caller.as_ref()).await,
             // The history store (docs/HISTORY.md): a dedicated endpoint, never a monitored cluster.
             "HISTORY_STORE_GET" | "HISTORY_STORE_SET" | "HISTORY_STORE_TEST" | "HISTORY_STORE_ARM" | "HISTORY_STORE_BACKFILL" => {
                 self.history_store_msg(&t, &msg, caller.as_ref()).await
@@ -6146,7 +6149,7 @@ impl Core {
     }
 
     /// Which primed clusters this run measures.
-    fn delay_sink_targets(&self, cfg: &SinkConfig) -> Vec<String> {
+    pub(crate) fn delay_sink_targets(&self, cfg: &SinkConfig) -> Vec<String> {
         // Every cluster the core can reach, Zabbix hosts included (delay_sink::SinkConfig::targets).
         let known: Vec<String> = self.all_specs().into_iter().map(|s| s.id).collect();
         cfg.targets(&known)
@@ -6266,7 +6269,7 @@ impl Core {
             let s = self.delay_sink.read();
             let ids = scope.clusters.clone().unwrap_or_default();
             let parts: Vec<String> = s.state.schedule.retries.iter().filter(|r| ids.contains(&r.id))
-                .map(|r| format!("{} (retry {} of {}, after: {})", r.id, r.attempt, delay_sink::CLUSTER_RETRY_WAITS_MS.len(), r.reason))
+                .map(|r| format!("{} (retry {} of {}, after: {})", r.id, r.attempt, delay_sink::cluster_retry_waits_ms().len(), r.reason))
                 .collect();
             format!("retry of {} cluster(s) the scheduled run could not read: {}; a cluster that fails its first retry is tried again 30 min later, after its second it waits for the next slot",
                     ids.len(), parts.join("; "))
@@ -6530,6 +6533,7 @@ impl Core {
                 errors.push((place, SinkNote::read(id, got.error.clone().unwrap_or_default())));
                 if !filter.is_partial() {
                     self.logdelay_failed(id, now, got.error.as_deref().unwrap_or(""));
+                    self.logdelay_try(id, now, false, 0, got.error.as_deref());
                 }
                 ld_part(run, id, part_at, 0, Some((PartStatus::Failed, got.error.as_deref().unwrap_or(""))));
                 continue;
@@ -6552,9 +6556,18 @@ impl Core {
             // The memory between runs: the log time zone detected and taken out, periods opened
             // and solved, silent devices, the day's totals — kept on the server whatever the
             // destination (the pages read it).
+            let whole = !filter.is_partial();
             let (applied, daily) = match self.logdelay_apply(id, got.readings, now, &levels, &settings, read, &zone) {
-                Ok(x) => x,
+                Ok(x) => {
+                    if whole {
+                        self.logdelay_try(id, now, true, x.0.rows.len() as u64, partly.as_deref());
+                    }
+                    x
+                }
                 Err(e) => {
+                    if whole {
+                        self.logdelay_try(id, now, false, n_read, Some(&format!("the built-in store could not be written: {e}")));
+                    }
                     failed += 1;
                     write_failed += 1;
                     failed_ids.push(id.clone());
