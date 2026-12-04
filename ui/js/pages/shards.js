@@ -51,7 +51,7 @@ import { nodeRates, pressureState, recordReading, readingCount, PERPETUAL } from
 import { explainInWords, explainBody } from '../core/shard-fixes.js';
 import { withFreshReads } from '../core/es.js';
 import { nodeFreeBytes, isDataNode } from '../core/cluster-boxes.js';
-import { nodeRoles, shardAllocation } from '../core/cluster-detail.js';
+import { nodeRoles, shardAllocation, shardSummary } from '../core/cluster-detail.js';
 import { floodStage } from '../core/disk-balance.js';
 import { clusterKind } from '../core/cluster-kind.js';
 import { openClusterAlerts } from '../core/alert-goto.js';
@@ -1084,11 +1084,8 @@ function roleTitle(letters) {
 export function shardMix(all, d) {
   const a = shardAllocation(d && d.health);
   if (!a) return { known: false, assigned: null, moving: null, unassigned: null, total: null, sub: 'not read yet' };
-  // The one wording (core/cluster-boxes.js shardCard says the same): assigned, moving, unassigned.
-  const sub = a.total === null ? (a.unassigned ? `${num(a.unassigned)} unassigned` : a.moving ? `${num(a.moving)} moving` : 'none unassigned')
-    : !a.total ? 'no shards'
-    : a.unassigned ? `${num(a.unassigned)} unassigned`
-    : a.moving ? `all assigned · ${num(a.moving)} moving` : 'all assigned';
+  // The one wording (core/cluster-detail.js shardSummary; the hover card's pill says the same).
+  const sub = shardSummary(a);
   return { known: true, assigned: a.assigned, moving: a.moving, unassigned: a.unassigned, total: a.total, noTotal: a.noTotal, sub };
 }
 

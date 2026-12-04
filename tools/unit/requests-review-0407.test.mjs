@@ -263,3 +263,18 @@ test('the ring and Top 10 name a cluster drawn from an old record whose last rea
   assert.deepEqual(items.filter((x) => x.stale).map((x) => x.name), ['old']);
   assert.equal(RO.staleLine(items.filter((x) => x.stale).map((x) => x.stale)), line, 'one wording for both');
 });
+
+/* ---- R2-2. a healthy Zabbix-fed cluster (no active_shards, 0 unassigned, 0 moving) is not "All assigned" ---- */
+
+test('0 unassigned and 0 moving with no total: "None unassigned" on the card, the same words on Nodes & shards', () => {
+  const calmZ = { status: 'green', unassigned_shards: 0, initializing_shards: 0, relocating_shards: 0 };
+  const card = CB.shardCard(calmZ);
+  assert.deepEqual(card.pill, { tone: 'green', text: 'None unassigned' });
+  const m = NS.shardMix([], { health: calmZ });
+  assert.equal(m.sub, 'none unassigned');
+  assert.equal(card.pill.text.toLowerCase(), m.sub, 'one wording');
+  assert.equal(CD.shardSummary(CD.shardAllocation(calmZ)), 'none unassigned');
+  // With the whole known it is all assigned, on both.
+  const full = { status: 'green', active_shards: 10, unassigned_shards: 0, initializing_shards: 0, relocating_shards: 0 };
+  assert.equal(CB.shardCard(full).pill.text.toLowerCase(), NS.shardMix([], { health: full }).sub);
+});

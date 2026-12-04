@@ -16,7 +16,7 @@
 
 import { offText } from './collection.js';
 import { pct } from '../lib/fmt.js';
-import { shardAllocation, nodeTier, TIERS } from './cluster-detail.js';
+import { shardAllocation, shardSummary, nodeTier, TIERS } from './cluster-detail.js';
 import { ilmPolicyState, ilmErrorsOf, slmCoverage, slmLastRun, slmTakesText, logsOf, NOT_KNOWN } from './lifecycle-errors.js';
 
 /* ----------------------------------- disks ----------------------------------- */
@@ -203,7 +203,7 @@ export function shardCard(health) {
   let pill;
   if (a.unassigned > 0) pill = { tone: String(health.status) === 'red' ? 'red' : 'yellow', text: `${a.unassigned} unassigned` };
   else if (a.moving > 0) pill = { tone: 'blue', text: `${a.moving} moving` };
-  else pill = { tone: 'green', text: 'All assigned' };
+  else { const w = shardSummary(a); pill = { tone: 'green', text: w.charAt(0).toUpperCase() + w.slice(1) }; }
   const parts = [{ key: 'assigned', label: 'Assigned', n: a.assigned }, { key: 'moving', label: 'Moving', n: a.moving }, { key: 'unassigned', label: 'Unassigned', n: a.unassigned }];
   // No whole (a health without active_shards): no share and no ring; the counts it has, and why.
   return { pill, figure: a.assignedPct === null ? null : pct(a.assignedPct), parts, total: a.total, noTotal: a.noTotal };

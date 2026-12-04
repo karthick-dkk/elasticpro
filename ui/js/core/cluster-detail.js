@@ -11,6 +11,8 @@
  * - the minutes-since-refresh badge every Refresh button carries.
  */
 
+import { num } from '../lib/fmt.js';
+
 /**
  * `_cat/nodes` `node.role` is a string of letters, one per role. The letters are
  * Elasticsearch's own (cat nodes docs); `-` alone is a coordinating-only node.
@@ -83,6 +85,20 @@ export function shardAllocation(health) {
     assigned, moving: relocating + initializing, assignedPct: total > 0 ? (assigned / total) * 100 : null,
     noTotal: active === null ? 'the cluster health read has no active_shards count (a health taken from Zabbix carries none), so assigned and the total are not known' : null,
     level: unassigned > 0 && String(health.status) === 'red' ? 'bad' : (pct !== null && pct < 100) ? 'warn' : 'ok' };
+}
+
+/**
+ * Where the shards stand, in the words every card uses (Nodes & shards' line, the hover card's pill):
+ * "3 unassigned", "all assigned", "all assigned · 2 moving", "no shards"; with no whole known (a health
+ * without active_shards) never "all assigned": "none unassigned" (· N moving). Health not read: "not read yet".
+ */
+export function shardSummary(a) {
+  if (!a) return 'not read yet';
+  if (a.unassigned) return `${num(a.unassigned)} unassigned`;
+  const moving = a.moving ? ` · ${num(a.moving)} moving` : '';
+  if (a.total === null) return `none unassigned${moving}`;
+  if (!a.total) return 'no shards';
+  return `all assigned${moving}`;
 }
 
 /**
