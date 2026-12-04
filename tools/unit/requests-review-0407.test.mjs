@@ -278,3 +278,40 @@ test('0 unassigned and 0 moving with no total: "None unassigned" on the card, th
   const full = { status: 'green', active_shards: 10, unassigned_shards: 0, initializing_shards: 0, relocating_shards: 0 };
   assert.equal(CB.shardCard(full).pill.text.toLowerCase(), NS.shardMix([], { health: full }).sub);
 });
+
+/* ---- R2-5. Top 10: one mean, the tooltip's reasons, the days on the row, "no record" apart ---- */
+
+test('Top 10 averages are eventMean, the mean eventWindow takes too', () => {
+  const r = rec7(20, (i) => (i <= 8 ? 12 * GB : 10 * GB), (i) => (i === 1 ? { final: false } : {}));
+  const ch = V.avgChange(r, { today: T7 });
+  const cur = r.days.filter((d) => d.day >= ch.curFrom && d.day <= ch.curTo);
+  assert.equal(ch.cur, V.eventMean(cur).value);
+  const w = V.eventWindow(r, 7, { today: T7 });
+  assert.equal(w.value, V.eventMean(r.days.filter((d) => d.day >= w.from && d.day <= w.to)).value);
+});
+
+test('the Top 10 average column names both reasons it can differ from By cluster: not final, and not measured', () => {
+  assert.match(RO.TOP_AVG_TITLE, /not final/);
+  assert.match(RO.TOP_AVG_TITLE, /not measured/);
+});
+
+test('clusters on different windows: each row says, in its text, how many days it left out', () => {
+  const a = rec7(20, () => GB);
+  const b = rec7(20, () => 2 * GB, (i) => (i === 1 ? { final: false } : {}));
+  const card = RO.changesCard([
+    vrow({ cluster: { id: 'a', name: 'a' }, record: a }),
+    vrow({ cluster: { id: 'b', name: 'b' }, record: b }),
+  ], T7);
+  const row = card.querySelector('.rp-ch[data-cluster="b"]');
+  assert.ok(row, 'b is ranked');
+  assert.match(row.textContent, /1 day left out/);
+  assert.ok(!/left out/.test(card.querySelector('.rp-ch[data-cluster="a"]').textContent), 'a left nothing out');
+});
+
+test('not ranked: no daily record is its own clause, not one of "fewer than 14 complete days"', () => {
+  const short = V.avgChange(rec7(10, () => GB), { today: T7 });
+  const n = RO.notRankedNote([{ name: 'y', ch: null, why: 'no daily record' }, { name: 'z', ch: short }]);
+  assert.match(n.text, /1 cluster has no daily record: y/);
+  assert.match(n.text, /fewer than 14 complete days[^·]*z \(10 of 14\)/);
+  assert.ok(!/fewer than 14 complete days[^·]*\by\b/.test(n.text), n.text);
+});

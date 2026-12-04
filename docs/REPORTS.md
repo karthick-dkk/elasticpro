@@ -66,7 +66,8 @@ disagree, this file wins and the difference is a bug in one of them: fix it.
   `topChanges`): the newest 7 complete days (measured and final) against the 7 complete days
   before them, found in the last 28 finished days; a day not measured or not final (often
   yesterday) is left out and named, never counted as 0. A line over the list says which days are
-  compared (or, when clusters differ, that each row's tooltip does). When the 14 newest finished
+  compared; when clusters compare different days, a row that left days out says "N days left out" (its
+  tooltip names them). When the 14 newest finished
   days are all complete its "7 complete days avg" equals By cluster's *7-day avg*; with a day not
   final they differ, and the column's name and tooltip say which days it averages. Per cluster the bar, the 7-day average, the change per day in GB (▲ more,
   ▼ less) and the change in %; ranked by the size of the change in GB/day, the ten largest shown,

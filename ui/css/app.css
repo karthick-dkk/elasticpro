@@ -3714,6 +3714,7 @@ tr.cl-row.open > td { background: var(--accent-soft); }
 .rp-ch-bar { display: block; height: 8px; border-radius: 4px; background: var(--surface-2); overflow: hidden; }
 .rp-ch-bar i { display: block; height: 8px; }
 .rp-ch-nr, .rp-ch-days { font-size: 11.5px; }
+.rp-ch-left { font-family: inherit; font-size: 11px; }
 .rp-ch-days { margin-bottom: 4px; }
 /* A cluster drawn from an older record because the last read failed (unknown is not zero, and old is not now). */
 .rp-stale { font-size: 11.5px; color: var(--warning-ink); }

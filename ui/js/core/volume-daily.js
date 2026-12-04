@@ -458,10 +458,19 @@ export function eventWindow(record, days = 7, { today = utcDay(), before = null 
   const to = addDays(before || today, -1);
   const from = addDays(to, -(n - 1));
   const rows = rowsOf(record).filter((d) => d.day >= from && d.day <= to && d.day < today);
-  const vals = rows.map(eventBytesOf).filter((v) => v !== null);
-  const total = vals.length ? vals.reduce((a, v) => a + v, 0) : null;
-  return { value: total === null ? null : total / vals.length, total, measured: vals.length,
+  const m = eventMean(rows);
+  return { value: m.value, total: m.total, measured: m.measured,
     notFinal: rows.filter(notFinalDay).length, of: n, from, to };
+}
+
+/**
+ * THE mean event_logsize of some day rows: over those that measured it (a day not measured is left
+ * out, never 0). `{value|null, total|null, measured}`. eventWindow and avgChange both take it.
+ */
+export function eventMean(rows) {
+  const vals = (rows || []).map(eventBytesOf).filter((v) => v !== null);
+  const total = vals.length ? vals.reduce((a, v) => a + v, 0) : null;
+  return { value: total === null ? null : total / vals.length, total, measured: vals.length };
 }
 
 /**
@@ -519,8 +528,7 @@ export function avgChange(record, { days = 7, today = utcDay(), lookBack = 4 * d
   }
   const cur = complete.slice(0, days);
   const prev = complete.slice(days, need);
-  const mean = (l) => l.reduce((a, d) => a + eventBytesOf(d), 0) / l.length;
-  const c = mean(cur), p = mean(prev), change = c - p;
+  const c = eventMean(cur).value, p = eventMean(prev).value, change = c - p;
   const used = new Set(complete.slice(0, need).map((d) => d.day));
   const prevFrom = prev[days - 1].day;
   const leftOut = [];

@@ -437,12 +437,14 @@ export function notRankedNote(items) {
   const out = items.filter((x) => !x.ch || !x.ch.ranked).sort((a, b) => String(a.name).localeCompare(String(b.name)));
   if (!out.length) return null;
   const unread = out.filter((x) => x.unread);
-  const short = out.filter((x) => !x.unread);
+  const none = out.filter((x) => !x.unread && !x.ch);
+  const short = out.filter((x) => !x.unread && x.ch);
   const need = 2 * RATE_DAYS;
   const parts = [];
   if (unread.length) parts.push(`${unread.length === 1 ? '1 cluster is' : `${plural(unread.length, 'cluster')} are`} not ranked because the daily record could not be read: ${someNames(unread, 8)}`);
+  if (none.length) parts.push(`${none.length === 1 ? '1 cluster has' : `${plural(none.length, 'cluster')} have`} no daily record: ${someNames(none, 8)}`);
   if (short.length) {
-    const named = short.map((x) => ({ name: `${x.name} (${x.ch ? `${x.ch.have} of ${need}` : 'no record'})` }));
+    const named = short.map((x) => ({ name: `${x.name} (${x.ch.have} of ${need})` }));
     parts.push(`${short.length === 1 ? '1 cluster has' : `${plural(short.length, 'cluster')} have`} fewer than ${need} complete days and ${short.length === 1 ? 'is' : 'are'} not ranked: ${someNames(named, 8)}`);
   }
   return { text: `${parts.join(' · ')} · By cluster below lists every one`, title: out.map((x) => `${x.name}: ${x.ch ? x.ch.why : x.why}`).join('\n') };
@@ -456,26 +458,32 @@ const changeDays = (c) => `${dayRange(c.curFrom, c.curTo)} against ${dayRange(c.
  * The line over Top 10 saying which days are compared: one span when every ranked cluster uses the
  * same days, else that each uses its own newest 14 complete days. Null when none is ranked.
  */
+const windowKey = (c) => `${c.curFrom}|${c.curTo}|${c.prevFrom}|${c.prevTo}|${c.leftOut.join(',')}`;
+/** Whether every ranked cluster compares the same days (one line says them), or each its own (each row does). */
+const sameWindows = (items) => { const r = items.filter((x) => x.ch && x.ch.ranked); return r.every((x) => windowKey(x.ch) === windowKey(r[0].ch)); };
 export function daysUsedLine(items) {
   const r = items.filter((x) => x.ch && x.ch.ranked);
   if (!r.length) return null;
-  const key = (c) => `${c.curFrom}|${c.curTo}|${c.prevFrom}|${c.prevTo}|${c.leftOut.join(',')}`;
-  if (r.some((x) => key(x.ch) !== key(r[0].ch))) {
-    return 'Each cluster: its newest 7 complete days against the 7 complete days before them (rest the pointer on a row for its days); a day not measured or not final is left out, never 0.';
+  if (!sameWindows(items)) {
+    return 'Each cluster: its newest 7 complete days against the 7 complete days before them; a row that left days out says how many (its tooltip names them). A day not measured or not final is left out, never 0.';
   }
   return `Complete days ${changeDays(r[0].ch)}.`;
 }
+/** What the Top 10 average column is, and why it can differ from By cluster's 7-day avg. */
+export const TOP_AVG_TITLE = `The mean a day of the newest ${RATE_DAYS} complete days (measured and final). By cluster's ${RATE_DAYS}-day avg is the last ${RATE_DAYS} days as they are, so the two differ while one of those days is not final or not measured.`;
 
-function changesCard(rows, today = utcDay()) {
+export function changesCard(rows, today = utcDay()) {
   const items = changeItems(rows, today);
   const t = topChanges(items, changesAll ? Infinity : TOP_CHANGES);
   const max = Math.max(1, ...t.top.map((x) => Math.abs(x.ch.change)));
   const more = '#5b9bea', less = '#74c67e';
   const head = h('div.rp-ch.rp-ch-h', h('span', 'Cluster'), h('span'),
-    h('span.n', { title: `The mean a day of the newest ${RATE_DAYS} complete days (measured and final). By cluster's ${RATE_DAYS}-day avg is the last ${RATE_DAYS} days, a day not final yet included, so the two differ while one is not final.` }, `${RATE_DAYS} complete days avg`),
+    h('span.n', { title: TOP_AVG_TITLE }, `${RATE_DAYS} complete days avg`),
     h('span.n', 'Change per day'), h('span.n', '%'));
+  const own = !sameWindows(items);
   const lines = t.top.map((x) => h('div.rp-ch', { dataset: { cluster: x.id }, title: `${x.name}: ${bytes(x.ch.cur)} a day over ${dayRange(x.ch.curFrom, x.ch.curTo)} against ${bytes(x.ch.prev)} a day over ${dayRange(x.ch.prevFrom, x.ch.prevTo)}${x.ch.leftOut.length ? ` · ${leftOutText(x.ch.leftOut)} left out (not measured or not final)` : ''}` },
-    h('span.mono.rp-ch-n', x.name),
+    h('span.mono.rp-ch-n', x.name,
+      own && x.ch.leftOut.length ? h('span.muted.rp-ch-left', ` · ${plural(x.ch.leftOut.length, 'day')} left out`) : null),
     h('span.rp-ch-bar', h('i', { style: { width: `${Math.max(2, (Math.abs(x.ch.change) / max) * 100)}%`, background: x.ch.change >= 0 ? more : less } })),
     h('span.n', bytes(x.ch.cur)),
     h('b.n', changePerDayText(x.ch.change)),
