@@ -3311,7 +3311,10 @@ await go('log-delay');
       await settleFor(400);
       ok(tabOf('live').getAttribute('aria-current') === 'page', 'live: the Live tab is not marked');
       const rangeIds = () => [...g('ld-range').querySelectorAll('button')].map((b) => b.dataset.range).join(',');
-      ok(rangeIds() === '5m,10m,30m,1h,3h,12h,custom', `live: the time range offers ${rangeIds()}`);
+      ok(rangeIds() === '5m,10m,30m,1h,3h,12h', `live: the time range offers ${rangeIds()}`);
+      // Up to 12h and nothing else (the owner, 0.3.105): no Custom, no From/To, no Apply.
+      ok(!g('ld-range').querySelector('[data-range="custom"]') && !g('ld-range-from') && !g('ld-range-to') && !g('ld-range-apply') && !/Custom/.test(g('ld-range').textContent),
+        'live: the time range still offers Custom or its dates');
       // Nothing is sent on arrival: no preflight, no measurement, no search, no tail.
       ok(esSince(n0).length === 0, `live: arriving sent ${esSince(n0).map((m) => `${m.method} ${m.path}`).join(', ')}`);
       ok(g('ld-live-empty') && /Nothing fetched yet/.test(g('ld-live-empty').textContent) && /Nothing runs until you press it/.test(g('ld-live-empty').textContent), 'live: the Delayed now card does not say nothing was fetched');
@@ -8976,7 +8979,7 @@ await settleFor(300);
           await waitFor(() => /^#\/log-delay\/live/.test(location.hash) && g('ld-range') && !g('ld-range-more'), 'log delay: Live did not draw its own range');
         };
         await toLive();
-        ok(liveIds() === '5m,10m,30m,1h,3h,12h,custom' && pressedId() === '1h', `log delay: Live's range reads ${liveIds()} with ${pressedId()} pressed (the boards' 7d leaked)`);
+        ok(liveIds() === '5m,10m,30m,1h,3h,12h' && pressedId() === '1h', `log delay: Live's range reads ${liveIds()} with ${pressedId()} pressed (the boards' 7d leaked)`);
         press(g('ld-range').querySelector('[data-range="10m"]')); await settleFor(200);
         press(doc.querySelector('.ld-tabs a[data-tab="summary"]'));
         await waitFor(() => ldView() === 'summary' && g('ld-range-more'), 'log delay: Summary did not draw after Live');
@@ -9465,6 +9468,17 @@ await settleFor(300);
     press(g('ld-range').querySelector('[data-range="3h"]')); await settleFor(200);
     const now2 = JSON.parse(window.localStorage.getItem(KEY) || 'null');
     ok(now2 && now2.boards && now2.boards.id === '7d' && now2.live && now2.live.id === '3h', `log delay ranges: a choice on Live logs keeps ${JSON.stringify(now2)}, not both ranges`);
+    // A Custom kept for Live by an earlier release (0.3.104 and before) opens Live on the default,
+    // 1h, with no dates; the boards keep their own Custom with its dates.
+    await go('overview');
+    const t1 = Date.now() - 2 * 3600000, t2 = Date.now() - 3600000;
+    window.localStorage.setItem(KEY, JSON.stringify({ boards: { id: 'custom', from: t1, to: t2 }, live: { id: 'custom', from: t1, to: t2 } }));
+    await go('log-delay');
+    await waitFor(() => g('ld-range') && g('ld-range-more'), 'log delay ranges: the Dashboard did not draw with a kept Custom');
+    ok(pressedId() === 'custom' && g('ld-range-from') && g('ld-range-to') && g('ld-range-apply'), `log delay ranges: the boards lost their kept Custom (${pressedId()})`);
+    await liveTab();
+    ok(pressedId() === '1h' && !g('ld-range').querySelector('[data-range="custom"]') && !g('ld-range-from') && !g('ld-range-apply'),
+      `log delay ranges: a Custom kept for Live reads ${pressedId()} on Live, not the default 1h without dates`);
   } finally {
     try { if (saved === null) window.localStorage.removeItem(KEY); else window.localStorage.setItem(KEY, saved); } catch (_) { /* gone */ }
     await go('overview');

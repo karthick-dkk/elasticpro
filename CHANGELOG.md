@@ -3,6 +3,7 @@
 ## 0.3.105
 
 - **Reports › Exports › Generated reports: no Download for a file the server has removed.** Report files are kept 7 days, but the job stays in the list longer, so older rows offered a Download that only answered "the file was removed (EP-206)". The list now says whether each file is still on the server (`fileKept`, the same check the download makes): a removed one shows "Removed · kept 7 days" with why and no button, and its status is no longer shown as a ready file. A file removed between the list and the press still gets the notice, and the row then changes to Removed. How long files are kept comes from the server (`keepFileDays`), in the card's subtitle too.
+- **Log Delay › Live: the time range is 5m · 10m · 30m · 1h · 3h · 12h only.** No Custom button, no From/To dates and no Apply on Live (the owner asked); Dashboard, Summary and Devices keep their Custom range. A browser that had kept a Custom range for Live opens it on the default, 1h.
 - **Generated reports: a log delay report is no longer labelled "Volume report".** The Report kind column took any kind it did not know, log delay among them, for the volume report; it now names it "Log delay report" (a mailed one "Mailed · Log delay report").
 
 ## 0.3.103

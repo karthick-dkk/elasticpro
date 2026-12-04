@@ -834,7 +834,7 @@ One tab, **Live** (`#/log-delay/live`), approved on the plan canvas: Dashboard �
 Live. **Nothing is fetched by default** — no preflight, measurement, log search, live tail or
 re-measure is sent on arrival, on a tab change, on a range change or by a timer; the empty states
 say so ("Nothing fetched yet … Nothing runs until you press it.", "Nothing searched yet …"). The
-time range is `LIVE_RANGES` (5m … 12h, Custom with From/To). The title bar's core Fetch now is not
+time range is `LIVE_RANGES` (5m … 12h; no Custom, no From/To since 0.3.105). The title bar's core Fetch now is not
 drawn on Live (Live's Fetch is the browser's).
 
 * **Delayed now** (`ui/js/logdelay/watch.js`): head "Delayed now" with what is shown ("4 of 412
@@ -905,13 +905,15 @@ drawn on Live (Live's Fetch is the browser's).
   choice is one for every tab, kept per browser (`elasticpro.logdelay.rangeShown`, read in a
   try/catch; shown until folded; 0.3.77). The range is one
   button group, in two sets that each keep their own choice (`core/log-range.js`; default 1h for
-  both, remembered per browser in one entry `{boards, live}`; Custom opens From / To in the
-  server's zone and Apply). **The boards** (Dashboard, Summary, Devices, the cluster and device
+  both, remembered per browser in one entry `{boards, live}`; on the boards Custom opens From /
+  To in the server's zone and Apply). **The boards** (Dashboard, Summary, Devices, the cluster and device
   views; `BOARD_RANGES`): `30m · 1h · 2h · 4h · 8h · 12h · More ▾ · Custom`, *More* a menu of
   `1d · 3d · 7d · 15d · 30d · 60d` — whole local days ending today (7d is today and the 6 days
   before; 1d is Today) — the button reading the day range chosen ("7d ▾", pressed). **Live**
   (`LIVE_RANGES`, measured from the browser, so nothing longer):
-  `5m · 10m · 30m · 1h · 3h · 12h · Custom`. A 30d board never becomes a 30-day live measurement.
+  `5m · 10m · 30m · 1h · 3h · 12h` and nothing else — no Custom, no dates (the owner, 0.3.105; a
+  Custom kept for Live by an earlier release reads as the default, 1h). A 30d board never becomes
+  a 30-day live measurement.
   A range kept from before there were two (one `{id}`) seeds both, each read in its own set: the
   shortest range that covers as much, else the set's longest (a 5m board is 30m, a 7d live tab is
   12h), said nowhere. Live reads its range as minutes; the boards ask the store
