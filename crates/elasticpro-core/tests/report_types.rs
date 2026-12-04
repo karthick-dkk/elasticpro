@@ -697,13 +697,24 @@ fn mail_text(m: &str) -> String {
 /// the evening before and just after midnight, so the hosts window's place falls on UTC day d1
 /// while its run, on the real clock, is given the days before today. `None` when the month or the
 /// zone cannot give that.
-async fn hosts_midnight_setup(tag: &str) -> Option<(Arc<Core>, GaugedServer, Arc<Mutex<Plan>>, TempDir, NaiveDate, NaiveDate, NaiveDate)> {
-    use chrono::Datelike;
+/// The two hosts retry tests' setup: a cluster with d1 and d2, and a hosts window whose place falls
+/// on UTC day d1 in this machine's zone, whatever it is — the window's local time is worked out
+/// from it (review round 4: never a silent return). `want`: those of d1, d2 in the month so far
+/// (on the 2nd, d2 is last month's and is not collected again).
+struct Midnight { c: Arc<Core>, es: GaugedServer, plan: Arc<Mutex<Plan>>, _dir: TempDir, t: NaiveDate, d1: NaiveDate, place: chrono::NaiveDateTime, want: Vec<NaiveDate> }
+
+async fn hosts_midnight_setup(tag: &str) -> Midnight {
+    use chrono::{Datelike, TimeZone, Timelike};
     let t = today();
-    if t.day() < 3 {
-        return None; // the month so far needs two finished days
-    }
     let (d1, d2) = (t - Duration::days(1), t - Duration::days(2));
+    let want: Vec<NaiveDate> = if t.day() == 2 { vec![d1] } else { vec![d1, d2] };
+    // A UTC hour on d1 whose local time is on d1 too, 08:00–20:59: away from the retry window
+    // (00:30–01:30) and the volume window, in any zone from UTC−12 to UTC+14.
+    let place = (0..24).filter_map(|h| {
+        let utc = d1.and_hms_opt(h, 0, 0).unwrap();
+        let local = chrono::Local.from_utc_datetime(&utc).naive_local();
+        (local.date() == d1 && (8..=20).contains(&local.hour())).then_some(local)
+    }).next().expect("a local hour on UTC day d1 in this zone");
     let fx: Fixture = Arc::new(Mutex::new(vec![
         (format!("logstash-linux-{}", dot(d1)), rows(2, Some("C1"), None)),
         (format!("logstash-linux-{}", dot(d2)), rows(2, Some("C1"), None)),
@@ -715,14 +726,11 @@ async fn hosts_midnight_setup(tag: &str) -> Option<(Arc<Core>, GaugedServer, Arc
     c.set_report_backoff_for_tests([0, 0, 0]);
     let p = c.handle(json!({ "type": "PRIME", "readOnly": true, "clusters": [{ "id": "prod", "url": es.url() }] })).await;
     assert_eq!(p["ok"], true, "{p}");
+    let hm = |d: chrono::NaiveDateTime| d.format("%H:%M").to_string();
     let w = c.handle(json!({ "type": "JOB_SETTINGS_SET", "overall": { "windows": {
-        "hosts": { "from": "22:00", "to": "23:30" }, "retry": { "from": "00:30", "to": "01:30" } } } })).await;
+        "hosts": { "from": hm(place), "to": hm(place + Duration::minutes(90)) }, "retry": { "from": "00:30", "to": "01:30" } } } })).await;
     assert_eq!(w["ok"], true, "{w}");
-    let utc_of = |l: chrono::NaiveDateTime| { use chrono::TimeZone; chrono::Local.from_local_datetime(&l).earliest().unwrap().naive_utc().date() };
-    if utc_of(at_on(d1, "22:00")) != d1 {
-        return None; // the place must fall on UTC day d1: a zone far from UTC moves it
-    }
-    Some((c, es, plan, dir, t, d1, d2))
+    Midnight { c, es, plan, _dir: dir, t, d1, place, want }
 }
 
 fn at_on(d: NaiveDate, hm: &str) -> chrono::NaiveDateTime {
@@ -736,9 +744,9 @@ fn at_on(d: NaiveDate, hm: &str) -> chrono::NaiveDateTime {
 /// given d1 too; it failed, and the retry window fetches d1 and d2.
 #[tokio::test]
 async fn the_hosts_retry_window_fetches_the_days_the_hosts_window_run_was_given() {
-    let Some((c, es, plan, _dir, t, d1, d2)) = hosts_midnight_setup("report-hosts-retry-given").await else { return };
+    let Midnight { c, es, plan, _dir, t, d1, place, want } = hosts_midnight_setup("report-hosts-retry-given").await;
     plan.lock().unwrap().cat_401 = true;
-    assert_eq!(c.hosts_tick_at(at_on(d1, "22:00")).await, vec!["prod".to_string()]);
+    assert_eq!(c.hosts_tick_at(place).await, vec!["prod".to_string()]);
     for _ in 0..400 {
         if hosts_runs(&c, "prod").await.iter().any(|r| r["endedAt"].is_u64()) {
             break;
@@ -751,25 +759,29 @@ async fn the_hosts_retry_window_fetches_the_days_the_hosts_window_run_was_given(
     assert_eq!(c.hosts_tick_at(at_on(t, "00:30")).await, vec!["prod".to_string()]);
     all_held(&c, "prod").await;
     let asked: Vec<String> = composites(&es).iter().map(|h| h.body.clone()).collect();
-    assert!(asked.iter().any(|b| b.contains(&dot(d2))), "d2: fetched in the retry");
-    assert!(asked.iter().any(|b| b.contains(&dot(d1))), "d1 was given to the hosts window's run (it started on UTC day {t}): fetched in the retry");
+    for d in &want {
+        assert!(asked.iter().any(|b| b.contains(&dot(*d))), "{d}: fetched in the retry");
+    }
+    assert!(want.contains(&d1) && asked.iter().any(|b| b.contains(&dot(d1))), "d1 was given to the hosts window's run (it started on UTC day {t}): fetched in the retry");
 }
 
 /// A cluster the hosts window never started this session (review round 3, item 8): the retry window
 /// gives it its own days, as the hosts window would have — the month so far — and nothing more.
 #[tokio::test]
 async fn a_cluster_the_hosts_window_never_started_gets_its_month_so_far_in_the_retry() {
-    let Some((c, es, _plan, _dir, t, d1, d2)) = hosts_midnight_setup("report-hosts-retry-never").await else { return };
+    let Midnight { c, es, t, want, _dir, .. } = hosts_midnight_setup("report-hosts-retry-never").await;
     assert_eq!(c.hosts_tick_at(at_on(t, "00:30")).await, vec!["prod".to_string()]);
     all_held(&c, "prod").await;
     let asked: Vec<String> = composites(&es).iter().map(|h| h.body.clone()).collect();
-    assert!(asked.iter().any(|b| b.contains(&dot(d2))) && asked.iter().any(|b| b.contains(&dot(d1))), "the month so far: d2 and d1");
+    assert!(want.iter().all(|d| asked.iter().any(|b| b.contains(&dot(*d)))), "the month so far: {want:?}");
     assert!(!asked.iter().any(|b| b.contains(&dot(t))), "never today, which is not over");
 }
 
 /// The hosts collection's next run for a caller who sees one cluster of three (security review
 /// 2026-12-04): only that cluster counts. Here it is switched off and the two it does not see
-/// lack days and are due now: the caller is told the next hosts window, never their time.
+/// lack days and are due now: the caller is given no time at all — none of the others', and not
+/// the next hosts window's either, which would not run theirs (review round 4; JOBS_LIST says
+/// "switched off for the clusters you see", tests/volume.rs).
 #[tokio::test]
 async fn the_hosts_next_run_counts_only_the_clusters_the_caller_sees() {
     let fx: Fixture = Arc::new(Mutex::new(vec![(format!("logstash-linux-{}", dot(today() - Duration::days(1))), rows(2, Some("C1"), None))]));
@@ -782,9 +794,9 @@ async fn the_hosts_next_run_counts_only_the_clusters_the_caller_sees() {
     assert_eq!(p["ok"], true, "{p}");
     let at = local_at("06:55");
     let all = c.hosts_next_at_for_tests(at).unwrap();
-    let seen = c.hosts_next_at_seen_for_tests(at, &["a"]).unwrap();
-    assert!(all < seen, "b and c run before tomorrow's window: {all}");
-    assert_eq!(seen, local_at("05:00") + chrono::Duration::days(1), "a alone: nothing to run, the next hosts window — not b's or c's time");
+    assert!(all < local_at("05:00") + chrono::Duration::days(1), "b and c run before tomorrow's window: {all}");
+    assert_eq!(c.hosts_next_at_seen_for_tests(at, &["a"]), None, "a alone, switched off: no time — not b's or c's, not the next window's");
+    assert!(c.hosts_next_at_seen_for_tests(at, &["a", "b"]).is_some_and(|t| t < local_at("05:00") + chrono::Duration::days(1)), "b seen: its time");
 }
 
 /// One cluster answering 429 among two: its own controller halves, the other's does not, and the

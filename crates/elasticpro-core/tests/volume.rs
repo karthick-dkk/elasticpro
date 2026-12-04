@@ -1025,6 +1025,10 @@ async fn the_retry_window_asks_only_what_failed() {
 /// backfill day, however many are missing, and the backfill's status stays as the last daily run left it.
 #[tokio::test]
 async fn the_retry_window_never_backfills() {
+    // The IST run (`…_in_ist`): the zone must really be +05:30, or it would pass as UTC (review round 4).
+    if std::env::var("EP_TZ_CHILD").is_ok() {
+        assert_eq!(chrono::Local::now().offset().local_minus_utc(), 19_800, "TZ=Asia/Kolkata did not take (no zoneinfo?): this would run as UTC");
+    }
     let t = today();
     let day = |n: i64| t - Duration::days(n);
     let listing: Listing = Arc::new(Mutex::new((0..=11).map(|n| (format!("logstash-linux-{}", dot(day(n))), 100)).collect()));
@@ -1284,6 +1288,66 @@ async fn an_unreachable_cluster_is_skipped_not_failed() {
     assert_eq!(c.volume_tick_at(local(t, "08:00")).await, vec!["prod".to_string()]);
     settle(&c, "prod").await;
     assert!(srv.connections() > 0);
+}
+
+/// JOBS_LIST for a caller who sees one cluster of three (review round 4): the unreachable card,
+/// its skips and catch-up, the runs' per-cluster errors and the next-run notes are of that cluster
+/// only; with its hosts collection switched off the hosts job says so, never another cluster's
+/// time or the next window's. Once it answers again its skip leaves the card and stays on its run.
+#[tokio::test]
+async fn jobs_list_for_a_caller_who_sees_one_cluster_of_three() {
+    use elasticpro_core::auth::{Caller, Role};
+    let t = today();
+    let listing: Listing = Arc::new(Mutex::new(vec![(format!("logstash-linux-{}", dot(t - Duration::days(1))), 10)]));
+    let srv = cluster(listing, false).await;
+    let dir = TempDir::new("volume-jobs-limited");
+    let c = Core::new_with_rounds(Some(dir.0.clone()), Edition::Hosted, 1);
+    let admin = Caller { name: "root".into(), role: Role::Admin, must_change: false, scope: None, play: None };
+    let p = c.handle_as(json!({ "type": "PRIME", "readOnly": true, "clusters": [
+        { "id": "alpha", "name": "Alpha", "url": srv.url(), "zabbixGroups": ["G1"], "collection": { "hosts": false } },
+        { "id": "bravo", "name": "Bravo", "url": srv.url(), "zabbixGroups": ["G2"] },
+        { "id": "charlie", "name": "Charlie", "url": srv.url(), "zabbixGroups": ["G2"] }] }), Some(admin.clone())).await;
+    assert_eq!(p["ok"], true, "{p}");
+    let since = elasticpro_core::fleet::now_ms() - 3_600_000;
+    c.reach_set_for_tests("alpha", Some(since));
+    c.reach_set_for_tests("bravo", Some(since));
+    assert_eq!(c.volume_tick_at(local(t, "03:59")).await, vec!["charlie".to_string()], "the two unreachable are skipped");
+    settle(&c, "charlie").await;
+    let me = Caller { name: "ops@zabbix".into(), role: Role::User, must_change: false, scope: Some(vec!["G1".into()]), play: None };
+    let list = |who: Caller| { let c = c.clone(); async move { c.handle_as(json!({ "type": "JOBS_LIST", "limit": 100 }), Some(who)).await } };
+    let l = list(me.clone()).await;
+    assert_eq!(l["ok"], true, "{l}");
+    let text = l.to_string();
+    assert!(!text.contains("bravo") && !text.contains("Bravo") && !text.contains("charlie") && !text.contains("Charlie"), "nothing of the others: {l}");
+    // The card: alpha only, its skip, what the skip costs from its settings.
+    let u = l["unreachable"].as_array().unwrap();
+    assert_eq!(u.len(), 1, "{l}");
+    assert_eq!((&u[0]["cluster"], &u[0]["unreachableSince"], &u[0]["skipped"]), (&json!("alpha"), &json!(since), &json!(["volume.daily"])), "{l}");
+    assert_eq!(u[0]["catchUp"]["volume.daily"]["yes"], json!(true), "{l}");
+    assert!(u[0]["catchUp"]["volume.daily"]["text"].as_str().unwrap().contains("or the retry window for its own three days"), "{l}");
+    // The runs it reads: alpha's skip, its per-cluster error, held on the card.
+    let runs: Vec<&Value> = l["runs"].as_array().unwrap().iter().filter(|r| r["jobId"] == json!("volume.daily")).collect();
+    assert!(!runs.is_empty() && runs.iter().all(|r| r["clusters"] == json!(["alpha"])), "only alpha's runs: {l}");
+    let skip = runs.iter().find(|r| r["unreachable"].as_array().is_some_and(|a| !a.is_empty())).unwrap_or_else(|| panic!("alpha's skip: {l}"));
+    assert_eq!(skip["clusterErrors"][0]["cluster"], json!("alpha"), "{skip}");
+    assert!(skip["clusterErrors"][0]["text"].as_str().unwrap().contains("unreachable since"), "{skip}");
+    assert_eq!(skip["saidOnCard"], json!(["alpha"]), "{skip}");
+    // The next-run notes: hosts is off for the one cluster it sees.
+    let job = |l: &Value, id: &str| l["jobs"].as_array().unwrap().iter().find(|j| j["id"] == json!(id)).cloned().unwrap();
+    let hosts = job(&l, "hosts.collect");
+    assert_eq!(hosts["state"]["nextRunAt"], Value::Null, "{hosts}");
+    assert_eq!(hosts["state"]["nextRunNote"], json!("hosts collection is switched off for the clusters you see (Edit cluster › Collection)"), "{hosts}");
+    // An administrator sees all three: both down, and a hosts time (bravo and charlie collect).
+    let all = list(admin.clone()).await;
+    assert_eq!(all["unreachable"].as_array().map(Vec::len), Some(2), "{all}");
+    assert!(job(&all, "hosts.collect")["state"]["nextRunAt"].is_i64(), "{all}");
+    // Alpha answers again: off the card, and its skip is said on its run with what became of it.
+    c.reach_set_for_tests("alpha", None);
+    let l = list(me).await;
+    assert_eq!(l["unreachable"], json!([]), "{l}");
+    let skip = l["runs"].as_array().unwrap().iter().find(|r| r["jobId"] == json!("volume.daily") && r["unreachable"].as_array().is_some_and(|a| !a.is_empty()))
+        .unwrap_or_else(|| panic!("{l}")).clone();
+    assert_eq!((&skip["saidOnCard"], &skip["unreachable"][0]["after"]), (&json!([]), &json!("answering now")), "{skip}");
 }
 
 /// Skipped only when confirmed down (review finding, owner's decision 2026-12-04): one failed probe,

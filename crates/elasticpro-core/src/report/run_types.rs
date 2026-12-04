@@ -874,11 +874,24 @@ impl Core {
     /// window still to come, else the retry window when a cluster still lacks days, else the next
     /// hosts window (`jobs::windows`). Never a time outside them. `None` off hosted.
     /// Only the clusters the caller sees (`sees`) count (security review 2026-12-04).
-    pub(crate) fn hosts_next_at(&self, sees: impl Fn(&str) -> bool) -> Option<i64> {
+    /// `Err` with the note when every cluster the caller sees has the hosts collection switched off
+    /// (review round 4): no run will happen for them, so no window's time is given — "for the
+    /// clusters you see" to a caller limited to some (`limited`), never a claim about the rest.
+    pub(crate) fn hosts_next_at(&self, sees: impl Fn(&str) -> bool, limited: bool) -> Result<Option<i64>, String> {
         if !self.edition().schedules() {
-            return None;
+            return Ok(None);
         }
-        self.hosts_next_local(vsched::local_now(), &sees).and_then(vsched::local_to_ms)
+        if self.hosts_off_for_all(&sees) {
+            return Err(if limited { "hosts collection is switched off for the clusters you see (Edit cluster › Collection)".into() }
+                       else { "hosts collection is switched off for every cluster (Edit cluster › Collection)".into() });
+        }
+        Ok(self.hosts_next_local(vsched::local_now(), &sees).and_then(vsched::local_to_ms))
+    }
+
+    /// Every cluster `sees` lets through has the hosts collection switched off (and there is one).
+    fn hosts_off_for_all(&self, sees: &dyn Fn(&str) -> bool) -> bool {
+        let seen: Vec<String> = self.spread_members().into_iter().filter(|m| sees(&m.id)).map(|m| m.id).collect();
+        !seen.is_empty() && seen.iter().all(|id| !self.collection_for(id).on(crate::collection::Switch::Hosts))
     }
 
     /// `hosts_next_at` at local time `local`, whatever the edition. Tests.
@@ -897,8 +910,12 @@ impl Core {
     /// lacks nothing (`hosts_wanted` empty) is done for the session whether or not this process
     /// tried it (the tries are the worker's, `hosts_attempts`, and another role reads none); one
     /// tried this session is done too. The earliest of them; with nothing anywhere to fetch, the
-    /// next hosts window's opening — never "now" for a run that will not happen.
+    /// next hosts window's opening — never "now" for a run that will not happen. None when every
+    /// cluster seen is switched off: no window runs them (`hosts_next_at` says why).
     fn hosts_next_local(&self, local: NaiveDateTime, sees: &dyn Fn(&str) -> bool) -> Option<NaiveDateTime> {
+        if self.hosts_off_for_all(sees) {
+            return None;
+        }
         let win = self.job_windows();
         let members = self.spread_members();
         let today = vsched::utc_day(now_ms());

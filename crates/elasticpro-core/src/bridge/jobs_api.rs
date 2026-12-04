@@ -212,9 +212,10 @@ impl Core {
                 Err(e) => (None, Some(format!("not known: {e}"))),
             },
             NextRun::HostsDaily if view.visible.as_ref().is_some_and(|v| v.is_empty()) => none("no cluster you can see is collected"),
-            NextRun::HostsDaily => match self.hosts_next_at(|id| view.sees(id)) {
-                Some(t) => (Some(t), None),
-                None => none("not known: the hosts schedule's time does not exist today (a clock change)"),
+            NextRun::HostsDaily => match self.hosts_next_at(|id| view.sees(id), view.visible.is_some()) {
+                Ok(Some(t)) => (Some(t), None),
+                Ok(None) => none("not known: the hosts schedule's time does not exist today (a clock change)"),
+                Err(why) => (None, Some(why)),
             },
             NextRun::MailedSchedule => {
                 let kind = d.report.unwrap_or_default();

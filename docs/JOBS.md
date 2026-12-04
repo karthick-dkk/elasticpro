@@ -380,8 +380,12 @@ A running job's `state` also has `allocation` (`null` while it does not run):
   cluster's own, by name ("prod: …; edge: …") (`volume::run::next_run_summary`). Both jobs'
   time and note come from the clusters the caller sees only (security review 2026-12-04): a
   caller who sees some clusters is told "… (all N clusters you see)", never about the others; one
-  who sees none, "no cluster you can see is collected". `JOBS_LIST.unreachable` and each run's
-  `unreachable` and `clusterErrors` are filtered the same way.
+  who sees none, "no cluster you can see is collected". When every cluster the caller sees has
+  the hosts collection switched off, the hosts job has no time and says "hosts collection is
+  switched off for the clusters you see (Edit cluster › Collection)" ("… for every cluster" to one
+  who sees all) — never the next hosts window's opening, which would not run theirs (review
+  round 4). `JOBS_LIST.unreachable` and each run's `unreachable` and `clusterErrors` are filtered
+  the same way.
 - `process`: what is already sampled (docs/HEALTH.md), never sampled for this answer. A figure
   not read yet is null. `worker` in role `all` is `{state: "not_deployed"}`; in role core it is
   the worker's last heartbeat (`state` `up`, `late`, `down`, `missing`, `version`, `unreadable`).
