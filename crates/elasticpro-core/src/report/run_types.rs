@@ -822,17 +822,40 @@ impl Core {
         missing
     }
 
-    /// The UTC day before which the hosts window's run of `session` gave `id` its days: the UTC day
-    /// at its place in that window (the run collects the days that are over, `d < today`).
-    fn hosts_given_before(&self, win: &windows::Windows, session: NaiveDate, members: &[crate::jobs::spread::Member], id: &str) -> NaiveDate {
-        let at = windows::place(session.and_time(win.hosts.from), &win.hosts, members, id);
-        vsched::local_to_ms(at).map(vsched::utc_day).unwrap_or(session)
+    /// The UTC day before which the hosts window's run of `session` gave `id` its days, as that run
+    /// recorded it when it started (`ClusterState::hosts_given`); `None` when the hosts window never
+    /// started it this session.
+    fn hosts_given_before(&self, session: NaiveDate, id: &str) -> Option<NaiveDate> {
+        let st = self.volume.store.as_ref()?.read_state(id);
+        st.hosts_given.filter(|g| g.session == day_key(session))
+            .and_then(|g| NaiveDate::parse_from_str(&g.before, "%Y-%m-%d").ok())
+    }
+
+    /// The hosts window's run of `session` starts `id` with the days before `today`: recorded, the
+    /// latest try's day kept (`hosts_given_before`).
+    fn hosts_mark_given(&self, session: NaiveDate, id: &str, today: NaiveDate) {
+        let Some(store) = self.volume.store.as_ref() else { return };
+        let (session, before) = (day_key(session), day_key(today));
+        let r = store.update_state(id, |st| match &mut st.hosts_given {
+            Some(g) if g.session == session => {
+                if g.before < before {
+                    g.before = before.clone();
+                }
+            }
+            _ => st.hosts_given = Some(crate::volume::store::HostsGiven { session: session.clone(), before: before.clone() }),
+        });
+        if let Err(e) = r {
+            tracing::warn!(cluster = %id, error = %e, "volume by host: the days given could not be recorded");
+        }
     }
 
     /// What the retry window fetches for `id` (owner's rule, review 2026-12-04: 08:00–09:00 fetches
     /// only what failed): the days the session's hosts-window run was given (before
-    /// `given_before`) and did not finish, and the one held day to settle, final since 05:30 IST —
-    /// never another missing day of the month; those wait for the next hosts window.
+    /// `given_before`, `hosts_given_before`) and did not finish, and the one held day to settle,
+    /// final since 05:30 IST — never another missing day of the month; those wait for the next
+    /// hosts window. A cluster the hosts window never started this session (its heavy-job hours,
+    /// unreachable, busy) is given its own days as that window would have: the month so far
+    /// (`given_before` = today).
     fn hosts_retry_wanted(&self, id: &str, today: NaiveDate, days: &[NaiveDate], tries: u32, now: i64, given_before: NaiveDate) -> Vec<NaiveDate> {
         let mut out: Vec<NaiveDate> = self.hosts_missing(id, days, now).into_iter().filter(|d| *d < given_before).collect();
         if tries < 2 {
@@ -883,7 +906,7 @@ impl Core {
             let lacks = !self.hosts_wanted(&m.id, today, &days, 0, now).is_empty();
             let done = |session: NaiveDate| !lacks || tries(&day_key(session)) >= TICK_ATTEMPTS;
             let wants = |session: NaiveDate, _: NaiveDateTime| tries(&format!("{} retry", day_key(session))) < TICK_ATTEMPTS
-                && !self.hosts_retry_wanted(&m.id, today, &days, 0, now, self.hosts_given_before(&win, session, &members, &m.id)).is_empty();
+                && !self.hosts_retry_wanted(&m.id, today, &days, 0, now, self.hosts_given_before(session, &m.id).unwrap_or(today)).is_empty();
             // A failed try's next one, in the window it is in: 15 min after it.
             let retry_at = att.as_ref().filter(|(k, n, _)| Some(k) == key_now.as_ref() && *n > 0)
                 .and_then(|(_, _, at)| windows::local_in(&chrono::Local, at + RETRY_WAIT_MS));
@@ -994,7 +1017,7 @@ impl Core {
             // the day to settle (`hosts_retry_wanted`) — never another missing day of the month.
             let missing = match retry {
                 false => self.hosts_wanted(&id, today, &days, tries, now),
-                true => self.hosts_retry_wanted(&id, today, &days, tries, now, self.hosts_given_before(&win, session, &members, &id)),
+                true => self.hosts_retry_wanted(&id, today, &days, tries, now, self.hosts_given_before(session, &id).unwrap_or(today)),
             };
             if missing.is_empty() {
                 self.reports.hosts_quiet.lock().remove(&id);
@@ -1044,6 +1067,10 @@ impl Core {
                 }
             }
             self.reports.hosts_quiet.lock().remove(&id);
+            // What the retry window may fetch again: the days this run is given (`hosts_given_before`).
+            if !retry {
+                self.hosts_mark_given(session, &id, today);
+            }
             let s = self.volume_resolve(raw.as_ref(), Some(&id), None).settings;
             self.hosts_start(id.clone(), s, missing, true, crate::jobs::Trigger::Timer, crate::jobs::RunMeta::default(), until);
             started.push(id);

@@ -80,6 +80,21 @@ pub struct ClusterState {
     /// second one for the same day replaces the first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity_session: Option<String>,
+    /// The hosts window's run of this cluster (review round 3, 2026-12-04): its session
+    /// (`YYYY-MM-DD`) and the UTC day its days were given before — the run collects the month's days
+    /// that are over, `d < before`, as the clock stood when it started; the latest try's when it was
+    /// tried more than once. What the retry window may fetch (docs/JOBS.md "Windows"). `None`, or
+    /// another session: the hosts window never started it this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosts_given: Option<HostsGiven>,
+}
+
+/// `ClusterState::hosts_given`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostsGiven {
+    pub session: String,
+    pub before: String,
 }
 
 impl ClusterState {

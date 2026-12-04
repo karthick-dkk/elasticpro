@@ -633,10 +633,15 @@ Settings page and the mails' waits alike.
   backfills, and leaves the backfill's status (`ClusterState.backfill`) as the last daily run set
   it (`CollectOpts.retryDays`). For `hosts.collect` (owner's rule, review 2026-12-04), only what
   failed: the days the session's hosts-window run was given and did not finish — the month's
-  missing days before the UTC day of the cluster's place in that window
-  (`hosts_retry_wanted`) — and the one held day to settle, final since 05:30. Never another
-  missing day of the month: a day that ended after the hosts window's run waits for the next
-  hosts window. Once per cluster per window session (`ClusterState.retried`; the hosts
+  missing days before the UTC day on the clock when that run started, recorded then
+  (`ClusterState.hostsGiven`, the latest try's; review round 3: not worked out again from the
+  window's place, which may fall on the UTC day before) (`hosts_retry_wanted`) — and the one held
+  day to settle, final since 05:30. Never another missing day of the month: a day that ended after
+  the hosts window's run waits for the next hosts window.
+- **A cluster the main window never started** (its heavy-job hours, unreachable or busy then;
+  review round 3) gets in the retry window its own days only, as its main window would have
+  given them: for `volume.daily` the run's own three days (b above), never a backfill; for
+  `hosts.collect` the month so far (no `hostsGiven` for the session: given before today). Once per cluster per window session (`ClusterState.retried`; the hosts
   collection: three tries, as in its own window).
 - **Sessions.** A window is named by the date it opens (a window may cross midnight). Each
   session has its own tries (`dayTries`, keyed `"YYYY-MM-DD"` or `"YYYY-MM-DD retry"`): a failed

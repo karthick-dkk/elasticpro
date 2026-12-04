@@ -909,6 +909,32 @@ async fn heavy_hours_narrow_the_window() {
     assert!(c.volume_tick_at(local(t, "04:30")).await.is_empty(), "once a window");
 }
 
+/// A cluster the volume window never started (here its heavy-job hours are 08–09 only; review
+/// round 3, item 8): the retry window runs its own days — today, yesterday, the day before — and
+/// no backfill, however many days are missing.
+#[tokio::test]
+async fn a_cluster_the_volume_window_never_started_gets_only_its_own_days_in_the_retry() {
+    let t = today();
+    let day = |n: i64| t - Duration::days(n);
+    let listing: Listing = Arc::new(Mutex::new((0..=11).map(|n| (format!("logstash-linux-{}", dot(day(n))), 100)).collect()));
+    let srv = cluster(listing, true).await;
+    let dir = TempDir::new("volume-never-started");
+    let c = Core::new_with_rounds(Some(dir.0.clone()), Edition::Portable, 1);
+    let r = c.handle(json!({ "type": "PRIME", "readOnly": true, "clusters": [
+        { "id": "prod", "url": srv.url(), "collection": { "heavyHours": { "from": 8, "to": 9 } } }] })).await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    assert!(c.volume_tick_at(local(t, "03:00")).await.is_empty(), "outside its hours: the volume window does not start it");
+    assert_eq!(srv.connections(), 0);
+    assert_eq!(c.volume_tick_at(local(t, "08:00")).await, vec!["prod".to_string()]);
+    settle(&c, "prod").await;
+    for n in 1..=2 {
+        assert_eq!(searches_for(&srv, day(n)), 1, "d{n}: its own day");
+    }
+    for n in 3..=11 {
+        assert_eq!(searches_for(&srv, day(n)), 0, "d{n}: a backfill day, never in the retry window");
+    }
+}
+
 /// Heavy-job hours that miss every window (22–02 against 03–05 and 08–09): the run is never moved
 /// outside its windows (0.3.104: no more `Shift`). One deferred run says the cluster is not
 /// collected in the window; nothing is asked at 22:00 either. Collect now is the way.
