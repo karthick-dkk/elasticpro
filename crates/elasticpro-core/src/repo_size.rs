@@ -18,9 +18,10 @@
 //! reads "at least" on direct evidence that it is short (`repo_figure`), each with its own
 //! reason — among them a snapshot in the middle that a Measure saw and a later Measure found
 //! deleted (`apply_listing`). Its limit, said wherever the figure is: after a snapshot in the
-//! middle was deleted before ElasticPro first measured, or an index was deleted and created again
-//! under the same name, the figure can be short without a sign (the statistics name shards by
-//! index name, and show only what the kept snapshots reference).
+//! middle was deleted before any Measure had listed it (before the first Measure, or taken and
+//! deleted between two), or an index was deleted and created again under the same name, the
+//! figure can be short without a sign (the statistics name shards by index name, and show only
+//! what the kept snapshots reference).
 //!
 //! "Oldest first" is by each snapshot's start in milliseconds as its `_status` answer gives it
 //! (`start_time_in_millis`), else the listing's start in seconds. Snapshots that tie are taken in
@@ -154,20 +155,41 @@ impl Snap {
         self.measured() && (self.per_shard || self.no_shards)
     }
 
-    /// Where it stands oldest first: its start in ms from `_status`, else the listing's (whole
-    /// seconds); none last.
+    /// When it may have started, epoch ms, first and last (`start_span`).
+    pub fn span(&self) -> (i64, i64) {
+        start_span(self.start, self.start_ms)
+    }
+
+    /// Where it stands oldest first: the earliest it may have started (`span`); none last.
     pub fn order_key(&self) -> i64 {
-        self.start_ms.or(self.start).unwrap_or(i64::MAX)
+        self.span().0
     }
 }
 
-/// Whether two snapshots' starts cannot tell which came first: the same millisecond, or, where
-/// either is known only to the second (the listing's), the same second.
-fn tie(a: &Snap, b: &Snap) -> bool {
-    match (a.start_ms, b.start_ms) {
-        (Some(x), Some(y)) => x == y,
-        _ => a.order_key().div_euclid(1000) == b.order_key().div_euclid(1000),
+/// When a snapshot may have started, epoch ms, first and last: its `_status` start
+/// (`start_time_in_millis`) to the millisecond; else the listing's whole second, any millisecond
+/// of it; none: last of all. Where the two disagree by more than a second (not checked against a
+/// real cluster; docs/HANDBOOK.md "Snapshot sizes") neither is trusted: it may have started
+/// anywhere between them. Two snapshots whose spans meet may have started in either order: they
+/// tie (`tied_runs`).
+pub fn start_span(start: Option<i64>, start_ms: Option<i64>) -> (i64, i64) {
+    match (start, start_ms) {
+        (Some(s), Some(ms)) if (ms - s).abs() > 1000 => (ms.min(s), ms.max(s.saturating_add(999))),
+        (_, Some(ms)) => (ms, ms),
+        (Some(s), None) => (s, s.saturating_add(999)),
+        (None, None) => (i64::MAX, i64::MAX),
     }
+}
+
+/// Over spans in order of their first millisecond: whether each ties with the one before it, a
+/// run of ties being every snapshot whose span meets the run's so far (not one neighbour only).
+fn tied_runs(spans: &[(i64, i64)]) -> Vec<bool> {
+    let mut reach = i64::MIN;
+    spans.iter().enumerate().map(|(i, &(lo, hi))| {
+        let tied = i > 0 && lo <= reach;
+        reach = if tied { reach.max(hi) } else { hi };
+        tied
+    }).collect()
 }
 
 /// A snapshot a Measure knew, found deleted by a later one while an older snapshot of its
@@ -179,12 +201,12 @@ fn tie(a: &Snap, b: &Snap) -> bool {
 #[serde(rename_all = "camelCase", default)]
 pub struct Deleted {
     pub name: String,
-    /// Its order key (`Snap::order_key`) when it was kept.
+    /// The earliest it may have started (`Snap::span`) when it was kept.
     pub start: i64,
     /// The kept snapshots either side of it when it was found gone.
     pub before: String,
     pub after: String,
-    /// The newest order key listed when it was found gone.
+    /// The latest any snapshot listed when it was found gone may have started.
     pub until: i64,
 }
 
@@ -197,6 +219,9 @@ pub struct Repo {
     /// The fs location, or bucket/base_path, from the repository's settings.
     #[serde(rename = "where", default, skip_serializing_if = "Option::is_none")]
     pub where_: Option<String>,
+    /// The endpoint and named client it is reached through (`repo_via`), when said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
     /// Registered read-only on this cluster (`settings.readonly`, or a `url` repository, which
     /// is always read-only): another cluster writes to it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -388,6 +413,18 @@ pub fn repo_where(settings: &Value) -> Option<String> {
     s("url").or_else(|| s("path")).map(String::from)
 }
 
+/// The service a repository is reached through, from its settings: its `endpoint` (case and a
+/// trailing `/` aside) and its named `client` ("default" is the same as none). The same bucket and
+/// base path through another endpoint or client may be another store, so another place
+/// (`place_key`). `None` when neither is said. The pages' rule is the same (`ui/js/core/volume.js`
+/// repoVia).
+pub fn repo_via(settings: &Value) -> Option<String> {
+    let s = |k: &str| settings.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("");
+    let endpoint = s("endpoint").to_ascii_lowercase().trim_end_matches('/').to_string();
+    let client = if s("client").eq_ignore_ascii_case("default") { "" } else { s("client") };
+    (!endpoint.is_empty() || !client.is_empty()).then(|| format!("{endpoint}|{client}"))
+}
+
 /// `settings.readonly`, as Elasticsearch gives it (a string, or a boolean).
 fn repo_readonly(settings: &Value) -> bool {
     match settings.get("readonly") {
@@ -403,6 +440,7 @@ pub struct Registered {
     pub name: String,
     pub kind: String,
     pub where_: Option<String>,
+    pub via: Option<String>,
     pub readonly: bool,
 }
 
@@ -419,6 +457,7 @@ pub fn parse_repos(v: &Value) -> Result<Vec<Registered>, String> {
             readonly: kind.eq_ignore_ascii_case("url") || settings.is_some_and(repo_readonly),
             kind,
             where_: settings.and_then(repo_where),
+            via: settings.and_then(repo_via),
         }
     }).collect())
 }
@@ -575,22 +614,26 @@ pub fn fail_kind(res: &Value) -> FailKind {
 /// is a different snapshot: its entry starts unmeasured. (`_cat/snapshots` has no uuid column,
 /// so the start time is what tells them apart.) Returns how many entries were pruned.
 ///
-/// A snapshot found gone while an older kept snapshot still holds one of its shards (`book`, the
-/// repository's per-shard sizes as `name` keeps them; without them, any older kept snapshot) was
-/// deleted in the middle, not by retention from the oldest end: its files may still be held by
-/// the snapshots after it, and their statistics do not show them. It is kept in `deleted` — the
-/// figure reads "at least" — until every snapshot that started after it is gone.
+/// A snapshot found gone that uploaded to a shard (incremental above 0) an older kept snapshot
+/// still holds (`book`, the repository's per-shard sizes as `name` keeps them; without them, any
+/// older kept snapshot) was deleted in the middle, not by retention from the oldest end: what it
+/// uploaded may still be held by the snapshots after it, and their statistics do not show it. One
+/// that uploaded nothing to such a shard (a daily beside a pinned old snapshot that holds
+/// `.kibana`) freed nothing a later one holds unseen there. It is kept in `deleted` — the figure
+/// reads "at least" — until every snapshot that may have started after it is gone. Starts are
+/// compared as spans (`Snap::span`): one known only to the second may have started at any
+/// millisecond of it, so it counts as after.
 pub fn apply_listing(repo: &mut Repo, listed: &[Listed], book: &ShardBook, name: &str) -> usize {
-    let old: Vec<(String, i64)> = kept_oldest_first(repo).into_iter().map(|(n, s)| (n.clone(), s.order_key())).collect();
+    let old: Vec<(String, (i64, i64))> = kept_oldest_first(repo).into_iter().map(|(n, s)| (n.clone(), s.span())).collect();
     let mut next: BTreeMap<String, Snap> = BTreeMap::new();
     let mut running = 0;
-    // Order keys of what the listing names now, running ones too (they start after what is kept).
-    let mut now_keys: Vec<(i64, String)> = vec![];
+    // When what the listing names now may have started, running ones too.
+    let mut now_spans: Vec<((i64, i64), String)> = vec![];
     let mut stays: std::collections::HashSet<String> = Default::default();
     for l in listed {
         if l.running() {
             running += 1;
-            now_keys.push((l.start.unwrap_or(i64::MAX), l.id.clone()));
+            now_spans.push((start_span(l.start, None), l.id.clone()));
             continue;
         }
         let mut s = match repo.snapshots.remove(&l.id) {
@@ -605,35 +648,40 @@ pub fn apply_listing(repo: &mut Repo, listed: &[Listed], book: &ShardBook, name:
         if l.start.is_some() {
             s.start = l.start;
         }
-        now_keys.push((s.order_key(), l.id.clone()));
+        now_spans.push((s.span(), l.id.clone()));
         next.insert(l.id.clone(), s);
     }
     // What is left in the old map is what the listing no longer names.
     let pruned = repo.snapshots.len();
-    let shards = |sn: &str| book.get(name, sn).map(|f| f.iter().map(|e| e.0).collect::<std::collections::HashSet<u32>>());
-    for (i, (gone, key)) in old.iter().enumerate() {
+    // The shards a snapshot uploaded to (incremental above 0); `None`: its figures are not kept.
+    let uploaded = |sn: &str| book.get(name, sn).map(|f| f.iter().filter(|e| e.1 > 0).map(|e| e.0).collect::<std::collections::HashSet<u32>>());
+    for (i, (gone, (lo, _))) in old.iter().enumerate() {
         if stays.contains(gone) {
             continue;
         }
-        // Retention takes the oldest first: gone with nothing older kept that shares a shard is that.
-        let mine = shards(gone.as_str());
+        let mine = uploaded(gone.as_str());
+        if mine.as_ref().is_some_and(|m| m.is_empty()) {
+            continue;
+        }
+        // Retention takes the oldest first: gone with nothing older kept holding a shard it
+        // uploaded to is that.
         let before = old[..i].iter().rev().filter(|(n, _)| stays.contains(n)).find(|(n, _)| match (&mine, book.get(name, n)) {
             (Some(m), Some(f)) => f.iter().any(|e| m.contains(&e.0)),
             _ => true,
         });
-        let after = now_keys.iter().filter(|(k, n)| *k >= *key && n != gone).min();
+        let after = now_spans.iter().filter(|((_, hi), n)| *hi >= *lo && n != gone).min_by(|a, b| a.0.0.cmp(&b.0.0).then(a.1.cmp(&b.1)));
         if let (Some((b, _)), Some((_, a))) = (before, after) {
-            if !repo.deleted.iter().any(|d| d.name == *gone && d.start == *key) {
-                let until = now_keys.iter().map(|(k, _)| *k).max().unwrap_or(i64::MAX);
-                repo.deleted.push(Deleted { name: gone.clone(), start: *key, before: b.clone(), after: a.clone(), until });
+            if !repo.deleted.iter().any(|d| d.name == *gone && d.start == *lo) {
+                let until = now_spans.iter().map(|((_, hi), _)| *hi).max().unwrap_or(i64::MAX);
+                repo.deleted.push(Deleted { name: gone.clone(), start: *lo, before: b.clone(), after: a.clone(), until });
             }
         }
     }
-    // A deletion stops mattering once every snapshot that started after it, of those listed when
-    // it was found gone, is gone too (the same second counts as after: the listing's start is in
-    // whole seconds).
-    repo.deleted.retain(|d| now_keys.iter().any(|(k, n)| *k >= d.start.div_euclid(1000) * 1000
-        && *k <= d.until.div_euclid(1000).saturating_mul(1000).saturating_add(999) && *n != d.name));
+    // A deletion stops mattering once every snapshot that may have started after it, of those
+    // listed when it was found gone, is gone too (a record of an older version kept its keys in
+    // whole seconds: the second of `until` counts whole).
+    repo.deleted.retain(|d| now_spans.iter().any(|((lo, hi), n)| *hi >= d.start
+        && *lo <= d.until.div_euclid(1000).saturating_mul(1000).saturating_add(999) && *n != d.name));
     repo.snapshots = next;
     repo.in_progress = running;
     repo.error = None;
@@ -701,7 +749,7 @@ pub type ShardFig = (u32, u64, u64);
 type SnapFigs = BTreeMap<String, Vec<ShardFig>>;
 
 /// The per-shard figure over a repository's measured snapshots (oldest first; `tied[i]`: the
-/// i-th ties with the one before it, `tie`), and the evidence that it is short: a snapshot
+/// i-th ties with the run before it, `tied_runs`), and the evidence that it is short: a snapshot
 /// referencing more files that were in the repository before it (total − incremental) than the
 /// kept snapshots before it can hold for that shard. With an earlier kept snapshot of the shard,
 /// one was deleted between them (`deleted`, the two names). A shard's first kept snapshot is
@@ -889,7 +937,7 @@ pub fn repo_figure(name: &str, r: &Repo, book: &ShardBook) -> RepoFigure {
         why.push(format!("and {} more snapshots deleted like it", r.deleted.len() - 2));
     }
     let complete = f.counted == f.of && r.error.is_none();
-    let tied: Vec<bool> = measured.iter().enumerate().map(|(i, (_, s))| i > 0 && tie(measured[i - 1].1, s)).collect();
+    let tied = tied_runs(&measured.iter().map(|(_, s)| s.span()).collect::<Vec<_>>());
     let no_shards: Vec<&String> = measured.iter().filter(|(_, s)| s.no_shards).map(|(n, _)| *n).collect();
     let per: Vec<Option<&[ShardFig]>> = measured.iter()
         .map(|(n, s)| if s.per_shard { book.get(name, n) } else { None }).collect();
@@ -956,11 +1004,11 @@ pub fn repo_figure(name: &str, r: &Repo, book: &ShardBook) -> RepoFigure {
     f
 }
 
-/// Where a repository keeps its data, as one key: an `fs` location and a `url` repository's
-/// `file:` URL are one kind of place; a trailing `/` does not make another. The pages' rule is
-/// the same (`ui/js/core/volume.js` placeKey; tools/unit/fixtures/same-place.json holds both
-/// to it).
-pub fn place_key(kind: &str, where_: Option<&str>) -> Option<String> {
+/// Where a repository keeps its data, as one key: its kind and location, and the endpoint and
+/// client it is reached through (`repo_via`). An `fs` location and a `url` repository's `file:`
+/// URL are one kind of place; a trailing `/` does not make another. The pages' rule is the same
+/// (`ui/js/core/volume.js` placeKey; tools/unit/fixtures/same-place.json holds both to it).
+pub fn place_key(kind: &str, where_: Option<&str>, via: Option<&str>) -> Option<String> {
     let w = where_?.trim();
     let kind = kind.trim().to_ascii_lowercase();
     let (class, w) = match kind.as_str() {
@@ -976,16 +1024,19 @@ pub fn place_key(kind: &str, where_: Option<&str>) -> Option<String> {
     if w.is_empty() {
         return None;
     }
-    Some(format!("{class}|{w}"))
+    Some(match via {
+        Some(v) => format!("{class}|{w}#{v}"),
+        None => format!("{class}|{w}"),
+    })
 }
 
 /// Repositories registered at the same place (`place_key`): the second (and later) → the first,
 /// the first being one this cluster writes to before a read-only one, then by name. They hold the
 /// same files, so they count once, and only the first is listed and asked. The same rule as the
 /// pages' `ui/js/core/volume.js` sameLocation.
-pub fn same_place<'a>(repos: impl IntoIterator<Item = (&'a String, &'a str, Option<&'a str>, bool)>) -> BTreeMap<String, String> {
+pub fn same_place<'a>(repos: impl IntoIterator<Item = (&'a String, &'a str, Option<&'a str>, Option<&'a str>, bool)>) -> BTreeMap<String, String> {
     let mut all: Vec<(bool, &String, String)> = repos.into_iter()
-        .filter_map(|(n, kind, w, ro)| place_key(kind, w).map(|k| (ro, n, k))).collect();
+        .filter_map(|(n, kind, w, via, ro)| place_key(kind, w, via).map(|k| (ro, n, k))).collect();
     all.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(b.1)));
     let (mut first, mut out) = (HashMap::<String, String>::new(), BTreeMap::new());
     for (_, name, key) in all {
@@ -999,7 +1050,7 @@ pub fn same_place<'a>(repos: impl IntoIterator<Item = (&'a String, &'a str, Opti
 
 /// `same_place` over a file's repositories.
 pub fn same_place_of(repos: &BTreeMap<String, Repo>) -> BTreeMap<String, String> {
-    same_place(repos.iter().map(|(n, r)| (n, r.kind.as_str(), r.where_.as_deref(), r.readonly)))
+    same_place(repos.iter().map(|(n, r)| (n, r.kind.as_str(), r.where_.as_deref(), r.via.as_deref(), r.readonly)))
 }
 
 /// The cluster's figure: every repository's (`repo_figure`), summed with one registered twice at
@@ -1430,7 +1481,7 @@ mod tests {
         let r = parse_repos(&json!({ "nightly": { "type": "fs", "settings": { "location": "/mnt/a" } },
                                      "s3": { "type": "s3", "settings": { "bucket": "b", "base_path": "p", "readonly": "true" } },
                                      "ro": { "type": "fs", "settings": { "location": "/x", "readonly": true } } })).unwrap();
-        let reg = |name: &str, kind: &str, w: &str, readonly: bool| Registered { name: name.into(), kind: kind.into(), where_: Some(w.into()), readonly };
+        let reg = |name: &str, kind: &str, w: &str, readonly: bool| Registered { name: name.into(), kind: kind.into(), where_: Some(w.into()), via: None, readonly };
         assert_eq!(r, vec![reg("nightly", "fs", "/mnt/a", false), reg("ro", "fs", "/x", true), reg("s3", "s3", "b/p", true)]);
         assert!(parse_repos(&json!([])).is_err());
     }
@@ -1726,6 +1777,65 @@ mod tests {
         assert!(r.deleted.is_empty());
     }
 
+    /// Review of d443d52, item 4: a pinned old snapshot holding a shard every daily holds too
+    /// (`.kibana`), the dailies uploading nothing new to it. A daily deleted out of order then
+    /// frees nothing a later one holds unseen on that shard: not a middle deletion. The same daily
+    /// having uploaded to that shard is one.
+    #[test]
+    fn a_deleted_snapshot_counts_in_the_middle_only_where_it_uploaded_to_a_shard_an_older_one_holds() {
+        let listing = [listed("pinned", "SUCCESS", 1), listed("d2", "SUCCESS", 11)];
+        let mut book = ShardBook::default();
+        let mut r = repo_of(&[("pinned", 1, &[("kibana#0", 50, 50)]),
+                              ("d1", 10, &[("kibana#0", 0, 50), ("logs-1#0", 100, 100)]),
+                              ("d2", 11, &[("kibana#0", 0, 50), ("logs-2#0", 100, 100)])], &mut book, "r");
+        apply_listing(&mut r, &listing, &book, "r");
+        assert!(r.deleted.is_empty(), "uploaded nothing to the shared shard: {:?}", r.deleted);
+        let mut book = ShardBook::default();
+        let mut r = repo_of(&[("pinned", 1, &[("kibana#0", 50, 50)]),
+                              ("d1", 10, &[("kibana#0", 20, 70), ("logs-1#0", 100, 100)]),
+                              ("d2", 11, &[("kibana#0", 0, 70), ("logs-2#0", 100, 100)])], &mut book, "r");
+        apply_listing(&mut r, &listing, &book, "r");
+        assert_eq!(r.deleted.iter().map(|d| (d.name.as_str(), d.before.as_str(), d.after.as_str())).collect::<Vec<_>>(), [("d1", "pinned", "d2")]);
+    }
+
+    /// Review of d443d52, item 6: the deleted snapshot's start known to the millisecond, a new
+    /// one listed in the same second (known only to the second): it may have started after, so
+    /// it counts as after, and the deletion is recorded.
+    #[test]
+    fn a_snapshot_listed_in_the_same_second_as_a_deleted_one_counts_as_after_it() {
+        let mut book = ShardBook::default();
+        let mut r = repo_of(&[("A", 1, &[("x#0", 100, 100)]), ("B", 5, &[("x#0", 100, 100)])], &mut book, "r");
+        r.snapshots.get_mut("B").unwrap().start_ms = Some(5_500);
+        apply_listing(&mut r, &[listed("A", "SUCCESS", 1), listed("N", "SUCCESS", 5)], &book, "r");
+        assert_eq!(r.deleted.iter().map(|d| (d.name.as_str(), d.after.as_str())).collect::<Vec<_>>(), [("B", "N")]);
+    }
+
+    /// Review of d443d52, item 7: one snapshot known only to the second ties with every one in
+    /// that second, not with one neighbour: c (5 s) with a (5.100 s) and b (5.900 s) is one group.
+    #[test]
+    fn a_start_known_only_to_the_second_ties_with_every_snapshot_in_that_second() {
+        let mut book = ShardBook::default();
+        let mut r = repo_of(&[("a", 5, &[("x#0", 100, 100)]), ("b", 5, &[("x#0", 10, 110)]), ("c", 5, &[("x#0", 30, 130)])], &mut book, "r");
+        r.snapshots.get_mut("a").unwrap().start_ms = Some(5_100);
+        r.snapshots.get_mut("b").unwrap().start_ms = Some(5_900);
+        let f = repo_figure("r", &r, &book);
+        assert_eq!(f.at_least, Some(140), "{f:?}");
+        assert!(f.why.iter().any(|w| w.starts_with("c and b started at the same moment")), "{f:?}");
+    }
+
+    /// Review of d443d52, item 8: a `_status` start more than a second from the listing's is not
+    /// trusted over it: the snapshot ties with any other inside the span between the two.
+    #[test]
+    fn a_status_start_far_from_the_listing_start_ties_across_the_span() {
+        let mut book = ShardBook::default();
+        let mut r = repo_of(&[("q", 7, &[("x#0", 100, 100)]), ("p", 5, &[("x#0", 10, 110)])], &mut book, "r");
+        r.snapshots.get_mut("q").unwrap().start_ms = Some(7_200);
+        r.snapshots.get_mut("p").unwrap().start_ms = Some(9_000);
+        let f = repo_figure("r", &r, &book);
+        assert_eq!((f.bytes, f.at_least), (None, Some(110)), "{f:?}");
+        assert!(f.why.iter().any(|w| w.contains("started at the same moment")), "{f:?}");
+    }
+
     /// Review of e07b32d, item 6: an old snapshot made by hand of another index, kept for good,
     /// and daily snapshots kept N, the oldest deleted first: whole. The first kept daily of a
     /// shard uses files a deleted daily uploaded, which is retention, not evidence.
@@ -1783,15 +1893,20 @@ mod tests {
     fn the_same_place_rule_is_the_pages_rule() {
         let cases: Value = serde_json::from_str(include_str!("../../../tools/unit/fixtures/same-place.json")).unwrap();
         for c in cases.as_array().unwrap() {
-            let repos: Vec<(String, String, Option<String>, bool)> = c["repos"].as_array().unwrap().iter().map(|r| (
+            type Row = (String, String, Option<String>, Option<String>, bool);
+            let repos: Vec<Row> = c["repos"].as_array().unwrap().iter().map(|r| (
                 r["name"].as_str().unwrap().to_string(), r["type"].as_str().unwrap_or("").to_string(),
-                r["location"].as_str().map(String::from), r["readonly"].as_bool().unwrap_or(false) || r["type"] == "url")).collect();
-            let got = same_place(repos.iter().map(|(n, k, w, ro)| (n, k.as_str(), w.as_deref(), *ro)));
+                r["location"].as_str().map(String::from), r.get("settings").and_then(repo_via),
+                r["readonly"].as_bool().unwrap_or(false) || r["type"] == "url")).collect();
+            let got = same_place(repos.iter().map(|(n, k, w, via, ro)| (n, k.as_str(), w.as_deref(), via.as_deref(), *ro)));
             let want: BTreeMap<String, String> = serde_json::from_value(c["twins"].clone()).unwrap();
             assert_eq!(got, want, "{}", c["case"]);
         }
         let r = parse_repos(&json!({ "u": { "type": "url", "settings": { "url": "file:///mnt/a" } } })).unwrap();
         assert!(r[0].readonly, "a url repository is read-only");
+        // The endpoint and client come from the settings as registered.
+        let r = parse_repos(&json!({ "s": { "type": "s3", "settings": { "bucket": "b", "endpoint": "Minio.Local:9000/", "client": "backup" } } })).unwrap();
+        assert_eq!(r[0].via.as_deref(), Some("minio.local:9000|backup"));
     }
 
     #[test]
@@ -2117,6 +2232,45 @@ mod tests {
         assert!(short_unseen <= SHORT_UNSEEN_AT_MOST, "{short_unseen}");
         assert!(tied > 0, "the ties were never exercised");
     }
+    /// Review of d443d52, item 1: measured every third snapshot, deletions anywhere but the
+    /// newest — so some snapshots are taken and deleted between two Measures, never listed by
+    /// one. Those are under the stated limit: never above the usage, and how many end short with
+    /// no sign is bounded here (and said in docs/HANDBOOK.md "Snapshot sizes").
+    #[test]
+    fn measured_every_few_snapshots_a_snapshot_no_measure_listed_is_the_stated_limit() {
+        use rand::Rng;
+        let (mut exact, mut caught, mut short_unseen) = (0u32, 0u32, 0u32);
+        for seed in 0..300u64 {
+            let mut m = Model::new(10_000 + seed);
+            for step in 0..m.rng.gen_range(6..16) {
+                m.churn();
+                m.take(false);
+                if m.kept.len() > 3 && m.rng.gen_bool(0.5) {
+                    let at = m.rng.gen_range(0..m.kept.len() - 1);
+                    m.kept.remove(at);
+                }
+                if step % 3 == 2 {
+                    m.measure();
+                }
+            }
+            m.measure();
+            let (f, used) = (m.figure(), m.used());
+            let fig = f.bytes.or(f.at_least).unwrap();
+            assert!(fig <= used, "seed {seed}: {fig} above the {used} the kept snapshots use: {f:?}");
+            match (f.bytes, f.at_least) {
+                (Some(b), _) if b == used => exact += 1,
+                (Some(_), _) => short_unseen += 1,
+                _ => caught += 1,
+            }
+        }
+        eprintln!("model, measured every third snapshot: {exact} exact, {caught} read \"at least\", {short_unseen} short with no sign (of 300)");
+        assert!(short_unseen <= EVERY_THIRD_SHORT_UNSEEN_AT_MOST, "{short_unseen}");
+        assert!(caught >= EVERY_THIRD_CAUGHT_AT_LEAST, "{caught}");
+    }
+    // From these 300 seeds (deterministic): 22 exact, 274 "at least", 4 short with no sign.
+    const EVERY_THIRD_SHORT_UNSEEN_AT_MOST: u32 = 4;
+    const EVERY_THIRD_CAUGHT_AT_LEAST: u32 = 274;
+
     // From these 600 seeds (deterministic): 110 caught, 10 short with no sign.
     const CAUGHT_AT_LEAST: u32 = 110;
     const SHORT_UNSEEN_AT_MOST: u32 = 10;

@@ -420,6 +420,7 @@ impl Core {
             let r = f.repos.entry(reg.name.clone()).or_default();
             r.kind = reg.kind.clone();
             r.where_ = reg.where_.clone();
+            r.via = reg.via.clone();
             r.readonly = reg.readonly;
         }
         // One registered at the same place as another holds the other's snapshots: not listed,

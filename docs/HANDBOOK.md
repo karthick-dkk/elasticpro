@@ -1183,8 +1183,9 @@ same name, the figure can be short without a sign. A snapshot taken and deleted 
 Measures is as unseen as one deleted before the first: two SLM policies writing to one
 repository, or a snapshot taken by hand and deleted again, do it routinely. How often it ends
 short is measured by the model test (`repo_size.rs`, random histories of one repository):
-measured once at the end with deletions anywhere, MODEL_ONCE; measured every third snapshot,
-MODEL_EVERY3. Measured after every snapshot, never.
+measured once at the end with deletions anywhere, 10 of 150 ended short with no sign (110 read
+"at least"); measured every third snapshot, 4 of 300 (274 read "at least"). Measured after every
+snapshot, never (150 of 150 whole or "at least").
 
 The core works the figure out at the end of every Measure (`repo_size.rs` `size_of`, the one
 definition) and keeps it in the cluster's file; the pages, the CSV/XLSX, the scraper and Play show
