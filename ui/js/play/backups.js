@@ -67,7 +67,7 @@ export const phaseKey = (ctx) => String(pageNow(ctx, ctx.clusters.length).index)
 function row(ctx, r, strip) {
   const { c, d, state } = r;
   const repo = ctx.repoSize.get(c.id);
-  // The core's size (core/volume.js repoSizeOf, shared by Snapshots and Reports); when it was measured, in its hover.
+  // The core's size (REPO_SIZE_GET, core/volume.js repoSizeOf: the one Snapshots and Reports show); when it was measured, in its hover.
   // Not whole: "at least", as Snapshots › Backup disk says it, never a figure it no longer has.
   const when = repo && repo.sizesAt ? `Measured ${ago(repo.sizesAt)}` : '';
   const size = repo && typeof repo.bytes === 'number'

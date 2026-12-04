@@ -25,14 +25,22 @@ function open() {
       // v2: acknowledgements and operator notes against an alert key
       if (!db.objectStoreNames.contains(STORES.acks)) db.createObjectStore(STORES.acks, { keyPath: 'key' });
       // v3: measured snapshot repository bytes, one row per (cluster, repo, snapshot). Not
-      // written or read since 0.3.104 (the core keeps the sizes); the store stays so the
-      // database version need not move.
+      // written or read since 0.3.104 (the core keeps the sizes): emptied on every open (below);
+      // the store stays so the database version need not move (an older page still opens it).
       if (!db.objectStoreNames.contains(STORES.repoSize)) {
         const s = db.createObjectStore(STORES.repoSize, { keyPath: 'id' });
         s.createIndex('clusterId', 'clusterId');
       }
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      const db = req.result;
+      // What an older page measured into the browser is orphaned since 0.3.104: cleared, so no
+      // stale size stays behind on this machine.
+      try {
+        if (db.objectStoreNames.contains(STORES.repoSize)) db.transaction(STORES.repoSize, 'readwrite').objectStore(STORES.repoSize).clear();
+      } catch { /* a read-only or closing database: nothing to clear now, the next open tries again */ }
+      resolve(db);
+    };
     req.onerror = () => reject(req.error);
   });
   return dbPromise;
