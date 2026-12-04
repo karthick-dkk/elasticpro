@@ -188,6 +188,24 @@ function syncAddress(c) {
   try { history.replaceState(null, '', want); } catch (_) { location.hash = want; }
 }
 
+/**
+ * What an address asks of the page (pure): `{select: id}` to move the chooser to the cluster it
+ * names; `{unknown: id}` when it names a cluster that is not configured, or not one this person
+ * can see (said on the page — never silently replaced by the cluster chosen); or null when there
+ * is nothing to do: no cluster named, the one already chosen, or our own address put back by the
+ * shell within the same visit. On arrival (a link, a bookmark, Back) the address is always the
+ * person's: the page's last address belongs to the visit that wrote it.
+ */
+export function addressChoice(hash, { lastAddr = '', arriving = false, selected = null, known = [] } = {}) {
+  const named = clusterOfHash(hash);
+  if (!named) return null;
+  if (!known.includes(named)) return { unknown: named };
+  if ((!arriving && hash === lastAddr) || named === selected) return null;
+  return { select: named };
+}
+/** The cluster the address names when it is not one of the configured clusters this person sees. */
+let unknownAddr = null;
+
 /** The one cluster: the top bar's chooser, when it names a configured cluster. */
 const pick = () => (state.selected && state.selected !== 'all' ? clusters().find((c) => c.id === state.selected) || null : null);
 /** For the page's own helpers that still take a list. */
@@ -203,8 +221,9 @@ export function render(el) {
   document.documentElement.classList.add('ov-fit');
   // An address that names a cluster (a link, a bookmark, an old Overview address) is the choice:
   // the chooser follows it. Our own address, put back by the shell, is not a choice.
-  const named = clusterOfHash(location.hash);
-  if (named && location.hash !== lastAddr && named !== state.selected && clusters().some((c) => c.id === named)) bus.emit('select-cluster', named);
+  const choice = addressChoice(location.hash, { lastAddr, arriving, selected: state.selected, known: clusters().map((c) => c.id) });
+  unknownAddr = choice && choice.unknown ? choice.unknown : null;
+  if (choice && choice.select) bus.emit('select-cluster', choice.select);
   applyFocus(arriving);
   draw();
   refresh();
@@ -223,6 +242,9 @@ export function onLeave() {
   built.clear();
   host = null;
   shown = null;
+  // The address this visit wrote is not the next visit's: a link back to it is a choice.
+  lastAddr = '';
+  unknownAddr = null;
 }
 
 /**
@@ -534,7 +556,13 @@ function draw() {
   const c = pick();
   built.begin();
   try {
-    if (!c) {
+    if (unknownAddr) {
+      // The address names a cluster this person does not have: say so, never show another one in its place.
+      const other = c;
+      mount(host, built.get('unknown', `${unknownAddr}|${other ? other.id : ''}`, () => h('div.ns-unknown', empty(`No cluster “${unknownAddr}” here`, {
+        detail: 'The address names a cluster that is not configured, or that your account cannot see. Pick a cluster in the top bar.',
+        actions: other ? [h('button.btn.sm', { type: 'button', onclick: () => { unknownAddr = null; draw(); } }, `Show ${other.name}`)] : null }))));
+    } else if (!c) {
       mount(host, built.get('none', String(clusters().length), () => empty(clusters().length ? 'Pick a cluster in the top bar' : 'No clusters configured')));
     } else {
       syncAddress(c);
