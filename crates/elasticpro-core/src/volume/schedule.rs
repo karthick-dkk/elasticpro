@@ -112,13 +112,13 @@ pub fn retry_days(not_final: &[String], now_ms: i64, main_failed: Option<(NaiveD
     out
 }
 
-/// The days a run of the record keeps in `ClusterState::not_final`: the run's own days (today and
-/// the three UTC days before it) that a search has read (`aggregated_at`) and left not final,
+/// The days a run of the record keeps in `ClusterState::not_final`: the run's own days
+/// (`backfill::RUN_OWN_DAYS`: today and the two UTC days before it) that a search has read (`aggregated_at`) and left not final,
 /// still live, and not held back by a closed index (a read cannot make those final; they wait for
 /// the index to open). A day never read — one the backfill has queued — is not among them: the
 /// retry window reads again only what a read left not final, never a backfill day.
 pub fn not_final_own(days: &[&super::Day], today: NaiveDate) -> Vec<String> {
-    let from = today - Duration::days(3);
+    let from = today - Duration::days(super::backfill::RUN_OWN_DAYS - 1);
     let mut out: Vec<String> = days.iter()
         .filter(|d| d.live && !d.is_final && d.closed_indices == 0 && d.aggregated_at.is_some()
             && parse_day(&d.day).is_some_and(|x| x >= from && x <= today))
@@ -388,5 +388,8 @@ mod tests {
         let refs: Vec<&super::super::Day> = days.iter().collect();
         assert_eq!(not_final_own(&refs, d("2026-12-03")), vec!["2026-12-01".to_string()],
                    "older than the run's own days, final, held by a closed index, gone or never read: left out");
+        // The run's own days are `backfill::RUN_OWN_DAYS`, one definition: on the 4th, the 1st is
+        // the backfill's, not the run's.
+        assert!(not_final_own(&refs, d("2026-12-04")).is_empty());
     }
 }

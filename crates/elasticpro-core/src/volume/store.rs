@@ -3,6 +3,7 @@
 //! ```text
 //!   <data>/volume/<escaped cluster id>/YYYY-MM.json.gz   {version:1, days:{"2026-10-20": Day}}
 //!   <data>/volume/<escaped cluster id>/state.json        run status + month summaries
+//!   <data>/volume/<escaped cluster id>/listing.json      the last `_cat/indices` read, and when
 //!   <data>/volume/layouts.json                           the shared column layouts
 //! ```
 //!
@@ -208,6 +209,20 @@ impl Store {
     pub fn read_state(&self, cluster: &str) -> ClusterState {
         std::fs::read(self.dir(cluster).join("state.json")).ok()
             .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    /// The last `_cat/indices` listing the volume collection read of the cluster (`listing.json`:
+    /// when, and the answer as it came): what a scheduled indices mail sends, since a scheduled
+    /// mail never asks a cluster (docs/REPORTS.md). Written after every whole read of the list.
+    pub fn write_listing(&self, cluster: &str, at: i64, rows: &serde_json::Value) -> Result<(), String> {
+        let body = serde_json::to_vec(&serde_json::json!({ "at": at, "rows": rows })).map_err(|e| e.to_string())?;
+        write_atomic(&self.dir(cluster).join("listing.json"), &body)
+    }
+
+    /// `write_listing`'s file: `(at, rows)`, `None` when nothing was read yet.
+    pub fn read_listing(&self, cluster: &str) -> Option<(i64, serde_json::Value)> {
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(self.dir(cluster).join("listing.json")).ok()?).ok()?;
+        Some((v.get("at")?.as_i64()?, v.get("rows")?.clone()))
     }
 
     /// Change one cluster's state under the store's lock.

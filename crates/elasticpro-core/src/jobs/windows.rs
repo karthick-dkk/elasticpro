@@ -324,23 +324,36 @@ pub fn instant_in<Tz: chrono::TimeZone>(tz: &Tz, t: NaiveDateTime) -> Option<i64
     })
 }
 
-/// A window's close on the process clock (epoch ms), for a tick at local time `local` whose
-/// process clock reads `now_ms`: `now_ms` plus the real time between `local` and `closes` in zone
-/// `tz` — an hour less across a spring-forward change, an hour more across a fall-back one, never
-/// the wall-clock difference (docs/JOBS.md "Windows"). A test's ticks name their own `local`, so
-/// the close is measured from the tick, not read off the clock.
-pub fn close_in<Tz: chrono::TimeZone>(tz: &Tz, local: NaiveDateTime, closes: NaiveDateTime, now_ms: i64) -> i64 {
-    match (instant_in(tz, local), instant_in(tz, closes)) {
-        (Some(a), Some(b)) => now_ms + (b - a),
-        _ => now_ms + (closes - local).num_milliseconds(),
-    }
+/// The server-local time at instant `ms` in zone `tz`. A tick reads its local time from its own
+/// instant, never the other way round: in the hour a fall-back change repeats, 01:30 is two
+/// instants, and only the instant says which.
+pub fn local_in<Tz: chrono::TimeZone>(tz: &Tz, ms: i64) -> Option<NaiveDateTime> {
+    chrono::DateTime::from_timestamp_millis(ms).map(|d| d.with_timezone(tz).naive_local())
+}
+
+/// What is left of a window (ms) at the tick's instant `tick_ms`, the window closing at local
+/// time `closes` in zone `tz`: real time, an hour less or more across a clock change.
+pub fn left_in<Tz: chrono::TimeZone>(tz: &Tz, tick_ms: i64, closes: NaiveDateTime) -> i64 {
+    instant_in(tz, closes).map_or(0, |c| c - tick_ms)
+}
+
+/// A window's close on the process clock (epoch ms): `now_ms` plus what is left of the window at
+/// the tick's instant (`left_in`) — the close's own instant in production, where the tick is the
+/// clock; a test's tick names its own instant, so the close is measured from it (docs/JOBS.md
+/// "Windows").
+pub fn close_in<Tz: chrono::TimeZone>(tz: &Tz, tick_ms: i64, closes: NaiveDateTime, now_ms: i64) -> i64 {
+    now_ms + left_in(tz, tick_ms, closes)
 }
 
 /// `close_in` for the server's zone (`chrono::Local`) and the process clock now: the `until` every
 /// scheduled collection stops at.
-pub fn close_on_clock(local: NaiveDateTime, closes: NaiveDateTime) -> i64 {
-    close_in(&chrono::Local, local, closes, crate::fleet::now_ms() as i64)
+pub fn close_on_clock(tick_ms: i64, closes: NaiveDateTime) -> i64 {
+    close_in(&chrono::Local, tick_ms, closes, crate::fleet::now_ms() as i64)
 }
+
+/// A scheduled run does not start with less than this left of its window: it would be stopped
+/// before it had done anything (docs/JOBS.md "Windows").
+pub const MIN_LEFT_MS: i64 = 60_000;
 
 #[cfg(test)]
 mod tests {
@@ -353,15 +366,33 @@ mod tests {
     fn a_windows_close_is_real_time_across_a_clock_change() {
         let london = chrono_tz::Europe::London;
         let h = 3_600_000;
-        let spring = close_in(&london, at("2026-03-29 00:30"), at("2026-03-29 02:30"), 0);
-        assert_eq!(spring, h, "the clocks jump 01:00 -> 02:00: one hour");
-        let autumn = close_in(&london, at("2026-10-25 00:30"), at("2026-10-25 02:30"), 0);
-        assert_eq!(autumn, 3 * h, "01:00-02:00 passes twice: three hours");
-        let plain = close_in(&london, at("2026-12-03 03:00"), at("2026-12-03 05:00"), 1_000);
-        assert_eq!(plain, 1_000 + 2 * h);
+        let utc = |s: &str| at(s).and_utc().timestamp_millis();
+        // 00:30 GMT on the spring day is 00:30 UTC; 02:30 BST is 01:30 UTC.
+        assert_eq!(close_in(&london, utc("2026-03-29 00:30"), at("2026-03-29 02:30"), 0), h, "the clocks jump 01:00 -> 02:00: one hour");
+        // 00:30 BST on the autumn day is 23:30 UTC the day before; 02:30 GMT is 02:30 UTC.
+        assert_eq!(close_in(&london, utc("2026-10-24 23:30"), at("2026-10-25 02:30"), 0), 3 * h, "01:00-02:00 passes twice: three hours");
+        assert_eq!(close_in(&london, utc("2026-12-03 03:00"), at("2026-12-03 05:00"), 1_000), 1_000 + 2 * h);
         // A close the clocks skip lands just past the jump: 01:30 on the spring day is 02:30 BST.
-        let skipped = close_in(&london, at("2026-03-29 00:30"), at("2026-03-29 01:30"), 0);
-        assert_eq!(skipped, h, "{skipped}");
+        assert_eq!(close_in(&london, utc("2026-03-29 00:30"), at("2026-03-29 01:30"), 0), h);
+    }
+
+    /// The hour a fall-back change repeats (review finding): 01:30 on 2026-10-25 in London is two
+    /// instants. Each tick reads its local time, its phase and what is left of the window from its
+    /// own instant — never from the local time read back with `earliest()`.
+    #[test]
+    fn a_tick_in_the_repeated_hour_measures_from_its_own_instant() {
+        let london = chrono_tz::Europe::London;
+        let h = 3_600_000;
+        let utc = |s: &str| at(s).and_utc().timestamp_millis();
+        let (first, second) = (utc("2026-10-25 00:30"), utc("2026-10-25 01:30"));
+        assert_eq!(local_in(&london, first), Some(at("2026-10-25 01:30")), "01:30 BST");
+        assert_eq!(local_in(&london, second), Some(at("2026-10-25 01:30")), "01:30 GMT, an hour later");
+        // A window 01:00–02:30: open at both, the same session.
+        let w = Windows { volume: Window::hm(1, 0, 2, 30).unwrap(), ..Windows::default() };
+        assert!(matches!(w.phase(Job::Volume, local_in(&london, second).unwrap()), Phase::Main { .. }));
+        // From the first 01:30 the close (02:30 GMT, 02:30 UTC) is two hours away; from the second, one.
+        assert_eq!(left_in(&london, first, at("2026-10-25 02:30")), 2 * h);
+        assert_eq!(left_in(&london, second, at("2026-10-25 02:30")), h);
     }
 
     /// The last minute before a window opens: its opening today, not tomorrow's (review finding).

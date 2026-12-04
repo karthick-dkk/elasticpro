@@ -14,7 +14,7 @@
 
 mod support;
 
-use chrono::{Duration, NaiveDate, NaiveDateTime, Utc};
+use chrono::{Duration, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use elasticpro_core::auth::Edition;
 use elasticpro_core::Core;
 use serde_json::{json, Value};
@@ -52,7 +52,13 @@ async fn cluster_split(listing: Listing, with_event: bool, split: Vec<(String, S
 /// of 1000 while `pressed`, else empty. While `down`, every request fails (500).
 async fn cluster_with(listing: Listing, with_event: bool, split: Vec<(String, String, u64)>, pressed: Option<Arc<AtomicBool>>,
                       down: Option<Arc<AtomicBool>>) -> TestServer {
-    TestServer::with(move |hit| {
+    TestServer::with(move |hit| answer(&listing, with_event, &split, pressed.as_ref(), down.as_ref(), hit)).await
+}
+
+/// `cluster_with`'s answers, for a server that also delays some of them.
+fn answer(listing: &Listing, with_event: bool, split: &[(String, String, u64)], pressed: Option<&Arc<AtomicBool>>,
+          down: Option<&Arc<AtomicBool>>, hit: &support::Hit) -> (u16, String) {
+    {
         if down.as_ref().is_some_and(|d| d.load(Ordering::SeqCst)) {
             return (500, r#"{"error":"down"}"#.into());
         }
@@ -116,8 +122,7 @@ async fn cluster_with(listing: Listing, with_event: bool, split: Vec<(String, St
             } }).to_string());
         }
         (404, r#"{"error":"not here"}"#.into())
-    })
-    .await
+    }
 }
 
 /// Searches for day `d`: the legacy format names it in the path, the pattern in the query.
@@ -387,7 +392,7 @@ async fn the_legacy_index_format_keeps_its_requests() {
     assert_eq!(r["started"], json!(["prod"]), "{r}");
     let daily = settle(&c, "prod").await;
     let hits = srv.hits();
-    assert!(hits.iter().any(|h| h.path == "/_cat/indices/logstash-*-*?format=json&bytes=b&h=index,status,docs.count,pri.store.size,store.size"));
+    assert!(hits.iter().any(|h| h.path == "/_cat/indices/logstash-*-*?format=json&bytes=b&h=index,status,health,docs.count,pri.store.size,store.size,creation.date"));
     let search = hits.iter().find(|h| h.path.contains("/_search")).unwrap();
     assert_eq!(search.path, format!("/logstash-*-{}/_search?ignore_unavailable=true&allow_no_indices=true&request_cache=true", dot(t - Duration::days(1))),
                "yesterday is closed: the request cache");
@@ -994,19 +999,43 @@ async fn the_retry_window_never_backfills() {
     let failed = settle(&c, "prod").await;
     assert!(failed["status"]["lastError"].is_string(), "{failed}");
     let asked = |n: i64| searches_for(&srv, day(n));
-    let own_before: Vec<usize> = (0..=2).map(asked).collect();
+    let before_retry: Vec<usize> = (0..=11).map(asked).collect();
+    // The failed run's own days, in the server's zone: the UTC days its window spans, and the
+    // two before (with Asia/Kolkata, 03:00–05:00 is the UTC day before `t`).
+    let utc_day = |l: NaiveDateTime| chrono::Local.from_local_datetime(&l).earliest().unwrap().naive_utc().date();
+    let (first, last) = (utc_day(local(t, "03:00")), utc_day(local(t, "05:00")));
+    let own = |d: NaiveDate| d >= first - Duration::days(2) && d <= last;
     // The retry window: it answers again.
     down.store(false, Ordering::SeqCst);
     assert_eq!(c.volume_tick_at(local(t, "08:00")).await, vec!["prod".to_string()]);
     let after = settle(&c, "prod").await;
     assert_eq!(after["status"]["lastError"], Value::Null, "{after}");
-    let paths: Vec<String> = srv.hits().iter().map(|h| format!("{} {}", h.path, h.body.chars().take(300).collect::<String>())).collect();
-    for n in 3..=8 {
-        assert_eq!(asked(n), 0, "d{n} is the backfill's: never in the retry window: {paths:#?}");
+    let mut again = 0;
+    for n in 0..=11 {
+        let more = asked(n) - before_retry[n as usize];
+        if own(day(n)) {
+            again += more;
+        } else {
+            assert_eq!(more, 0, "d{n} is not the failed run's own day: never in the retry window");
+        }
     }
-    assert_eq!(asked(0), own_before[0] + 1, "today: the failed run's own day");
-    assert_eq!(asked(1), own_before[1] + 1, "yesterday: the failed run's own day");
+    assert!(again > 0, "the failed run's own days are read again");
     assert_eq!(after["status"]["backfill"], before, "the backfill's status is the last daily run's");
+}
+
+/// `the_retry_window_never_backfills` once more in the hosted stack's zone, Asia/Kolkata, where the
+/// volume window is the UTC day before (review, 2026-12-04): the same test binary, run again with
+/// `TZ` set, so the zone is the process's own and no other test shares it.
+#[test]
+fn the_retry_window_never_backfills_in_ist() {
+    if std::env::var("EP_TZ_CHILD").is_ok() {
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["the_retry_window_never_backfills", "--exact", "--test-threads=1"])
+        .env("TZ", "Asia/Kolkata").env("EP_TZ_CHILD", "1").output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.contains("1 passed"), "{text}{}", String::from_utf8_lossy(&out.stderr));
 }
 
 /// A backfill moved to a quiet hour (review finding): it runs inside the volume window only and
@@ -1020,15 +1049,106 @@ async fn the_quiet_hour_backfill_stops_at_the_windows_close() {
     }).await;
     let dir = TempDir::new("volume-quiet-close");
     let c = portable(&dir, &srv.url()).await;
+    c.volume_min_left_for_tests(0);
     // Outside the volume window the moved backfill does not go.
-    c.volume_backfill_quiet_for_tests("prod", local(t, "02:00"));
+    c.volume_backfill_quiet_for_tests("prod", local(t, "03:30"), t, 2);
     assert!(c.volume_tick_at(local(t, "02:30")).await.is_empty());
     assert!(srv.hits().is_empty(), "nothing sent outside the volume window");
     let tick = NaiveDateTime::parse_from_str(&format!("{} 04:59:59", dash(t)), "%Y-%m-%d %H:%M:%S").unwrap();
     assert_eq!(c.volume_tick_at(tick).await, vec!["prod".to_string()]);
     let r = settle(&c, "prod").await;
     let e = r["status"]["lastError"].as_str().unwrap_or_else(|| panic!("{r}"));
-    assert!(e.contains("window closed"), "stopped at the window's close: {e}");
+    assert!(e.contains("window closed") && e.contains("the backfill goes on in the next volume window (03:00–05:00)"), "stopped at the window's close: {e}");
+    // The run record says it was the quiet-hour backfill's run, with what was left of the budget.
+    let run = last_daily_run(&c).await;
+    assert!(run["note"].as_str().unwrap_or("").contains("the backfill's run at this cluster's quietest hour") && run["note"].as_str().unwrap_or("").contains("up to 2 days"), "{run}");
+}
+
+/// The last minute of a window (review, 2026-12-04): no scheduled run starts with less than 60 s
+/// left — it would be stopped before it did anything.
+#[tokio::test]
+async fn no_scheduled_run_starts_in_a_windows_last_minute() {
+    let t = today();
+    let listing: Listing = Arc::new(Mutex::new(vec![(format!("logstash-linux-{}", dot(t - Duration::days(1))), 10)]));
+    let srv = cluster(listing, false).await;
+    let dir = TempDir::new("volume-last-minute");
+    let c = portable(&dir, &srv.url()).await;
+    let at = |hms: &str| NaiveDateTime::parse_from_str(&format!("{} {hms}", dash(t)), "%Y-%m-%d %H:%M:%S").unwrap();
+    assert!(c.volume_tick_at(at("04:59:30")).await.is_empty());
+    assert!(c.volume_tick_at(at("08:59:01")).await.is_empty(), "the retry window's last minute too");
+    assert_eq!(srv.connections(), 0);
+    assert_eq!(c.volume_tick_at(at("04:58:59")).await, vec!["prod".to_string()], "61 s left: it starts");
+    settle(&c, "prod").await;
+}
+
+/// A run that waited for a permit past its window's close (review, 2026-12-04): it sends nothing,
+/// and its part says the window closed before anything was sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_given_its_permit_after_the_close_sends_nothing() {
+    let t = today();
+    let listing: Listing = Arc::new(Mutex::new(vec![(format!("logstash-linux-{}", dot(t - Duration::days(1))), 10)]));
+    let srv = cluster(listing, false).await;
+    let dir = TempDir::new("volume-late-permit");
+    let c = portable(&dir, &srv.url()).await;
+    c.volume_min_left_for_tests(0);
+    // Two long runs hold both permits; this one starts with 1 s of its window left and waits.
+    let held = c.volume_hold_permits_for_tests().expect("both permits");
+    let tick = NaiveDateTime::parse_from_str(&format!("{} 04:59:59", dash(t)), "%Y-%m-%d %H:%M:%S").unwrap();
+    assert_eq!(c.volume_tick_at(tick).await, vec!["prod".to_string()]);
+    tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+    drop(held);
+    let r = settle(&c, "prod").await;
+    assert_eq!(srv.connections(), 0, "the permit came at 05:00:00 and later: nothing sent");
+    let e = r["status"]["lastError"].as_str().unwrap_or_else(|| panic!("{r}"));
+    assert!(e.contains("window closed before anything was sent"), "{e}");
+}
+
+/// A person's run tries every cluster asked for, even one the poller holds confirmed down
+/// (owner's decision: a manual pull runs any time). Only the timers skip it.
+#[tokio::test]
+async fn collect_now_tries_a_cluster_confirmed_down() {
+    let t = today();
+    let listing: Listing = Arc::new(Mutex::new(vec![(format!("logstash-linux-{}", dot(t - Duration::days(1))), 10)]));
+    let srv = cluster(listing, false).await;
+    let dir = TempDir::new("volume-manual-down");
+    let c = portable(&dir, &srv.url()).await;
+    c.reach_set_for_tests("prod", Some(elasticpro_core::fleet::now_ms() - 600_000));
+    assert!(c.volume_tick_at(local(t, "03:00")).await.is_empty(), "the timer skips it");
+    assert_eq!(srv.connections(), 0);
+    let r = c.handle(json!({ "type": "VOLUME_RUN" })).await;
+    assert_eq!(r["started"], json!(["prod"]), "a person's run tries it: {r}");
+    settle(&c, "prod").await;
+    assert!(srv.connections() > 0);
+}
+
+/// The window closes during the backfill, the run's own days all read (review, 2026-12-04): the
+/// session's run is done — the retry window does not read them again — and the backfill's rest
+/// waits for the next volume window, as the run says; never for the retry window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_closing_in_the_backfill_ends_the_sessions_run() {
+    let t = today();
+    let day = |n: i64| t - Duration::days(n);
+    let listing: Listing = Arc::new(Mutex::new((0..=11).map(|n| (format!("logstash-linux-{}", dot(day(n))), 100)).collect()));
+    let own: Vec<String> = (0..=2).map(|n| dot(day(n))).collect();
+    let l2 = listing.clone();
+    // The backfill's searches (days older than the run's own) take 700 ms each.
+    let srv = GaugedServer::start(move |hit| {
+        let (status, body) = answer(&l2, true, &[], None, None, hit);
+        let backfill = hit.path.contains("/_search") && !own.iter().any(|d| hit.path.contains(d) || hit.body.contains(d.as_str()));
+        (status, body, if backfill { 700 } else { 0 })
+    }).await;
+    let dir = TempDir::new("volume-close-in-backfill");
+    let c = portable(&dir, &srv.url()).await;
+    c.volume_min_left_for_tests(0);
+    let tick = NaiveDateTime::parse_from_str(&format!("{} 04:59:58", dash(t)), "%Y-%m-%d %H:%M:%S").unwrap();
+    assert_eq!(c.volume_tick_at(tick).await, vec!["prod".to_string()]);
+    let r = settle(&c, "prod").await;
+    let e = r["status"]["lastError"].as_str().unwrap_or_else(|| panic!("{r}"));
+    assert!(e.contains("window closed") && e.contains("the backfill goes on in the next volume window (03:00–05:00)"), "{e}");
+    assert!(!e.contains("retry window"), "the backfill never goes to the retry window: {e}");
+    let asked = srv.hits().len();
+    assert!(c.volume_tick_at(local(t, "08:00")).await.is_empty(), "the session's run is done: the retry window reads nothing again");
+    assert_eq!(srv.hits().len(), asked);
 }
 
 /// A person's Collect now, outside every window: it starts (docs/JOBS.md "Windows").

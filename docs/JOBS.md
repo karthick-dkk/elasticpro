@@ -585,7 +585,7 @@ Settings page and the mails' waits alike.
 |---|---|---|
 | volume | 03:00–05:00 | `volume.daily`: every cluster's previous days, with its backfill |
 | hosts | 05:00–07:00 | `hosts.collect`: each cluster's missing days of the month |
-| retry | 08:00–09:00 | both again, but only a cluster whose run failed or that holds a day past its finality and not final yet — those days, never a backfill |
+| retry | 08:00–09:00 | both again, but only what failed: a cluster whose run failed or that holds a day past its finality and not final yet — those days, never a backfill, never another missing day |
 
 - **Nothing else by itself.** From the retry window's close to the volume window's next opening
   (09:00–03:00 by default) neither job starts a cluster on its timer: no catch-up, no backfill, no
@@ -593,6 +593,15 @@ Settings page and the mails' waits alike.
   2026-12-04): it sends what the record and the day files hold and names, per cluster and day,
   what is missing or not final (docs/REPORTS.md). A person's *Collect now*, *Run now* (`JOB_RUN`),
   `VOLUME_RUN` and *Send now* work at any hour, and may collect.
+- **The log delay measurement is not in the windows.** It runs in every one of its slots
+  (`everyHours`, "Log delay slots" below), round the clock, inside a window or outside one, as
+  before; the owner armed it hourly and keeps it so. The windows cover the two daily collections
+  (`volume.daily`, `hosts.collect`) and nothing else.
+- **A minute at least.** A timer run does not start with less than 60 s of its window left
+  (`windows::MIN_LEFT_MS`): it would only be cut off. And a run that waited for its turn (the
+  clusters-at-once limit) past the close sends nothing: it checks the close before its first
+  request (`volume_collect_days`, and `hosts_collect` right after it holds the cluster) and ends
+  "window closed before anything was sent".
 - **Why the retry window.** Index days are UTC days and a day is final 24 h after it ends
   (`volume::schedule::FINAL_AFTER_MS`, unchanged): the newest UTC day becomes final at 05:30 IST.
   The 03:00–05:00 run reads it while it is still live, so its figures are not final; the 08:00
@@ -604,19 +613,33 @@ Settings page and the mails' waits alike.
   own days a search read and left not final; a day no search has read (one the backfill queued) is
   never in it (`schedule::not_final_own`); and (b) when
   the session's volume-window run did not succeed, the days that run would have searched as its
-  own — its UTC day and the two before it (`backfill::RUN_OWN_DAYS`), so UTC yesterday and the live
-  day too; with a volume window that crosses UTC midnight, both UTC days it spans. A cluster with
-  neither is not asked anything. A retry run never backfills, and leaves the backfill's status
-  (`ClusterState.backfill`) as the last daily run set it (`CollectOpts.retryDays`). For
-  `hosts.collect`: the days it still lacks. Once per cluster per window session
-  (`ClusterState.retried`).
+  own — its UTC day and the two before it (`backfill::RUN_OWN_DAYS`, three days), so UTC yesterday
+  and the live day too; with a volume window that crosses UTC midnight, both UTC days it spans. (a)
+  looks at the same three days and no further back: `not_final_own` takes its span from
+  `RUN_OWN_DAYS`, as the run does. A cluster with neither is not asked anything. A retry run never
+  backfills, and leaves the backfill's status (`ClusterState.backfill`) as the last daily run set
+  it (`CollectOpts.retryDays`). For `hosts.collect` (owner's rule, review 2026-12-04), only what
+  failed: the days the session's hosts-window run was given and did not finish — the month's
+  missing days before the UTC day of the cluster's place in that window
+  (`hosts_retry_wanted`) — and the one held day to settle, final since 05:30. Never another
+  missing day of the month: a day that ended after the hosts window's run waits for the next
+  hosts window. Once per cluster per window session (`ClusterState.retried`; the hosts
+  collection: three tries, as in its own window).
 - **Sessions.** A window is named by the date it opens (a window may cross midnight). Each
   session has its own tries (`dayTries`, keyed `"YYYY-MM-DD"` or `"YYYY-MM-DD retry"`): a failed
   try is tried again 15 min later and then hourly while its window is open, otherwise in the
   retry window, otherwise in the next day's window.
 - **The window closes.** A run still going when its window closes stops at its next safe point
-  (between two searches, never inside one): its part ends `deferred`, "window closed", and what it
-  did not reach is left for the retry window or the next day's window. Days already written stay.
+  (between two searches, never inside one). Days already written stay. What it did not reach, and
+  what the part says (`deferred`, "window closed; …"):
+  - the volume window's run with its own days left: "the run's own days left in the retry window
+    (08:00–09:00)", and the retry window takes them;
+  - the volume window's run with its own days done and only the backfill cut: "the backfill goes on
+    in the next volume window (03:00–05:00)". That run counts as done: `lastScheduledDay` is set,
+    the part ends `completed` and the retry window does not ask the cluster again;
+  - the quiet-hour backfill (below): the same backfill words;
+  - a retry-window run: "the rest in the next volume window";
+  - the hosts collection: its days left go to the retry window, then to the next hosts window.
   The close is a real instant: the window's local close turned into UTC through the server's zone
   (`windows::close_on_clock`), so a window across a daylight-saving change is an hour shorter or
   longer, as the clock on the wall says. The quiet-hour backfill ("Quiet hours") stops at the same
@@ -659,7 +682,8 @@ ones only. Instead:
   if its run had failed.
 
 A person's run is not held back: it asks, and fails with the cluster's own error if it does not
-answer. `Jobs::skip_unreachable` and `Core::cluster_unreachable_since` are the shared pieces for
+answer. *Collect now*, `VOLUME_RUN`, *Run now* and *Send now* try every cluster asked for, a
+confirmed-down one too; only the timer runs skip. `Jobs::skip_unreachable` and `Core::cluster_unreachable_since` are the shared pieces for
 any other cluster job that runs on a timer.
 
 ### Spread
@@ -704,7 +728,13 @@ how much it asks.
 - The failed part's `error` ends with "try N failed; tried again at HH:MM" (inside the window),
   "…in the retry window (08:00–09:00)" or "…in tomorrow's volume window"; a busy wait's says "tried again when it eases, or at HH:MM at the latest"; a run that
   went after the 4 h wait carries the note "ran though the cluster was still busy".
-- `VOLUME_DAILY.status.nextRunAt` is the retry time while one waits. The mailed volume report waits
+- `VOLUME_DAILY.status.nextRunAt` is the retry time while one waits. It is the time the timer
+  will really start the cluster: a confirmed-down cluster has `nextRunAt: null` and `nextRunNote`
+  "skipped: unreachable since HH:MM"; heavy-job hours move it to the first window time they allow
+  (none in a fortnight: null, "not collected: its heavy-job hours (…) never meet a collection
+  window"); a busy cluster keeps its time with the note "busy: …; runs when it eases, inside its
+  window". The hosts collection's counts the window's tries: after three failed tries in the retry
+  window it shows the next hosts window, not "now". The mailed volume report waits
   for each cluster's first try of the day (`ClusterState::tried_on`), not for every retry.
 
 ### Log delay slots (0.3.103)
@@ -836,8 +866,13 @@ Each cluster's quietest hour of the day, learned from what the core already sees
   - The volume backfill: a timer run whose backfill paused for query pressure is run again at the
     cluster's quietest hour (once a day; the run's note says "backfill tried again at 03:00, this
     cluster's quietest hour"), instead of waiting for the next day's run — only when that hour falls
-    inside the volume window, and it stops at that window's close ("window closed") like the
-    session's own run (0.3.104).
+    inside the same window session, after the session's own run (never on the next day's window,
+    ahead of that day's own run), and it stops at that window's close ("window closed") like the
+    session's own run (0.3.104). It is one pass with what is left of that run's budget
+    (`backfillPerRun` less the days the run searched), never a second budget, and it searches no
+    own day; its run record's note begins "the backfill's run at this cluster's quietest hour, the
+    rest of the window's budget … (up to N days)". A session that ends before its quiet hour comes
+    drops it.
   - The log delay measurement has no catch-up run: it measures its own window each interval and is
     not moved.
 - **Unknown** (a new cluster, the first day): no quiet hour, and every job behaves as before.

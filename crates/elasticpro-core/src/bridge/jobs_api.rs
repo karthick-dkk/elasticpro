@@ -184,8 +184,9 @@ impl Core {
                 }
             }
             NextRun::VolumeDaily => match self.volume_next_run_any().await {
-                Ok(Some(t)) => (Some(t), None),
-                Ok(None) => none("no cluster to collect, or no data directory"),
+                Ok((Some(t), _)) => (Some(t), None),
+                Ok((None, Some(why))) => (None, Some(why)),
+                Ok((None, None)) => none("no cluster to collect, or no data directory"),
                 Err(e) => (None, Some(format!("not known: {e}"))),
             },
             NextRun::HostsDaily => match self.hosts_next_at() {

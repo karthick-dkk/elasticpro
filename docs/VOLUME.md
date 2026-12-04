@@ -173,10 +173,13 @@ defaults:
   one `_field_caps` and one `date_histogram` search; else one `_field_caps` when any day is
   to be searched; then one search per unfinished day (dated and time-split parts in the same
   search). All sequential, all in the same class and origin. Under the legacy format with
-  `dayFrom: name` the requests are the ones before 0.3.53, byte for byte.
+  `dayFrom: name` the requests are the ones before 0.3.53, byte for byte, but for the listing's
+  `health` and `creation.date` columns (0.3.104).
 - **Each run, per cluster** (`<expr>` is the `indexPattern`, or under the legacy format
   `indexFormat` with `YYYY.MM.DD` → `*`):
-  1. `GET /_cat/indices/<expr>?format=json&bytes=b&h=index,status,docs.count,pri.store.size,store.size`.
+  1. `GET /_cat/indices/<expr>?format=json&bytes=b&h=index,status,health,docs.count,pri.store.size,store.size,creation.date`.
+     Kept as read (`<data>/volume/<cluster>/listing.json`, with its time): the scheduled indices
+     mail sends it, since a scheduled mail never asks a cluster (docs/REPORT-TYPES.md).
      A 404 `index_not_found_exception` (a pattern that names an index outright) is an empty
      listing. Each index is dated by name or split by time ("What counts"). Group the dated
      ones by name day; refresh `indices`, `priBytes`, `totalBytes`, `sources` and `live: true`

@@ -1811,7 +1811,9 @@ impl Core {
         self.history_store.enqueue(items);
     }
 
-    /// After a cluster's scheduled daily run: its capacity document for today, once a day.
+    /// After a cluster's scheduled daily run: its capacity document for today. Called after the
+    /// volume window's own run only (one success a session); the document's id is the cluster and
+    /// the UTC day, so a second call the same day replaces it, never adds one.
     pub(crate) async fn history_capacity_after_run(&self, cluster: &str) {
         if !self.history_stream_on("capacity") || !self.routing_admits(crate::data_routing::Kind::History) {
             return;

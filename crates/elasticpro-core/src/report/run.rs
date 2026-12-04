@@ -562,9 +562,9 @@ impl Core {
         if self.volume_stopped() {
             return Err(Box::new(JobEnd::held("the emergency stop is on: nothing was sent to the cluster and no day was collected; run the report again when the stop is over")));
         }
-        if self.volume_unreachable(cluster) {
-            return Ok((Some(format!("{cluster} is unreachable: the file has what the record already held")), 0, 0));
-        }
+        // A person's run tries every cluster they asked for, even one the poller holds down
+        // (docs/JOBS.md "Unreachable clusters"): it fails with the cluster's own error if it does
+        // not answer. Only the timers skip (and a scheduled mail asks no cluster at all, above).
         // Its heavy-job hours (Edit cluster › Collection) are a hard rule, a person's report too.
         if let Some(why) = self.collection_for(cluster).heavy_closed_why(crate::volume::schedule::local_now()) {
             return Ok((Some(format!("{cluster} not collected now — {why}: the file has what the record already held")), 0, 0));
@@ -581,7 +581,7 @@ impl Core {
             self.report_progress(job_id, acc.0 + d, acc.1 + t + 1);
         };
         let to = p.to_date().min(today);
-        let opts = CollectOpts { origin: "volume-report", period: Some((p.from_date(), to)), stop: &stop, progress: &progress, prune: false, final_margin_ms: 0, retry_days: None };
+        let opts = CollectOpts { origin: "volume-report", period: Some((p.from_date(), to)), stop: &stop, progress: &progress, prune: false, final_margin_ms: 0, retry_days: None, backfill_only: None };
         let got = self.volume_collect(cluster, s, &opts).await
             .map_err(|e| Box::new(if self.volume_stopped() { JobEnd::held(e) } else { JobEnd::failed(e) }))?;
         if let Some(why) = got.interrupted {
@@ -1436,7 +1436,8 @@ The files {} ({}) are larger than the {cap_mb} MB a mail may carry (UI_REPORT_MA
             loop {
                 ticker.tick().await;
                 let clock = Clock::now();
-                core.hosts_tick_at(clock.local).await;
+                // From the instant: the hour a fall-back change repeats is told apart.
+                core.hosts_tick(clock.local, clock.utc.and_utc().timestamp_millis()).await;
                 core.report_tick(clock).await;
             }
         });

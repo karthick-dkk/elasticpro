@@ -31,10 +31,18 @@ and up to `UI_REPORT_CLUSTERS_AT_ONCE` clusters at once ("Concurrency", below).
 
 ## Indices report (`indices`)
 
-**Source:** at build time, per cluster, one fresh
+**Source:** a person's run (Run now, Send now): at build time, per cluster, one fresh
 `_cat/indices/<indexPattern>?format=json&bytes=b&h=index,status,health,docs.count,pri.store.size,creation.date`.
 Fresh every run: a re-run replaces, it never keeps the first figures it saw (the script's
 `awk '!seen[$1]++'` over an appended file did).
+
+The schedule's own run (0.3.104) asks no cluster (docs/REPORTS.md "A scheduled mail never
+collects"): it reads the listing the daily volume collection kept of its last whole
+`_cat/indices` read (`<data>/volume/<cluster>/listing.json`, the same columns and `store.size`),
+and the mail says, per cluster, "indices as listed at HH:MM (server time), by the daily volume
+collection". A cluster with no listing held is a failed cluster in the file and the mail, "no
+listing held: the daily volume collection has not read this cluster's indices yet, and a
+scheduled mail never asks the cluster".
 
 - An index counts on the day in its name (the cluster's `indexPattern` naming, docs/VOLUME.md
   "Which indices count"). Rollover/ILM and data-stream backing indices count by the date in

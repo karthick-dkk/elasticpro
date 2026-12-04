@@ -286,7 +286,7 @@ fn req(cluster: &str, method: &str, path: String, body: Option<String>) -> EsReq
 
 pub fn cat_request(cluster: &str, ind: &Indices) -> EsRequest {
     req(cluster, "GET", format!(
-        "/_cat/indices/{}?format=json&bytes=b&h=index,status,docs.count,pri.store.size,store.size", ind.expr()
+        "/_cat/indices/{}?format=json&bytes=b&h=index,status,health,docs.count,pri.store.size,store.size,creation.date", ind.expr()
     ), None)
 }
 
@@ -1491,7 +1491,7 @@ mod pattern_tests {
     #[test]
     fn the_legacy_requests_are_unchanged() {
         let f = Indices { naming: Naming::Format(IndexFormat::new("logstash-*-YYYY.MM.DD").unwrap()), day_from: DayFrom::Name, time_field: "@timestamp".into() };
-        assert_eq!(cat_request("c", &f).path, "/_cat/indices/logstash-*-*?format=json&bytes=b&h=index,status,docs.count,pri.store.size,store.size");
+        assert_eq!(cat_request("c", &f).path, "/_cat/indices/logstash-*-*?format=json&bytes=b&h=index,status,health,docs.count,pri.store.size,store.size,creation.date");
         let s = VolumeSettings::default();
         assert!(!field_caps_request("c", &f, &s, false).path.contains("@timestamp"));
         let l = read_cat(&cat(), &f);
