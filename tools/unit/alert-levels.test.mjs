@@ -258,13 +258,20 @@ test('Play: nothing blinks, and the colours are the light ones', () => {
   for (const [k, v] of [['green', '#a5e8bb'], ['yellow', '#ffecb0'], ['red', '#ffd24d'], ['orange', '#9fd0ff'], ['blue', '#9fd0ff']]) assert.match(play, new RegExp(`--tv-${k}: ${v}`));
 });
 
-test('heap colour: a cell over the High line is orange, the alert\'s colour, and its tooltip says the line', async () => {
+test('heap colour: ONE definition — red at the High alert\'s line on every node table, and its tooltip says the lines', async () => {
+  const N = await import(url('ui/js/core/nodes-shards.js'));
+  const R = await import(url('ui/js/core/alert-rules.js'));
+  const C = await import(url('ui/js/pages/common.js'));
+  assert.equal(N.USAGE_THRESHOLDS.heap.crit, R.HEAP_HIGH_PERCENT, 'red where the High alert is raised');
+  assert.equal(N.usageLevel(86, 'heap'), 'crit');
+  assert.equal(N.usageLevel(95, 'heap'), 'crit');
+  assert.equal(N.usageLevel(80, 'heap'), 'warn');
+  assert.equal(N.usageLevel(50, 'heap'), 'ok');
+  assert.match(C.HEAP_TITLE, /Amber from 75 %, red from 85 %/);
+  assert.match(C.HEAP_TITLE, /over 85 % a High alert is raised/);
   const O = await import(url('ui/js/pages/overview.js'));
-  assert.equal(O.heapLevel(86), 'over');
-  assert.equal(O.heapLevel(95), 'over', 'past 90 too: the cell says what the alert says');
-  assert.equal(O.heapLevel(85), 'low');
-  assert.equal(O.heapLevel(50), 'ok');
-  assert.match(O.HEAP_TITLE, /over 85 %/);
+  assert.equal(O.heapLevel, undefined, 'the Clusters page has no second definition (NODE_LOAD_LEVELS is gone)');
+  assert.equal(O.NODE_LOAD_LEVELS, undefined);
   const css = fs.readFileSync(path.join(ROOT, 'ui/css/app.css'), 'utf8');
   assert.match(css, /\.cl-mini i\.over \{ background: var\(--high\); \}/);
   assert.match(css, /\.pl-bar i\.orange \{ background: var\(--pl-orange\)/);
