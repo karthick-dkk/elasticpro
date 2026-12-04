@@ -135,9 +135,11 @@ function setTab(id) {
  * visit only; the remembered order is not touched. Applied once, on arrival.
  */
 let reveal = null;
-function applyFocus() {
+function applyFocus(arriving) {
   const f = takeFocus('shards');
-  SHARD_SORT.forVisit(null);      // an order a link asked for lasts one visit
+  // An order a link asked for lasts one visit. The shell draws the page twice on arrival (its own
+  // address, #/shards/<id>, comes back as a hashchange): only an arrival ends the visit.
+  if (arriving || f) SHARD_SORT.forVisit(null);
   if (!f) return;
   if (f.section === 'unassigned') showUnassigned();
   else if (f.section === 'dangling') reveal = '[data-focus="dangling"]';
@@ -192,6 +194,8 @@ const pick = () => (state.selected && state.selected !== 'all' ? clusters().find
 const activeOne = () => { const c = pick(); return c ? [c] : []; };
 
 export function render(el) {
+  // onLeave clears host: a render with it still set is the same visit drawn again.
+  const arriving = host === null;
   host = el;
   shown = null;
   el.classList.add('dense', 'ns-page');
@@ -201,7 +205,7 @@ export function render(el) {
   // the chooser follows it. Our own address, put back by the shell, is not a choice.
   const named = clusterOfHash(location.hash);
   if (named && location.hash !== lastAddr && named !== state.selected && clusters().some((c) => c.id === named)) bus.emit('select-cluster', named);
-  applyFocus();
+  applyFocus(arriving);
   draw();
   refresh();
   startTimers();
