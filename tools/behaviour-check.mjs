@@ -6394,7 +6394,13 @@ consolePanels: {
         const now = await onCluster();
         ok(now && now.index_template.template.settings.index.refresh_interval === '30s',
           `template edit: the cluster's template is not the edited one (${JSON.stringify(now && now.index_template.template)})`);
-        // The list the page re-read holds the edit too: opening it again shows 30s.
+        // The list the page re-read holds the edit too: opening it again shows 30s. The page says "Saved"
+        // and then re-reads the list (templates-view.js: toast, then reloadKind), so wait for that read and
+        // its answer before opening again — a click at once raced it (the test's race, not the page's).
+        const putAt = sent.findIndex((m, i) => i >= n0 && m.type === 'ES' && m.method === 'PUT' && m.path === '/_index_template/logs-app');
+        await waitFor(() => (putAt >= 0 && sent.slice(putAt + 1).some((m) => m.type === 'ES' && m.method === 'GET' && /^\/_index_template(\?|$)/.test(m.path || '')) ? true : null),
+          'template edit: the list read again after Save');
+        await settleFor(300);
         const again = doc.querySelector('#view tr[data-name="logs-app"] button[data-act="tpl-view"]');
         if (again) {
           again.click(); await settleFor(250);
