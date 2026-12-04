@@ -6400,13 +6400,18 @@ consolePanels: {
         const putAt = sent.findIndex((m, i) => i >= n0 && m.type === 'ES' && m.method === 'PUT' && m.path === '/_index_template/logs-app');
         await waitFor(() => (putAt >= 0 && sent.slice(putAt + 1).some((m) => m.type === 'ES' && m.method === 'GET' && /^\/_index_template(\?|$)/.test(m.path || '')) ? true : null),
           'template edit: the list read again after Save');
-        await settleFor(300);
-        const again = doc.querySelector('#view tr[data-name="logs-app"] button[data-act="tpl-view"]');
-        if (again) {
-          again.click(); await settleFor(250);
-          ok(/"refresh_interval": "30s"/.test((doc.querySelector('#tpl-json') || {}).value || ''), 'template edit: the editor opened again shows the old body');
-          pressIn(top(), /^cancel$/i); await settleFor(150);
+        // Its answer may still be on the way under load: open, look, cancel, again, for up to 5 s. The old
+        // fault (a kept row opening the body from before the save) never shows 30s, however long it is given.
+        const viewBtn = () => doc.querySelector('#view tr[data-name="logs-app"] button[data-act="tpl-view"]');
+        let shown = '';
+        for (const until = Date.now() + 5000; viewBtn();) {
+          viewBtn().click(); await settleFor(250);
+          shown = (doc.querySelector('#tpl-json') || {}).value || '';
+          if (top()) { pressIn(top(), /^cancel$/i); await settleFor(150); }
+          if (/"refresh_interval": "30s"/.test(shown) || Date.now() > until) break;
+          await settleFor(200);
         }
+        ok(/"refresh_interval": "30s"/.test(shown), 'template edit: the editor opened again shows the old body');
       }
     } else ok(false, 'template edit: no View / Edit on logs-app');
     // Put the fixture back as it was for whatever runs next.
