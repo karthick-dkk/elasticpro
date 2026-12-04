@@ -260,14 +260,14 @@ function dailyVolume(rows) {
     return out;
   });
   const slicePaths = arcs.map(({ s, a0, a1 }) => svg('path', { d: sector(cx, cy, R, r, a0, a1), fill: s.colour, stroke: 'var(--surface-1, #fff)', 'stroke-width': 1,
-    class: 'rp-dv-slice', 'data-cluster': s.id }, svg('title', sliceTitle(s, count))));
+    class: 'rp-dv-slice', 'data-cluster': s.id }, svg('title', {}, sliceTitle(s, count))));
   // A slice too thin to point at still answers: a hit area at least 1.5° wide over it, the thinnest on top.
   const MIN = (1.5 * Math.PI) / 180;
   const hits = arcs.slice().reverse().map(({ s, a0, a1 }) => {
     const mid = (a0 + a1) / 2, half = Math.max(MIN, a1 - a0) / 2;
     return svg('path', { d: sector(cx, cy, R + 4, r - 4, mid - half, mid + half), fill: 'transparent', class: 'rp-dv-hit', 'data-cluster': s.id,
       tabindex: 0, role: 'img', 'aria-label': sliceTitle(s, count),
-      onmouseenter: () => say(s), onmouseleave: () => say(null), onfocus: () => say(s), onblur: () => say(null) }, svg('title', sliceTitle(s, count)));
+      onmouseenter: () => say(s), onmouseleave: () => say(null), onfocus: () => say(s), onblur: () => say(null) }, svg('title', {}, sliceTitle(s, count)));
   });
   // The eight largest, named on leader lines: each side's labels kept at least 30 px apart.
   const named = arcs.slice(0, Math.min(NAMED_SLICES, count)).map(({ s, a0, a1 }) => {
