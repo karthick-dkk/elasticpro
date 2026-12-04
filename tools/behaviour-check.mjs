@@ -9504,7 +9504,8 @@ await settleFor(300);
     const runs = body.before === 'p2' ? Array.from({ length: 5 }, (_, i) => hrun(60 + i)) : [running(), counting, stale, failed, ...Array.from({ length: 10 }, (_, i) => hrun(i + 1))];
     return { ok: true, role: 'core', jobs: jobs(), runs: body.jobId ? runs.filter((r) => r.jobId === body.jobId) : runs, next: body.before === 'p2' ? null : 'p2',
       busy: [{ cluster: cid(0), signal: '429', reason: 'the cluster answered 429 Too Many Requests', since: now - 300e3 }],
-      unreachable: [{ cluster: 'edge-x', unreachableSince: now - 4 * 3600e3, checkedAt: now - 120e3, reason: 'connection refused via jump host jh-dc2', skipped: ['logdelay.measure'] }],
+      unreachable: [{ cluster: 'edge-x', unreachableSince: now - 4 * 3600e3, checkedAt: now - 120e3, reason: 'connection refused via jump host jh-dc2', skipped: ['logdelay.measure'],
+        catchUp: { 'logdelay.measure': { yes: false, text: 'no: that slot stays "not measured", never 0' } } }],
       governor: withGov ? { auto: true, inUse: 3, total: 8, mostAtOnce: 4, jobsRunning: 2, lastChange: { at: now - 20e3, from: 16, to: 8, reason: 'people_waiting' },
         signals: { cpuPct: 41.2, memoryPct: null, peopleWaiting: 2, queue: 0, avgPageMs: 840 } } : null,
       process: { core: { role: 'core', cpuPct: 3.1, memoryPct: 19.7, gate: { running: 2, queued: 0 } }, worker: { state: 'up', cpuPct: 41, memoryPct: 23.8 } }, problems: [] };

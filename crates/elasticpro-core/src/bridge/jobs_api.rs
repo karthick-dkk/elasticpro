@@ -81,8 +81,14 @@ impl Core {
         }
         // Unreachable clusters the caller sees, since when, and the jobs whose runs skipped them
         // since then (docs/JOBS.md "Unreachable clusters") — from the run records, nothing new kept.
-        let unreachable: Vec<Value> = self.all_specs().iter().filter(|s| view.sees(&s.id))
-            .filter_map(|s| self.cluster_unreachable_since(&s.id).map(|since| (s.id.clone(), since)))
+        let down: Vec<(String, u64)> = self.all_specs().iter().filter(|s| view.sees(&s.id))
+            .filter_map(|s| self.cluster_unreachable_since(&s.id).map(|since| (s.id.clone(), since))).collect();
+        // What each skip costs (`jobs::catch_up`), from the cluster's own volume settings.
+        // Settings that cannot be read leave it not known (never a guess); why is the config page's.
+        let volume_raw = if down.is_empty() { Ok(None) } else {
+            self.volume_config().await.map_err(|_| "the volume settings could not be read".to_string())
+        };
+        let unreachable: Vec<Value> = down.into_iter()
             .map(|(cluster, since)| {
                 let mut skipped: Vec<&str> = runs.iter()
                     .filter(|(_, r)| r.unreachable.iter().any(|u| u.cluster == cluster && u.unreachable_since >= since))
@@ -90,7 +96,11 @@ impl Core {
                 skipped.sort();
                 skipped.dedup();
                 let (checked_at, reason) = self.cluster_unreachable_check(&cluster);
-                json!({ "cluster": cluster, "unreachableSince": since, "checkedAt": checked_at, "reason": reason, "skipped": skipped })
+                let settings = volume_raw.as_ref().map(|raw| self.volume_resolve(raw.as_ref(), Some(&cluster), None).settings);
+                let catch_up: serde_json::Map<String, Value> = skipped.iter()
+                    .map(|j| (j.to_string(), jobs::catch_up(j, settings.as_ref().map_err(|e| e.as_str())))).collect();
+                json!({ "cluster": cluster, "unreachableSince": since, "checkedAt": checked_at, "reason": reason, "skipped": skipped,
+                        "catchUp": catch_up })
             }).collect();
         let (mut page, next) = jobs::page(runs, &p, who);
         for r in &mut page {

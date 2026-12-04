@@ -304,7 +304,9 @@ test('an unreachable cluster is one line: since, its last failed check, the reas
       // Before this outage began: not counted as a skip of it.
       skippedRun('old', 'logdelay.measure', NOW - 9_000_000, 'edge', NOW - 9_500_000)],
     unreachable: [
-      { cluster: 'edge', unreachableSince: NOW - 3_600_000, checkedAt: NOW - 120_000, reason: 'connection refused', skipped: ['logdelay.measure', 'volume.daily'] },
+      { cluster: 'edge', unreachableSince: NOW - 3_600_000, checkedAt: NOW - 120_000, reason: 'connection refused', skipped: ['logdelay.measure', 'volume.daily'],
+        catchUp: { 'volume.daily': { yes: true, text: 'yes: every missed day the cluster still holds (13 months kept)' },
+          'logdelay.measure': { yes: false, text: 'no: that slot stays "not measured", never 0' } } },
       { cluster: 'acme', unreachableSince: NOW - 7_200_000, skipped: [] },
     ],
   };
@@ -316,7 +318,7 @@ test('an unreachable cluster is one line: since, its last failed check, the reas
   const byJob = Object.fromEntries(edge.skipped.map((s) => [s.jobId, s]));
   assert.equal(byJob['volume.daily'].at, NOW - 60_000, 'the newest run that skipped it');
   assert.equal(byJob['logdelay.measure'].at, NOW - 1_200_000, 'not the run from before the outage');
-  assert.equal(byJob['volume.daily'].catchUp.yes, true);
+  assert.deepEqual(byJob['volume.daily'].catchUp, { yes: true, text: 'yes: every missed day the cluster still holds (13 months kept)' }, 'the core\'s words, from its settings');
   assert.equal(byJob['logdelay.measure'].catchUp.yes, false, 'a slot not measured stays not measured');
   // Fields the core did not send stay null, never a time made up.
   assert.equal(lines[0].checkedAt, null);
@@ -324,6 +326,10 @@ test('an unreachable cluster is one line: since, its last failed check, the reas
   assert.deepEqual([...J.downClusters(list).keys()].sort(), ['acme', 'edge']);
   assert.equal(J.downClusters(list).get('edge'), NOW - 3_600_000, 'with since when');
   assert.deepEqual(J.unreachableLines({ jobs: [] }), [], 'none down: no lines');
+  // What the core did not say is not known — never a "yes" the page made up (review round 3).
+  assert.deepEqual(J.catchUpOf({ catchUp: {} }, 'hosts.collect'), { yes: null, text: 'not known' });
+  assert.deepEqual(J.catchUpOf({}, 'volume.daily'), { yes: null, text: 'not known' });
+  assert.deepEqual(J.catchUpOf({ catchUp: { 'hosts.collect': { yes: 'partly', text: 'this month only' } } }, 'hosts.collect'), { yes: 'partly', text: 'this month only' });
   assert.equal(J.downClusters(null).size, 0);
   assert.equal(J.unreachableCount({ unreachable: [{ cluster: 'a' }, { cluster: 'a' }, { cluster: 'b' }] }), 2);
 });

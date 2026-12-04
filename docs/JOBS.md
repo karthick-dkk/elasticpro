@@ -389,7 +389,13 @@ A running job's `state` also has `allocation` (`null` while it does not run):
   `[{cluster, unreachableSince, checkedAt, reason, skipped: [jobId, …]}]`, `skipped` the jobs
   whose runs (of those this answer read) left it out since then — empty while none has come due
   ("Unreachable clusters" below). `checkedAt` (0.3.105) is when its health check last failed and
-  `reason` the words it failed with (the poller's; both `null` when not known). Confirmed down
+  `reason` the words it failed with (the poller's; both `null` when not known). `catchUp`
+  (`{jobId: {yes, text}}`, one per skipped job, `jobs::catch_up`) says whether that job's next good
+  run makes the work up and how far, from the cluster's real settings: `volume.daily` yes — every
+  missed day the cluster still holds, within `keepMonths`, those in the backfill range
+  `backfillPerRun` a run (not known when the settings cannot be read); `hosts.collect` "partly" —
+  the month so far only, a missed day of an earlier month is not collected again;
+  `logdelay.measure` no. Confirmed down
   only, and judged at each read: a cluster that answers again is gone from the next answer. The
   Jobs page draws one line per cluster from it ("Jobs page", *Clusters not answering*).
 - `governor` and each job's `state.allocation`: "Governor" below. `governor` is `null` in role
@@ -1082,8 +1088,8 @@ by default) before its `JOB_*` message.
     name, "unreachable since HH:MM · last check failed HH:MM (N min ago) · K jobs skipped", the
     reason, and *Check address or jump host ›* (Config › Clusters). ▸ opens the jobs that skipped
     it: the newest such run's time, "skipped: no request sent" and whether the job's next good run
-    makes the work up (`J.catchUpOf`: daily volume and hosts collection yes, the log delay
-    measurement no — that slot stays *not measured*, never 0). Such a cluster's error is not said
+    makes the work up, in the core's words (`JOBS_LIST.unreachable[].catchUp`, `J.catchUpOf`;
+    "not known" when the core sent none — the page never says it on its own). Such a cluster's error is not said
     again under each job in *All jobs* — but only what is truly its outage: a cluster the run
     itself recorded as unreachable (`run.unreachable`), or one held down now whose error came from
     a run that started at or after it went down (`D.saidOnItsOwnLine`). The line is built from the

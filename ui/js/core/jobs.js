@@ -359,17 +359,16 @@ export function processFigures(process) {
 }
 
 /**
- * What a job's skip of an unreachable cluster costs (Jobs, "Clusters not answering", board 5,
- * owner-approved): whether its next good run makes the missed work up, in words. One definition,
- * read by the page's line per cluster. A job not named here says only that it runs again.
+ * What a job's skip of an unreachable cluster costs (Jobs, "Clusters not answering", board 5):
+ * the core's words for it, worked out from the cluster's real settings (`jobs::catch_up`,
+ * `JOBS_LIST.unreachable[].catchUp[jobId]`: `{yes: true | false | 'partly' | null, text}`). The
+ * page never says it on its own: a job the core sent nothing for is "not known".
  */
-const CATCH_UP = Object.freeze({
-  'volume.daily': { yes: true, text: 'yes: its next good run collects the missed days' },
-  'hosts.collect': { yes: true, text: 'yes: its next good run collects the missing days' },
-  'logdelay.measure': { yes: false, text: 'no: that slot stays "not measured", never 0' },
-});
-export function catchUpOf(jobId) {
-  return CATCH_UP[jobId] || { yes: null, text: 'it is tried again on its next run' };
+export function catchUpOf(entry, jobId) {
+  const c = entry && entry.catchUp && typeof entry.catchUp === 'object' ? entry.catchUp[jobId] : null;
+  if (!c || typeof c.text !== 'string' || !c.text) return { yes: null, text: 'not known' };
+  const yes = c.yes === true || c.yes === false || c.yes === 'partly' ? c.yes : null;
+  return { yes, text: c.text };
 }
 
 /** The clusters JOBS_LIST holds unreachable now (`unreachable`): a Map of id → since when (ms); empty when none. */
@@ -407,7 +406,7 @@ export function unreachableLines(list) {
         const t = num(r.startedAt) ?? num(r.endedAt) ?? num(r.createdAt);
         if (t !== null && (at === null || t > at)) at = t;
       }
-      return { jobId, name: job ? job.name : jobId, at, catchUp: catchUpOf(jobId) };
+      return { jobId, name: job ? job.name : jobId, at, catchUp: catchUpOf(x, jobId) };
     });
     return { cluster: x.cluster, since, checkedAt: num(x.checkedAt), reason: x.reason ? String(x.reason) : null, skipped };
   }).sort((a, b) => (a.since ?? Infinity) - (b.since ?? Infinity) || String(a.cluster).localeCompare(String(b.cluster)));

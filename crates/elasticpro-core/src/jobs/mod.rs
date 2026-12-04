@@ -202,6 +202,34 @@ pub const SETTINGS_BACKUP: &str = "settings.backup";
 pub const ZABBIX_SYNC: &str = "zabbix.sync";
 pub const ZABBIX_PUSH: &str = "zabbix.push";
 
+/// What a timer job's skip of an unreachable cluster costs — whether its next good run makes the
+/// missed work up (`yes`: true, false, "partly", or null when not known), and how far — for `JOBS_LIST.unreachable[].catchUp` (Jobs, "Clusters not
+/// answering"; docs/JOBS.md "Unreachable clusters"). One definition, from what the runs really do:
+///
+///   * `volume.daily` reads every day it holds as not final whose indices the cluster still lists,
+///     within the months `keepMonths` keeps (`collect::needs_search`), older than the backfill
+///     range too; the days in the backfill range at most `backfillPerRun` a run (`backfill::plan`;
+///     tests/volume.rs `backfill_off_asks_every_unfinished_day_at_once`,
+///     `a_missed_day_older_than_the_backfill_range_is_read_at_once`). `volume` is the cluster's
+///     resolved settings, `Err` with why when they could not be read: then it is not known.
+///   * `hosts.collect` collects the month so far (`period::month_so_far`: on the 1st, the month
+///     before): a missed day of an earlier month is not collected again.
+///   * `logdelay.measure`: a slot not measured stays not measured.
+pub fn catch_up(job_id: &str, volume: Result<&crate::volume::settings::VolumeSettings, &str>) -> Value {
+    let (yes, text): (Value, String) = match job_id {
+        VOLUME_DAILY => match volume {
+            Ok(s) if s.backfill_days == 0 => (json!(true), format!("yes: every missed day the cluster still holds ({} months kept)", s.keep_months)),
+            Ok(s) => (json!(true), format!("yes: every missed day the cluster still holds ({} months kept); the last {} days' at most {} a run",
+                                         s.keep_months, s.backfill_days, s.backfill_per_run)),
+            Err(e) => (Value::Null, format!("not known: {e}")),
+        },
+        HOSTS_COLLECT => (json!("partly"), "this month only: a missed day of an earlier month is not collected again".into()),
+        LOGDELAY_MEASURE => (json!(false), "no: that slot stays \"not measured\", never 0".into()),
+        _ => (Value::Null, "not known: it runs again on its next run".into()),
+    };
+    json!({ "yes": yes, "text": text })
+}
+
 /// The mailed schedule's job for a report kind.
 pub fn mailed_id(kind: ReportKind) -> &'static str {
     match kind {
@@ -1688,6 +1716,27 @@ pub fn save_hosts_tries(data_dir: &Path, tries: &HostsTries, today: &str) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catch_up_says_how_far_from_the_settings() {
+        let mut v = crate::volume::settings::VolumeSettings::default();
+        v.keep_months = 13;
+        v.backfill_days = 30;
+        v.backfill_per_run = 7;
+        let on = catch_up(VOLUME_DAILY, Ok(&v));
+        assert_eq!((on["yes"].clone(), on["text"].as_str()),
+                   (json!(true), Some("yes: every missed day the cluster still holds (13 months kept); the last 30 days' at most 7 a run")));
+        v.backfill_days = 0;
+        let off = catch_up(VOLUME_DAILY, Ok(&v));
+        assert_eq!(off["text"].as_str(), Some("yes: every missed day the cluster still holds (13 months kept)"));
+        let unknown = catch_up(VOLUME_DAILY, Err("the volume settings could not be read"));
+        assert_eq!((unknown["yes"].clone(), unknown["text"].as_str()), (Value::Null, Some("not known: the volume settings could not be read")));
+        let hosts = catch_up(HOSTS_COLLECT, Ok(&v));
+        assert_eq!((hosts["yes"].clone(), hosts["text"].as_str()),
+                   (json!("partly"), Some("this month only: a missed day of an earlier month is not collected again")));
+        assert_eq!(catch_up(LOGDELAY_MEASURE, Ok(&v))["yes"], json!(false));
+        assert_eq!(catch_up("zabbix.push", Ok(&v))["yes"], Value::Null);
+    }
 
     fn tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("ep-jobs-{tag}-{}-{}", std::process::id(), crate::auth::random_hex(4)));

@@ -858,6 +858,24 @@ async fn backfill_off_asks_every_unfinished_day_at_once() {
     assert_eq!(daily["status"]["backfill"], Value::Null, "off: no backfill status");
 }
 
+/// A missed day older than the backfill range (`jobs::catch_up`'s words, review round 3): the next
+/// run reads it at once, like a day with backfill off; a day inside the range waits its turn,
+/// `backfillPerRun` a run.
+#[tokio::test]
+async fn a_missed_day_older_than_the_backfill_range_is_read_at_once() {
+    let t = today();
+    let day = |n: i64| t - Duration::days(n);
+    let listing: Listing = Arc::new(Mutex::new([0, 1, 2, 4, 5, 8].iter().map(|n| (format!("logstash-linux-{}", dot(day(*n))), 10)).collect()));
+    let srv = cluster_with(listing, true, vec![], Some(Arc::new(AtomicBool::new(false))), None).await;
+    let dir = TempDir::new("volume-older-than-backfill");
+    let c = portable(&dir, &srv.url()).await;
+    let r = c.handle(json!({ "type": "VOLUME_RUN", "volume": { "defaults": { "backfillDays": 6, "backfillPerRun": 1 } } })).await;
+    assert_eq!(r["started"], json!(["prod"]), "{r}");
+    settle(&c, "prod").await;
+    assert_eq!(searches_for(&srv, day(8)), 1, "older than the range: read in this run");
+    assert_eq!(searches_for(&srv, day(5)) + searches_for(&srv, day(4)), 1, "in the range: one a run");
+}
+
 /// Heavy-job hours (docs/JOBS.md "Per-cluster switches"), a hard rule that only narrows the
 /// collection windows: a cluster allowed 04–06 is not asked at 03:00 — one deferred run says it
 /// waits for 04:00, however many ticks — and runs at 04:00. A person's Collect now outside the
@@ -1229,6 +1247,10 @@ async fn an_unreachable_cluster_is_skipped_not_failed() {
     // no reason recorded here, so none is said.
     assert!(u["checkedAt"].as_u64().is_some_and(|t| t + 60_000 > elasticpro_core::fleet::now_ms()), "{l}");
     assert_eq!(u["reason"], Value::Null, "{l}");
+    // What the skip costs, in the core's words from the cluster's settings (`jobs::catch_up`).
+    let cu = &u["catchUp"]["volume.daily"];
+    assert_eq!(cu["yes"], json!(true), "{l}");
+    assert!(cu["text"].as_str().is_some_and(|t| t.starts_with("yes: every missed day the cluster still holds (")), "{l}");
     let detail = c.handle(json!({ "type": "JOB_RUN_DETAIL", "runId": runs[0]["id"] })).await;
     assert!(detail.to_string().contains("UNREACHABLE"), "{detail}");
     // It answers again before the retry window: its run goes there.

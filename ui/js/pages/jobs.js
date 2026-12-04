@@ -528,7 +528,7 @@ function unreachableCard(now) {
       ? u.skipped.map((s) => h('div.jb-ux-job', { dataset: { skip: s.jobId } },
         h('b', s.name), h('span.muted', s.at !== null ? at(s.at) : '—'),
         h('span', 'skipped: no request sent'),
-        h(`span.${s.catchUp.yes === false ? 'jb-warn' : 'muted'}`, `catches up: ${s.catchUp.text}`)))
+        h(`span.${s.catchUp.yes === false || s.catchUp.yes === 'partly' ? 'jb-warn' : 'muted'}`, `catches up: ${s.catchUp.text}`)))
       : h('div.muted', 'No timed job has come due since it went down.')) : null;
     return built.same(k, h('div.jb-ux-c', { dataset: { cluster: u.cluster } }, head, body));
   });
