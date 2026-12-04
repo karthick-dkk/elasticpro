@@ -1457,7 +1457,7 @@ await goOne('snapshots');
   const FILE = 'volume-prod-2026-09-01_2026-09-30.xlsx';
   const answer = (b) => {
     switch (b.type) {
-      case 'REPORT_JOBS': return { ok: true, jobs, concurrency: 3,
+      case 'REPORT_JOBS': return { ok: true, jobs, concurrency: 3, keepFileDays: 7,
         running: jobs.filter((j) => j.status === 'running').length, queued: jobs.filter((j) => j.status === 'queued').length };
       case 'REPORT_RUN': {
         const made = (b.clusterIds || []).map((id) => ({ id: `j${nextId++}`, kind: 'cluster', clusterId: id, clusterName: id, clusterIds: [id],
@@ -1469,7 +1469,8 @@ await goOne('snapshots');
       }
       case 'REPORT_STOP': return { ok: true, stopped: 1, stopping: 0 };
       case 'REPORT_CLEAR': return { ok: true, removed: 0 };
-      case 'REPORT_DOWNLOAD': return { ok: true, name: FILE, mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', bytes: 4, base64: 'UEsDBA==' };
+      case 'REPORT_DOWNLOAD': if (b.id === 'jvanish') return { ok: false, kind: 'not_found', message: 'the file was removed (files are kept 7 days)' };
+        return { ok: true, name: FILE, mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', bytes: 4, base64: 'UEsDBA==' };
       case 'REPORT_CONCURRENCY_SET': return { ok: true, concurrency: b.n };
       default: return { ok: false, kind: 'bad_message', message: `Unknown message type "${b.type}"` };
     }
@@ -1675,6 +1676,44 @@ await goOne('snapshots');
         const order = rows().map((r) => r.dataset.job);
         ok(order.indexOf('jd') < order.indexOf('jlong') && order.indexOf('jlong') < order.indexOf('jf'), `reports: the finished files are not newest first (${order.join(', ')})`);
         jobs = jobs.filter((j) => j.id !== 'jf' && j.id !== 'jlong');
+        await R.refreshReports();
+        await settleFor(50);
+      }
+
+      // A file the core has removed (fileKept: false): no Download, "Removed · kept 7 days" said
+      // plainly with why, the status not shown as a ready file; a mailed log delay job is named so.
+      {
+        const base = jobs.find((j) => j.id === 'jd');
+        jobs = [...jobs,
+          { ...base, id: 'jgone', fileKept: false, kind: 'mailed', clusterId: '*', reportKind: 'log_delay', file: { name: 'elasticpro-log-delay-2026-11-12_2026-11-12.xlsx', bytes: 9000 }, mailError: null, createdAt: Date.now() - 9 * 86400000, endedAt: Date.now() - 9 * 86400000 },
+          { ...base, id: 'jvanish', fileKept: true, mailError: null, createdAt: Date.now() - 6 * 86400000, endedAt: Date.now() - 6 * 86400000 }];
+        await R.refreshReports();
+        await settleFor(50);
+        const cell = (tr, c) => tr && tr.querySelector(`.${c}`) && tr.querySelector(`.${c}`).textContent.trim();
+        const jg = doc.querySelector('#rj-jobs .rj-job[data-job="jgone"]');
+        const gone = jg && jg.querySelector('.rj-act .rj-gone');
+        ok(jg && !jg.querySelector('.rj-dl') && !jg.querySelector('.rj-act button'), `reports: a removed file still offers a button (${jg && cell(jg, 'rj-act')})`);
+        ok(gone && gone.textContent === 'Removed · kept 7 days' && /kept 7 days on the server\. Generate the report again/.test(gone.title),
+          `reports: a removed file's cell reads "${gone && gone.textContent}" (title "${gone && gone.title}")`);
+        const gs = jg && jg.querySelector('.rj-status-t');
+        ok(gs && !gs.classList.contains('rj-ok') && gs.classList.contains('rj-removed') && /file removed/.test(gs.title), `reports: a removed file's status still looks ready (${gs && gs.className}, "${gs && gs.title}")`);
+        ok(cell(jg, 'rj-kind') === 'Mailed · Log delay report', `reports: a mailed log delay job reads "${cell(jg, 'rj-kind')}"`);
+        const sub = doc.querySelector('#rp-generated header .sub');
+        ok(sub && /kept 7 days/.test(sub.textContent), `reports: the card's subtitle reads "${sub && sub.textContent}"`);
+        // Removed between the list and the press: the toast, and the list is read again.
+        const jv = doc.querySelector('#rj-jobs .rj-job[data-job="jvanish"] .rj-dl');
+        ok(!!jv, 'reports: a kept file (fileKept: true) has no Download');
+        if (jv) {
+          jobs = jobs.map((j) => (j.id === 'jvanish' ? { ...j, fileKept: false } : j));
+          rsent.length = 0;
+          jv.click();
+          await settleFor(200);
+          ok(rsent.some((m) => m.type === 'REPORT_DOWNLOAD' && m.id === 'jvanish') && rsent.some((m) => m.type === 'REPORT_JOBS'),
+            `reports: a vanished file did not read the list again (${JSON.stringify(rsent.map((m) => m.type))})`);
+          const after = doc.querySelector('#rj-jobs .rj-job[data-job="jvanish"]');
+          ok(after && !after.querySelector('.rj-dl') && cell(after, 'rj-act') === 'Removed · kept 7 days', `reports: after the refusal the row reads "${after && cell(after, 'rj-act')}"`);
+        }
+        jobs = jobs.filter((j) => j.id !== 'jgone' && j.id !== 'jvanish');
         await R.refreshReports();
         await settleFor(50);
       }

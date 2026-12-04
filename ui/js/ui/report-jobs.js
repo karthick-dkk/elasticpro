@@ -1,5 +1,5 @@
 /**
- * Reports › Exports & schedules › Generated reports: the report files the core keeps (7 days) as
+ * Reports › Exports & schedules › Generated reports: the report files the core keeps (`keepFileDays`) as
  * one full-width table, newest first, always shown — and the Generate report form above it, open
  * only while its button is pressed (0.3.45; under Indices › Summary › Monthly until 0.3.53; the
  * table since the owner's 2026-11-17 request: the old half-width list cut the file names off and
@@ -25,9 +25,9 @@ import { confirmDialog } from './modal.js';
 import {
   reports, onReports, refreshReports, startReportsPoll, failText, reportRun, reportStop, reportClear, reportDownload,
   reportConcurrencySet, reportScheduleGet, periodPresets, periodLabel, jobStatusText, jobPct, jobClient,
-  countsText, sortJobs, isActive, isFinished, base64ToBytes, isWorkerDown, failLevel,
+  countsText, sortJobs, isActive, isFinished, base64ToBytes, isWorkerDown, failLevel, fileRemoved,
 } from '../core/reports.js';
-import { jobClusterLines, clusterLineText, kindOf } from '../core/report-types.js';
+import { jobClusterLines, clusterLineText, jobKindLabel } from '../core/report-types.js';
 
 const CONCURRENCY = [3, 4, 5];
 
@@ -55,6 +55,8 @@ let concEl = null;
 let footEl = null;
 let clusterSig = '';
 let statusEl = null;
+/** The Generated reports card's subtitle (reportKeptNote), kept for the session and set from REPORT_JOBS. */
+let keptNoteEl = null;
 
 /* --------------------------------- the button --------------------------------- */
 
@@ -121,6 +123,25 @@ function build() {
         h('button.btn.sm', { type: 'button', title: 'Close the form; jobs keep running', onclick: () => setReportPanelOpen(false) }, 'Close'))),
     h('div.body.rj-body', formEl, statusEl));
   buildJobs();
+}
+
+/** "kept N days", from the core's `keepFileDays`; null while the core has not said. */
+const keptFor = () => (reports.keepFileDays ? `kept ${reports.keepFileDays} days` : null);
+
+/** The Generated reports card's subtitle: how long the core keeps a file, as it says (renderJobs keeps it current). */
+export function reportKeptNote() {
+  if (!keptNoteEl) {
+    keptNoteEl = h('span.rj-kept');
+    syncKeptNote();
+  }
+  return keptNoteEl;
+}
+
+function syncKeptNote() {
+  if (!keptNoteEl) return;
+  const kept = keptFor();
+  const text = kept ? `report files built on the server; ${kept}` : 'report files built on the server';
+  if (keptNoteEl.textContent !== text) keptNoteEl.textContent = text;
 }
 
 /**
@@ -292,6 +313,7 @@ const JOB_COLS = [['Cluster(s)'], ['Report kind'], ['Period'], ['Format'], ['Siz
 const FORMAT_LABEL = { xlsx: '.xlsx', csvzip: '.csv (zip)', csv: '.csv' };
 
 function renderJobs() {
+  syncKeptNote();
   if (!listEl) return;
   const admin = isAdmin();
   const jobs = sortJobs(reports.jobs);
@@ -304,12 +326,13 @@ function renderJobs() {
   stopAllBtn.hidden = !admin;
   stopAllBtn.disabled = !jobs.some(isActive);
   jobsEl.querySelector('#rj-clear').disabled = !jobs.some(isFinished);
-  footEl.textContent = `Files are kept on the server for 7 days. At most ${reports.concurrency || 3} run together; the rest wait in the queue and start as slots free up. Only an admin can stop a job.`;
+  const days = reports.keepFileDays;
+  footEl.textContent = `${days ? `Files are kept on the server for ${days} days.` : 'Files are kept on the server for a limited time.'} At most ${reports.concurrency || 3} run together; the rest wait in the queue and start as slots free up. Only an admin can stop a job.`;
   if (!jobs.length) {
     jobsBuilt.clear();
     const none = reports.supported === false
       ? 'This server does not build report files.'
-      : ['No report built in the last 7 days · ', h('button.linkish#rj-empty-open', { type: 'button', onclick: () => setReportPanelOpen(true) }, 'Generate report')];
+      : [days ? `No report built in the last ${days} days · ` : 'No report built recently · ', h('button.linkish#rj-empty-open', { type: 'button', onclick: () => setReportPanelOpen(true) }, 'Generate report')];
     mount(listEl, h('tr', h('td.rj-empty', { colspan: JOB_COLS.length }, none)));
     return;
   }
@@ -349,9 +372,9 @@ function jobClusters(j) {
   return ids ? ids.map(clusterName).join(', ') : (j.clusterName || clusterName(j.clusterId) || '—');
 }
 
-/** The report kind in words (core/report-types.js KINDS); a mailed one says so. */
+/** The report kind in words (core/report-types.js jobKindLabel); a mailed one says so. */
 function jobKind(j) {
-  const label = kindOf(j.reportKind || j.report || 'volume').label;
+  const label = jobKindLabel(j);
   return j.kind === 'mailed' || j.clusterId === '*' ? `Mailed · ${label}` : label;
 }
 
@@ -365,7 +388,9 @@ const createdMs = (v) => {
 function jobCells(j, all, admin) {
   const pct = jobPct(j);
   const status = jobStatusText(j, all);
-  const cls = j.status === 'failed' ? '.rj-bad' : j.status === 'done' ? '.rj-ok' : '';
+  // A file the core has removed: the row still says what was made, but not as something to fetch.
+  const removed = fileRemoved(j);
+  const cls = j.status === 'failed' ? '.rj-bad' : removed ? '.rj-removed' : j.status === 'done' ? '.rj-ok' : '';
   // Why a job failed, or who stopped it, is read in full; a file name may ellipsize (it is the row's title).
   const wrap = j.status === 'failed' || j.status === 'stopped' ? '.rj-wrap' : '';
   const mine = admin || !j.by || j.by === callerName();
@@ -374,6 +399,13 @@ function jobCells(j, all, admin) {
     act = admin
       ? h('button.btn.sm.rj-stop', { type: 'button', disabled: !!j.stopping, onclick: () => stopOne(j) }, 'Stop')
       : h('span.muted.rj-adm', { title: 'Only an admin can stop a job' }, 'admin only');
+  } else if (removed) {
+    const days = reports.keepFileDays;
+    act = h('span.muted.rj-gone', {
+      title: days
+        ? `Report files are kept ${days} days on the server. Generate the report again to get a new file.`
+        : 'The server no longer has this file. Generate the report again to get a new file.',
+    }, days ? `Removed · kept ${days} days` : 'Removed');
   } else if (j.status === 'done' && j.file) {
     act = h('button.btn.sm.rj-dl', {
       type: 'button', disabled: !mine,
@@ -392,7 +424,7 @@ function jobCells(j, all, admin) {
     h('td.num.rj-size', size),
     h('td.rj-created', created ? dt(created) : '—'),
     h(`td.rj-status${wrap}`,
-      h(`span.rj-status-t${cls}`, { title: status }, status),
+      h(`span.rj-status-t${cls}`, { title: removed ? `${status} (file removed from the server)` : status }, status),
       j.status === 'running' && pct !== null
         ? h('span.rj-bar', { role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(pct) },
           h('i', { style: { width: `${pct}%` } }))
@@ -458,5 +490,9 @@ async function download(j, btn) {
   if (btn) btn.disabled = true;
   const res = await saveReportFile(j.id);
   if (btn) btn.disabled = false;
-  if (!res.ok) toast(`Could not download: ${res.message || res.kind || 'refused'}`, 'err', 6000);
+  if (!res.ok) {
+    toast(`Could not download: ${res.message || res.kind || 'refused'}`, 'err', 6000);
+    // Removed since the list was read: read it again, so the row says Removed instead.
+    if (res.kind === 'not_found') refreshReports();
+  }
 }

@@ -570,16 +570,19 @@ files are built on the report's own blocking slots too, and a file over
   (compact, written by a writer thread so no async worker waits on the disk; a burst of
   changes is one write of the last state; at most 200 finished + 200 waiting entries). A
   job running at restart is marked `failed: "the server restarted"`.
-- `REPORT_JOBS` (User) `{}` → `{jobs:[Job], concurrency, running, queued}`: every job the
-  caller's visible clusters cover (status is shown to everyone, "for the tool").
+- `REPORT_JOBS` (User) `{}` → `{jobs:[Job], concurrency, running, queued, keepFileDays}`: every job the
+  caller's visible clusters cover (status is shown to everyone, "for the tool"). `keepFileDays`
+  is how long a file is kept (`report::KEEP_FILE_DAYS`); the page says it from there.
 - `REPORT_STOP` (**Admin only**) `{id}` or `{all:true}` → stopped jobs end `stopped`.
 - `REPORT_CLEAR` (User) `{}` removes finished/stopped/failed jobs **the caller started**
   (admin: all). `REPORT_DOWNLOAD` (User; the starter or an admin) `{id}` →
-  `{name, mime, base64}`. Files kept in `<data>/reports/` for 7 days, then pruned.
+  `{name, mime, base64}`. Files kept in `<data>/reports/` for 7 days, then pruned; a job outlives
+  its file, and then lists `fileKept: false` and its download answers `not_found` (EP-206) —
+  both from one check, `Reports::kept_file`.
 - `Job = {id, kind:"cluster"|"mailed", clusterId, clusterName, clusterIds:[ids], period:{from,to,label},
   format, mail, by, createdAt, startedAt|null, endedAt|null,
   status:"queued"|"running"|"done"|"stopped"|"failed", progress:{done,total},
-  file:{name,bytes}|null, error|null, mailError|null, stoppedBy|null, warning|null,
+  file:{name,bytes}|null, fileKept?:bool, error|null, mailError|null, stoppedBy|null, warning|null,
   stopping:bool, sheets?:[names]}`. `kind: "cluster"` is a job `REPORT_RUN` queued (`clusterIds`
   is its one cluster); `"mailed"` is the schedule's or `REPORT_SEND_NOW`'s: one workbook for
   `clusterIds`, `sheets` the sheets it holds. `warning` is something the file should be read

@@ -309,7 +309,7 @@ impl Core {
         self.report_pump();
         tracing::info!(user = %by, jobs = ids.len(), period = %period.label, "volume report: queued");
         let q = self.reports.queue.lock();
-        let out: Vec<Value> = ids.iter().filter_map(|id| q.get(id)).map(job_view).collect();
+        let out: Vec<Value> = ids.iter().filter_map(|id| q.get(id)).map(|j| self.reports.view(j)).collect();
         let mut v = json!({ "ok": true, "jobs": out, "refused": refused });
         if !joined.is_empty() {
             v["joined"] = json!(joined.iter().map(|id| format!("report-{id}")).collect::<Vec<_>>());
@@ -329,8 +329,10 @@ impl Core {
         jobs.sort_by_key(|j| std::cmp::Reverse(j.seq));
         // `concurrency` is the setting (`overall.mostAtOnce`, which REPORT_CONCURRENCY_SET writes).
         let most = self.jobs.controls().overall.most_at_once;
-        let mut out = json!({ "ok": true, "jobs": jobs.into_iter().map(job_view).collect::<Vec<_>>(),
-                              "concurrency": most, "running": q.running(), "queued": q.queued() });
+        // `keepFileDays`: how long a file is kept, what the page says beside the list.
+        let mut out = json!({ "ok": true, "jobs": jobs.into_iter().map(|j| self.reports.view(j)).collect::<Vec<_>>(),
+                              "concurrency": most, "running": q.running(), "queued": q.queued(),
+                              "keepFileDays": super::KEEP_FILE_DAYS });
         if let Some(w) = self.worker_line() {
             out["worker"] = w;
         }
@@ -391,11 +393,15 @@ impl Core {
             return bad("forbidden", "only the person who started a report, or an administrator, may download it");
         }
         let Some(file) = &job.file else { return bad("not_found", "this job has no file (yet)") };
-        let Some(path) = self.reports.file_path(&job.id, &file.name) else { return bad("not_found", "no file") };
-        match std::fs::metadata(&path) {
-            Ok(m) if m.len() > MAX_DOWNLOAD_BYTES => return bad("too_large", "the file is too large to hand over this way"),
-            Ok(_) => {}
-            Err(_) => return bad("not_found", format!("the file was removed (files are kept {} days)", super::KEEP_FILE_DAYS)),
+        if self.reports.file_path(&job.id, &file.name).is_none() {
+            return bad("not_found", "no file");
+        }
+        // The list's `fileKept` is this same check (Reports::kept_file).
+        let Some((path, len)) = self.reports.kept_file(&job.id, &file.name) else {
+            return bad("not_found", format!("the file was removed (files are kept {} days)", super::KEEP_FILE_DAYS));
+        };
+        if len > MAX_DOWNLOAD_BYTES {
+            return bad("too_large", "the file is too large to hand over this way");
         }
         match std::fs::read(&path) {
             Ok(bytes) => {
@@ -1329,7 +1335,7 @@ The files {} ({}) are larger than the {cap_mb} MB a mail may carry (UI_REPORT_MA
             Ok(jid) => {
                 tracing::info!(target: "audit", user = %by, job = %jid, schedule = %c.id, "report schedule: send now");
                 let q = self.reports.queue.lock();
-                json!({ "ok": true, "job": q.get(&jid).map(job_view), "runId": format!("report-{jid}") })
+                json!({ "ok": true, "job": q.get(&jid).map(|j| self.reports.view(j)), "runId": format!("report-{jid}") })
             }
             Err((k, m)) => bad(k, m),
         }
@@ -1369,7 +1375,7 @@ The files {} ({}) are larger than the {cap_mb} MB a mail may carry (UI_REPORT_MA
         self.report_pump();
         tracing::info!(target: "audit", user = %by, job = %nid, retry_of = %id, "report: retried");
         let q = self.reports.queue.lock();
-        json!({ "ok": true, "runId": format!("report-{nid}"), "retryOf": format!("report-{id}"), "job": q.get(&nid).map(job_view) })
+        json!({ "ok": true, "runId": format!("report-{nid}"), "retryOf": format!("report-{id}"), "job": q.get(&nid).map(|j| self.reports.view(j)) })
     }
 
     pub(crate) fn report_send_now(self: &Arc<Self>, kind: ReportKind, msg: &Value, caller: Option<&Caller>) -> Value {
@@ -1401,7 +1407,7 @@ The files {} ({}) are larger than the {cap_mb} MB a mail may carry (UI_REPORT_MA
         };
         tracing::info!(target: "audit", user = %by, job = %id, report = kind.as_str(), "volume report: send now");
         let q = self.reports.queue.lock();
-        json!({ "ok": true, "job": q.get(&id).map(job_view), "runId": format!("report-{id}") })
+        json!({ "ok": true, "job": q.get(&id).map(|j| self.reports.view(j)), "runId": format!("report-{id}") })
     }
 
     /* ---------------------------------------- the timer ---------------------------------------- */

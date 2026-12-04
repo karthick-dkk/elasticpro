@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.105
+
+- **Reports › Exports › Generated reports: no Download for a file the server has removed.** Report files are kept 7 days, but the job stays in the list longer, so older rows offered a Download that only answered "the file was removed (EP-206)". The list now says whether each file is still on the server (`fileKept`, the same check the download makes): a removed one shows "Removed · kept 7 days" with why and no button, and its status is no longer shown as a ready file. A file removed between the list and the press still gets the notice, and the row then changes to Removed. How long files are kept comes from the server (`keepFileDays`), in the card's subtitle too.
+- **Generated reports: a log delay report is no longer labelled "Volume report".** The Report kind column took any kind it did not know, log delay among them, for the volume report; it now names it "Log delay report" (a mailed one "Mailed · Log delay report").
+
 ## 0.3.103
 
 - **Indices › Log availability (new tab).** Shows, per day, where a cluster's logs are: dark green "Live + backup" (every live index of the day is in a successful snapshot), light green "Live only" (the day says "N of M backed up"), blue (only in successful snapshots), grey "Missing" (nothing holds the day) and hatched "Not known" (not every snapshot could be read; never counted as missing). Future days are blank.

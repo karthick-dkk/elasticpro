@@ -405,6 +405,27 @@ impl Reports {
         ok.then(|| self.dir()).flatten().map(|d| d.join(format!("{job_id}-{name}")))
     }
 
+    /// A job's file as it is on the server now: its path and size while it is kept, `None` once
+    /// `prune_files` removed it (or when the name is not one of ours, or there is no data
+    /// directory). The one check behind REPORT_JOBS' `fileKept` and REPORT_DOWNLOAD's "removed":
+    /// one `metadata` call, the file is not read.
+    pub(crate) fn kept_file(&self, job_id: &str, name: &str) -> Option<(PathBuf, u64)> {
+        let path = self.file_path(job_id, name)?;
+        let len = std::fs::metadata(&path).ok().filter(|m| m.is_file())?.len();
+        Some((path, len))
+    }
+
+    /// A job as the pages see it (`job_view`) and, for a job with a file, whether that file is
+    /// still on the server (`fileKept`): a finished job outlives its file, which is pruned after
+    /// `KEEP_FILE_DAYS`, and a list that offered Download for it would offer a file not there.
+    pub(crate) fn view(&self, j: &Job) -> serde_json::Value {
+        let mut v = job_view(j);
+        if let (Some(f), Some(o)) = (&j.file, v.as_object_mut()) {
+            o.insert("fileKept".into(), serde_json::json!(self.kept_file(&j.id, &f.name).is_some()));
+        }
+        v
+    }
+
     /// Remove report files older than `KEEP_FILE_DAYS` (by modification time). The queue
     /// file and anything that is not a regular file are left alone.
     pub(crate) fn prune_files(&self, now: std::time::SystemTime) -> usize {
@@ -563,6 +584,32 @@ mod tests {
         assert!(r.file_path("abc", "../../etc/passwd").is_none());
         assert!(r.file_path("abc", ".hidden").is_none());
         assert!(Reports::open(None, true).file_path("abc", "a").is_none(), "no data directory: no files");
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn a_job_lists_whether_its_file_is_still_kept() {
+        let d = tmp();
+        let r = Reports::open(Some(&d), true);
+        std::fs::create_dir_all(r.dir().unwrap()).unwrap();
+        let p: period::Period = serde_json::from_value(serde_json::json!({ "from": "2026-11-12", "to": "2026-11-12", "label": "x" })).unwrap();
+        let mut done = Job::new(Kind::Cluster, vec!["a".into()], "a".into(), p.clone(), Format::Xlsx, false, "ann", 1);
+        done.id = "abc123".into();
+        done.status = jobs::Status::Done;
+        done.file = Some(jobs::FileRef { name: "volume-a.xlsx".into(), bytes: 1 });
+        let f = r.file_path("abc123", "volume-a.xlsx").unwrap();
+        std::fs::write(&f, b"x").unwrap();
+        assert_eq!(r.view(&done)["fileKept"], serde_json::json!(true), "the file is on disk");
+        assert_eq!(r.kept_file("abc123", "volume-a.xlsx").map(|(_, n)| n), Some(1));
+        // Pruned after KEEP_FILE_DAYS: the job stays listed, its file does not.
+        assert_eq!(r.prune_files(std::time::SystemTime::now() + std::time::Duration::from_secs((KEEP_FILE_DAYS + 1) * 86_400)), 1);
+        let v = r.view(&done);
+        assert_eq!(v["fileKept"], serde_json::json!(false), "pruned: {v}");
+        assert_eq!(v["file"]["name"], "volume-a.xlsx", "the job still names the file it made");
+        assert!(r.kept_file("abc123", "volume-a.xlsx").is_none(), "REPORT_DOWNLOAD's check says the same");
+        // A job with no file says nothing about one.
+        let queued = Job::new(Kind::Cluster, vec!["a".into()], "a".into(), p, Format::Xlsx, false, "ann", 2);
+        assert!(r.view(&queued).get("fileKept").is_none());
         std::fs::remove_dir_all(d).ok();
     }
 }
