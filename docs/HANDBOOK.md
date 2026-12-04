@@ -1188,10 +1188,10 @@ The short version of docs/VOLUME.md "Reports and mail". Code: `crates/elasticpro
 | Message | Role | Answer |
 |---|---|---|
 | `REPORT_RUN {clusterIds, period, format?, mail?}` | user | `{jobs: [Job], refused: [{clusterId, reason}], joined?}`; `period` = `{from, to}`, `"month:YYYY-MM"`, `"yesterday"`, `"last7"`; `kind: too_many_jobs` / `too_many_mails` refuses the whole request. The same report already queued or running is joined, not queued again (`joined: ["report-<id>"]`; docs/JOBS.md "Duplicates") |
-| `REPORT_JOBS` | user | `{jobs, concurrency, running, queued, keepFileDays}` — jobs of the clusters the caller sees, newest first; a job with a file carries `fileKept` (false once the file was pruned: no Download, the page says "Removed · kept N days") |
+| `REPORT_JOBS` | user | `{jobs, concurrency, running, queued, keepFileDays}` — jobs of the clusters the caller sees, newest first; a job with a file carries `fileKept` (false once the file was pruned: no Download, the page says "Removed · kept N days"; left out when the reports folder cannot be read, so a lost volume never reads as removed) |
 | `REPORT_STOP {id}` / `{all: true}` | admin | `{stopped: [ids ended now], stopping: [ids asked]}`; audited |
 | `REPORT_CLEAR` | user | `{removed}` — the caller's finished jobs (admin: all) and their files |
-| `REPORT_DOWNLOAD {id}` | user (starter or admin) | `{name, mime, bytes, base64}`; `not_found` (EP-206) once the file was removed (the same check as `fileKept`) |
+| `REPORT_DOWNLOAD {id}` | user (starter or admin) | `{name, mime, bytes, base64}`; `not_found` (EP-206) once the file was removed (the same check as `fileKept`); `io_error` when the reports folder cannot be read |
 | `REPORT_CONCURRENCY_SET {n}` | admin | `{concurrency}`, 3..5 — writes `overall.mostAtOnce` (docs/JOBS.md "Governor") |
 | `MAIL_SETTINGS_GET` | admin | `{host, port, security, auth, user, from, passwordSet, passwordStale, passwordFrom, managed, configured, problem, canStorePassword, passwordStoreProblem}` |
 | `MAIL_SETTINGS_SET {…, password?, clearPassword?}` | admin | as GET; a managed field may be sent unchanged, not changed (`managed`) |

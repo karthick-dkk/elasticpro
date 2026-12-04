@@ -578,7 +578,9 @@ files are built on the report's own blocking slots too, and a file over
   (admin: all). `REPORT_DOWNLOAD` (User; the starter or an admin) `{id}` →
   `{name, mime, base64}`. Files kept in `<data>/reports/` for 7 days, then pruned; a job outlives
   its file, and then lists `fileKept: false` and its download answers `not_found` (EP-206) —
-  both from one check, `Reports::kept_file`.
+  both from one check, `Reports::file_on_server`. Removed means not there in a reports folder
+  that can be read: with no data directory, or the folder gone or unreadable (a lost volume),
+  the job carries no `fileKept` at all and its download answers `io_error`, never "removed".
 - `Job = {id, kind:"cluster"|"mailed", clusterId, clusterName, clusterIds:[ids], period:{from,to,label},
   format, mail, by, createdAt, startedAt|null, endedAt|null,
   status:"queued"|"running"|"done"|"stopped"|"failed", progress:{done,total},

@@ -396,9 +396,13 @@ impl Core {
         if self.reports.file_path(&job.id, &file.name).is_none() {
             return bad("not_found", "no file");
         }
-        // The list's `fileKept` is this same check (Reports::kept_file).
-        let Some((path, len)) = self.reports.kept_file(&job.id, &file.name) else {
-            return bad("not_found", format!("the file was removed (files are kept {} days)", super::KEEP_FILE_DAYS));
+        // The list's `fileKept` is this same check (Reports::file_on_server).
+        let (path, len) = match self.reports.file_on_server(&job.id, &file.name) {
+            super::FileOnServer::Kept(path, len) => (path, len),
+            super::FileOnServer::Removed => {
+                return bad("not_found", format!("the file was removed (files are kept {} days)", super::KEEP_FILE_DAYS));
+            }
+            super::FileOnServer::Unknown(why) => return bad("io_error", format!("the file cannot be read: {why}")),
         };
         if len > MAX_DOWNLOAD_BYTES {
             return bad("too_large", "the file is too large to hand over this way");
