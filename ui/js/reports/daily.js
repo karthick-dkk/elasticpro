@@ -30,7 +30,7 @@ import { configErrorOf,
   lastMonths, breakdownPeriods, breakdownLabel, breakdownCsvRows, BREAKDOWN_CSV, shortDay,
   addDays, eventBytesOf, perDayEventBytes, eventVsAvgPct, eventYesterday, eventMonthSoFar, eventPeak,
   monthEventPeak, monthVsPrevious, daysInMonth, eventDaysOf, notesOf, dayStatus, breakdownEventShares, eventWindow, vsAvgWords, notFinalDay, notFinalText,
-  reportDailyCsvRows, reportMonthlyCsvRows, REPORT_DAILY_CSV, REPORT_MONTHLY_CSV, recordEmptyWhy, backfillLine,
+  reportDailyCsvRows, reportMonthlyCsvRows, REPORT_DAILY_CSV, REPORT_MONTHLY_CSV, recordEmptyWhy, backfillLine, dayRange,
 } from '../core/volume-daily.js';
 import { forgetRecords } from './record.js';
 import { collectNow, collecting, collectOf, adopt, reportStatus, endText, dismiss, onCollect, FOLLOW_LIMIT_MS } from './collect.js';
@@ -425,7 +425,6 @@ function dailyView(c, picker) {
 const WEEKDAY = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const weekday = (ymd) => WEEKDAY[new Date(`${ymd}T00:00:00Z`).getUTCDay()];
 /** "1–2 Nov" for a run of days, "28 Oct–3 Nov" over a month's end. */
-const dayRange = (from, to) => (from === to ? shortDay(from) : `${from.slice(0, 7) === to.slice(0, 7) ? Number(from.slice(8, 10)) : shortDay(from)}–${shortDay(to)}`);
 
 /** A tile's value: the figure, or "not measured" naming where to set the field. */
 function tileValue(v, field) {

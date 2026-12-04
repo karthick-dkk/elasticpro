@@ -61,11 +61,16 @@ disagree, this file wins and the difference is a bug in one of them: fix it.
   figure is `eventWindow`'s total and the Month figure is `eventMonthSoFar` — the definitions the By
   cluster table uses. On a phone the ring is followed by a short list (the eight largest, *Find a
   cluster*, *Show all N clusters*). **Top 10 changes in the 7-day average** (`avgChange` /
-  `topChanges`): the last 7 complete days against the 7 before them, each the same 7-day average
-  as By cluster's column; per cluster the bar, the 7-day average, the change per day in GB (▲ more,
+  `topChanges`): the newest 7 complete days (measured and final) against the 7 complete days
+  before them, found in the last 28 finished days; a day not measured or not final (often
+  yesterday) is left out and named, never counted as 0. A line over the list says which days are
+  compared (or, when clusters differ, that each row's tooltip does). When the 14 newest finished
+  days are all complete the 7-day average is By cluster's column; otherwise the column's tooltip
+  says it differs. Per cluster the bar, the 7-day average, the change per day in GB (▲ more,
   ▼ less) and the change in %; ranked by the size of the change in GB/day, the ten largest shown,
-  ⤢ for all. A cluster without 14 complete days (a day missing, or a day not final) is not ranked
-  and is named under the list with how many of the 14 it has. How long the free disk lasts
+  ⤢ for all. A cluster with fewer than 14 complete days in the 28 is not ranked and is named under
+  the list with its count ("x (9 of 14)"; past eight names, "and N more", all in the tooltip); a
+  cluster whose record could not be read is named apart, with the error in the tooltip. How long the free disk lasts
   (`DISK_LASTS_BASIS`) is the By cluster table's *Disk lasts* column and the Capacity section.
 - *By cluster* table: Cluster, Type (CI/DI/On-Prem), Yesterday, 7-day avg, vs avg, Month so
   far, Data-node disk used, Disk lasts, Live retention (fits / short by / not set), Backups,

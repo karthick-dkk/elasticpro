@@ -191,6 +191,9 @@ export const shortDay = (ymd) => {
   return m ? `${Number(m[2])} ${['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][Number(m[1]) - 1]}` : String(ymd || '');
 };
 
+/** "16–22 Nov", "28 Oct–3 Nov", or one day: "7 Oct". */
+export const dayRange = (from, to) => (from === to ? shortDay(from) : `${from.slice(0, 7) === to.slice(0, 7) ? Number(from.slice(8, 10)) : shortDay(from)}–${shortDay(to)}`);
+
 /** The daily chart's points (lib/charts.js lineChart), oldest first: the core's figures, picked. */
 export function dailyPoints(reply, today = utcDay()) {
   const basis = basisOf(reply && reply.settings);
@@ -490,24 +493,40 @@ export function periodVolume(record, period = DEFAULT_VOLUME_PERIOD, { today = u
 
 /**
  * The change in a cluster's 7-day average (Reports › Overview, "Top 10 changes in the 7-day
- * average", the owner 2026-12-04): the mean event_logsize per day of the last 7 finished days —
- * THE per-day rate, eventWindow, the By cluster "7-day avg" column — against the 7 days before.
- *   { ranked: true, cur, prev, change (bytes a day, + is more), pct|null, from, to }
- *   { ranked: false, why }   fewer than 14 complete days: a day missing, or not final, in either
- *                            window. Never ranked as 0, never a change over part of a window.
+ * average", the owner 2026-12-04): the mean event_logsize per day of the newest 7 COMPLETE days
+ * (measured and final) against the 7 complete days before them, looked for in the last `lookBack`
+ * finished days (4 weeks: a change is never against data a month old). A day not final yet
+ * (yesterday, often) or not measured is left out and named, not counted as 0.
+ *   { ranked: true, cur, prev, change (bytes a day, + is more), pct|null,
+ *     curFrom, curTo, prevFrom, prevTo, from (= prevFrom), to (= curTo), leftOut: [day] }
+ *     leftOut: the days from prevFrom to yesterday not used (not measured, or not final).
+ *   { ranked: false, have, of, from, to, why }   fewer than 14 complete days in the look-back.
+ * When the 14 newest finished days are all complete, cur is the By cluster "7-day avg" (eventWindow).
  * `pct` is null when the earlier average is 0 (no base to compare with).
  */
-export function avgChange(record, { days = 7, today = utcDay() } = {}) {
-  const cur = eventWindow(record, days, { today });
-  const prev = eventWindow(record, days, { today, before: addDays(today, -days) });
-  const complete = (w) => w.measured === w.of && w.notFinal === 0;
-  if (!complete(cur) || !complete(prev)) {
-    const have = (complete(cur) ? days : cur.measured - cur.notFinal) + (complete(prev) ? days : prev.measured - prev.notFinal);
-    return { ranked: false, have: Math.max(0, have), of: 2 * days, from: prev.from, to: cur.to,
-      why: `fewer than ${2 * days} complete days (${Math.max(0, have)} of ${2 * days} from ${prev.from} to ${cur.to})` };
+export function avgChange(record, { days = 7, today = utcDay(), lookBack = 4 * days } = {}) {
+  const need = 2 * days;
+  const to = addDays(today, -1);
+  const from = addDays(today, -lookBack);
+  const seen = new Set();
+  const complete = rowsOf(record)
+    .filter((d) => d.day >= from && d.day <= to && eventBytesOf(d) !== null && !notFinalDay(d))
+    .sort((a, b) => (a.day < b.day ? 1 : a.day > b.day ? -1 : 0))
+    .filter((d) => (seen.has(d.day) ? false : seen.add(d.day)));
+  if (complete.length < need) {
+    return { ranked: false, have: complete.length, of: need, from, to,
+      why: `fewer than ${need} complete days (${complete.length} of ${need} in the ${lookBack} days from ${from} to ${to})` };
   }
-  const change = cur.value - prev.value;
-  return { ranked: true, cur: cur.value, prev: prev.value, change, pct: prev.value > 0 ? (change / prev.value) * 100 : null, from: prev.from, to: cur.to };
+  const cur = complete.slice(0, days);
+  const prev = complete.slice(days, need);
+  const mean = (l) => l.reduce((a, d) => a + eventBytesOf(d), 0) / l.length;
+  const c = mean(cur), p = mean(prev), change = c - p;
+  const used = new Set(complete.slice(0, need).map((d) => d.day));
+  const prevFrom = prev[days - 1].day;
+  const leftOut = [];
+  for (let d = prevFrom; d <= to; d = addDays(d, 1)) if (!used.has(d)) leftOut.push(d);
+  return { ranked: true, cur: c, prev: p, change, pct: p > 0 ? (change / p) * 100 : null,
+    curFrom: cur[days - 1].day, curTo: cur[0].day, prevFrom, prevTo: prev[0].day, from: prevFrom, to: cur[0].day, leftOut };
 }
 
 /**

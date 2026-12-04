@@ -11,7 +11,7 @@ import { h, svg } from '../lib/dom.js';
 import { bytes, num, toCsv, download, downloadBytes, plural } from '../lib/fmt.js';
 import { card, statTile, empty } from '../pages/common.js';
 import { utcDay, shortDay, eventYesterday, eventWindow, eventVsAvgPct, vsAvgWords, eventMonthSoFar, fleetEventTotals, notFinalDay, notFinalText, daysCoverText, recordEmptyWhy, NEEDS_VERSION,
-  periodVolume, VOLUME_PERIODS, DEFAULT_VOLUME_PERIOD, avgChange, topChanges } from '../core/volume-daily.js';
+  periodVolume, VOLUME_PERIODS, DEFAULT_VOLUME_PERIOD, avgChange, topChanges, dayRange } from '../core/volume-daily.js';
 import { DISK_LASTS_BASIS } from '../core/volume.js';
 import { noRepository } from '../core/snapshot-restorable.js';
 import { workbook, XLSX_MIME } from '../lib/xlsx.js';
@@ -425,13 +425,33 @@ export function notRankedNote(items) {
   return { text: `${parts.join(' · ')} · By cluster below lists every one`, title: out.map((x) => `${x.name}: ${x.ch ? x.ch.why : x.why}`).join('\n') };
 }
 
+const leftOutText = (l) => (l.length > 4 ? `${l.length} days` : l.map(shortDay).join(', '));
+/** The days a ranked cluster's change compares, in words (its row's tooltip). */
+const changeDays = (c) => `${dayRange(c.curFrom, c.curTo)} against ${dayRange(c.prevFrom, c.prevTo)}`
+  + `${c.leftOut.length ? ` · ${leftOutText(c.leftOut)} left out (not measured or not final)` : ''}`;
+/**
+ * The line over Top 10 saying which days are compared: one span when every ranked cluster uses the
+ * same days, else that each uses its own newest 14 complete days. Null when none is ranked.
+ */
+export function daysUsedLine(items) {
+  const r = items.filter((x) => x.ch && x.ch.ranked);
+  if (!r.length) return null;
+  const key = (c) => `${c.curFrom}|${c.curTo}|${c.prevFrom}|${c.prevTo}|${c.leftOut.join(',')}`;
+  if (r.some((x) => key(x.ch) !== key(r[0].ch))) {
+    return 'Each cluster: its newest 7 complete days against the 7 complete days before them (rest the pointer on a row for its days); a day not measured or not final is left out, never 0.';
+  }
+  return `Complete days ${changeDays(r[0].ch)}.`;
+}
+
 function changesCard(rows, today = utcDay()) {
   const items = changeItems(rows, today);
   const t = topChanges(items, changesAll ? Infinity : TOP_CHANGES);
   const max = Math.max(1, ...t.top.map((x) => Math.abs(x.ch.change)));
   const more = '#5b9bea', less = '#74c67e';
-  const head = h('div.rp-ch.rp-ch-h', h('span', 'Cluster'), h('span'), h('span.n', `${RATE_DAYS}-day avg`), h('span.n', 'Change per day'), h('span.n', '%'));
-  const lines = t.top.map((x) => h('div.rp-ch', { dataset: { cluster: x.id }, title: `${x.name}: ${bytes(x.ch.cur)} a day over ${x.ch.from.slice(5)}…${x.ch.to.slice(5)} (last 7 days) against ${bytes(x.ch.prev)} a day the 7 days before` },
+  const head = h('div.rp-ch.rp-ch-h', h('span', 'Cluster'), h('span'),
+    h('span.n', { title: `The mean a day of the newest ${RATE_DAYS} complete days (measured and final); By cluster's ${RATE_DAYS}-day avg also counts a day not final yet` }, `${RATE_DAYS}-day avg`),
+    h('span.n', 'Change per day'), h('span.n', '%'));
+  const lines = t.top.map((x) => h('div.rp-ch', { dataset: { cluster: x.id }, title: `${x.name}: ${bytes(x.ch.cur)} a day over ${dayRange(x.ch.curFrom, x.ch.curTo)} against ${bytes(x.ch.prev)} a day over ${dayRange(x.ch.prevFrom, x.ch.prevTo)}${x.ch.leftOut.length ? ` · ${leftOutText(x.ch.leftOut)} left out (not measured or not final)` : ''}` },
     h('span.mono.rp-ch-n', x.name),
     h('span.rp-ch-bar', h('i', { style: { width: `${Math.max(2, (Math.abs(x.ch.change) / max) * 100)}%`, background: x.ch.change >= 0 ? more : less } })),
     h('span.n', bytes(x.ch.cur)),
@@ -439,9 +459,11 @@ function changesCard(rows, today = utcDay()) {
     h('span.n.muted', changePctText(x.ch.pct))));
   const waiting = rows.filter((r) => r.waiting).length;
   const nr = notRankedNote(items);
+  const used = daysUsedLine(items);
   return h('div.rp-chw',
+    used ? h('div.muted.rp-ch-days', used) : null,
     t.top.length ? h('div.rp-ch-list', head, ...lines)
-      : empty(waiting ? 'Reading the daily record…' : 'No cluster has 14 complete days yet', { detail: waiting ? null : 'A change needs the last 7 finished days and the 7 before them, every one measured and final.' }),
+      : empty(waiting ? 'Reading the daily record…' : 'No cluster has 14 complete days yet', { detail: waiting ? null : `A change needs 14 complete days (measured and final) in the last ${4 * RATE_DAYS} finished days: the newest 7 against the 7 before them.` }),
     nr ? h('div.muted.rp-ch-nr', { title: nr.title }, nr.text) : null,
     h('div.legend', h('span', h('i', { style: { background: more } }), 'more per day'), h('span', h('i', { style: { background: less } }), 'less per day')));
 }

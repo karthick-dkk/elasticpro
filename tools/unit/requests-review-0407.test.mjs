@@ -63,3 +63,41 @@ test('Top 10: a record that could not be read is named as such, not as "fewer th
   assert.match(n.title, /x: the daily record could not be read: HTTP 503/);
   assert.match(n.title, /y: no daily record/);
 });
+
+/* ---- 7. Top 10 ranks the last 7 and the 7 before them of the COMPLETE days there are ---- */
+
+const V = await at('ui/js/core/volume-daily.js');
+const GB = 1024 ** 3;
+const T7 = '2026-11-24';
+const rec7 = (n, f, extra = () => ({})) => ({ days: Array.from({ length: n }, (_, i) => ({ day: V.addDays(T7, -(i + 1)), final: true, docs: 10, eventBytes: f(i + 1), ...extra(i + 1) })) });
+
+test('Top 10: yesterday not final yet still ranks, on the 14 complete days before it, and says which days', () => {
+  // Day 1 (yesterday) not final; days 2–8 at 12 GB, days 9–15 at 10 GB.
+  const r = rec7(20, (i) => (i <= 8 ? 12 * GB : 10 * GB), (i) => (i === 1 ? { final: false } : {}));
+  const ch = V.avgChange(r, { today: T7 });
+  assert.equal(ch.ranked, true, ch.why);
+  assert.equal(ch.cur, 12 * GB);
+  assert.equal(ch.prev, 10 * GB);
+  assert.deepEqual([ch.curFrom, ch.curTo, ch.prevFrom, ch.prevTo], ['2026-11-16', '2026-11-22', '2026-11-09', '2026-11-15']);
+  assert.deepEqual(ch.leftOut, ['2026-11-23'], 'yesterday is named as left out');
+  // A gap in the earlier week: the 7 before are the 7 complete days that exist, reaching one day further back.
+  const gap = rec7(20, () => GB);
+  gap.days[9].eventBytes = null;
+  const g = V.avgChange(gap, { today: T7 });
+  assert.equal(g.ranked, true, g.why);
+  assert.equal(g.prevFrom, '2026-11-09');
+  assert.deepEqual(g.leftOut, ['2026-11-14']);
+  // Fewer than 14 complete days in the look-back: not ranked, with the count.
+  const few = V.avgChange(rec7(14, () => GB, (i) => (i === 1 ? { final: false } : {})), { today: T7 });
+  assert.equal(few.ranked, false);
+  assert.equal(few.have, 13);
+  assert.match(few.why, /fewer than 14 complete days \(13 of 14/);
+});
+
+test('Top 10: the card says which days it compares', () => {
+  const r = rec7(20, (i) => (i <= 8 ? 12 * GB : 10 * GB), (i) => (i === 1 ? { final: false } : {}));
+  const items = [{ name: 'a', ch: V.avgChange(r, { today: T7 }) }, { name: 'b', ch: V.avgChange(r, { today: T7 }) }];
+  const line = RO.daysUsedLine(items);
+  assert.match(line, /16–22 Nov against 9–15 Nov/);
+  assert.match(line, /23 Nov left out/);
+});
