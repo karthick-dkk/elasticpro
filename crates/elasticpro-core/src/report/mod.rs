@@ -422,9 +422,8 @@ impl Reports {
     /// gone or unreadable (a lost volume, a permission) is not known, and must not read
     /// "Removed · kept 7 days".
     pub(crate) fn file_on_server(&self, job_id: &str, name: &str) -> FileOnServer {
-        let (Some(path), Some(dir)) = (self.file_path(job_id, name), self.dir()) else {
-            return FileOnServer::Unknown("no data directory".into());
-        };
+        let Some(dir) = self.dir() else { return FileOnServer::Unknown("no data directory".into()) };
+        let Some(path) = self.file_path(job_id, name) else { return FileOnServer::Unknown("not a report file name".into()) };
         match std::fs::metadata(&path) {
             Ok(m) if m.is_file() => FileOnServer::Kept(path, m.len()),
             Ok(_) => FileOnServer::Unknown("not a file".into()),

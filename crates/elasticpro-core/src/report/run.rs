@@ -393,9 +393,6 @@ impl Core {
             return bad("forbidden", "only the person who started a report, or an administrator, may download it");
         }
         let Some(file) = &job.file else { return bad("not_found", "this job has no file (yet)") };
-        if self.reports.file_path(&job.id, &file.name).is_none() {
-            return bad("not_found", "no file");
-        }
         // The list's `fileKept` is this same check (Reports::file_on_server).
         let (path, len) = match self.reports.file_on_server(&job.id, &file.name) {
             super::FileOnServer::Kept(path, len) => (path, len),
