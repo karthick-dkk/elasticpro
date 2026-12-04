@@ -218,7 +218,8 @@ fn path_allowed(path: &str, allow: &[&str]) -> bool {
     })
 }
 
-/// `%XX` decoded (and `+` as a space, as a query is read); `None` for a broken escape.
+/// `%XX` decoded (and `+` as a space, as a query is read); `None` for a broken escape —
+/// exactly two hex digits (`from_str_radix` alone would take `%+f`).
 fn percent_decode(s: &str) -> Option<String> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -227,6 +228,9 @@ fn percent_decode(s: &str) -> Option<String> {
         match b[i] {
             b'%' => {
                 let hex = s.get(i + 1..i + 3)?;
+                if !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    return None;
+                }
                 out.push(u8::from_str_radix(hex, 16).ok()?);
                 i += 3;
             }
@@ -3164,6 +3168,8 @@ mod tests {
             "/_nodes/stats/%69ndices", "//_cluster/health", "/_cluster//health", "/_nodes//stats",
             "/_cat//nodes", "/_cat/nodes/../indices", "_cluster/health", "/_cluster/health#x", "/_cat/nodes\\..\\indices",
             "/_cat/allocation/node-1", "/_cat/health?bogus=1", "/_cluster/health?pretty=%ZZ",
+            // an escape is exactly two hex digits
+            "/_cluster/health?pretty=%+f", "/_cluster/health?pretty=%-1", "/_cluster/health?pretty=%f",
         ];
         for p in refused {
             assert!(!guest_may_read(p), "guest must not read {p}");
@@ -3186,6 +3192,14 @@ mod tests {
         ];
         for p in allowed {
             assert!(guest_may_read(p), "guest should read {p}");
+        }
+    }
+
+    #[test]
+    fn a_percent_escape_is_exactly_two_hex_digits() {
+        assert_eq!(percent_decode("a%2Cb%2c+c").as_deref(), Some("a,b, c"));
+        for bad in ["%+f", "%-1", "%+0", "%f", "%", "%g0", "a%2"] {
+            assert_eq!(percent_decode(bad), None, "{bad} is not an escape");
         }
     }
 
