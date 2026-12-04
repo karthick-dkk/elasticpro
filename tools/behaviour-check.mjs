@@ -7768,9 +7768,11 @@ if (viaFleet) {
     data: M.shareData({ records: devices, truncated: 0 }) });
   ok(putD.ok && putD.kept, `play: the core refused the page's own delay payload: ${JSON.stringify(putD)}`);
   const REPO_SIZE_DEF = (await load('core/volume.js')).REPO_SIZE_DEF;
-  // The core's kept figure, as REPO_SIZE_GET sizeOnly answers Play (0.3.104's review: Play reads
-  // it from the core; nothing is relayed). Another cluster's is of an older definition: not shown.
-  const sizeOf = (fig) => ({ def: REPO_SIZE_DEF, at: Date.now() - 3 * 86400000, by: 'ann', why: [], counted: 3, of: 3, failed: 0, more: 0, inProgress: 0, again: false, unlisted: [], repos: {}, ...fig });
+  // The core's kept figure, exactly as REPO_SIZE_GET answers a display link (0.3.104's review: Play
+  // reads it from the core, nothing is relayed; the wall's own view has no by, repositories,
+  // counts or names, and its reason is a fixed text). Another cluster's is of an older
+  // definition: not shown.
+  const sizeOf = (fig) => ({ def: REPO_SIZE_DEF, at: Date.now() - 3 * 86400000, bytes: null, atLeast: null, counted: 3, of: 3, why: [], ...fig });
   const legacy = list.find((c) => c !== shown && c !== hidden);
   const repoSz = { [shown.id]: sizeOf({ bytes: 5 * 1024 ** 3, atLeast: null }) };
   if (legacy) repoSz[legacy.id] = sizeOf({ def: 3, bytes: 7 * 1024 ** 3, atLeast: null });
@@ -7967,11 +7969,14 @@ if (viaFleet) {
     // A size that turned "at least" (the core's figure, bytes null): Play shows "≥ …" in place
     // of the exact size it showed before, never the old one.
     {
-      repoSz[shown.id] = sizeOf({ bytes: null, atLeast: 3 * 1024 ** 3, why: ['a snapshot between a and c was deleted'], at: Date.now() - 86400000 });
+      const why = 'a snapshot in the middle was deleted, and the files it left may still be held by later snapshots';
+      repoSz[shown.id] = sizeOf({ bytes: null, atLeast: 3 * 1024 ** 3, why: [why], at: Date.now() - 86400000 });
       await go('overview'); await go('play'); await settleFor(3200);   // the sizes are read 2.5 s after opening
       for (let i = 0; i < 14 && titleText() !== 'Backups'; i++) { key('ArrowRight'); await settleFor(100); }
       ok(/≥ 3\.00 GB/.test(viewText()), `play: Backups does not show the core's "at least" size as "≥ …" (${titleText()})`);
       ok(!/5\.00 GB/.test(viewText()), 'play: Backups still shows the exact size it showed before it turned "at least"');
+      const atLeast = [...doc.querySelectorAll('.pl-bkrow span[title]')].find((e) => /^≥/.test(e.textContent));
+      ok(!!atLeast && atLeast.title.includes(why), `play: the "at least" hover does not carry the core's reason (${atLeast && atLeast.title})`);
     }
 
     // a display link: no Exit, Escape stays

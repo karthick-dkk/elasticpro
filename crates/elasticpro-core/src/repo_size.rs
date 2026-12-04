@@ -814,18 +814,25 @@ fn names(v: &[&String]) -> String {
 
 /// Why a figure is not whole, as a display link (Play) is told it: one fixed text per kind of
 /// reason, never a snapshot, repository or user name (a wall is seen by anyone in the room, and
-/// its link is held by whoever was given it). `None` when the figure is whole. The reasons with
-/// names stay on Snapshots › Backup disk, for a signed-in user.
-pub fn play_reason(s: &Size, book_full: bool) -> Option<&'static str> {
+/// its link is held by whoever was given it). `None` when the figure is whole. The kinds, first
+/// that applies: the book's bound, snapshots failing, snapshots not asked yet, a middle deletion,
+/// a read-only repository, only running snapshots; anything else (a tie, a shard that did not
+/// finish, a listing not read, totals only) is the general text. The reasons with names stay on
+/// Snapshots › Backup disk, for a signed-in user.
+pub fn play_reason(s: &Size, f: &ClusterFile) -> Option<&'static str> {
     if s.bytes.is_some() {
         return None;
     }
-    Some(if book_full {
+    Some(if f.book_full {
         "the per-shard sizes reached ElasticPro's limit for one cluster, so the last Measure stopped counting"
     } else if s.failed > 0 {
         "some snapshots could not be measured"
     } else if s.more > 0 {
         "not every snapshot is measured yet"
+    } else if f.repos.values().any(|r| !r.deleted.is_empty()) {
+        "a snapshot in the middle was deleted, and the files it left may still be held by later snapshots"
+    } else if f.repos.values().any(|r| r.readonly) {
+        "a repository is registered read-only here: another cluster writes to it"
     } else if s.counted == 0 && s.in_progress > 0 {
         "snapshots are running and none has finished"
     } else {
@@ -1384,6 +1391,25 @@ impl RepoSize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_display_link_is_told_the_kind_of_reason_with_no_name() {
+        let short = Size { at_least: Some(10), counted: 3, of: 3, ..Default::default() };
+        let mut f = ClusterFile::default();
+        assert_eq!(play_reason(&Size { bytes: Some(10), ..short.clone() }, &f), None);
+        assert_eq!(play_reason(&short, &f), Some("not every figure the size needs is known"));
+        let mut r = Repo { readonly: true, ..Default::default() };
+        f.repos.insert("secret-repo".into(), r.clone());
+        assert!(play_reason(&short, &f).unwrap().contains("read-only"));
+        r.deleted.push(Deleted { name: "nightly-0002".into(), ..Default::default() });
+        f.repos.insert("secret-repo".into(), r);
+        let why = play_reason(&short, &f).unwrap();
+        assert!(why.contains("in the middle was deleted") && !why.contains("nightly") && !why.contains("secret"), "{why}");
+        assert_eq!(play_reason(&Size { more: 1, ..short.clone() }, &f), Some("not every snapshot is measured yet"));
+        assert!(play_reason(&Size { failed: 1, more: 1, ..short.clone() }, &f).unwrap().contains("could not be measured"));
+        f.book_full = true;
+        assert!(play_reason(&short, &f).unwrap().contains("limit"));
+    }
     use serde_json::json;
 
     fn listed(id: &str, state: &str, start_s: i64) -> Listed {

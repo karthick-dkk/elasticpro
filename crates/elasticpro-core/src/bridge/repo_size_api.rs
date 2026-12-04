@@ -179,7 +179,7 @@ impl Core {
         let (running, queued) = self.repo_size.status(id);
         let size = f.size.as_ref().map(|s| json!({
             "def": s.def, "at": s.at, "bytes": s.bytes, "atLeast": s.at_least, "counted": s.counted, "of": s.of,
-            "why": rs::play_reason(s, f.book_full).into_iter().collect::<Vec<_>>(),
+            "why": rs::play_reason(s, f).into_iter().collect::<Vec<_>>(),
         }));
         json!({ "ok": true, "clusterId": id, "running": running, "queued": queued, "size": size })
     }
