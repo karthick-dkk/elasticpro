@@ -51,6 +51,16 @@ use std::sync::Arc;
 pub const JOBS_FILE: &str = "jobs.json";
 /// Who the schedule's jobs and mails are by: nobody asked.
 pub const SCHEDULE_BY: &str = "(schedule)";
+/// Why a scheduled mail's cluster was not asked (docs/JOBS.md "Windows", owner's decision
+/// 2026-12-04): a scheduled mail never collects; it sends what is held, and the file and the mail
+/// name, per cluster and day, what is missing or not final. A person's Send now may still collect.
+pub const SCHEDULED_SENDS_HELD: &str =
+    "a scheduled mail never asks the cluster (collections run in their windows): it sends what is already held";
+
+/// Whether a report job may ask the cluster: every job but the schedule's own.
+pub(crate) fn may_collect(by: &str) -> bool {
+    by != SCHEDULE_BY
+}
 /// Days a report file is kept in `<data>/reports/`.
 pub const KEEP_FILE_DAYS: u64 = 7;
 /// The largest file `REPORT_DOWNLOAD` hands back through the message API (base64).

@@ -539,11 +539,11 @@ impl Core {
             let st = self.fleet.state.lock();
             load::busy(&st.slowed, &st.throttle, &own, now).into_values().collect()
         };
-        // And the clusters the health check cannot reach, with since when: the worker has no poller
-        // of its own, and its timers must not try them either (docs/JOBS.md "Unreachable clusters").
+        // And the clusters the health check confirms down (`Reach::confirmed_down`), with since
+        // when: the worker has no poller of its own, and its timers must not try them either
+        // (docs/JOBS.md "Unreachable clusters").
         let unreachable = self.fleet.state.lock().reach.iter()
-            .filter(|(_, r)| r.state == crate::fleet::entry::ReachState::Unreachable)
-            .map(|(id, r)| (id.clone(), r.since.unwrap_or(now))).collect();
+            .filter_map(|(id, r)| r.confirmed_down(now).map(|since| (id.clone(), since))).collect();
         let body = serde_json::to_vec(&load::Published { at: now, busy, unreachable }).unwrap_or_default();
         if let Err(e) = crate::volume::store::write_atomic(&d.join(jobs::DIR).join(load::PUBLISHED), &body) {
             tracing::warn!(error = %e, "jobs: the busy clusters could not be published for the worker");
@@ -551,7 +551,8 @@ impl Core {
     }
 
     /// Since when `cluster` has been unreachable (epoch ms), by the health check's last answers —
-    /// `None` while it answers, or nobody knows. Role worker has no poller: it reads what the core
+    /// only when confirmed (`Reach::confirmed_down`: two failures in a row, the last within ten
+    /// minutes); `None` while it answers, when one failure or a stale one says so, or nobody knows. Role worker has no poller: it reads what the core
     /// last published (`busy.json`, each minute), and nothing from a file that is not fresh.
     pub(crate) fn cluster_unreachable_since(&self, cluster: &str) -> Option<u64> {
         if self.role == ProcessRole::Worker {
@@ -560,8 +561,7 @@ impl Core {
             return (crate::fleet::now_ms().saturating_sub(p.at) <= load::PUBLISHED_FRESH_MS).then(|| p.unreachable.get(cluster).copied()).flatten();
         }
         let st = self.fleet.state.lock();
-        st.reach.get(cluster).filter(|r| r.state == crate::fleet::entry::ReachState::Unreachable)
-            .map(|r| r.since.unwrap_or_else(crate::fleet::now_ms))
+        st.reach.get(cluster).and_then(|r| r.confirmed_down(crate::fleet::now_ms()))
     }
 
     /// When the daily collections run by themselves (docs/JOBS.md "Windows"): `controls.json`'s
@@ -681,14 +681,20 @@ impl Core {
         self.load.clear(cluster);
     }
 
-    /// Hold a cluster unreachable since `since` (`Some`), or reachable again (`None`), as the
-    /// poller would. Tests only.
+    /// Hold a cluster unreachable since `since` (`Some`) — confirmed down, two failures in a row
+    /// the last just now — or reachable again (`None`), as the poller would. Tests only.
     #[doc(hidden)]
     pub fn reach_set_for_tests(&self, cluster: &str, since: Option<u64>) {
+        self.reach_probe_for_tests(cluster, since, crate::fleet::entry::CONFIRMED_FAILURES, Some(crate::fleet::now_ms()));
+    }
+
+    /// As `reach_set_for_tests`, with the failures in a row and when the last was. Tests only.
+    #[doc(hidden)]
+    pub fn reach_probe_for_tests(&self, cluster: &str, since: Option<u64>, failures: u32, last_failed_at: Option<u64>) {
         use crate::fleet::entry::{Reach, ReachState};
         let mut st = self.fleet.state.lock();
         let r = match since {
-            Some(s) => Reach { state: ReachState::Unreachable, since: Some(s), next_probe_at: Some(u64::MAX), ..Reach::default() },
+            Some(s) => Reach { state: ReachState::Unreachable, since: Some(s), next_probe_at: Some(u64::MAX), failures, last_failed_at, ..Reach::default() },
             None => Reach { state: ReachState::Reachable, ..Reach::default() },
         };
         st.reach.insert(cluster.to_string(), r);

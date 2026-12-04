@@ -38,6 +38,9 @@ pub(crate) struct Scheduled {
     pub tries_key: String,
     pub retry: bool,
     pub forced: bool,
+    /// The retry window's run: the days it searches (`schedule::retry_days`); `None` for the volume
+    /// window's run.
+    pub days: Option<Vec<NaiveDate>>,
     /// The window's close on the process clock: the run stops there (`windows::WINDOW_CLOSED`).
     pub until: Option<i64>,
     /// The same close on the tick's clock, which the session's retry times are on.
@@ -85,9 +88,9 @@ pub(crate) struct CollectOpts<'a> {
     /// The settings are ones the record may be pruned by (`Core::volume_prunes`). Even then
     /// months go only after a run that finished without an error.
     pub prune: bool,
-    /// The retry window's run (docs/JOBS.md "Windows"): only the days this read can make final
-    /// (ended `schedule::FINAL_AFTER_MS` ago) and not final yet are searched, and no backfill.
-    pub retry_only: bool,
+    /// The retry window's run (docs/JOBS.md "Windows"): only these days are searched
+    /// (`schedule::retry_days`), never a backfill day, and the backfill's status is left as it is.
+    pub retry_days: Option<Vec<NaiveDate>>,
     /// A day that ended less than this ago is searched but left not final (a later run makes it
     /// final): a run moved into a heavy-job window too close to UTC midnight. Never less than
     /// `schedule::FINAL_AFTER_MS`, the usual rule.
@@ -888,7 +891,7 @@ impl Core {
                     let prune = self.volume_prunes(&r);
                     let part = self.jobs.join_with(crate::jobs::VOLUME_DAILY, trigger.clone(), &id, crate::fleet::now_ms(), meta.clone());
                     run_id.get_or_insert_with(|| part.id().to_string());
-                    self.volume_spawn(id.clone(), r.settings, prune, None, Some(part));
+                    self.volume_spawn(id.clone(), r.settings, prune, None, Some(part), None);
                     started.push(id);
                 }
             }
@@ -909,7 +912,9 @@ impl Core {
     /// its try back. A person's cancel ends the day: the timer does not run it again today.
     /// `logged`: the scheduled run's part for this cluster in the run log (docs/JOBS.md); a
     /// Refresh now is not a run of the daily job.
-    fn volume_spawn(self: &Arc<Self>, id: String, s: VolumeSettings, prune: bool, scheduled: Option<Scheduled>, logged: Option<crate::jobs::Run>) {
+    /// `until`: a run that is not the session's own (the quiet-hour backfill) still stops at its
+    /// window's close (epoch ms); a scheduled run carries its own.
+    fn volume_spawn(self: &Arc<Self>, id: String, s: VolumeSettings, prune: bool, scheduled: Option<Scheduled>, logged: Option<crate::jobs::Run>, until: Option<i64>) {
         let core = self.clone();
         tokio::spawn(async move {
             let permit = core.volume.permits.clone().acquire_owned().await;
@@ -919,8 +924,8 @@ impl Core {
             } else {
                 // The run's lane (docs/JOBS.md "Governor"): its clusters share one allocation.
                 let key = logged.as_ref().map(|r| r.id().to_string()).unwrap_or_else(|| crate::jobs::VOLUME_DAILY.to_string());
-                let (until, retry_only) = scheduled.as_ref().map_or((None, false), |sc| (sc.until, sc.retry));
-                core.governed(&key, crate::jobs::VOLUME_DAILY, core.volume_run_cluster(&id, &s, prune, until, retry_only)).await
+                let (until, retry_days) = scheduled.as_ref().map_or((until, None), |sc| (sc.until, sc.days.clone()));
+                core.governed(&key, crate::jobs::VOLUME_DAILY, core.volume_run_cluster(&id, &s, prune, until, retry_days)).await
             };
             drop(permit);
             // Asked to stop by a person (JOB_CANCEL): stopped at a safe point, and the day stays
@@ -1083,11 +1088,20 @@ impl Core {
         Some(format!("backfill tried again at {hour:02}:00, this cluster's quietest hour"))
     }
 
+    /// Tests: a backfill moved to a quiet hour at local time `at`, as `volume_move_backfill` would.
+    #[doc(hidden)]
+    pub fn volume_backfill_quiet_for_tests(&self, id: &str, at: NaiveDateTime) {
+        self.volume.backfill_quiet.lock().insert(id.to_string(), at);
+    }
+
     /// A backfill moved to `id`'s quietest hour whose hour has come: its run started now (a run of
     /// the daily job by the timer, outside the schedule), when the cluster may be asked — inside
     /// its heavy-job hours, reachable, not busy, not running. A cluster still busy then waits for
     /// tomorrow's daily run, as before. Returns whether it started.
-    fn volume_quiet_backfill_due(self: &Arc<Self>, id: &str, coll: &crate::collection::Collection, s: &VolumeSettings, local: NaiveDateTime) -> bool {
+    ///
+    /// Only ever inside the volume window (the tick calls it there; `volume_move_backfill` picks no
+    /// hour outside it), and it stops at that window's close, `until`, like the session's own run.
+    fn volume_quiet_backfill_due(self: &Arc<Self>, id: &str, coll: &crate::collection::Collection, s: &VolumeSettings, local: NaiveDateTime, until: Option<i64>) -> bool {
         let due = self.volume.backfill_quiet.lock().get(id).is_some_and(|t| *t <= local);
         if !due || !coll.heavy_open(local) {
             return false;
@@ -1109,7 +1123,7 @@ impl Core {
         }
         tracing::info!(cluster = %id, "volume daily: the backfill's run at the cluster's quietest hour");
         let part = self.jobs.join(crate::jobs::VOLUME_DAILY, crate::jobs::Trigger::Timer, id, crate::fleet::now_ms());
-        self.volume_spawn(id.to_string(), s.clone(), false, None, Some(part));
+        self.volume_spawn(id.to_string(), s.clone(), false, None, Some(part), until);
         true
     }
 
@@ -1123,15 +1137,15 @@ impl Core {
     /// One cluster, start to finish (docs/VOLUME.md "Each run, per cluster"): the daily run
     /// and Refresh now.
     /// `until`: a timer's run stops at its window's close (epoch ms), `jobs::windows::WINDOW_CLOSED`;
-    /// `retry_only`: the retry window's run (`CollectOpts::retry_only`).
-    async fn volume_run_cluster(self: &Arc<Self>, id: &str, s: &VolumeSettings, prune: bool, until: Option<i64>, retry_only: bool) -> Result<Collected, String> {
+    /// `retry_days`: the retry window's run (`CollectOpts::retry_days`).
+    async fn volume_run_cluster(self: &Arc<Self>, id: &str, s: &VolumeSettings, prune: bool, until: Option<i64>, retry_days: Option<Vec<NaiveDate>>) -> Result<Collected, String> {
         // The emergency stop, a person's JOB_CANCEL of the run, or the close of the timer's window:
         // all checked between requests and days (the run's safe points).
         let stop = || self.volume_stopped().then(|| "the emergency stop came on".to_string())
             .or_else(|| self.jobs.cancel_asked(crate::jobs::VOLUME_DAILY).map(|by| format!("cancelled by {by}")))
             .or_else(|| until.filter(|u| now_ms() >= *u).map(|_| crate::jobs::windows::WINDOW_CLOSED.to_string()));
         let progress = |done, total| self.volume_progress(id, done, total);
-        let opts = CollectOpts { origin: "volume-daily", period: None, stop: &stop, progress: &progress, prune, final_margin_ms: 0, retry_only };
+        let opts = CollectOpts { origin: "volume-daily", period: None, stop: &stop, progress: &progress, prune, final_margin_ms: 0, retry_days };
         self.volume_collect(id, s, &opts).await
     }
 
@@ -1217,7 +1231,7 @@ impl Core {
         let mut out = Collected::default();
         // The backfill's days (docs/VOLUME.md "Backfill"): a daily run's only, not a report's, and
         // not the retry window's (docs/JOBS.md "Windows").
-        let window = if job || opts.retry_only { None } else { backfill::window(today, s.backfill_days, first_kept) };
+        let window = if job || opts.retry_days.is_some() { None } else { backfill::window(today, s.backfill_days, first_kept) };
         let in_window = |d: NaiveDate| window.is_some_and(|(f, t)| d >= f && d <= t);
         let mut kinds: BTreeMap<NaiveDate, backfill::Kind> = BTreeMap::new();
 
@@ -1333,9 +1347,9 @@ impl Core {
                         continue;
                     }
                 }
-                // The retry window reads only what this read can make final (docs/JOBS.md "Windows"):
-                // a day still too young waits for the next volume window, as it is.
-                if opts.retry_only && date >= final_today {
+                // The retry window reads only its own days (docs/JOBS.md "Windows", `schedule::retry_days`):
+                // a past-finality day left not final, or the failed run's own days. Never a backfill day.
+                if opts.retry_days.as_ref().is_some_and(|days| !days.contains(&date)) {
                     continue;
                 }
                 if collect::needs_search(d, group, split.has(date)) {
@@ -1527,7 +1541,10 @@ impl Core {
             st.skipped_count = listing.skipped_count;
             st.time_split = listing.time_split.len() as u64;
             st.months.extend(summaries);
-            st.backfill = out.backfill.clone();
+            // The retry window's run never backfills: the backfill's status stays the last daily run's.
+            if opts.retry_days.is_none() {
+                st.backfill = out.backfill.clone();
+            }
         })?;
         if opts.prune && out.error.is_none() && out.interrupted.is_none() {
             store.prune(id, &oldest)?;
@@ -1623,7 +1640,7 @@ impl Core {
         let tries_key = phase.key().unwrap_or_else(|| session_key.clone());
         // The window's close on the process clock: what is left of it from this tick (the tick's
         // `local` is the clock in production; a test's ticks name their own time).
-        let until = Some(crate::fleet::now_ms() as i64 + (closes - local).num_milliseconds());
+        let until = Some(windows::close_on_clock(local, closes));
         let closes_ms = schedule::local_to_ms(closes);
         let now = schedule::local_to_ms(local).unwrap_or_else(|| crate::fleet::now_ms() as i64);
         let mut started = vec![];
@@ -1634,7 +1651,7 @@ impl Core {
             let last = st.last_scheduled_day.as_deref().and_then(parse_day);
             // A backfill moved to the cluster's quietest hour (docs/JOBS.md "Quiet hours"): its
             // run goes when that hour comes — only ever inside a window (`volume_move_backfill`).
-            if !retry && self.volume_quiet_backfill_due(&id, &spec.collection, &r.settings, local) {
+            if !retry && self.volume_quiet_backfill_due(&id, &spec.collection, &r.settings, local, until) {
                 started.push(id);
                 continue;
             }
@@ -1648,9 +1665,22 @@ impl Core {
             if !retry && main_ok {
                 continue;
             }
-            if retry && (st.retried.as_deref() == Some(session_key.as_str())
-                         || (main_ok && schedule::retry_wanted(&st.not_final, now).is_empty())) {
-                continue;
+            // What the retry window's run searches, and nothing else (`schedule::retry_days`): the
+            // days past finality left not final, and a failed volume run's own days. Never a backfill.
+            let mut days = None;
+            if retry {
+                if st.retried.as_deref() == Some(session_key.as_str()) {
+                    continue;
+                }
+                let main_open = session.and_time(win.volume.from);
+                let utc = |t: NaiveDateTime| schedule::local_to_ms(t).map(schedule::utc_day);
+                let main_failed = (!main_ok).then(|| (utc(main_open), utc(main_open + win.volume.length())));
+                let main_failed = main_failed.map(|(a, b)| (a.unwrap_or(session), b.unwrap_or(session)));
+                let want = schedule::retry_days(&st.not_final, now, main_failed);
+                if want.is_empty() {
+                    continue;
+                }
+                days = Some(want);
             }
             // 0.3.103: a failed try waits for its retry time (15 min, then hourly) — inside the window.
             if schedule::retry_pending(st.day_tries.as_ref(), &tries_key, now).is_some() {
@@ -1748,8 +1778,8 @@ impl Core {
             // One run of the daily job for the clusters it starts, joined by any it starts while
             // some still collect (each cluster has its own place in the window).
             let part = self.jobs.join(crate::jobs::VOLUME_DAILY, crate::jobs::Trigger::Timer, &id, crate::fleet::now_ms());
-            let sch = Scheduled { day: session_key.clone(), tries_key: tries_key.clone(), retry, forced, until, closes_at: closes_ms };
-            self.volume_spawn(id.clone(), r.settings, prune, Some(sch), Some(part));
+            let sch = Scheduled { day: session_key.clone(), tries_key: tries_key.clone(), retry, forced, days, until, closes_at: closes_ms };
+            self.volume_spawn(id.clone(), r.settings, prune, Some(sch), Some(part), None);
             started.push(id);
         }
         started

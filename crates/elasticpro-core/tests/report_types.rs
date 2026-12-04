@@ -534,6 +534,35 @@ async fn schedules_are_per_kind_and_the_daily_collection_runs_from_the_hosts_tim
     assert!(q["days"].as_array().unwrap().iter().all(|x| x["held"] == true), "{q}");
     assert_eq!(q["total"], (ms.days().len() * 2) as u64);
     assert!(c.hosts_tick_at(local("05:30")).await.is_empty(), "nothing missing: nothing asked");
+
+    // nextRunAt (review finding): a process that tried nothing itself (the core role; here a new
+    // one without the worker's tries) and a fleet that lacks nothing — the next hosts window, not
+    // "now".
+    drop(c);
+    std::fs::remove_file(dir.join("job-runs").join("hosts-tries.json")).ok();
+    let c = Core::new_with_rounds(Some(dir.0.clone()), Edition::Portable, 1);
+    let p = c.handle(json!({ "type": "PRIME", "readOnly": true, "clusters": [{ "id": "prod", "url": es.url() }] })).await;
+    assert_eq!(p["ok"], true, "{p}");
+    let next = c.hosts_next_at_for_tests(local("05:30")).unwrap();
+    assert_eq!(next, local("05:00") + chrono::Duration::days(1), "nothing to fetch: tomorrow's hosts window");
+}
+
+/// A scheduled hosts mail never collects (review finding, owner's decision 2026-12-04): it asks no
+/// cluster, and builds from the day files already held.
+#[tokio::test]
+async fn a_scheduled_hosts_mail_asks_no_cluster() {
+    let (d1, d2) = (today() - Duration::days(1), today() - Duration::days(2));
+    let fx: Fixture = Arc::new(Mutex::new(vec![(format!("logstash-linux-{}", dot(d1)), rows(2, Some("C1"), None))]));
+    let es = cluster(fx, Arc::new(Mutex::new(Plan::default()))).await;
+    let dir = TempDir::new("report-hosts-scheduled");
+    let c = Core::new_with_rounds(Some(dir.0.clone()), Edition::Portable, 1);
+    let p = c.handle(json!({ "type": "PRIME", "readOnly": true, "clusters": [{ "id": "prod", "url": es.url() }] })).await;
+    assert_eq!(p["ok"], true, "{p}");
+    let id = c.report_queue_scheduled_for_tests("hosts", vec!["prod".into()], &key(d2), &key(d1)).unwrap();
+    let job = ended(&c, &id).await;
+    assert_eq!(job["by"], "(schedule)", "{job}");
+    assert!(composites(&es).is_empty(), "a scheduled mail asked the cluster: {job}");
+    assert!(!es.hits().iter().any(|h| h.path.starts_with("/_cat/indices")), "no listing either");
 }
 
 /// One cluster answering 429 among two: its own controller halves, the other's does not, and the

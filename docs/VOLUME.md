@@ -141,8 +141,8 @@ defaults:
 
 - **When** (0.3.104): hosted only, in the volume window, 03:00–05:00 server local time by
   default, each cluster at its place in the window's first half; again in the retry window,
-  08:00–09:00, only for a cluster whose run failed or whose newest days are not final yet, and
-  only those days; at no other time by itself (docs/JOBS.md "Windows"; set on Jobs › Settings).
+  08:00–09:00, only for a cluster whose run failed (that run's own three days) or that holds days
+  past their finality and not final yet (those days), never a backfill day; at no other time by itself (docs/JOBS.md "Windows"; set on Jobs › Settings).
   A tick every 60 s runs a cluster when its place has come and its window session has not run
   (persisted, so a restart neither repeats it nor skips a missed one). A run still going when
   its window closes stops at its next safe point, `deferred` "window closed". **Collect now**

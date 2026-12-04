@@ -300,20 +300,86 @@ pub fn next_run(w: &Windows, job: Job, local: NaiveDateTime, members: &[super::s
         _ => {}
     }
     // The next opening of either window after this moment's own: the retry window when it comes
-    // first and would fetch something, else the job's own.
-    let after = local + Duration::minutes(1);
-    let m = main.next_open(after);
-    let r = w.retry.next_open(after);
+    // first and would fetch something, else the job's own. An opening at this very moment is the
+    // session just judged above, so it is tomorrow's; one a second away is still today's.
+    let next = |win: &Window| {
+        let t = win.next_open(local);
+        if t == local { t + Duration::days(1) } else { t }
+    };
+    let m = next(&main);
+    let r = next(&w.retry);
     if r < m && main.open_of(r).is_none() && wants_retry(w.session_for_retry(job, r), r) {
         return place(r, &w.retry, members, id);
     }
     place(m, &main, members, id)
 }
 
+/// The moment local time `t` names in zone `tz`, epoch ms. A time the clocks skip (spring
+/// forward) is read with the offset before the change, so it lands just past the jump; a time
+/// they pass twice (fall back) is its first passing.
+pub fn instant_in<Tz: chrono::TimeZone>(tz: &Tz, t: NaiveDateTime) -> Option<i64> {
+    tz.from_local_datetime(&t).earliest().map(|d| d.timestamp_millis()).or_else(|| {
+        let before = t - Duration::hours(3);
+        tz.from_local_datetime(&before).earliest().map(|d| d.timestamp_millis() + Duration::hours(3).num_milliseconds())
+    })
+}
+
+/// A window's close on the process clock (epoch ms), for a tick at local time `local` whose
+/// process clock reads `now_ms`: `now_ms` plus the real time between `local` and `closes` in zone
+/// `tz` — an hour less across a spring-forward change, an hour more across a fall-back one, never
+/// the wall-clock difference (docs/JOBS.md "Windows"). A test's ticks name their own `local`, so
+/// the close is measured from the tick, not read off the clock.
+pub fn close_in<Tz: chrono::TimeZone>(tz: &Tz, local: NaiveDateTime, closes: NaiveDateTime, now_ms: i64) -> i64 {
+    match (instant_in(tz, local), instant_in(tz, closes)) {
+        (Some(a), Some(b)) => now_ms + (b - a),
+        _ => now_ms + (closes - local).num_milliseconds(),
+    }
+}
+
+/// `close_in` for the server's zone (`chrono::Local`) and the process clock now: the `until` every
+/// scheduled collection stops at.
+pub fn close_on_clock(local: NaiveDateTime, closes: NaiveDateTime) -> i64 {
+    close_in(&chrono::Local, local, closes, crate::fleet::now_ms() as i64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::jobs::spread::Member;
+
+    /// The close is real time, not wall-clock time: in Europe/London a 00:30–02:30 window lasts one
+    /// hour on the spring-forward day and three on the fall-back day (review finding, 2026-12-04).
+    #[test]
+    fn a_windows_close_is_real_time_across_a_clock_change() {
+        let london = chrono_tz::Europe::London;
+        let h = 3_600_000;
+        let spring = close_in(&london, at("2026-03-29 00:30"), at("2026-03-29 02:30"), 0);
+        assert_eq!(spring, h, "the clocks jump 01:00 -> 02:00: one hour");
+        let autumn = close_in(&london, at("2026-10-25 00:30"), at("2026-10-25 02:30"), 0);
+        assert_eq!(autumn, 3 * h, "01:00-02:00 passes twice: three hours");
+        let plain = close_in(&london, at("2026-12-03 03:00"), at("2026-12-03 05:00"), 1_000);
+        assert_eq!(plain, 1_000 + 2 * h);
+        // A close the clocks skip lands just past the jump: 01:30 on the spring day is 02:30 BST.
+        let skipped = close_in(&london, at("2026-03-29 00:30"), at("2026-03-29 01:30"), 0);
+        assert_eq!(skipped, h, "{skipped}");
+    }
+
+    /// The last minute before a window opens: its opening today, not tomorrow's (review finding).
+    #[test]
+    fn the_last_minute_before_a_window_names_todays_opening() {
+        let w = Windows::default();
+        let one = [Member::new("prod", None)];
+        let never = |_: NaiveDate| false;
+        let no_retry = |_: NaiveDate, _: NaiveDateTime| false;
+        let t = NaiveDateTime::parse_from_str("2026-12-03 02:59:30", "%Y-%m-%d %H:%M:%S").unwrap();
+        assert_eq!(next_run(&w, Job::Volume, t, &one, "prod", &never, &no_retry, None), at("2026-12-03 03:00"));
+        let done = |_: NaiveDate| true;
+        let always = |_: NaiveDate, _: NaiveDateTime| true;
+        let t = NaiveDateTime::parse_from_str("2026-12-03 07:59:30", "%Y-%m-%d %H:%M:%S").unwrap();
+        assert_eq!(next_run(&w, Job::Volume, t, &one, "prod", &done, &always, None), at("2026-12-03 08:00"));
+        // Exactly at the opening, the session done: tomorrow's.
+        assert_eq!(next_run(&w, Job::Volume, at("2026-12-03 03:00"), &one, "prod", &done, &no_retry, None), at("2026-12-04 03:00"));
+    }
 
     fn at(s: &str) -> NaiveDateTime {
         NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap()

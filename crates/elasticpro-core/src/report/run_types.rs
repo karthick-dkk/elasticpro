@@ -824,23 +824,35 @@ impl Core {
         if !self.edition().schedules() {
             return None;
         }
+        self.hosts_next_local(vsched::local_now()).and_then(vsched::local_to_ms)
+    }
+
+    /// `hosts_next_at` at local time `local`, whatever the edition. Tests.
+    #[doc(hidden)]
+    pub fn hosts_next_at_for_tests(&self, local: NaiveDateTime) -> Option<NaiveDateTime> {
+        self.hosts_next_local(local)
+    }
+
+    /// Per cluster, as its own tick would judge it: a cluster switched off is never run; one that
+    /// lacks nothing (`hosts_wanted` empty) is done for the session whether or not this process
+    /// tried it (the tries are the worker's, `hosts_attempts`, and another role reads none); one
+    /// tried this session is done too. The earliest of them; with nothing anywhere to fetch, the
+    /// next hosts window's opening — never "now" for a run that will not happen.
+    fn hosts_next_local(&self, local: NaiveDateTime) -> Option<NaiveDateTime> {
         let win = self.job_windows();
-        let local = vsched::local_now();
         let members = self.spread_members();
         let today = vsched::utc_day(now_ms());
         let days = period::month_so_far(today).days();
         let now = now_ms();
-        // Whether a cluster would still fetch something: what the retry window looks at.
-        let lacking = || members.iter().any(|m| self.collection_for(&m.id).on(crate::collection::Switch::Hosts)
-            && !self.hosts_wanted(&m.id, today, &days, 0, now).is_empty());
         let attempts = self.reports.hosts_attempts.lock().clone();
-        let next = members.iter().map(|m| {
+        let next = members.iter().filter(|m| self.collection_for(&m.id).on(crate::collection::Switch::Hosts)).map(|m| {
+            let lacks = !self.hosts_wanted(&m.id, today, &days, 0, now).is_empty();
             let tried = |key: &str| attempts.get(&m.id).is_some_and(|(k, n, _)| k == key && *n > 0);
-            let done = |session: NaiveDate| tried(&day_key(session));
-            let wants = |_: NaiveDate, _: NaiveDateTime| lacking();
+            let done = |session: NaiveDate| !lacks || tried(&day_key(session));
+            let wants = |_: NaiveDate, _: NaiveDateTime| lacks;
             windows::next_run(&win, windows::Job::Hosts, local, &members, &m.id, &done, &wants, None)
-        }).min()?;
-        vsched::local_to_ms(next)
+        }).min();
+        next.or_else(|| Some(win.hosts.next_open(local + chrono::Duration::seconds(1))))
     }
 
     /// One tick of the daily hosts collection at the given server local time (docs/JOBS.md
@@ -885,7 +897,7 @@ impl Core {
         let tries_key = phase.key().unwrap_or_default();
         // The window's close on the process clock: what is left of it from this tick (the tick's
         // `local` is the clock in production; a test's ticks name their own time).
-        let until = Some(now_ms() + (closes - local).num_milliseconds());
+        let until = Some(windows::close_on_clock(local, closes));
         let today = vsched::utc_day(now_ms());
         let days = period::month_so_far(today).days();
         let local_day = day_key(local.date());
@@ -1483,10 +1495,22 @@ impl Core {
         let total = job.cluster_ids.len() as u64;
         self.report_progress(&job.id, 0, total + 1);
         // Switched off, or outside the heavy-job hours: not asked; the workbook has what the
-        // files already held and says why (a note, not a failure).
+        // files already held and says why (a note, not a failure). The schedule's own job asks no
+        // cluster at all (`super::may_collect`, docs/JOBS.md "Windows"): a cluster short of a day
+        // says so, and the notes name the days missing or not final.
+        let scheduled = !super::may_collect(&job.by);
+        let store_root = self.volume.store.as_ref().map(|s| s.root().to_path_buf());
+        let short = |id: &str| store_root.as_ref().is_some_and(|root| {
+            let dir = HostsDir::new(root, id);
+            days.iter().any(|d| { let k = day_key(*d); !dir.held(&k) || !dir.held_final(&k) })
+        });
         let not_now: HashMap<String, String> = job.cluster_ids.iter()
-            .filter_map(|id| self.hosts_not_now(id).map(|why| (id.clone(), why))).collect();
-        let to_collect: Vec<String> = job.cluster_ids.iter().filter(|id| !not_now.contains_key(*id)).cloned().collect();
+            .filter_map(|id| match scheduled {
+                true => short(id).then(|| super::SCHEDULED_SENDS_HELD.to_string()),
+                false => self.hosts_not_now(id),
+            }.map(|why| (id.clone(), why)))
+            .collect();
+        let to_collect: Vec<String> = job.cluster_ids.iter().filter(|id| !scheduled && !not_now.contains_key(*id)).cloned().collect();
         let (core, st2, job_id, again, settings2) = (self.clone(), stop.clone(), job.id.clone(), job.collect_again, settings.clone());
         let (_, failed, stopped) = self.report_rounds(&job.id, &to_collect, &stop, move |id: String| {
             let (core, s, stop, job_id, days) = (core.clone(), settings2.get(&id).cloned().unwrap_or_default(), st2.clone(), job_id.clone(), days.clone());

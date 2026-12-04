@@ -93,13 +93,35 @@ pub fn retry_wanted(not_final: &[String], now_ms: i64) -> Vec<NaiveDate> {
     out
 }
 
+/// What the retry window's run of one cluster searches (docs/JOBS.md "Windows", owner's decision
+/// 2026-12-04), and nothing else — never a backfill day:
+/// * the days the cluster's last run left not final (`ClusterState::not_final`) that are past their
+///   finality now (`retry_wanted`), and
+/// * when the volume window's run of the session did not succeed, the days that run would have
+///   searched as its own: `main_failed` is the UTC days the volume window opened and closed on (one
+///   day, or two when the window crosses UTC midnight), and the run's own days are each of them and
+///   the days before it, `backfill::RUN_OWN_DAYS` in all — UTC yesterday included.
+pub fn retry_days(not_final: &[String], now_ms: i64, main_failed: Option<(NaiveDate, NaiveDate)>) -> Vec<NaiveDate> {
+    let mut out = retry_wanted(not_final, now_ms);
+    if let Some((first, last)) = main_failed {
+        let from = first - Duration::days(super::backfill::RUN_OWN_DAYS - 1);
+        out.extend(from.iter_days().take_while(|d| *d <= last));
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// The days a run of the record keeps in `ClusterState::not_final`: the run's own days (today and
-/// the three UTC days before it) that are still live, not final, and not held back by a closed
-/// index (a read cannot make those final; they wait for the index to open).
+/// the three UTC days before it) that a search has read (`aggregated_at`) and left not final,
+/// still live, and not held back by a closed index (a read cannot make those final; they wait for
+/// the index to open). A day never read — one the backfill has queued — is not among them: the
+/// retry window reads again only what a read left not final, never a backfill day.
 pub fn not_final_own(days: &[&super::Day], today: NaiveDate) -> Vec<String> {
     let from = today - Duration::days(3);
     let mut out: Vec<String> = days.iter()
-        .filter(|d| d.live && !d.is_final && d.closed_indices == 0 && parse_day(&d.day).is_some_and(|x| x >= from && x <= today))
+        .filter(|d| d.live && !d.is_final && d.closed_indices == 0 && d.aggregated_at.is_some()
+            && parse_day(&d.day).is_some_and(|x| x >= from && x <= today))
         .map(|d| d.day.clone()).collect();
     out.sort();
     out
@@ -336,13 +358,35 @@ mod tests {
         assert_eq!(FINAL_AFTER_MS, 24 * 3_600_000);
     }
 
+    /// The retry window's days (owner's decision 2026-12-04): only what is past finality now, and,
+    /// for a cluster whose 03:00 run failed, that run's own days — never anything older.
+    #[test]
+    fn the_retry_window_searches_only_its_own_days() {
+        let ist = |s: &str| at(s).and_utc().timestamp_millis() - 330 * 60_000;
+        let left = vec!["2026-12-01".to_string(), "2026-12-02".to_string()];
+        // The 03:00 IST run of the 3rd succeeded: only the 1st, final since 05:30.
+        assert_eq!(retry_days(&left, ist("2026-12-03 08:00"), None), vec![d("2026-12-01")]);
+        // It failed (03:00–05:00 IST is the 2nd in UTC): its own days, the 30th to the 2nd — no older day.
+        let main = Some((d("2026-12-02"), d("2026-12-02")));
+        assert_eq!(retry_days(&left, ist("2026-12-03 08:00"), main),
+                   vec![d("2026-11-30"), d("2026-12-01"), d("2026-12-02")]);
+        // A volume window across UTC midnight: either day's run's own days.
+        let across = Some((d("2026-12-02"), d("2026-12-03")));
+        assert_eq!(retry_days(&[], ist("2026-12-03 08:00"), across),
+                   vec![d("2026-11-30"), d("2026-12-01"), d("2026-12-02"), d("2026-12-03")]);
+        // Nothing left not final and the run went through: nothing to search.
+        assert!(retry_days(&[], ist("2026-12-03 08:00"), None).is_empty());
+    }
+
     #[test]
     fn a_run_keeps_its_own_days_that_are_not_final() {
-        let day = |k: &str, is_final: bool, live: bool, closed: u64| super::super::Day { day: k.into(), is_final, live, closed_indices: closed, ..Default::default() };
-        let days = [day("2026-11-28", false, true, 0), day("2026-11-29", false, true, 0), day("2026-11-30", true, true, 0),
-                    day("2026-12-01", false, true, 0), day("2026-12-02", false, true, 2), day("2026-12-03", false, false, 0)];
+        let day = |k: &str, is_final: bool, live: bool, closed: u64| super::super::Day { day: k.into(), is_final, live, closed_indices: closed, aggregated_at: Some(1), ..Default::default() };
+        let mut days = vec![day("2026-11-28", false, true, 0), day("2026-11-29", false, true, 0), day("2026-11-30", true, true, 0),
+                            day("2026-12-01", false, true, 0), day("2026-12-02", false, true, 2), day("2026-12-03", false, false, 0)];
+        // Never read by a search (the backfill's, queued): not a day a read left not final.
+        days.push(super::super::Day { aggregated_at: None, ..day("2026-12-03", false, true, 0) });
         let refs: Vec<&super::super::Day> = days.iter().collect();
         assert_eq!(not_final_own(&refs, d("2026-12-03")), vec!["2026-12-01".to_string()],
-                   "older than the run's own days, final, held by a closed index or gone: left out");
+                   "older than the run's own days, final, held by a closed index, gone or never read: left out");
     }
 }

@@ -11,7 +11,7 @@ is now the **Volume report** kind. These two are new kinds beside it:
 |---|---|---|---|
 | `volume` | the existing workbook (daily, monthly, breakdown) | event_logsize | as today (`UI_REPORT_*`) |
 | `indices` | one row per index per day, the script's `_cat/indices` listing | **index store size only** (`pri.store.size`) — the one export that is not event_logsize (user decision) | daily at **08:00**, month so far |
-| `hosts` | one row per day × index × source host, with metadata | event_logsize, forwarded size | collection daily at **06:00**; mail daily at 06:00, month so far |
+| `hosts` | one row per day × index × source host, with metadata | event_logsize, forwarded size | collection in the hosts window, **05:00–07:00** (retry 08:00–09:00, docs/JOBS.md "Windows"); mail daily at 06:00, month so far — the mail never collects |
 
 Nothing here writes to a cluster. Every request is a read, under the daily volume run's rules
 (Background class, the emergency stop, one collection per cluster at a time) — and, since the
@@ -157,7 +157,10 @@ every file (docs/VOLUME.md "About").
   cadence, `at`, `period` (`yesterday` | `monthSoFar` | the cadence's own), clusters, subject,
   last sent. Defaults: `indices` daily 08:00 month so far; `hosts` daily 06:00 month so far;
   both **disabled until an admin turns them on with recipients** (a mail is a person's
-  decision). The 06:00 host collection runs whether or not its mail is on.
+  decision). The hosts collection runs in its window whether or not its mail is on. A
+  scheduled mail never collects (docs/REPORTS.md): a cluster short of a day says "not collected
+  this time — a scheduled mail never asks the cluster …", and its notes list the days not
+  collected and not final.
 - config.txt: `UI_REPORT_INDICES_TO`, `UI_REPORT_INDICES_AT`, `UI_REPORT_INDICES_SCHEDULE`,
   `UI_REPORT_HOSTS_TO`, `UI_REPORT_HOSTS_AT`, `UI_REPORT_HOSTS_SCHEDULE`, plus the
   `UI_REPORT_HOSTS_*`/`UI_REPORT_CLIENT_ID_FIELD`/`UI_REPORT_BRANCH_*` keys above; each locks

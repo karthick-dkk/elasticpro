@@ -45,13 +45,17 @@ async fn cluster(listing: Listing, with_event: bool) -> TestServer {
 /// Searches come as the legacy format sends them (the day in the path) or as an index
 /// pattern does (the indices, and the time-split ones' day, in the query).
 async fn cluster_split(listing: Listing, with_event: bool, split: Vec<(String, String, u64)>) -> TestServer {
-    cluster_with(listing, with_event, split, None).await
+    cluster_with(listing, with_event, split, None, None).await
 }
 
 /// As `cluster_split`, answering `_cat/thread_pool/search` too: one node, its search queue 900
-/// of 1000 while `pressed`, else empty.
-async fn cluster_with(listing: Listing, with_event: bool, split: Vec<(String, String, u64)>, pressed: Option<Arc<AtomicBool>>) -> TestServer {
+/// of 1000 while `pressed`, else empty. While `down`, every request fails (500).
+async fn cluster_with(listing: Listing, with_event: bool, split: Vec<(String, String, u64)>, pressed: Option<Arc<AtomicBool>>,
+                      down: Option<Arc<AtomicBool>>) -> TestServer {
     TestServer::with(move |hit| {
+        if down.as_ref().is_some_and(|d| d.load(Ordering::SeqCst)) {
+            return (500, r#"{"error":"down"}"#.into());
+        }
         if let (Some(p), true) = (&pressed, hit.path.starts_with("/_cat/thread_pool/search")) {
             let queue = if p.load(Ordering::SeqCst) { 900 } else { 0 };
             return (200, json!([{ "node_name": "n1", "active": "0", "queue": queue.to_string(), "queue_size": "1000", "rejected": "0" }]).to_string());
@@ -759,7 +763,7 @@ async fn missing_days_are_backfilled_a_few_a_run_oldest_first_while_the_cluster_
     // Today and the eleven days before it have an index; nothing older (d12..d30 have none).
     let listing: Listing = Arc::new(Mutex::new((0..=11).map(|n| (format!("logstash-linux-{}", dot(day(n))), 100)).collect()));
     let pressed = Arc::new(AtomicBool::new(false));
-    let srv = cluster_with(listing.clone(), true, vec![], Some(pressed.clone())).await;
+    let srv = cluster_with(listing.clone(), true, vec![], Some(pressed.clone()), None).await;
     let dir = TempDir::new("volume-backfill");
     let c = portable(&dir, &srv.url()).await;
 
@@ -836,7 +840,7 @@ async fn missing_days_are_backfilled_a_few_a_run_oldest_first_while_the_cluster_
 async fn backfill_off_asks_every_unfinished_day_at_once() {
     let t = today();
     let listing: Listing = Arc::new(Mutex::new((1..=12).map(|n| (format!("logstash-linux-{}", dot(t - Duration::days(n))), 10)).collect()));
-    let srv = cluster_with(listing, true, vec![], Some(Arc::new(AtomicBool::new(true)))).await;
+    let srv = cluster_with(listing, true, vec![], Some(Arc::new(AtomicBool::new(true))), None).await;
     let dir = TempDir::new("volume-backfill-off");
     let c = portable(&dir, &srv.url()).await;
     let r = c.handle(json!({ "type": "VOLUME_RUN", "volume": { "defaults": { "backfillDays": 0 } } })).await;
@@ -967,6 +971,66 @@ async fn the_retry_window_asks_only_what_failed() {
     settle(&c, "flaky").await;
 }
 
+/// The retry window's run of a cluster whose volume run failed (review finding, owner's decision
+/// 2026-12-04): it searches that run's own days only — today, yesterday, the day before — never a
+/// backfill day, however many are missing, and the backfill's status stays as the last daily run left it.
+#[tokio::test]
+async fn the_retry_window_never_backfills() {
+    let t = today();
+    let day = |n: i64| t - Duration::days(n);
+    let listing: Listing = Arc::new(Mutex::new((0..=11).map(|n| (format!("logstash-linux-{}", dot(day(n))), 100)).collect()));
+    let down = Arc::new(AtomicBool::new(false));
+    let srv = cluster_with(listing, true, vec![], None, Some(down.clone())).await;
+    let dir = TempDir::new("volume-retry-no-backfill");
+    let c = portable(&dir, &srv.url()).await;
+    // A person's run: the own days and the oldest three missing (d9..d11); d3..d8 left for later.
+    let r = c.handle(json!({ "type": "VOLUME_RUN", "volume": { "defaults": { "backfillPerRun": 3 } } })).await;
+    assert_eq!(r["started"], json!(["prod"]), "{r}");
+    let before = settle(&c, "prod").await["status"]["backfill"].clone();
+    assert_eq!(before["queued"], json!(6), "{before}");
+    // The volume window's run fails: the cluster does not answer.
+    down.store(true, Ordering::SeqCst);
+    assert_eq!(c.volume_tick_at(local(t, "03:00")).await, vec!["prod".to_string()]);
+    let failed = settle(&c, "prod").await;
+    assert!(failed["status"]["lastError"].is_string(), "{failed}");
+    let asked = |n: i64| searches_for(&srv, day(n));
+    let own_before: Vec<usize> = (0..=2).map(asked).collect();
+    // The retry window: it answers again.
+    down.store(false, Ordering::SeqCst);
+    assert_eq!(c.volume_tick_at(local(t, "08:00")).await, vec!["prod".to_string()]);
+    let after = settle(&c, "prod").await;
+    assert_eq!(after["status"]["lastError"], Value::Null, "{after}");
+    let paths: Vec<String> = srv.hits().iter().map(|h| format!("{} {}", h.path, h.body.chars().take(300).collect::<String>())).collect();
+    for n in 3..=8 {
+        assert_eq!(asked(n), 0, "d{n} is the backfill's: never in the retry window: {paths:#?}");
+    }
+    assert_eq!(asked(0), own_before[0] + 1, "today: the failed run's own day");
+    assert_eq!(asked(1), own_before[1] + 1, "yesterday: the failed run's own day");
+    assert_eq!(after["status"]["backfill"], before, "the backfill's status is the last daily run's");
+}
+
+/// A backfill moved to a quiet hour (review finding): it runs inside the volume window only and
+/// stops at that window's close, like the session's own run — not past it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_quiet_hour_backfill_stops_at_the_windows_close() {
+    let t = today();
+    // `_cat/indices` takes 2 s and fails: the window (closing 1 s after the tick) is over by then.
+    let srv = GaugedServer::start(|hit| {
+        if hit.path.starts_with("/_cat/indices/") { (404, r#"{"error":"slow"}"#.into(), 2_000) } else { (404, "{}".into(), 0) }
+    }).await;
+    let dir = TempDir::new("volume-quiet-close");
+    let c = portable(&dir, &srv.url()).await;
+    // Outside the volume window the moved backfill does not go.
+    c.volume_backfill_quiet_for_tests("prod", local(t, "02:00"));
+    assert!(c.volume_tick_at(local(t, "02:30")).await.is_empty());
+    assert!(srv.hits().is_empty(), "nothing sent outside the volume window");
+    let tick = NaiveDateTime::parse_from_str(&format!("{} 04:59:59", dash(t)), "%Y-%m-%d %H:%M:%S").unwrap();
+    assert_eq!(c.volume_tick_at(tick).await, vec!["prod".to_string()]);
+    let r = settle(&c, "prod").await;
+    let e = r["status"]["lastError"].as_str().unwrap_or_else(|| panic!("{r}"));
+    assert!(e.contains("window closed"), "stopped at the window's close: {e}");
+}
+
 /// A person's Collect now, outside every window: it starts (docs/JOBS.md "Windows").
 #[tokio::test]
 async fn collect_now_runs_at_any_hour() {
@@ -1012,4 +1076,25 @@ async fn an_unreachable_cluster_is_skipped_not_failed() {
     assert_eq!(c.volume_tick_at(local(t, "08:00")).await, vec!["prod".to_string()]);
     settle(&c, "prod").await;
     assert!(srv.connections() > 0);
+}
+
+/// Skipped only when confirmed down (review finding, owner's decision 2026-12-04): one failed probe,
+/// or a last failure older than ten minutes, says nothing about now — the timer tries the cluster.
+#[tokio::test]
+async fn a_cluster_not_confirmed_down_is_tried() {
+    let t = today();
+    let listing: Listing = Arc::new(Mutex::new(vec![(format!("logstash-linux-{}", dot(t - Duration::days(1))), 10)]));
+    let srv = cluster(listing, false).await;
+    let dir = TempDir::new("volume-unconfirmed");
+    let c = portable(&dir, &srv.url()).await;
+    let now = elasticpro_core::fleet::now_ms();
+    c.reach_probe_for_tests("prod", Some(now - 3_600_000), 1, Some(now));
+    assert_eq!(c.volume_tick_at(local(t, "03:00")).await, vec!["prod".to_string()], "one failure: tried");
+    settle(&c, "prod").await;
+    assert!(srv.connections() > 0);
+    let other = TempDir::new("volume-stale-probe");
+    let c = portable(&other, &srv.url()).await;
+    c.reach_probe_for_tests("prod", Some(now - 3_600_000), 5, Some(now - 11 * 60_000));
+    assert_eq!(c.volume_tick_at(local(t, "03:00")).await, vec!["prod".to_string()], "a stale probe: tried");
+    settle(&c, "prod").await;
 }
