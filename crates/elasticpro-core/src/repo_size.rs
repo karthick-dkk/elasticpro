@@ -812,6 +812,27 @@ fn names(v: &[&String]) -> String {
     if v.len() > 2 { format!("{} and {} more", shown.join(", "), v.len() - 2) } else { shown.join(", ") }
 }
 
+/// Why a figure is not whole, as a display link (Play) is told it: one fixed text per kind of
+/// reason, never a snapshot, repository or user name (a wall is seen by anyone in the room, and
+/// its link is held by whoever was given it). `None` when the figure is whole. The reasons with
+/// names stay on Snapshots › Backup disk, for a signed-in user.
+pub fn play_reason(s: &Size, book_full: bool) -> Option<&'static str> {
+    if s.bytes.is_some() {
+        return None;
+    }
+    Some(if book_full {
+        "the per-shard sizes reached ElasticPro's limit for one cluster, so the last Measure stopped counting"
+    } else if s.failed > 0 {
+        "some snapshots could not be measured"
+    } else if s.more > 0 {
+        "not every snapshot is measured yet"
+    } else if s.counted == 0 && s.in_progress > 0 {
+        "snapshots are running and none has finished"
+    } else {
+        "not every figure the size needs is known"
+    })
+}
+
 /// Why a figure of a repository registered read-only is "at least", in the one wording the
 /// handbook uses too: the snapshots another cluster is taking or deleting are not listed here.
 pub const READONLY_WHY: &str = "it is registered read-only here, so another cluster writes to it: a snapshot that cluster is taking or deleting is not listed on this cluster, and the files it has written so far are in no figure";

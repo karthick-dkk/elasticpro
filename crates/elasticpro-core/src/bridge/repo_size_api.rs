@@ -108,7 +108,8 @@ impl Core {
     /// `REPO_SIZE_GET {clusterId, statusOnly?, sizeOnly?}` (user) and `REPO_SIZE_RUN {clusterId}`
     /// (user, ≤ 1/min/cluster), on the clusters the caller sees. `statusOnly`: whether a run is
     /// going, from memory — the file is not read. `sizeOnly`: the figure without the snapshots.
-    /// A display link (Play) may read the figure only (`sizeOnly`), of its own clusters.
+    /// A display link (Play) may send only `REPO_SIZE_GET sizeOnly`, of its own clusters, and is
+    /// answered its own view (`repo_size_play_view`), not the users' `sizeOnly` one.
     pub(crate) async fn repo_size_msg(self: &Arc<Self>, t: &str, msg: &Value, caller: Option<&Caller>) -> Value {
         let id = msg.get("clusterId").and_then(Value::as_str).unwrap_or("").trim().to_string();
         if id.is_empty() {
@@ -125,6 +126,12 @@ impl Core {
             return bad("not_configured", "no data directory: repository sizes are kept only on a hosted server");
         };
         if t == "REPO_SIZE_GET" {
+            if caller.is_some_and(|c| c.play_only()) {
+                return match self.repo_size_read(store, &id) {
+                    Ok(f) => self.repo_size_play_view(&id, &f),
+                    Err(_) => bad("unreadable", "the stored repository size could not be read"),
+                };
+            }
             if msg.get("statusOnly").and_then(Value::as_bool) == Some(true) {
                 let (running, queued) = self.repo_size.status(&id);
                 return json!({ "ok": true, "clusterId": id, "running": running, "queued": queued });
@@ -162,6 +169,19 @@ impl Core {
             v["repos"] = json!(f.repos);
         }
         v
+    }
+
+    /// What a display link (Play) is answered: only what the Play slide draws — the figure (the
+    /// same `size` the pages read), when it was measured, whether a run is going, and one fixed
+    /// reason when it is not whole (`rs::play_reason`). Never who measured, the repositories,
+    /// the snapshots, the last run or the counts: a wall's link is held by whoever was given it.
+    fn repo_size_play_view(&self, id: &str, f: &ClusterFile) -> Value {
+        let (running, queued) = self.repo_size.status(id);
+        let size = f.size.as_ref().map(|s| json!({
+            "def": s.def, "at": s.at, "bytes": s.bytes, "atLeast": s.at_least, "counted": s.counted, "of": s.of,
+            "why": rs::play_reason(s, f.book_full).into_iter().collect::<Vec<_>>(),
+        }));
+        json!({ "ok": true, "clusterId": id, "running": running, "queued": queued, "size": size })
     }
 
     /// The cluster's address as the file keeps it (userinfo removed).

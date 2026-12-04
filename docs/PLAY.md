@@ -310,10 +310,16 @@ late; none when none is) — about 54–58, from about 95.
 - **Backup size**: Play reads the core's kept figure, `REPO_SIZE_GET {clusterId, sizeOnly: true}`
   (in `PLAY_READS`; a display link may send nothing else of it, and never `REPO_SIZE_RUN`), every
   10 minutes, for the clusters it shows — the same figure Snapshots and Reports show, with when
-  (`size.at`) and by whom (`size.by`) it was measured, so no copy can outlive or contradict it.
-  `size.def` must be `REPO_SIZE_DEF` (4 since 0.3.104's review; docs/HANDBOOK.md "Snapshot
-  sizes"): a figure of another definition is "not measured". `bytes` when whole, else "≥ atLeast"
-  with the first reason in the hover; "not measured" when there is none.
+  it was measured (`size.at`), so no copy can outlive or contradict it. A display link gets its
+  own answer, exactly `{ok, clusterId, running, queued, size}` with `size` null (never measured)
+  or exactly `{def, at, bytes, atLeast, counted, of, why}`: never who measured (`by`), the
+  repositories, snapshot names, the last run, the counts or the per-run cap — the link is held by
+  a TV and by whoever was given it. `why` is empty when the figure is whole, else one fixed text
+  per kind of reason with no snapshot, repository or user name (`repo_size::play_reason`); the
+  reasons with names stay on Snapshots › Backup disk. `size.def` must be `REPO_SIZE_DEF` (4 since
+  0.3.104's review; docs/HANDBOOK.md "Snapshot sizes"): a figure of another definition is "not
+  measured". `bytes` when whole, else "≥ atLeast" with the reason in the hover; "not measured"
+  when there is none.
 
 ### PLAY_STATE
 

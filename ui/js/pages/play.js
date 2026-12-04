@@ -514,7 +514,7 @@ async function loadDelayBoard() {
 
 /**
  * Each cluster's repository size as the core keeps it (REPO_SIZE_GET, the figure only; a display
- * link may read nothing more): the figure the last Measure worked out, with when and by whom —
+ * link is answered nothing more, not even who measured): the figure the last Measure worked out, with when —
  * the same one Snapshots and Reports show, never a copy that could outlive it. A failed read keeps
  * the last answer; a figure by another definition, or none, is not shown.
  */
@@ -529,7 +529,7 @@ async function loadRepoSizes() {
     if (!m.measured) { repoSize.delete(c.id); return; }
     // The size when whole; else "at least" (or nothing): never an older exact figure.
     const low = m.total === null ? m.atLeast : null;
-    repoSize.set(c.id, { measuredAt: m.at, sizesAt: m.at, by: m.by, bytes: m.total, atLeast: low,
+    repoSize.set(c.id, { measuredAt: m.at, sizesAt: m.at, bytes: m.total, atLeast: low,
       why: low !== null && m.why.length ? String(m.why[0]) : null });
   }, { limit: 4 });
   draw();
