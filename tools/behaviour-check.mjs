@@ -2312,7 +2312,7 @@ await go('shards');
   ok(['Node', 'IP', 'Roles', 'Heap', 'RAM', 'CPU', 'Load 1m/5m', 'Disk', 'Used', 'Free', 'Total', 'Shards', 'Version', 'Uptime'].every((x) => heads.includes(x)), `shards: the Nodes tab columns are ${heads.join(' | ')}`);
   ok(pane.querySelectorAll('.ns-panel-body tbody tr.ns-data').length > 0, 'shards: no data node row is tinted');
   const heapTh = [...pane.querySelectorAll('.ns-panel-body thead th')].find((th) => txt(th) === 'Heap');
-  ok(!!heapTh && /red from 85 %/.test(heapTh.title || (heapTh.querySelector('[title]') || {}).title || ''), 'shards: the Heap column does not say its lines (one definition)');
+  ok(!!heapTh && /red above 85 %/.test(heapTh.title || (heapTh.querySelector('[title]') || {}).title || ''), 'shards: the Heap column does not say its lines (one definition)');
   // Shards tab: the table with its filters; the keyboard moves along the tabs.
   await nsTab('shards');
   ok(!!pane.querySelector('.ns-panel-body input[id^="shards-filter-"]') && pane.querySelector('.ns-tabs [data-tab="shards"]').getAttribute('aria-selected') === 'true', 'shards: the Shards tab did not show the shard table');

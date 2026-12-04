@@ -84,7 +84,7 @@ reads it when it was not read) and **Disk & dangling indices** (the cluster disk
 path summed — as one ring, and the fullest node by name: two figures, named apart). Third row: four
 small cards of one pattern (title and pill | link, the figure, one line): Search (with the searches
 running over a minute), Log delay devices, SLM and ILM. Below, one panel with four tabs — **Nodes**
-(busiest first, every column, data nodes tinted; the heap is amber from 75 % and red from 85 %, the
+(busiest first, every column, data nodes tinted; the heap is amber from 75 % and red above 85 %, the
 High alert's own line — `USAGE_THRESHOLDS.heap`), **Shards** (the shard table with its filters, Move…
 and the unassigned "i"), **Indices** (unhealthy first, then by size) and **Tasks** — that scrolls
 inside itself, so the page never does at 1280×720 and above. One refresh for the page, in the top

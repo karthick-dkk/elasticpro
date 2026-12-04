@@ -554,7 +554,7 @@ const LEVEL_INK = { warn: 'var(--warning-ink)', crit: 'var(--critical-ink)' };
  * number (load's "3.5 / 2.1"), `suffix` follows it in grey, `digits` rounds it.
  */
 /** The heap column's tooltip on every node table: the lines it is coloured by (USAGE_THRESHOLDS, the one definition). */
-export const HEAP_TITLE = `JVM heap used. Amber from ${USAGE_THRESHOLDS.heap.warn} %, red from ${USAGE_THRESHOLDS.heap.crit} %; over ${USAGE_THRESHOLDS.heap.crit} % a High alert is raised (after ${HEAP_RAISE_READINGS} readings in a row; it clears below ${HEAP_CLEAR_PERCENT} %).`;
+export const HEAP_TITLE = `JVM heap used. Amber from ${USAGE_THRESHOLDS.heap.warn} %, red above ${USAGE_THRESHOLDS.heap.crit} %: the line the High alert counts (raised after ${HEAP_RAISE_READINGS} readings in a row above it; it clears below ${HEAP_CLEAR_PERCENT} %).`;
 
 export function usageBar(p, kind, title, { text = null, suffix = null, digits = null } = {}) {
   if (!isFinite(p)) return h('span.muted', '–');

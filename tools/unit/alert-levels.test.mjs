@@ -263,12 +263,13 @@ test('heap colour: ONE definition — red at the High alert\'s line on every nod
   const R = await import(url('ui/js/core/alert-rules.js'));
   const C = await import(url('ui/js/pages/common.js'));
   assert.equal(N.USAGE_THRESHOLDS.heap.crit, R.HEAP_HIGH_PERCENT, 'red where the High alert is raised');
+  assert.equal(N.usageLevel(85, 'heap'), 'warn', 'at 85 % the alert counts nothing, so neither does the bar');
   assert.equal(N.usageLevel(86, 'heap'), 'crit');
   assert.equal(N.usageLevel(95, 'heap'), 'crit');
   assert.equal(N.usageLevel(80, 'heap'), 'warn');
   assert.equal(N.usageLevel(50, 'heap'), 'ok');
-  assert.match(C.HEAP_TITLE, /Amber from 75 %, red from 85 %/);
-  assert.match(C.HEAP_TITLE, /over 85 % a High alert is raised/);
+  assert.match(C.HEAP_TITLE, /Amber from 75 %, red above 85 %/);
+  assert.match(C.HEAP_TITLE, /the line the High alert counts \(raised after \d+ readings in a row above it; it clears below 80 %\)/);
   const O = await import(url('ui/js/pages/overview.js'));
   assert.equal(O.heapLevel, undefined, 'the Clusters page has no second definition (NODE_LOAD_LEVELS is gone)');
   assert.equal(O.NODE_LOAD_LEVELS, undefined);

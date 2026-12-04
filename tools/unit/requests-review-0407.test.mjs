@@ -191,3 +191,21 @@ test('a stored "expand" choice is dropped harmlessly; nothing reads or writes it
   assert.deepEqual(p.columns.order, ['name', 'health'], 'the rest of what was stored is kept');
   assert.ok(!('expand' in CV.resetColumns({ expand: true })));
 });
+
+/* ---- 10. the heap's red line is the High alert's: over 85 %, not at it ---- */
+
+const NSC = await at('ui/js/core/nodes-shards.js');
+const AR = await at('ui/js/core/alert-rules.js');
+const COMMON = await at('ui/js/pages/common.js');
+
+test('heap at exactly 85 % is amber, as the High alert does not count it; over 85 % is red', () => {
+  assert.equal(AR.heapOverHigh(85), false);
+  assert.equal(NSC.usageLevel(85, 'heap'), 'warn', 'the bar and the alert draw one line');
+  assert.equal(NSC.usageLevel(85.1, 'heap'), 'crit');
+  for (const p of [74.9, 75, 80, 84.9, 85, 85.01, 90]) {
+    assert.equal(NSC.usageLevel(p, 'heap') === 'crit', AR.heapOverHigh(p), `${p} %`);
+  }
+  assert.equal(NSC.usageLevel(90, 'disk'), 'crit', 'disk keeps its own line');
+  assert.match(COMMON.HEAP_TITLE, /red above 85 %/);
+  assert.ok(!/red from 85/.test(COMMON.HEAP_TITLE), COMMON.HEAP_TITLE);
+});

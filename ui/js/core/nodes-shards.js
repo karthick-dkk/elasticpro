@@ -10,7 +10,7 @@
  */
 
 import { parseRetention } from './volume.js';
-import { HEAP_HIGH_PERCENT } from './alert-rules.js';
+import { HEAP_HIGH_PERCENT, heapOverHigh } from './alert-rules.js';
 
 /* --------------------------------- shards --------------------------------- */
 
@@ -142,7 +142,9 @@ export function usageLevel(p, kind = 'disk') {
   const n = blank(p) ? NaN : Number(p);
   if (!Number.isFinite(n)) return null;
   const t = USAGE_THRESHOLDS[kind] || USAGE_THRESHOLDS.disk;
-  return n >= t.crit ? 'crit' : n >= t.warn ? 'warn' : 'ok';
+  // Heap: red exactly where the High alert counts a reading (alert-rules.js heapOverHigh: over 85 %, not at it).
+  const crit = kind === 'heap' ? heapOverHigh(n) : n >= t.crit;
+  return crit ? 'crit' : n >= t.warn ? 'warn' : 'ok';
 }
 
 /**

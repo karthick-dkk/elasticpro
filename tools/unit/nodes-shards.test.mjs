@@ -51,12 +51,13 @@ test('visibleShards keeps hidden indices out by default and counts them', () => 
   assert.equal(asked.hidden, 0);
 });
 
-test('usage levels: heap turns at 75/85, everything else at the disk watermark shape 80/90', () => {
+test('usage levels: heap amber from 75, red above 85 (the High alert\'s line); everything else at the disk watermark shape 80/90', () => {
   assert.deepEqual(USAGE_THRESHOLDS.heap, { warn: 75, crit: 85 });
   assert.deepEqual(USAGE_THRESHOLDS.disk, { warn: 80, crit: 90 });
   assert.equal(usageLevel(74.9, 'heap'), 'ok');
   assert.equal(usageLevel(75, 'heap'), 'warn');
-  assert.equal(usageLevel(85, 'heap'), 'crit');
+  assert.equal(usageLevel(85, 'heap'), 'warn');
+  assert.equal(usageLevel(85.1, 'heap'), 'crit');
   assert.equal(usageLevel(79, 'disk'), 'ok');
   assert.equal(usageLevel(80, 'disk'), 'warn');
   assert.equal(usageLevel(90, 'disk'), 'crit');
