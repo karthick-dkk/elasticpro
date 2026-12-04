@@ -23,5 +23,17 @@
     "twins": {} },
   { "case": "the root and its slashes",
     "repos": [{ "name": "a", "type": "fs", "location": "/" }, { "name": "b", "type": "fs", "location": "//" }],
-    "twins": { "b": "a" } }
+    "twins": { "b": "a" } },
+  { "case": "the same bucket and base path through another endpoint is another place",
+    "repos": [{ "name": "a", "type": "s3", "location": "bucket/base", "settings": { "endpoint": "s3.eu-west-1.amazonaws.com" } },
+              { "name": "b", "type": "s3", "location": "bucket/base", "settings": { "endpoint": "minio.local:9000" } }],
+    "twins": {} },
+  { "case": "another named client is another place",
+    "repos": [{ "name": "a", "type": "s3", "location": "bucket/base", "settings": { "client": "secondary" } },
+              { "name": "b", "type": "s3", "location": "bucket/base", "settings": {} }],
+    "twins": {} },
+  { "case": "the default client, said or not, and an endpoint differing only by case or a trailing slash: one place",
+    "repos": [{ "name": "c", "type": "gcs", "location": "bucket2/base", "settings": { "client": "default", "endpoint": "HTTPS://Storage.example/" } },
+              { "name": "d", "type": "gcs", "location": "bucket2/base", "settings": { "endpoint": "https://storage.example" } }],
+    "twins": { "d": "c" } }
 ]

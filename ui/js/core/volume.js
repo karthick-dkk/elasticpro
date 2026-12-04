@@ -15,8 +15,8 @@ export const REPO_SIZE_DEF = 4;
 export const REPO_SIZE_DEFINITION = "space used by the kept snapshots, worked out from Elasticsearch's snapshot statistics for the kept snapshots";
 
 /** The one limit of the figure, said wherever it is explained (docs/HANDBOOK.md "Snapshot sizes"). */
-export const REPO_SIZE_LIMIT = 'After a snapshot in the middle was deleted before ElasticPro first measured, or an index was deleted and '
-  + 'created again under the same name, the figure can be short without a sign.';
+export const REPO_SIZE_LIMIT = 'After a snapshot in the middle was deleted before any Measure had listed it (before the first Measure, '
+  + 'or taken and deleted between two), or an index was deleted and created again under the same name, the figure can be short without a sign.';
 
 /** The ⓘ of a repository's size, on the Snapshots page's Size column and Backup disk's tile, the Clusters page, Reports and the CSV/XLSX. */
 export const REPO_SIZE_INFO = `The ${REPO_SIZE_DEFINITION}. Per shard, over every kept snapshot (made by hand or by SLM alike), oldest first: `
@@ -976,12 +976,13 @@ function agoText(t, now) {
 function dayOf(t) { return new Date(t).toISOString().slice(0, 10); }
 
 /**
- * Where a repository keeps its data, as one key: its kind and location (or bucket/base_path). An
- * `fs` location and a `url` repository's `file:` URL of it are one kind of place; a trailing `/`
- * does not make another. '' when not said. The core's rule (repo_size.rs place_key); both are held
- * to tools/unit/fixtures/same-place.json.
+ * Where a repository keeps its data, as one key: its kind and location (or bucket/base_path), and
+ * the service it is reached through (`repoVia`: its endpoint and named client). An `fs` location
+ * and a `url` repository's `file:` URL of it are one kind of place; a trailing `/` does not make
+ * another. '' when not said. The core's rule (repo_size.rs place_key); both are held to
+ * tools/unit/fixtures/same-place.json.
  */
-export function placeKey(type, location) {
+export function placeKey(type, location, settings = null) {
   let w = String(location || '').trim();
   const kind = String(type || '').trim().toLowerCase();
   let cls = kind;
@@ -990,7 +991,22 @@ export function placeKey(type, location) {
   }
   const trimmed = w.replace(/\/+$/, '');
   w = trimmed === '' && w.startsWith('/') ? '/' : trimmed;
-  return w ? `${cls}|${w}` : '';
+  if (!w) return '';
+  const via = repoVia(settings);
+  return via ? `${cls}|${w}#${via}` : `${cls}|${w}`;
+}
+
+/**
+ * The service a repository is reached through, from its settings: the `endpoint` (case and a
+ * trailing `/` aside) and the named `client` ("default" is the same as none). The same bucket and
+ * base path through another endpoint or client may be another store, so another place. '' when
+ * neither is said. The core's repo_size.rs repo_via.
+ */
+function repoVia(settings) {
+  const s = (k) => (settings && typeof settings[k] === 'string' ? settings[k].trim() : '');
+  const endpoint = s('endpoint').toLowerCase().replace(/\/+$/, '');
+  const client = s('client').toLowerCase() === 'default' ? '' : s('client');
+  return endpoint || client ? `${endpoint}|${client}` : '';
 }
 
 /** Registered read-only: `settings.readonly`, or a `url` repository (always read-only). */
@@ -1006,7 +1022,7 @@ function repoReadOnly(r) {
  * The core's figure uses the same rule (repo_size.rs same_place).
  */
 export function sameLocation(repos) {
-  const all = (repos || []).map((r) => ({ name: String(r.name), ro: repoReadOnly(r), key: placeKey(r.type, r.location) }))
+  const all = (repos || []).map((r) => ({ name: String(r.name), ro: repoReadOnly(r), key: placeKey(r.type, r.location, r.settings) }))
     .filter((r) => r.key)
     .sort((a, b) => (a.ro !== b.ro ? (a.ro ? 1 : -1) : a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   const first = new Map(), out = new Map();

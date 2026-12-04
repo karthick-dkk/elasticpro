@@ -1149,7 +1149,7 @@ answers `{ok: false, kind: "no_store"}`.
 Snapshots › Repositories › **Backup disk** needs each snapshot's size, which Elasticsearch gives
 only one snapshot at a time (`/_snapshot/<repo>/<snapshot>/_status`). The core measures them
 **only when a person presses Measure** (Snapshots › Backup disk, Reports › Capacity, or Run now on
-Jobs; `repo.size`, docs/JOBS.md "Snapshot sizes"). There is no timer (owner, 2026-12-04): the
+Jobs; `repo.size`, docs/JOBS.md "Snapshot sizes"). Nothing measures on a timer (owner, 2026-12-04): the
 figure stays as the last Measure left it, with when and by whom, and until someone presses Measure
 it reads "not measured yet".
 
@@ -1160,11 +1160,16 @@ snapshot statistics for the kept snapshots** — the words the ⓘ, the CSV/XLSX
 `incremental` is what the snapshot uploaded new (`stats.incremental.size_in_bytes`) and `total`
 everything it references (`stats.total.size_in_bytes`); the figure is the sum over the shards and
 the repositories. Oldest first is by each snapshot's start in milliseconds from its `_status`
-answer (`stats.start_time_in_millis`; the listing's whole seconds until it is measured);
-snapshots that tie are taken in the order that gives the smaller figure, and no evidence is read
-from them. Two repositories registered at the same place count once and only the first is listed
-and asked; the others show its figure (`sameAs`). The same place: the same type and location (or
-bucket and base path), where an `fs` location and a `url` repository's `file:` URL of it are one
+answer (`stats.start_time_in_millis`; the listing's whole seconds until it is measured, any
+millisecond of that second). Snapshots tie when they may have started in either order: the same
+millisecond, or one known only to the second with every snapshot in that second (a whole run of
+them, not one neighbour), or a `_status` start more than a second from the listing's start, which
+then ties with every snapshot between the two (whether the two ever disagree on a real cluster
+has not been checked). Tied snapshots are taken in the order that gives the smaller figure, and no
+evidence is read from them. Two repositories registered at the same place count once and only the
+first is listed and asked; the others show its figure (`sameAs`). The same place: the same type
+and location (or bucket and base path) through the same endpoint and named client (the
+`default` client said or not is one; another endpoint or client may be another store), where an `fs` location and a `url` repository's `file:` URL of it are one
 kind of place and a trailing `/` is not another; the first is one this cluster writes to before
 a read-only one, then by name (one rule in the core and the pages, held to
 `tools/unit/fixtures/same-place.json`). What a snapshot uploaded was in no earlier one and every
@@ -1172,8 +1177,14 @@ file it references is held, so the figure is never above what the kept snapshots
 oldest-first retention it is exactly that (crates/elasticpro-core/src/repo_size.rs, the model
 test). Files left by a failed delete (which Clean up removes) are in no snapshot's statistics.
 
-After a snapshot in the middle was deleted before ElasticPro first measured, or an index was
-deleted and created again under the same name, the figure can be short without a sign.
+After a snapshot in the middle was deleted before any Measure had listed it (before the first
+Measure, or taken and deleted between two), or an index was deleted and created again under the
+same name, the figure can be short without a sign. A snapshot taken and deleted between two
+Measures is as unseen as one deleted before the first: two SLM policies writing to one
+repository, or a snapshot taken by hand and deleted again, do it routinely. How often it ends
+short is measured by the model test (`repo_size.rs`, random histories of one repository):
+measured once at the end with deletions anywhere, MODEL_ONCE; measured every third snapshot,
+MODEL_EVERY3. Measured after every snapshot, never.
 
 The core works the figure out at the end of every Measure (`repo_size.rs` `size_of`, the one
 definition) and keeps it in the cluster's file; the pages, the CSV/XLSX, the scraper and Play show
@@ -1187,13 +1198,16 @@ it and work nothing out. It reads **"at least"** only for these, each with its r
 - a shard that did not finish (not DONE, no statistics, no shard number, or an index that said no
   shards);
 - a snapshot a Measure knew was found deleted by a later Measure while an older kept snapshot
-  still held one of its shards: "a snapshot between X and Y was deleted; its files may still be
-  held by later snapshots". It stays until every snapshot that started after it (of those listed
-  when it was found gone) is gone too. Retention from the oldest end is never this;
+  still held a shard it had uploaded to (a deleted daily that uploaded nothing to the `.kibana`
+  shard a pinned old snapshot holds is not this): "a snapshot between X and Y was deleted; its
+  files may still be held by later snapshots". It stays until every snapshot that may have
+  started after it (of those listed when it was found gone; one listed in the same second counts)
+  is gone too. Retention from the oldest end is never this;
 - the per-shard figures themselves show a shard reusing more than the kept snapshots before it
   hold (a snapshot between them was deleted). A shard's first kept snapshot is never evidence: its
   total is every file it holds;
-- snapshots that started at the same moment, when another order of them would give more;
+- snapshots that may have started in either order (they tie, above), when another order of
+  them would give more;
 - the repository is registered read-only on this cluster (`readonly`, or a `url` repository): it
   is registered read-only here, so another cluster writes to it: a snapshot that cluster is taking
   or deleting is not listed on this cluster, and the files it has written so far are in no figure;

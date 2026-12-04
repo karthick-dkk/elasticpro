@@ -76,8 +76,8 @@ test('the definition and the ⓘ: space used by the kept snapshots, nothing abou
   assert.equal(VOL.REPO_SIZE_DEFINITION, "space used by the kept snapshots, worked out from Elasticsearch's snapshot statistics for the kept snapshots");
   assert.ok(VOL.REPO_SIZE_INFO.includes(VOL.REPO_SIZE_DEFINITION));
   // The one limit, said wherever the figure is explained (and in the handbook, word for word).
-  assert.equal(VOL.REPO_SIZE_LIMIT, 'After a snapshot in the middle was deleted before ElasticPro first measured, or an index was deleted and '
-    + 'created again under the same name, the figure can be short without a sign.');
+  assert.equal(VOL.REPO_SIZE_LIMIT, 'After a snapshot in the middle was deleted before any Measure had listed it (before the first Measure, '
+    + 'or taken and deleted between two), or an index was deleted and created again under the same name, the figure can be short without a sign.');
   assert.ok(VOL.REPO_SIZE_INFO.endsWith(VOL.REPO_SIZE_LIMIT));
   const handbook = fs.readFileSync(path.join(ROOT, 'docs', 'HANDBOOK.md'), 'utf8').replace(/\s+/g, ' ');
   assert.ok(handbook.includes(VOL.REPO_SIZE_LIMIT), 'the handbook says the limit in the same words');
