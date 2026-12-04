@@ -1034,7 +1034,7 @@ function openHover(id, { pinned = false, focus = false } = {}) {
         if (!hv.pinned && !(to && row && row.contains(to))) scheduleClose();
       } }, hv.body);
     document.body.append(hv.el);
-    window.addEventListener('scroll', placeHover, true);
+    window.addEventListener('scroll', onScrollPlace, true);
     window.addEventListener('resize', placeHover);
   }
   hv.el.classList.toggle('pinned', hv.pinned);
@@ -1047,7 +1047,7 @@ function closeHover({ restoreFocus = false } = {}) {
   clearTimeout(hv.close); hv.close = null;
   const id = hv.id;
   if (hv.el) {
-    window.removeEventListener('scroll', placeHover, true);
+    window.removeEventListener('scroll', onScrollPlace, true);
     window.removeEventListener('resize', placeHover);
     hv.el.remove();
   }
@@ -1173,6 +1173,13 @@ export function hoverPlacement(rr, { vw, vh, top = 0, bottom = vh }, need) {
   return { hidden: false, left, width, top: down ? rr.bottom + GAP : rr.top - GAP - height, maxHeight: room, side: down ? 'below' : 'above' };
 }
 
+/** The page or the list scrolled: the view follows its row. A scroll inside the view itself is its own. */
+function onScrollPlace(e) {
+  const t = e && e.target;
+  if (hv.el && t && t.nodeType === 1 && hv.el.contains(t)) return;
+  placeHover();
+}
+
 /** The view placed by hoverPlacement, against the window under the top bar and the list's sticky heads. */
 function placeHover() {
   const el = hv.el;
@@ -1194,9 +1201,12 @@ function placeHover() {
   // The width first: the height it needs depends on it.
   el.style.left = `${Math.round(at.left)}px`;
   el.style.width = `${Math.round(at.width)}px`;
+  // Measuring needs the height let go; where the person had scrolled to inside the view is put back.
+  const kept = el.scrollTop;
   el.style.maxHeight = '';
   const p = hoverPlacement(rr, view, el.scrollHeight || el.offsetHeight || 0);
   el.style.maxHeight = `${Math.round(p.maxHeight)}px`;
+  if (kept && el.scrollTop !== kept) el.scrollTop = kept;
   el.style.top = `${Math.round(p.top)}px`;
   el.dataset.side = p.side;
 }

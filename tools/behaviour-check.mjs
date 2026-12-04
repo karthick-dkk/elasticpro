@@ -10337,6 +10337,24 @@ for (const id of ['snapshots', 'indices', 'shards', 'jobs', 'console']) {
       st.state.data.set(sid2, d2);
       out(cell); redraw(); await settleFor(200);
     }
+    // A scroll inside the view is its own: the view is not re-placed (which would let go of its height and
+    // its scroll); a scroll of the page is, and re-places it. (jsdom has no layout: a re-place here hides it.)
+    {
+      await pinFirst();
+      const v = panel();
+      if (v) {
+        for (const inner of [v, v.querySelector('.cl-hv-body')].filter(Boolean)) {
+          v.style.visibility = 'visible';
+          inner.dispatchEvent(new window.Event('scroll'));
+          await settleFor(50);
+          ok(v.style.visibility === 'visible', `hover: a scroll inside the view (${inner === v ? 'the view' : 'its body'}) re-placed it`);
+        }
+        doc.dispatchEvent(new window.Event('scroll'));
+        await settleFor(50);
+        ok(v.style.visibility === 'hidden', 'hover: a scroll of the page did not re-place the view');
+      } else ok(false, 'hover: no pinned view to scroll');
+      doc.body.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await settleFor(120);
+    }
     const x = doc.querySelector('#view .cl-hv-closed button');
     if (x) { x.click(); await settleFor(150); }
     ok(!doc.querySelector('#view .cl-hv-closed'), 'hover: the closed-view note does not go away');
