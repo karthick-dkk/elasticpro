@@ -74,6 +74,12 @@ pub struct ClusterState {
     /// through: the retry window does not read the cluster again for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retried: Option<String>,
+    /// The volume-window session (`YYYY-MM-DD`) whose capacity document was queued for this
+    /// cluster: one a session, from the volume window's run or, when that queued none, the retry
+    /// window's (docs/JOBS.md "Windows"). The document's id is the cluster and the UTC day, so a
+    /// second one for the same day replaces the first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_session: Option<String>,
 }
 
 impl ClusterState {

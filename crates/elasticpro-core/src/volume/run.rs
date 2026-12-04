@@ -117,6 +117,25 @@ pub(crate) struct Collected {
     /// The run's own days (not the backfill's) it did not get to: `Some(0)` once they were all
     /// searched, `None` when it stopped before it knew them.
     pub own_left: Option<u64>,
+    /// The first real error (a request, a day, a split not counted) when the stop or the window's
+    /// close came after it: `error` then says both, and this keeps the first apart, so a cut run
+    /// is never taken for a clean one (review 2026-12-04).
+    pub failed_before_stop: Option<String>,
+}
+
+impl Collected {
+    /// The stop (or the window's close) came after `done` of `total` days: said, and the first
+    /// error before it kept — in `error`, ahead of the stop's words, and apart in
+    /// `failed_before_stop`.
+    fn stopped_after(&mut self, reason: String, done: u64, total: u64) {
+        let stop = format!("{reason} after {done} of {total} days");
+        self.failed_before_stop = self.error.take();
+        self.error = Some(match &self.failed_before_stop {
+            Some(first) => format!("{first}; {stop}"),
+            None => stop,
+        });
+        self.interrupted = Some(reason);
+    }
 }
 
 /// The run log's words for the quiet-hour backfill's run.
@@ -1003,7 +1022,7 @@ impl Core {
             // the session's run is done (the retry window does not read them again); only the
             // backfill is left, for the next volume window.
             let backfill_cut = scheduled.is_some() && matches!(&result, Ok(c) if c.interrupted.as_deref() == Some(crate::jobs::windows::WINDOW_CLOSED)
-                && c.own_left == Some(0));
+                && c.own_left == Some(0) && c.failed_before_stop.is_none());
             let interrupted = matches!(&result, Ok(c) if c.interrupted.is_some()) && !backfill_cut;
             let mut day_after: Option<schedule::DayTries> = None;
             if let (Some(sch), Some(store)) = (&scheduled, &core.volume.store) {
@@ -1070,6 +1089,7 @@ impl Core {
                     let next_volume = format!("the next volume window ({})", win.volume.text());
                     let why = match &scheduled {
                         _ if closed && (backfill_cut || quiet.is_some()) => format!("{why}; the backfill goes on in {next_volume}"),
+                        Some(sc) if closed && !sc.retry && c.failed_before_stop.is_some() => format!("{why}; read again in the retry window ({})", win.retry.text()),
                         Some(sc) if closed && !sc.retry => format!("{why}; the run's own days left in the retry window ({})", win.retry.text()),
                         Some(_) if closed => format!("{why}; the rest in {next_volume}"),
                         Some(_) => format!("{why}; the scheduled run is tried again when the stop is over"),
@@ -1080,13 +1100,14 @@ impl Core {
                         let _ = store.update_state(&id, |st| st.last_error = Some(why.clone()));
                     }
                 }
-                // The day's capacity measurements, once a day: after the volume window's own run
-                // only — not the retry window's, not the quiet-hour backfill's, not a person's.
-                Ok(_) => {
-                    if scheduled.as_ref().is_some_and(|sc| !sc.retry) {
-                        core.history_capacity_after_run(&id).await;
-                    }
-                }
+                Ok(_) => {}
+            }
+            // The day's capacity document (docs/JOBS.md "Windows"): after the session's scheduled
+            // run went through — the volume window's, its backfill cut by the close included, or
+            // the retry window's when the volume window's queued none — once a session per cluster
+            // (`ClusterState::capacity_session`). Not the quiet-hour backfill's, not a person's.
+            if let Some(sch) = scheduled.as_ref().filter(|_| ok || backfill_cut) {
+                core.volume_capacity_once(&id, &sch.day).await;
             }
             if let Some(run) = logged {
                 use crate::jobs::Outcome;
@@ -1148,6 +1169,19 @@ impl Core {
                 r.running = false;
             }
         });
+    }
+
+    /// The day's capacity document for `id`, once a volume-window session
+    /// (`ClusterState::capacity_session`): queued when none was queued for `session` yet, and
+    /// marked only when it was (the history store's capacity stream on and admitted).
+    pub(crate) async fn volume_capacity_once(&self, id: &str, session: &str) {
+        let Some(store) = &self.volume.store else { return };
+        if store.read_state(id).capacity_session.as_deref() == Some(session) {
+            return;
+        }
+        if self.history_capacity_after_run(id).await {
+            let _ = store.update_state(id, |st| st.capacity_session = Some(session.to_string()));
+        }
     }
 
     /// The daily run's backfill paused for query pressure (docs/VOLUME.md "Backfill"): with the
@@ -1579,8 +1613,7 @@ impl Core {
                 }
                 let Some((_, file)) = cur.as_mut() else { break };
                 if let Some(reason) = (opts.stop)() {
-                    out.error = Some(format!("{reason} after {done} of {total} days"));
-                    out.interrupted = Some(reason);
+                    out.stopped_after(reason, done, total);
                     break;
                 }
                 if is_back {
@@ -1594,8 +1627,7 @@ impl Core {
                 if !ok(&res) {
                     // Refused or cut off because the stop came on: not this day's fault.
                     if let Some(reason) = (opts.stop)() {
-                        out.error = Some(format!("{reason} after {done} of {total} days"));
-                        out.interrupted = Some(reason);
+                        out.stopped_after(reason, done, total);
                         break;
                     }
                 }

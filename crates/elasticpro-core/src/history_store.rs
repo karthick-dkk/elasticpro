@@ -1811,12 +1811,12 @@ impl Core {
         self.history_store.enqueue(items);
     }
 
-    /// After a cluster's scheduled daily run: its capacity document for today. Called after the
-    /// volume window's own run only (one success a session); the document's id is the cluster and
-    /// the UTC day, so a second call the same day replaces it, never adds one.
-    pub(crate) async fn history_capacity_after_run(&self, cluster: &str) {
+    /// After a cluster's scheduled daily run: its capacity document for today, queued — `true`
+    /// when it was (the stream on and the routing admitting it). Called once a UTC day per cluster
+    /// (`Core::volume_capacity_once`); its id is the cluster and the UTC day, so a repeat replaces it.
+    pub(crate) async fn history_capacity_after_run(&self, cluster: &str) -> bool {
         if !self.history_stream_on("capacity") || !self.routing_admits(crate::data_routing::Kind::History) {
-            return;
+            return false;
         }
         let today = utc_day(now() as i64);
         let raw = self.volume_config().await.ok().flatten();
@@ -1859,6 +1859,7 @@ impl Core {
         });
         let day = day_key(today);
         self.history_store.enqueue(vec![(("capacity".into(), cluster.to_string(), day_id(cluster, &day)), Queued { day, doc, tries: 0 })]);
+        true
     }
 
     /// The delay sink's destination when it is the history store: the index for this run's

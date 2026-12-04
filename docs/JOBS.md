@@ -641,6 +641,10 @@ Settings page and the mails' waits alike.
   - the volume window's run with its own days done and only the backfill cut: "the backfill goes on
     in the next volume window (03:00–05:00)". That run counts as done: `lastScheduledDay` is set,
     the part ends `completed` and the retry window does not ask the cluster again;
+    only when the run had no error of its own before the close (a day's search, a split not
+    counted, `_field_caps`): the first error is kept ahead of the close's words ("…; window closed
+    after N of M days; read again in the retry window (08:00–09:00)",
+    `Collected.failed_before_stop`), and the run does not count as done;
   - the quiet-hour backfill (below): the same backfill words;
   - a retry-window run: "the rest in the next volume window";
   - the hosts collection: its days left go to the retry window, then to the next hosts window.
@@ -660,6 +664,12 @@ Settings page and the mails' waits alike.
 - **Retired.** The volume settings' `collectAt` (`UI_VOLUME_COLLECT_AT`) is still read, so older
   config files load, but it no longer decides anything. `UI_REPORT_HOSTS_AT` is now only the hosts
   mail's time.
+- **The day's capacity document** (the history store's `capacity` stream): once per cluster per
+  volume-window session (`ClusterState.capacitySession`), after that session's scheduled run went
+  through — the volume window's, one whose only cut was its backfill included, or, when that sent
+  none, the retry window's (`Core::volume_capacity_once`). Not the quiet-hour backfill's, not a
+  person's run. Its id is the cluster and the UTC day, so a second one for the same day replaces
+  the first.
 - **The mails** keep their own schedule and never collect. They wait for each cluster's run in
   today's main window, but never past that window's close, and then send what is held. A mailed
   report sent before the retry window has run (09:00 by default) can carry the newest day not yet

@@ -1151,6 +1151,40 @@ async fn a_window_closing_in_the_backfill_ends_the_sessions_run() {
     assert_eq!(srv.hits().len(), asked);
 }
 
+/// The window closes during the backfill after an error of the run's own (review round 3,
+/// 2026-12-04): here the time split not counted. The session's run is not done — the retry window
+/// reads the cluster again — and its last error keeps that first error ahead of the close.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_closing_in_the_backfill_after_an_error_is_not_a_finished_run() {
+    let t = today();
+    let day = |n: i64| t - Duration::days(n);
+    let mut names: Vec<(String, u64)> = (0..=11).map(|n| (format!("logstash-linux-{}", dot(day(n))), 100)).collect();
+    names.push(("logstash-app".into(), 999));
+    let listing: Listing = Arc::new(Mutex::new(names));
+    let own: Vec<String> = (0..=2).map(|n| dot(day(n))).collect();
+    let l2 = listing.clone();
+    // The time split's histogram fails; the backfill's searches take 700 ms each.
+    let srv = GaugedServer::start(move |hit| {
+        if support::histogram_indices(hit).is_some() {
+            return (500, r#"{"error":"histogram refused"}"#.into(), 0);
+        }
+        let (status, body) = answer(&l2, true, &[], None, None, hit);
+        let backfill = hit.path.contains("/_search") && !own.iter().any(|d| hit.path.contains(d) || hit.body.contains(d.as_str()));
+        (status, body, if backfill { 700 } else { 0 })
+    }).await;
+    let dir = TempDir::new("volume-close-after-error");
+    let c = portable(&dir, &srv.url()).await;
+    c.volume_min_left_for_tests(0);
+    let tick = NaiveDateTime::parse_from_str(&format!("{} 04:59:58", dash(t)), "%Y-%m-%d %H:%M:%S").unwrap();
+    assert_eq!(c.volume_tick_at(tick).await, vec!["prod".to_string()]);
+    let r = settle(&c, "prod").await;
+    let e = r["status"]["lastError"].as_str().unwrap_or_else(|| panic!("{r}"));
+    assert!(e.contains("indices split by time not counted") && e.contains("window closed"), "the first error kept, the close after it: {e}");
+    assert!(!e.contains("the backfill goes on"), "not taken for a finished run: {e}");
+    assert_eq!(c.volume_tick_at(local(t, "08:00")).await, vec!["prod".to_string()], "the retry window reads it again");
+    settle(&c, "prod").await;
+}
+
 /// A person's Collect now, outside every window: it starts (docs/JOBS.md "Windows").
 #[tokio::test]
 async fn collect_now_runs_at_any_hour() {
