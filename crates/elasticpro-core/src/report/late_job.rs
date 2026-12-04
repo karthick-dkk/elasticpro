@@ -122,11 +122,16 @@ fn read_index(data: &Path) -> Index {
 fn with_index<R>(data: &Path, f: impl FnOnce(&mut Index) -> R) -> Result<R, String> {
     let _g = INDEX_LOCK.lock();
     let d = dir_of(data);
-    std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
     let mut i = read_index(data);
+    let before = serde_json::to_vec_pretty(&i).map_err(|e| e.to_string())?;
     let r = f(&mut i);
     let bytes = serde_json::to_vec_pretty(&i).map_err(|e| e.to_string())?;
-    crate::volume::store::write_atomic(&d.join(INDEX), &bytes).map_err(|e| e.to_string())?;
+    // Unchanged (the minute's prune with nothing to prune): not written, so the timer does not
+    // rewrite the file every minute.
+    if bytes != before {
+        std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+        crate::volume::store::write_atomic(&d.join(INDEX), &bytes).map_err(|e| e.to_string())?;
+    }
     Ok(r)
 }
 

@@ -502,8 +502,8 @@ check "the right one previews"                  "$(cookie --data-binary "@$BKF" 
 # Settings files only: the session store, the health samples and the activity log move on their own,
 # and so do the files the minute timers own (the history-store queue retrying the alert queued above,
 # its spool, the in-flight searches' clusters (instance.json), a cluster's volume state, the log delay store its run keeps, the job run log a timer's run
-# writes). A slow sealed preview on CI is wide enough to catch a tick.
-PREVIEW_WROTE=$(find "$D5" -type f -newer "$MARK" \( -name '*.json' -o -path '*/backups/*' -o -path '*/config-history/*' \) ! -name sessions.json ! -name instance.json ! -name history-store-queue.json ! -path '*/history-store-spool/*' ! -path '*/volume/*/state.json' ! -path '*/logdelay/*' ! -path '*/health/*' ! -path '*/worker/*' ! -path '*/cache/*' ! -path '*/job-runs/*')
+# writes, the log delay reports' index its first tick starts). A slow sealed preview on CI is wide enough to catch a tick.
+PREVIEW_WROTE=$(find "$D5" -type f -newer "$MARK" \( -name '*.json' -o -path '*/backups/*' -o -path '*/config-history/*' \) ! -name sessions.json ! -name instance.json ! -name history-store-queue.json ! -path '*/history-store-spool/*' ! -path '*/volume/*/state.json' ! -path '*/logdelay/*' ! -path '*/logdelay-reports/*' ! -path '*/health/*' ! -path '*/worker/*' ! -path '*/cache/*' ! -path '*/job-runs/*')
 # Named when it fails, so a timer's file caught in the window can be told from a real write.
 [ -n "$PREVIEW_WROTE" ] && echo "  written during the preview: $(echo "$PREVIEW_WROTE" | sed "s|$D5/||" | tr '\n' ' ')"
 check "and a preview writes nothing"            "$(printf '%s' "$PREVIEW_WROTE" | grep -c . || true)" "0"
@@ -566,7 +566,7 @@ check "and PING still answers" "$(post "http://127.0.0.1:$CP/bridge" -d '{"type"
 check "and the jobs are still read" "$(post "http://127.0.0.1:$CP/bridge" -d '{"type":"REPORT_JOBS"}' | field ok)" "True"
 # docs/JOBS.md: the core lists every job, the worker's from the files the worker writes; it writes
 # no file of the worker's.
-check "the core lists every job with the worker down" "$(post "http://127.0.0.1:$CP/bridge" -d '{"type":"JOBS_LIST"}' | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["ok"],len(d["jobs"]),d["process"]["worker"]["state"] in ("down","late","up"))')" "True 13 True"
+check "the core lists every job with the worker down" "$(post "http://127.0.0.1:$CP/bridge" -d '{"type":"JOBS_LIST"}' | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["ok"],len(d["jobs"]),d["process"]["worker"]["state"] in ("down","late","up"))')" "True 15 True"
 check "and never writes the worker's run file" "$( [ -e "$DW/job-runs/worker.json" ] && echo written || echo none)" "none"
 kill $PIDC; wait $PIDC 2>/dev/null || true
 
