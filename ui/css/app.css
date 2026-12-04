@@ -3715,6 +3715,8 @@ tr.cl-row.open > td { background: var(--accent-soft); }
 .rp-ch-bar i { display: block; height: 8px; }
 .rp-ch-nr, .rp-ch-days { font-size: 11.5px; }
 .rp-ch-days { margin-bottom: 4px; }
+/* A cluster drawn from an older record because the last read failed (unknown is not zero, and old is not now). */
+.rp-stale { font-size: 11.5px; color: var(--warning-ink); }
 .rp-ch-x { font-size: 15px; line-height: 1; padding: 0 4px; }
 
 /* ------------------------- Indices › Documents (ui/documents-view.js) ------------------------- */

@@ -236,3 +236,30 @@ test('a health without active_shards: unassigned and moving are known, assigned 
   const p = PS.clusterStatus({ id: 'z', name: 'z' }, { health: ZH, nodes: [] }, {}).problems.find((q) => q.family === 'health');
   assert.ok(p && p.why.startsWith('3 shards have no node'), JSON.stringify(p));
 });
+
+/* ==== second review (ce33e13) ==== */
+
+/* ---- R2-1. a forced re-read that failed: the old record is still drawn, and said to be old ---- */
+
+test('a failed re-read: the row keeps the old record, its time and the error', () => {
+  const ent = { loading: false, reply: { days: [] }, error: 'timeout after 30 s', at: Date.UTC(2026, 10, 24, 6, 5) };
+  const s = RO.recordStatus(ent.reply, ent);
+  assert.deepEqual([s.recordError, s.recordAt, s.waiting], ['timeout after 30 s', ent.at, false]);
+  assert.equal(RO.recordStatus(null, null).waiting, true);
+});
+
+test('the ring and Top 10 name a cluster drawn from an old record whose last read failed', () => {
+  const at = Date.UTC(2026, 10, 24, 6, 5);
+  const rows = [
+    vrow({ cluster: { id: 'old', name: 'old' }, record: rec7(30, () => GB), recordError: 'timeout after 30 s', recordAt: at }),
+    vrow({ cluster: { id: 'fine', name: 'fine' }, record: rec7(30, () => GB) }),
+  ];
+  const d = RO.donutSlices(rows, '30d', { today: T7 });
+  assert.equal(d.slices.length, 2, 'the old figures are still drawn');
+  assert.deepEqual(d.stale.map((x) => x.name), ['old']);
+  const line = RO.staleLine(d.stale);
+  assert.match(line, /old: showing the record read at \d{2}:\d{2}; the last read failed: timeout after 30 s/);
+  const items = RO.changeItems(rows, T7);
+  assert.deepEqual(items.filter((x) => x.stale).map((x) => x.name), ['old']);
+  assert.equal(RO.staleLine(items.filter((x) => x.stale).map((x) => x.stale)), line, 'one wording for both');
+});

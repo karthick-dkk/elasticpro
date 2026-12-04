@@ -10,7 +10,7 @@
 import { h, svg } from '../lib/dom.js';
 import { bytes, num, toCsv, download, downloadBytes, plural } from '../lib/fmt.js';
 import { card, statTile, empty } from '../pages/common.js';
-import { utcDay, shortDay, eventYesterday, eventWindow, eventVsAvgPct, vsAvgWords, eventMonthSoFar, fleetEventTotals, notFinalDay, notFinalText, daysCoverText, recordEmptyWhy, NEEDS_VERSION,
+import { hhmm, utcDay, shortDay, eventYesterday, eventWindow, eventVsAvgPct, vsAvgWords, eventMonthSoFar, fleetEventTotals, notFinalDay, notFinalText, daysCoverText, recordEmptyWhy, NEEDS_VERSION,
   periodVolume, VOLUME_PERIODS, DEFAULT_VOLUME_PERIOD, avgChange, topChanges, dayRange } from '../core/volume-daily.js';
 import { DISK_LASTS_BASIS } from '../core/volume.js';
 import { noRepository } from '../core/snapshot-restorable.js';
@@ -25,6 +25,16 @@ import { amber, muted, tag, loading, sizeOr, change, changeText, daysText, runwa
 const TABLE = 'overview';
 const PILL = { red: 'red', yellow: 'yellow', green: 'green' };
 
+/**
+ * Where a cluster's record stands (pure; `ent` is record.js recordEntry): still coming, the error of
+ * the last read — which may sit beside an older record kept from before (a forced re-read that
+ * failed) — and when the record shown was read.
+ */
+export function recordStatus(record, ent) {
+  return { waiting: !record && (!ent || ent.loading), recordError: ent && ent.error ? ent.error : null,
+    recordAt: record && ent && ent.at ? ent.at : null };
+}
+
 /** One line per cluster: the figures every column reads. */
 function rowOf(c) {
   const f = clusterFigures(c);
@@ -33,8 +43,7 @@ function rowOf(c) {
   const y = f.record ? eventYesterday(f.record, { today }) : null;
   return {
     ...f,
-    waiting: !f.record && (!ent || ent.loading),
-    recordError: ent && ent.error ? ent.error : null,
+    ...recordStatus(f.record, ent),
     // Why there is no event_logsize to show for it (unknown is not zero): one definition with Daily.
     why: f.record ? recordEmptyWhy(f.record, { event: true }) : null,
     yesterday: y ? y.value : null,
@@ -206,6 +215,16 @@ export const NAMED_SLICES = 8;
  *     none: [{ name, why }], waiting }
  * The figure is core/volume-daily.js periodVolume — the windows the By cluster table reads.
  */
+/** A cluster drawn from a record kept from before, whose last read failed: `{name, at, error}`, or null. */
+const staleOf = (r) => (r.record && r.recordError ? { name: r.cluster.name, at: r.recordAt, error: r.recordError } : null);
+/**
+ * The line under the ring and under Top 10 for those: the figures are the old record's, said with its
+ * time and why the newer read is not there. One wording for both.
+ */
+export function staleLine(list) {
+  if (!list || !list.length) return null;
+  return list.map((x) => `${x.name}: showing the record read at ${x.at ? hhmm(x.at) : 'an earlier time'}; the last read failed: ${x.error}`).join(' · ');
+}
 /** Why a cluster has no record to read from: the read failed (with its error), or there is none. */
 const recordMissingWhy = (r) => (r.recordError ? `the daily record could not be read: ${r.recordError}` : 'no daily record');
 const someNames = (l, n) => `${l.slice(0, n).map((x) => x.name).join(', ')}${l.length > n ? ` and ${l.length - n} more` : ''}`;
@@ -227,9 +246,12 @@ export function noneNote(none) {
 export function donutSlices(rows, which = period, { today = utcDay() } = {}) {
   const got = [];
   const none = [];
+  const stale = [];
   let of = null, from = null, to = null, waiting = 0;
   for (const r of rows) {
     if (r.waiting) { waiting += 1; continue; }
+    const old = staleOf(r);
+    if (old) stale.push(old);
     const p = r.record ? periodVolume(r.record, which, { today }) : null;
     if (p) { of = p.of; from = p.from; to = p.to; }
     if (!p || p.value === null) { none.push({ name: r.cluster.name, unread: !r.record && !!r.recordError, why: !r.record ? recordMissingWhy(r) : 'nothing measured in this period' }); continue; }
@@ -239,7 +261,7 @@ export function donutSlices(rows, which = period, { today = utcDay() } = {}) {
   got.sort((a, b) => b.value - a.value || String(a.name).localeCompare(String(b.name)));
   const total = got.reduce((a, s) => a + s.value, 0);
   got.forEach((s, i) => { s.rank = i + 1; s.share = total > 0 ? (s.value / total) * 100 : 0; });
-  return { slices: got, total, of, from, to, none, waiting };
+  return { slices: got, total, of, from, to, none, waiting, stale };
 }
 
 const sharePctText = (v) => `${v >= 10 ? Math.round(v) : v >= 1 ? v.toFixed(1) : v > 0 ? '<1' : '0'} %`;
@@ -324,6 +346,7 @@ function dailyVolume(rows) {
     h('div.muted.rp-dv-notes',
       h('div', `Shares are of the bytes measured${partial ? `; ${plural(partial, 'cluster')} measured only part of the period (missing days not counted, never 0)` : ''}. Thin slices are still drawn: rest the pointer on one to name it.`),
       d.waiting ? h('div', `${plural(d.waiting, 'cluster')}: reading the daily record…`) : null,
+      d.stale.length ? h('div.rp-stale', staleLine(d.stale)) : null,
       d.none.length ? h('div.rp-dv-none', { title: d.none.map((x) => `${x.name}: ${x.why}`).join('\n') }, noneNote(d.none)) : null));
 }
 
@@ -401,7 +424,7 @@ export function changePctText(p) {
  * named under the list (never 0, never a change over part of a week).
  */
 export function changeItems(rows, today = utcDay()) {
-  return rows.filter((r) => !r.waiting).map((r) => ({ id: r.cluster.id, name: r.cluster.name, unread: !r.record && !!r.recordError,
+  return rows.filter((r) => !r.waiting).map((r) => ({ id: r.cluster.id, name: r.cluster.name, unread: !r.record && !!r.recordError, stale: staleOf(r),
     why: r.record ? null : recordMissingWhy(r), ch: r.record ? avgChange(r.record, { days: RATE_DAYS, today }) : null }));
 }
 
@@ -465,6 +488,7 @@ function changesCard(rows, today = utcDay()) {
     t.top.length ? h('div.rp-ch-list', head, ...lines)
       : empty(waiting ? 'Reading the daily record…' : 'No cluster has 14 complete days yet', { detail: waiting ? null : `A change needs 14 complete days (measured and final) in the last ${4 * RATE_DAYS} finished days: the newest 7 against the 7 before them.` }),
     nr ? h('div.muted.rp-ch-nr', { title: nr.title }, nr.text) : null,
+    items.some((x) => x.stale) ? h('div.rp-stale', staleLine(items.filter((x) => x.stale).map((x) => x.stale))) : null,
     h('div.legend', h('span', h('i', { style: { background: more } }), 'more per day'), h('span', h('i', { style: { background: less } }), 'less per day')));
 }
 const expandChanges = (ctx) => h('button.linkish.rp-ch-x', { type: 'button', 'aria-pressed': String(changesAll),
