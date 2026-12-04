@@ -71,7 +71,8 @@ test('7-day average change: the last 7 finished days against the 7 before, in by
   assert.equal(ch.prev, 10 * GB);
   assert.equal(ch.change, 2 * GB);
   assert.ok(Math.abs(ch.pct - 20) < 1e-9);
-  // ONE definition: the current average is the By cluster "7-day avg" (perDayEventBytes / eventWindow).
+  // With the 14 newest finished days all complete, the current average equals By cluster's "7-day avg"
+  // (perDayEventBytes / eventWindow); with a day not final the windows differ, and the column says so.
   assert.equal(ch.cur, V.perDayEventBytes(rec, 7, { today: TODAY }));
   assert.equal(ch.prev, V.perDayEventBytes(rec, 7, { today: TODAY, before: V.addDays(TODAY, -7) }));
   const down = V.avgChange(record(14, (i) => (i <= 7 ? 9 * GB : 10 * GB)), { today: TODAY });

@@ -449,7 +449,7 @@ function changesCard(rows, today = utcDay()) {
   const max = Math.max(1, ...t.top.map((x) => Math.abs(x.ch.change)));
   const more = '#5b9bea', less = '#74c67e';
   const head = h('div.rp-ch.rp-ch-h', h('span', 'Cluster'), h('span'),
-    h('span.n', { title: `The mean a day of the newest ${RATE_DAYS} complete days (measured and final); By cluster's ${RATE_DAYS}-day avg also counts a day not final yet` }, `${RATE_DAYS}-day avg`),
+    h('span.n', { title: `The mean a day of the newest ${RATE_DAYS} complete days (measured and final). By cluster's ${RATE_DAYS}-day avg is the last ${RATE_DAYS} days, a day not final yet included, so the two differ while one is not final.` }, `${RATE_DAYS} complete days avg`),
     h('span.n', 'Change per day'), h('span.n', '%'));
   const lines = t.top.map((x) => h('div.rp-ch', { dataset: { cluster: x.id }, title: `${x.name}: ${bytes(x.ch.cur)} a day over ${dayRange(x.ch.curFrom, x.ch.curTo)} against ${bytes(x.ch.prev)} a day over ${dayRange(x.ch.prevFrom, x.ch.prevTo)}${x.ch.leftOut.length ? ` · ${leftOutText(x.ch.leftOut)} left out (not measured or not final)` : ''}` },
     h('span.mono.rp-ch-n', x.name),
