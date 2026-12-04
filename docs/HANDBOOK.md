@@ -1116,8 +1116,8 @@ Plain words for the operator. docs/LOGDELAY.md "Reports" has the contract.
   - Pause either on the Jobs page.
 - **Older days.** Company, branch, device_ip, device and device_status are read from the logs from 0.3.106 on. Rows from earlier readings show "—" for them, and the footnote says how many.
 - **Config.**
-  - `ELASTICPRO_LOGDELAY_PAGE_TIMEOUT_SECONDS` sets the time limit per read (default 120).
-  - `ELASTICPRO_LOGDELAY_RETRY_MINUTES` sets when a failed cluster is tried again (default `5,30`).
+  - `ELASTICPRO_LOGDELAY_PAGE_TIMEOUT_SECONDS` sets the time limit per read (default 300; one request is still capped by `ELASTICPRO_ES_MAX_TIMEOUT_MS`, 115 s by default).
+  - `ELASTICPRO_LOGDELAY_RETRY_MINUTES` sets when a failed cluster is tried again (default `5,30,90`; an unusable entry is a warning in the run's note).
 
 ## Volume record — the message contract
 
