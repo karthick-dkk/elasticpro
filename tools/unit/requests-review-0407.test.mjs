@@ -16,6 +16,7 @@ for (const k of ['window', 'document', 'Node', 'Element', 'HTMLElement', 'Event'
 }
 const at = (p) => import(pathToFileURL(path.join(ROOT, p)).href);
 const NS = await at('ui/js/pages/shards.js');
+const RO = await at('ui/js/reports/overview.js');
 
 /* ---- 1. an address that names a cluster is obeyed on arrival, and an unknown one is said ---- */
 
@@ -31,4 +32,34 @@ test("Nodes & shards: arriving at #/shards/A moves the chooser to A, even when A
 test('Nodes & shards: an address naming a cluster that is not known is said, not replaced by the chosen one', () => {
   assert.deepEqual(NS.addressChoice('#/shards/gone', { arriving: true, selected: 'A', known: ['A', 'B'] }), { unknown: 'gone' });
   assert.deepEqual(NS.addressChoice('#/shards/gone', { lastAddr: '#/shards/A', arriving: false, selected: 'A', known: ['A'] }), { unknown: 'gone' });
+});
+
+/* ---- 2. a daily record that could not be read is said so, never "no daily record" ---- */
+
+const vrow = (o) => ({ record: null, recordError: null, why: null, lasts: null, waiting: false, data: {}, plan: {}, ...o });
+
+test('the ring: a record that could not be read names the error, apart from a cluster with no record', () => {
+  const d = RO.donutSlices([
+    vrow({ cluster: { id: 'x', name: 'x' }, recordError: 'timeout after 30 s' }),
+    vrow({ cluster: { id: 'y', name: 'y' } }),
+  ], '30d', { today: '2026-11-24' });
+  const x = d.none.find((n) => n.name === 'x');
+  assert.match(x.why, /could not be read: timeout after 30 s/);
+  assert.equal(d.none.find((n) => n.name === 'y').why, 'no daily record');
+  const note = RO.noneNote(d.none);
+  assert.match(note, /x: the daily record could not be read: timeout after 30 s/);
+  assert.match(note, /y has no daily record for this period/);
+  assert.ok(!/x[^·]*no daily record/.test(note), `x is not said to have no record: ${note}`);
+});
+
+test('Top 10: a record that could not be read is named as such, not as "fewer than 14 complete days"', () => {
+  const items = RO.changeItems([
+    vrow({ cluster: { id: 'x', name: 'x' }, recordError: 'HTTP 503' }),
+    vrow({ cluster: { id: 'y', name: 'y' } }),
+  ], '2026-11-24');
+  const n = RO.notRankedNote(items);
+  assert.match(n.text, /could not be read[^·]*: x/);
+  assert.ok(!/fewer than 14 complete days[^·]*\bx\b/.test(n.text), n.text);
+  assert.match(n.title, /x: the daily record could not be read: HTTP 503/);
+  assert.match(n.title, /y: no daily record/);
 });

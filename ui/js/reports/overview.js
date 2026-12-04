@@ -206,6 +206,24 @@ export const NAMED_SLICES = 8;
  *     none: [{ name, why }], waiting }
  * The figure is core/volume-daily.js periodVolume — the windows the By cluster table reads.
  */
+/** Why a cluster has no record to read from: the read failed (with its error), or there is none. */
+const recordMissingWhy = (r) => (r.recordError ? `the daily record could not be read: ${r.recordError}` : 'no daily record');
+const someNames = (l, n) => `${l.slice(0, n).map((x) => x.name).join(', ')}${l.length > n ? ` and ${l.length - n} more` : ''}`;
+
+/**
+ * The line under the ring naming the clusters with no slice: those whose record could not be read
+ * (with the error), apart from those with no figure for the period. Never "no record" for a failed read.
+ */
+export function noneNote(none) {
+  const unread = none.filter((x) => x.unread);
+  const absent = none.filter((x) => !x.unread);
+  const parts = [];
+  if (unread.length === 1) parts.push(`${unread[0].name}: ${unread[0].why}`);
+  else if (unread.length) parts.push(`${plural(unread.length, 'cluster')}: the daily record could not be read (${someNames(unread, 6)})`);
+  if (absent.length) parts.push(`${absent.length === 1 ? `${absent[0].name} has` : `${plural(absent.length, 'cluster')} have`} no daily record for this period${absent.length > 1 ? `: ${someNames(absent, 6)}` : ''}`);
+  return `${parts.join(' · ')} — not in the ring, never 0.`;
+}
+
 export function donutSlices(rows, which = period, { today = utcDay() } = {}) {
   const got = [];
   const none = [];
@@ -214,7 +232,7 @@ export function donutSlices(rows, which = period, { today = utcDay() } = {}) {
     if (r.waiting) { waiting += 1; continue; }
     const p = r.record ? periodVolume(r.record, which, { today }) : null;
     if (p) { of = p.of; from = p.from; to = p.to; }
-    if (!p || p.value === null) { none.push({ name: r.cluster.name, why: !r.record ? 'no daily record' : 'nothing measured in this period' }); continue; }
+    if (!p || p.value === null) { none.push({ name: r.cluster.name, unread: !r.record && !!r.recordError, why: !r.record ? recordMissingWhy(r) : 'nothing measured in this period' }); continue; }
     got.push({ id: r.cluster.id, name: r.cluster.name, value: p.value, measured: p.measured, of: p.of, notFinal: p.notFinal, colour: sliceColour(r.cluster.id) });
   }
   if (of === null) { const p = periodVolume(null, which, { today }); of = p.of; from = p.from; to = p.to; }
@@ -306,8 +324,7 @@ function dailyVolume(rows) {
     h('div.muted.rp-dv-notes',
       h('div', `Shares are of the bytes measured${partial ? `; ${plural(partial, 'cluster')} measured only part of the period (missing days not counted, never 0)` : ''}. Thin slices are still drawn: rest the pointer on one to name it.`),
       d.waiting ? h('div', `${plural(d.waiting, 'cluster')}: reading the daily record…`) : null,
-      d.none.length ? h('div.rp-dv-none', { title: d.none.map((x) => `${x.name}: ${x.why}`).join('\n') },
-        `${d.none.length === 1 ? `${d.none[0].name} has` : `${plural(d.none.length, 'cluster')} have`} no daily record for this period${d.none.length > 1 ? `: ${d.none.slice(0, 6).map((x) => x.name).join(', ')}${d.none.length > 6 ? ` and ${d.none.length - 6} more` : ''}` : ''} — not in the ring, never 0.`) : null));
+      d.none.length ? h('div.rp-dv-none', { title: d.none.map((x) => `${x.name}: ${x.why}`).join('\n') }, noneNote(d.none)) : null));
 }
 
 /** On a phone (board 4 phone): the clusters as a short ranked list under the ring, a finder, and "Show all". */
@@ -383,8 +400,33 @@ export function changePctText(p) {
  * falls together, by how many GB a day, biggest first. Fewer than 14 complete days: not ranked, and
  * named under the list (never 0, never a change over part of a week).
  */
+export function changeItems(rows, today = utcDay()) {
+  return rows.filter((r) => !r.waiting).map((r) => ({ id: r.cluster.id, name: r.cluster.name, unread: !r.record && !!r.recordError,
+    why: r.record ? null : recordMissingWhy(r), ch: r.record ? avgChange(r.record, { days: RATE_DAYS, today }) : null }));
+}
+
+/**
+ * The line under Top 10 naming the clusters not ranked: a record that could not be read (with the
+ * error, in the tooltip), apart from those with fewer than 14 complete days (each with its count).
+ * `{text, title}`, or null when every cluster is ranked.
+ */
+export function notRankedNote(items) {
+  const out = items.filter((x) => !x.ch || !x.ch.ranked).sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  if (!out.length) return null;
+  const unread = out.filter((x) => x.unread);
+  const short = out.filter((x) => !x.unread);
+  const need = 2 * RATE_DAYS;
+  const parts = [];
+  if (unread.length) parts.push(`${unread.length === 1 ? '1 cluster is' : `${plural(unread.length, 'cluster')} are`} not ranked because the daily record could not be read: ${someNames(unread, 8)}`);
+  if (short.length) {
+    const named = short.map((x) => ({ name: `${x.name} (${x.ch ? `${x.ch.have} of ${need}` : 'no record'})` }));
+    parts.push(`${short.length === 1 ? '1 cluster has' : `${plural(short.length, 'cluster')} have`} fewer than ${need} complete days and ${short.length === 1 ? 'is' : 'are'} not ranked: ${someNames(named, 8)}`);
+  }
+  return { text: `${parts.join(' · ')} · By cluster below lists every one`, title: out.map((x) => `${x.name}: ${x.ch ? x.ch.why : x.why}`).join('\n') };
+}
+
 function changesCard(rows, today = utcDay()) {
-  const items = rows.filter((r) => !r.waiting).map((r) => ({ id: r.cluster.id, name: r.cluster.name, ch: r.record ? avgChange(r.record, { days: RATE_DAYS, today }) : null }));
+  const items = changeItems(rows, today);
   const t = topChanges(items, changesAll ? Infinity : TOP_CHANGES);
   const max = Math.max(1, ...t.top.map((x) => Math.abs(x.ch.change)));
   const more = '#5b9bea', less = '#74c67e';
@@ -396,12 +438,11 @@ function changesCard(rows, today = utcDay()) {
     h('b.n', changePerDayText(x.ch.change)),
     h('span.n.muted', changePctText(x.ch.pct))));
   const waiting = rows.filter((r) => r.waiting).length;
-  const nr = t.notRanked;
+  const nr = notRankedNote(items);
   return h('div.rp-chw',
     t.top.length ? h('div.rp-ch-list', head, ...lines)
       : empty(waiting ? 'Reading the daily record…' : 'No cluster has 14 complete days yet', { detail: waiting ? null : 'A change needs the last 7 finished days and the 7 before them, every one measured and final.' }),
-    nr.length ? h('div.muted.rp-ch-nr', { title: items.filter((x) => !x.ch || !x.ch.ranked).map((x) => `${x.name}: ${x.ch ? x.ch.why : 'no daily record'}`).join('\n') },
-      `${nr.length === 1 ? '1 cluster has' : `${plural(nr.length, 'cluster')} have`} fewer than 14 complete days and ${nr.length === 1 ? 'is' : 'are'} not ranked: ${nr.slice(0, 8).join(', ')}${nr.length > 8 ? ` and ${nr.length - 8} more` : ''} · By cluster below lists every one`) : null,
+    nr ? h('div.muted.rp-ch-nr', { title: nr.title }, nr.text) : null,
     h('div.legend', h('span', h('i', { style: { background: more } }), 'more per day'), h('span', h('i', { style: { background: less } }), 'less per day')));
 }
 const expandChanges = (ctx) => h('button.linkish.rp-ch-x', { type: 'button', 'aria-pressed': String(changesAll),

@@ -125,7 +125,7 @@ test('the ring: every cluster its own slice (never "N others"), largest first; n
   assert.equal(d.slices.length, 12, 'twelve clusters, twelve slices');
   assert.ok(!d.slices.some((s) => /others?/i.test(s.name)));
   assert.deepEqual(d.slices.slice(0, 2).map((s) => s.name), ['c11', 'c10']);
-  assert.deepEqual(d.none, [{ name: 'none', why: 'no daily record' }]);
+  assert.deepEqual(d.none, [{ name: 'none', unread: false, why: 'no daily record' }]);
   assert.equal(d.waiting, 1);
   assert.ok(Math.abs(d.slices.reduce((a, s) => a + s.share, 0) - 100) < 1e-9);
   // ONE definition: the 7 d slice is the sum of the window the By cluster 7-day avg is the mean of.
