@@ -166,10 +166,6 @@ async fn run() {
     if starts.delay_sink {
         core.start_delay_sink();
     }
-    // Each snapshot's size (repo_size), every few days per cluster: reads only.
-    if starts.repo_size {
-        core.start_repo_size();
-    }
     // The history store's writer (docs/HISTORY.md): a tick a minute that writes nothing until
     // config.txt permits it and an admin armed it.
     if starts.history_store {

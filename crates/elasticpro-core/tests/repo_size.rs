@@ -1,17 +1,16 @@
 //! The snapshot size measurement (`repo_size.rs`, `bridge/repo_size_api.rs`; docs/JOBS.md
 //! `repo.size`) through the message API, against a fake cluster with one repository:
 //!
+//!   * nothing measures on a timer: a run is a person's Measure (REPO_SIZE_RUN) or Run now;
 //!   * a run asks only finished snapshots, at most the cap, and never one already measured;
 //!     a snapshot still running is neither asked nor kept; one gone from the listing is pruned;
-//!   * the file keeps incremental and total bytes per snapshot and the run's counts;
-//!   * a person's Measure is once a minute per cluster; a cluster the caller does not see is refused;
-//!   * the timer runs a cluster every 5 days at its place, and not at all while the cluster's
-//!     Snapshots switch is off (one skipped run), outside its heavy-job hours, or while the job is
-//!     paused;
+//!   * the file keeps incremental and total bytes per snapshot, the figure worked out at the
+//!     run's end with when and by whom; the per-shard sizes are kept apart and never sent;
+//!   * a person's Measure is once a minute per cluster; a cluster the caller does not see is
+//!     refused; the Snapshots switch and the heavy-job hours refuse it;
 //!   * a queued run asks every gate again once it is its turn; a run stops at the emergency stop,
-//!     busy, a 429, the time limit, its heavy hours closing, or three failures in a row; only a
-//!     finished run is the timer's run of the day; an unreachable or red cluster is not started,
-//!     a busy one moves to its quietest hour;
+//!     busy, a 429, the time limit, its heavy hours closing, or three failures in a row, keeping
+//!     what it measured, and the next Measure goes on; an unreachable cluster is refused;
 //!   * a snapshot taken again under its name is measured again, a cluster at another address
 //!     starts afresh, and a file that cannot be read is never replaced.
 
@@ -26,6 +25,31 @@ use support::{GaugedServer, TempDir, TestServer};
 /// The listing the fake cluster answers: (id, status, start epoch s).
 type Listing = Arc<Mutex<Vec<(&'static str, &'static str, i64)>>>;
 
+/// A snapshot's (incremental, total), as a repository grows: s1 writes 100 bytes, each later one
+/// 10 more and still uses everything before it (so the kept snapshots s1..sN use 100 + 10·(N−1)).
+/// s9 is the one after s3.
+fn sizes(snap: &str) -> (u64, u64) {
+    match snap {
+        "s9" => (10, 130),
+        _ => match snap.trim_start_matches('s').parse::<u64>().unwrap_or(1) {
+            1 => (100, 100),
+            n => (10, 100 + 10 * (n - 1)),
+        },
+    }
+}
+
+/// A `_status` answer: the snapshot's sizes, and index `logs` shard 0 the same; shard 1 failed in
+/// s3 when `s3_partial` (the PARTIAL one), else empty.
+fn status_answer(snap: &str, s3_partial: bool) -> Value {
+    let (inc, tot) = sizes(snap);
+    let shard = |inc: u64, tot: u64, stage: &str| json!({ "stage": stage, "stats": {
+        "incremental": { "size_in_bytes": inc }, "total": { "size_in_bytes": tot } } });
+    let second = if s3_partial && snap == "s3" { shard(7, 70, "FAILURE") } else { shard(0, 0, "DONE") };
+    json!({ "snapshots": [{ "snapshot": snap, "stats": {
+        "incremental": { "size_in_bytes": inc }, "total": { "size_in_bytes": tot } },
+        "indices": { "logs": { "shards": { "0": shard(inc, tot, "DONE"), "1": second } } } }] })
+}
+
 async fn cluster(listing: Listing) -> TestServer {
     TestServer::with(move |hit| {
         let path = hit.path.as_str();
@@ -38,16 +62,7 @@ async fn cluster(listing: Listing) -> TestServer {
             return (200, Value::Array(rows).to_string());
         }
         if let Some(rest) = path.strip_prefix("/_snapshot/nightly/") {
-            let snap = rest.trim_end_matches("/_status");
-            let n = snap.trim_start_matches('s').parse::<u64>().unwrap_or(1);
-            // Per index and shard too: index `logs`, shard 0 the snapshot's sizes, shard 1 failed
-            // in the PARTIAL one (s3) and empty in the others.
-            let shard = |inc: u64, tot: u64, stage: &str| json!({ "stage": stage, "stats": {
-                "incremental": { "size_in_bytes": inc }, "total": { "size_in_bytes": tot } } });
-            let second = if snap == "s3" { shard(7, 70, "FAILURE") } else { shard(0, 0, "DONE") };
-            return (200, json!({ "snapshots": [{ "snapshot": snap, "stats": {
-                "incremental": { "size_in_bytes": n * 10 }, "total": { "size_in_bytes": n * 100 } },
-                "indices": { "logs": { "shards": { "0": shard(n * 10, n * 100, "DONE"), "1": second } } } }] }).to_string());
+            return (200, status_answer(rest.trim_end_matches("/_status"), true).to_string());
         }
         (200, json!({ "status": "green" }).to_string())
     }).await
@@ -90,10 +105,10 @@ fn at(d: chrono::NaiveDate, t: &str) -> chrono::NaiveDateTime {
     chrono::NaiveDateTime::parse_from_str(&format!("{d} {t}"), "%Y-%m-%d %H:%M").unwrap()
 }
 
-/// A timer tick at `t`, the gates reading the same time.
-async fn tick(c: &Arc<Core>, t: chrono::NaiveDateTime) -> Vec<String> {
-    c.repo_size_clock_for_tests(Some(t));
-    c.repo_size_tick_at(t).await
+/// The job's Run now for one cluster; the cluster is taken before it answers.
+async fn run_now(c: &Arc<Core>, id: &str) {
+    let j = c.handle(json!({ "type": "JOB_RUN", "jobId": "repo.size", "clusterIds": [id] })).await;
+    assert_eq!(j["started"], json!([id]), "{j}");
 }
 
 /// How a fake cluster answers, changed while a test runs.
@@ -103,8 +118,6 @@ struct Mode {
     status: u16,
     /// Held this long before answering a `_status`.
     status_delay: u64,
-    /// `green` (or empty) or `red`.
-    health: &'static str,
     /// The listing answers a body that is not a list.
     bad_listing: bool,
 }
@@ -134,15 +147,9 @@ async fn fake(listing: Listing, mode: Shared) -> GaugedServer {
             if m.status != 0 {
                 return (m.status, json!({ "error": "no" }).to_string(), m.status_delay);
             }
-            let snap = rest.trim_end_matches("/_status");
-            let n = snap.trim_start_matches('s').parse::<u64>().unwrap_or(1);
-            return (200, json!({ "snapshots": [{ "snapshot": snap, "stats": {
-                "incremental": { "size_in_bytes": n * 10 }, "total": { "size_in_bytes": n * 100 } } }] }).to_string(), m.status_delay);
+            return (200, status_answer(rest.trim_end_matches("/_status"), false).to_string(), m.status_delay);
         }
-        match m.health {
-            "red" => (200, json!({ "cluster_name": "x", "status": "red", "version": { "number": "8.15.0" } }).to_string(), 0),
-            _ => (200, json!({ "cluster_name": "x", "status": "green", "version": { "number": "8.15.0" } }).to_string(), 0),
-        }
+        (200, json!({ "cluster_name": "x", "status": "green", "version": { "number": "8.15.0" } }).to_string(), 0)
     }).await
 }
 
@@ -172,7 +179,7 @@ async fn runs(c: &Arc<Core>) -> Vec<Value> {
 }
 
 #[tokio::test]
-async fn a_run_measures_finished_snapshots_up_to_the_cap_never_twice_and_prunes_what_is_gone() {
+async fn a_run_measures_finished_snapshots_up_to_the_cap_never_twice_and_keeps_the_figure() {
     let listing: Listing = Arc::new(Mutex::new(vec![("s1", "SUCCESS", 1_700_000_000), ("s2", "SUCCESS", 1_700_086_400),
                                                      ("s3", "PARTIAL", 1_700_172_800), ("s9", "IN_PROGRESS", 1_700_259_200)]));
     let es = cluster(listing.clone()).await;
@@ -181,9 +188,10 @@ async fn a_run_measures_finished_snapshots_up_to_the_cap_never_twice_and_prunes_
     assert_eq!(c.handle(json!({ "type": "PRIME", "readOnly": true, "clusters": [{ "id": "prod", "url": es.url() }] })).await["ok"], true);
     c.repo_size_tune(2, 0);
 
-    // Never measured: the file is empty, said so — not 0.
+    // Never measured: no figure, said so — not 0.
     let g = c.handle(json!({ "type": "REPO_SIZE_GET", "clusterId": "prod" })).await;
-    assert_eq!((g["ok"].clone(), g["measuredAt"].clone(), g["everyDays"].clone()), (json!(true), Value::Null, json!(5)), "{g}");
+    assert_eq!((g["ok"].clone(), g["measuredAt"].clone(), g["size"].clone()), (json!(true), Value::Null, Value::Null), "{g}");
+    assert!(g.get("everyDays").is_none() && g.get("nextDueAt").is_none(), "no timer, no next run: {g}");
 
     // A person's Measure: two of the three finished snapshots (the cap), newest first.
     let r = c.handle(json!({ "type": "REPO_SIZE_RUN", "clusterId": "prod" })).await;
@@ -191,14 +199,22 @@ async fn a_run_measures_finished_snapshots_up_to_the_cap_never_twice_and_prunes_
     let g = wait_idle(&c, "prod").await;
     assert_eq!(g["counts"], json!({ "of": 3, "counted": 2, "failed": 0, "more": 1, "inProgress": 1 }), "{g}");
     let snaps = &g["repos"]["nightly"]["snapshots"];
-    assert_eq!((snaps["s3"]["incremental"].clone(), snaps["s3"]["total"].clone()), (json!(30), json!(300)), "{g}");
-    // Per shard as well, a failed shard as 0, 0 (its upload may be referenced by nothing).
-    assert_eq!((snaps["s3"]["shards"].clone(), snaps["s2"]["shards"].clone()), (json!({ "logs": [30, 300, 0, 0] }), json!({ "logs": [20, 200, 0, 0] })), "{g}");
-    assert!(snaps["s3"].get("noShards").is_none());
+    assert_eq!((snaps["s3"]["incremental"].clone(), snaps["s3"]["total"].clone()), (json!(10), json!(120)), "{g}");
+    // Per shard as well, kept apart: the page is never sent them. s3's failed shard is counted.
+    assert_eq!((snaps["s3"]["perShard"].clone(), snaps["s3"]["unfinished"].clone(), snaps["s2"]["perShard"].clone()), (json!(true), json!(1), json!(true)), "{g}");
+    assert!(!g.to_string().contains("logs#"), "no per-shard size in REPO_SIZE_GET: {g}");
+    let book = dir.join("repo-size").join("shards").join("prod.json");
+    assert!(std::fs::read_to_string(&book).unwrap().contains("logs#0"), "the per-shard file");
     assert!(snaps["s1"]["incremental"].is_null(), "left for the next run: {g}");
     assert!(snaps.get("s9").is_none(), "a running snapshot is not kept");
     assert_eq!(g["repos"]["nightly"]["where"], json!("/mnt/backup/es"));
     assert_eq!(g["lastRun"]["stopped"], json!("at most 2 snapshots are measured a run"), "{g}");
+    // The figure, worked out by the core: "at least" while s1 is not measured, and when and by whom.
+    let size = &g["size"];
+    assert_eq!((size["def"].clone(), size["bytes"].clone(), size["by"].clone()), (json!(3), Value::Null, json!("local")), "{g}");
+    assert!(size["atLeast"].is_u64() && size["at"].as_i64().unwrap_or(0) > 0, "{size}");
+    assert!(size["why"].to_string().contains("2 of 3 snapshots measured"), "{size}");
+    assert_eq!(size["again"], json!(true));
     let asked = status_hits(&es);
     assert_eq!(asked, vec!["/_snapshot/nightly/s3/_status", "/_snapshot/nightly/s2/_status"], "the running one is never asked");
     assert!(es.hits().iter().all(|h| h.method == "GET"), "reads only");
@@ -208,24 +224,25 @@ async fn a_run_measures_finished_snapshots_up_to_the_cap_never_twice_and_prunes_
     let again = c.handle(json!({ "type": "REPO_SIZE_RUN", "clusterId": "prod" })).await;
     assert_eq!(again["kind"], json!("rate_limited"), "{again}");
 
-    // The job's Run now goes on where it stopped: only s1 is asked.
-    let j = c.handle(json!({ "type": "JOB_RUN", "jobId": "repo.size", "clusterIds": ["prod"] })).await;
-    assert_eq!(j["started"], json!(["prod"]), "{j}");
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    // The job's Run now goes on where it stopped: only s1 is asked. Every snapshot measured: the
+    // figure is the kept snapshots' 120 bytes — "at least" only for s3's shard that did not finish.
+    run_now(&c, "prod").await;
     let g = wait_idle(&c, "prod").await;
     assert_eq!(g["counts"]["counted"], json!(3), "{g}");
     assert_eq!(status_hits(&es).len(), 3, "a measured snapshot is never asked again");
+    assert_eq!((g["size"]["atLeast"].clone(), g["size"]["repos"]["nightly"]["perShard"].clone()), (json!(120), json!(true)), "{g}");
+    assert_eq!(g["size"]["why"], json!(["1 snapshot with a shard that did not finish (s3): what it wrote is not in the statistics"]), "{g}");
 
     // s1 deleted, s9 finished: s1 pruned, only s9 asked.
     *listing.lock().unwrap() = vec![("s2", "SUCCESS", 1_700_086_400), ("s3", "PARTIAL", 1_700_172_800), ("s9", "SUCCESS", 1_700_259_200)];
-    c.handle(json!({ "type": "JOB_RUN", "jobId": "repo.size", "clusterIds": ["prod"] })).await;
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    run_now(&c, "prod").await;
     let g = wait_idle(&c, "prod").await;
     let snaps = g["repos"]["nightly"]["snapshots"].as_object().unwrap();
     assert_eq!(snaps.keys().cloned().collect::<Vec<_>>(), vec!["s2", "s3", "s9"], "{g}");
     assert_eq!(g["counts"], json!({ "of": 3, "counted": 3, "failed": 0, "more": 0, "inProgress": 0 }));
     assert_eq!(status_hits(&es).last().map(String::as_str), Some("/_snapshot/nightly/s9/_status"));
     assert_eq!(status_hits(&es).len(), 4);
+    assert_eq!(g["size"]["atLeast"], json!(130), "{g}");
 
     // The run log: completed parts, with the counts said.
     let rs = runs(&c).await;
@@ -233,24 +250,33 @@ async fn a_run_measures_finished_snapshots_up_to_the_cap_never_twice_and_prunes_
 
     // On disk, per cluster.
     let path = dir.join("repo-size").join("prod.json");
-    let mut file: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(file["repos"]["nightly"]["snapshots"]["s9"]["total"], json!(900));
+    let file: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(file["repos"]["nightly"]["snapshots"]["s9"]["total"], json!(130));
+    assert!(!std::fs::read_to_string(&book).unwrap().contains("s1"), "a pruned snapshot's per-shard sizes go");
 
-    // A file from before 0.3.104: s2's sizes without its per-shard ones. It is asked once more,
-    // for them, and then never again; its sizes stay counted meanwhile.
-    file["repos"]["nightly"]["snapshots"]["s2"].as_object_mut().unwrap().remove("shards");
-    std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
-    assert_eq!(c.handle(json!({ "type": "REPO_SIZE_GET", "clusterId": "prod" })).await["counts"]["counted"], json!(3));
-    c.handle(json!({ "type": "JOB_RUN", "jobId": "repo.size", "clusterIds": ["prod"] })).await;
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    // The per-shard file lost: each snapshot is asked once more, for them (two a run here, the
+    // cap), and then never again; the figure stays meanwhile, from the snapshot totals.
+    std::fs::remove_file(&book).unwrap();
+    assert_eq!(c.handle(json!({ "type": "REPO_SIZE_GET", "clusterId": "prod" })).await["size"]["atLeast"], json!(130));
+    run_now(&c, "prod").await;
     let g = wait_idle(&c, "prod").await;
-    assert_eq!(status_hits(&es).len(), 5, "{g}");
-    assert_eq!(status_hits(&es).last().map(String::as_str), Some("/_snapshot/nightly/s2/_status"));
-    assert_eq!(g["repos"]["nightly"]["snapshots"]["s2"]["shards"], json!({ "logs": [20, 200, 0, 0] }), "{g}");
-    c.handle(json!({ "type": "JOB_RUN", "jobId": "repo.size", "clusterIds": ["prod"] })).await;
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(status_hits(&es).len(), 6, "{g}");
+    assert_eq!(g["size"]["atLeast"], json!(130), "{g}");
+    assert!(g["size"]["why"].to_string().contains("not yet measured per shard"), "{g}");
+    run_now(&c, "prod").await;
+    let g = wait_idle(&c, "prod").await;
+    assert_eq!(status_hits(&es).len(), 7, "{g}");
+    assert_eq!(g["size"]["atLeast"], json!(130), "{g}");
+    assert_eq!(g["size"]["repos"]["nightly"]["perShard"], json!(true), "{g}");
+    run_now(&c, "prod").await;
     wait_idle(&c, "prod").await;
-    assert_eq!(status_hits(&es).len(), 5, "complete: not asked again");
+    assert_eq!(status_hits(&es).len(), 7, "complete: not asked again");
+
+    // A poll for whether a run is going does not read the file: it answers when the file cannot be read.
+    std::fs::write(&path, b"{ not json").unwrap();
+    let s = c.handle(json!({ "type": "REPO_SIZE_GET", "clusterId": "prod", "statusOnly": true })).await;
+    assert_eq!((s["ok"].clone(), s["running"].clone()), (json!(true), json!(false)), "{s}");
+    assert_eq!(c.handle(json!({ "type": "REPO_SIZE_GET", "clusterId": "prod" })).await["kind"], json!("unreadable"));
 }
 
 #[tokio::test]
@@ -281,60 +307,35 @@ async fn a_cluster_the_caller_does_not_see_is_refused() {
     assert!(theirs.hits().iter().all(|h| !h.path.contains("_snapshot")), "nothing asked of the cluster they cannot see");
 }
 
-#[tokio::test]
-async fn the_timer_runs_every_five_days_and_obeys_the_switch_the_hours_and_the_pause() {
+/// Nothing measures by itself: the job is a person's, has no next run and cannot be paused;
+/// a person's Measure is refused while the cluster's Snapshots switch is off or outside its
+/// heavy-job hours, and runs when they are open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_measures_on_a_timer_and_a_persons_measure_obeys_the_switch_and_the_hours() {
     let listing: Listing = Arc::new(Mutex::new(vec![("s1", "SUCCESS", 1_700_000_000)]));
-    let (on, off, night) = (cluster(listing.clone()).await, cluster(listing.clone()).await, cluster(listing).await);
-    let dir = TempDir::new("repo-size-timer");
-    let c = Core::new_with_rounds(Some(dir.0.clone()), Edition::Portable, 1);
-    let p = c.handle(json!({ "type": "PRIME", "readOnly": true, "clusters": [
-        { "id": "on", "url": on.url() },
+    let (off, night) = (cluster(listing.clone()).await, cluster(listing).await);
+    let dir = TempDir::new("repo-size-manual");
+    let c = portable(&dir, json!([
         { "id": "off", "url": off.url(), "collection": { "snapshots": false } },
-        { "id": "night", "url": night.url(), "collection": { "heavyHours": { "from": 22, "to": 6 } } } ] })).await;
-    assert_eq!(p["ok"], true, "{p}");
+        { "id": "night", "url": night.url(), "collection": { "heavyHours": { "from": 22, "to": 6 } } } ])).await;
     c.repo_size_tune(10, 0);
+    let list = c.handle(json!({ "type": "JOBS_LIST", "jobId": "repo.size" })).await;
+    let job = list["jobs"].as_array().and_then(|a| a.iter().find(|j| j["id"] == "repo.size")).cloned().unwrap_or(Value::Null);
+    assert_eq!((job["kind"].clone(), job["nextRun"].clone(), job["pausable"].clone()), (json!("manual"), json!("on_request"), json!(false)), "{list}");
+    assert_ne!(c.handle(json!({ "type": "JOB_PAUSE", "jobId": "repo.size" })).await["ok"], json!(true), "nothing to pause");
     let today = chrono::Local::now().date_naive();
-    let snap_hits = |s: &TestServer| s.hits().iter().filter(|h| h.path.contains("snapshot")).count();
 
-    // Paused: nothing.
-    assert_eq!(c.handle(json!({ "type": "JOB_PAUSE", "jobId": "repo.size" })).await["ok"], json!(true));
-    assert!(tick(&c, at(today, "12:00")).await.is_empty());
-    assert_eq!(c.handle(json!({ "type": "JOB_RESUME", "jobId": "repo.size" })).await["ok"], json!(true));
-
-    // Before every place in 02:00–04:00: nothing.
-    assert!(tick(&c, at(today, "01:59")).await.is_empty());
-    // 12:00: the cluster that is on runs; the switched-off one is skipped (one run a day); the
-    // night one waits for its hours.
-    assert_eq!(tick(&c, at(today, "12:00")).await, vec!["on".to_string()]);
-    assert!(tick(&c, at(today, "12:01")).await.is_empty(), "one run, not one a tick");
-    wait_idle(&c, "on").await;
-    assert_eq!(snap_hits(&off), 0, "switched off: never asked");
-    assert_eq!(snap_hits(&night), 0, "outside its heavy-job hours: never asked");
-    let rs = runs(&c).await;
-    let off_runs: Vec<&Value> = rs.iter().filter(|r| r["clusters"] == json!(["off"])).collect();
-    assert_eq!(off_runs.len(), 1, "{rs:?}");
-    assert_eq!(off_runs[0]["status"], "skipped");
-    assert!(off_runs[0]["error"].as_str().unwrap_or("").contains("snapshots switched off for this cluster"), "{}", off_runs[0]);
-    assert!(rs.iter().any(|r| r["clusters"] == json!(["night"]) && r["status"] == "deferred"
-        && r["error"].as_str().unwrap_or("").contains("heavy jobs only 22:00–06:00")), "{rs:?}");
-    // A person's Measure is held by the switch too.
     assert_eq!(c.handle(json!({ "type": "REPO_SIZE_RUN", "clusterId": "off" })).await["kind"], json!("switched_off"));
-
-    // 23:00: the night cluster's window is open; it runs. The one measured today is not due.
-    assert_eq!(tick(&c, at(today, "23:00")).await, vec!["night".to_string()]);
-    wait_idle(&c, "night").await;
-    // Four days on: not due; five days on, at its place: due again.
-    let n0 = snap_hits(&on);
-    assert!(tick(&c, at(today + chrono::Duration::days(4), "23:00")).await.iter().all(|id| id != "on"));
-    let g = c.handle(json!({ "type": "REPO_SIZE_GET", "clusterId": "on" })).await;
-    assert_eq!(g["lastScheduledDay"], json!(today.format("%Y-%m-%d").to_string()), "{g}");
-    assert!(tick(&c, at(today + chrono::Duration::days(5), "12:00")).await.contains(&"on".to_string()));
-    wait_idle(&c, "on").await;
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    let g = wait_idle(&c, "on").await;
-    assert!(snap_hits(&on) > n0, "listed again");
-    assert_eq!(on.hits().iter().filter(|h| h.path.ends_with("/_status")).count(), 1, "the measured snapshot is not asked again");
-    assert_eq!(g["counts"]["counted"], json!(1));
+    c.repo_size_clock_for_tests(Some(at(today, "12:00")));
+    let r = c.handle(json!({ "type": "REPO_SIZE_RUN", "clusterId": "night" })).await;
+    assert_eq!(r["kind"], json!("not_now"), "{r}");
+    assert!(r["message"].as_str().unwrap_or("").contains("heavy jobs only 22:00–06:00"), "{r}");
+    c.repo_size_clock_for_tests(Some(at(today, "23:00")));
+    run_now(&c, "night").await;
+    let g = wait_idle(&c, "night").await;
+    assert_eq!((g["counts"]["counted"].clone(), g["size"]["bytes"].clone()), (json!(1), json!(100)), "{g}");
+    assert!(off.hits().iter().all(|h| !h.path.contains("snapshot")), "switched off: never asked");
+    assert!(runs(&c).await.iter().all(|r| r["trigger"] != json!("timer")), "no run of the timer's");
 }
 
 /* ------------------------------- the gates, again, and cut-short runs ------------------------------- */
@@ -353,7 +354,7 @@ async fn a_queued_run_asks_the_gates_again_once_it_is_its_turn_and_the_emergency
     wait_until("a to ask its first snapshot", || asked(&a) >= 1).await;
     let ga = c.handle(json!({ "type": "REPO_SIZE_GET", "clusterId": "a", "statusOnly": true })).await;
     assert_eq!((ga["running"].clone(), ga["queued"].clone()), (json!(true), json!(false)), "{ga}");
-    assert!(ga.get("repos").is_none(), "the light form carries no sizes: {ga}");
+    assert!(ga.get("repos").is_none() && ga.get("size").is_none(), "the light form carries no sizes: {ga}");
 
     assert_eq!(c.handle(json!({ "type": "REPO_SIZE_RUN", "clusterId": "b" })).await["started"], json!(true));
     let gb = c.handle(json!({ "type": "REPO_SIZE_GET", "clusterId": "b" })).await;
@@ -378,145 +379,95 @@ async fn a_queued_run_asks_the_gates_again_once_it_is_its_turn_and_the_emergency
     assert_eq!((rs[0]["parts"]["deferred"].clone(), rs[0]["parts"]["skipped"].clone()), (json!(1), json!(1)), "{rs:?}");
 }
 
-/// A 429 cuts the timer's run short: what was asked is kept, the snapshot is not marked failing,
-/// the day is not counted, and once the cluster eases the timer runs it again the same day — 15
-/// minutes after the try, never a run every tick.
+/// A 429 cuts a run short: what was asked is kept, the snapshot is not marked failing, and the
+/// next Measure goes on once the cluster eases.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_429_cuts_the_timer_run_short_and_it_runs_again_the_same_day_once_the_cluster_eases() {
+async fn a_429_cuts_a_run_short_and_the_next_measure_goes_on() {
     let mode: Shared = Arc::new(Mutex::new(Mode { status: 429, ..Default::default() }));
     let es = fake(six(), mode.clone()).await;
     let dir = TempDir::new("repo-size-429");
     let c = portable(&dir, json!([{ "id": "prod", "url": es.url() }])).await;
     c.repo_size_tune(10, 0);
-    let today = chrono::Local::now().date_naive();
-
-    assert_eq!(tick(&c, at(today, "12:00")).await, vec!["prod".to_string()]);
+    assert_eq!(c.handle(json!({ "type": "REPO_SIZE_RUN", "clusterId": "prod" })).await["started"], json!(true));
     let g = wait_idle(&c, "prod").await;
     assert_eq!(asked(&es), 1, "stopped at the first 429");
-    assert_eq!(g["lastScheduledDay"], Value::Null, "a run cut short is not the day's run: {g}");
     assert_eq!(g["counts"]["failed"], json!(0), "busy is not this snapshot's failure: {g}");
     assert!(g["lastRun"]["stopped"].as_str().unwrap_or("").contains("busy"), "{g}");
-    let r = last_run(&c, "prod").await;
-    assert_eq!(r["status"], json!("deferred"), "{r}");
-    // Still busy (the 429's hold): it waits; no second record for the same wait.
-    assert!(tick(&c, at(today, "12:01")).await.is_empty(), "busy: waits");
-    assert_eq!(runs(&c).await.len(), 1);
-    // Eased, but less than 15 minutes after the try: not a run (and a listing) every tick.
+    assert_eq!(g["size"]["bytes"], Value::Null, "{g}");
+    assert_eq!(last_run(&c, "prod").await["status"], json!("deferred"));
     mode.lock().unwrap().status = 0;
     c.load_clear_for_tests("prod");
-    assert!(tick(&c, at(today, "12:02")).await.is_empty(), "spaced from the last try");
-    assert!(tick(&c, at(today, "12:14")).await.is_empty());
-    assert_eq!(runs(&c).await.len(), 1, "no second run inside the wait");
-    // 15 minutes on, the same day: the try was given back, so it is not the last of the day.
-    assert_eq!(tick(&c, at(today, "12:15")).await, vec!["prod".to_string()]);
+    run_now(&c, "prod").await;
     let g = wait_idle(&c, "prod").await;
     assert_eq!(g["counts"]["counted"], json!(6), "{g}");
-    assert_eq!(g["lastScheduledDay"], json!(today.format("%Y-%m-%d").to_string()), "finished: the day's run");
-    assert!(tick(&c, at(today, "12:16")).await.is_empty(), "measured: not due");
+    assert_eq!((g["size"]["bytes"].clone(), g["size"]["why"].clone()), (json!(150), Value::Null), "{g}");
 }
 
-/// A busy cluster's second wait of the day moves it to its quietest hour: not before it, then.
+/// The time limit ends a run and keeps what it measured; the next Measure goes on with the rest.
+/// The limit is set once the first snapshot is asked, so the run's own pace decides nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_second_busy_wait_moves_the_run_to_the_clusters_quietest_hour() {
-    let mode: Shared = Arc::new(Mutex::new(Mode::default()));
-    let es = fake(six(), mode.clone()).await;
-    let dir = TempDir::new("repo-size-quiet");
-    let c = portable(&dir, json!([{ "id": "prod", "url": es.url() }])).await;
-    c.repo_size_tune(10, 0);
-    c.quiet_learn_for_tests("prod", 3);
-    let today = chrono::Local::now().date_naive();
-    // A person's request meets a 429: busy for a minute. The timer waits (wait 1).
-    c.handle(json!({ "type": "ES", "clusterId": "prod", "method": "GET", "path": "/_cat/indices/x?format=json" })).await;
-    assert!(tick(&c, at(today, "12:00")).await.is_empty(), "busy: waits");
-    assert_eq!(last_run(&c, "prod").await["status"], json!("deferred"));
-    // Eased, it starts — and meets a 429 (wait 2): it moves to 03:00, its quietest hour.
-    c.load_clear_for_tests("prod");
-    mode.lock().unwrap().status = 429;
-    assert_eq!(tick(&c, at(today, "12:01")).await, vec!["prod".to_string()]);
-    wait_idle(&c, "prod").await;
-    let r = last_run(&c, "prod").await;
-    assert!(r["error"].as_str().unwrap_or("").contains("waits for 03:00, this cluster's quietest hour"), "{r}");
-    c.load_clear_for_tests("prod");
-    mode.lock().unwrap().status = 0;
-    let tomorrow = today + chrono::Duration::days(1);
-    assert!(tick(&c, at(today, "12:30")).await.is_empty(), "not before its quietest hour");
-    assert!(tick(&c, at(tomorrow, "02:59")).await.is_empty());
-    assert_eq!(tick(&c, at(tomorrow, "03:00")).await, vec!["prod".to_string()]);
-    assert_eq!(wait_idle(&c, "prod").await["counts"]["counted"], json!(6));
-}
-
-/// The time limit ends a run, keeps what it measured, and counts as a try: the next comes 15
-/// minutes later, the day not counted.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_time_limit_ends_a_run_and_it_is_tried_again_fifteen_minutes_later() {
-    let mode: Shared = Arc::new(Mutex::new(Mode { status_delay: 150, ..Default::default() }));
+async fn the_time_limit_ends_a_run_and_the_next_measure_goes_on() {
+    let mode: Shared = Arc::new(Mutex::new(Mode { status_delay: 100, ..Default::default() }));
     let es = fake(six(), mode).await;
     let dir = TempDir::new("repo-size-limit");
     let c = portable(&dir, json!([{ "id": "prod", "url": es.url() }])).await;
     c.repo_size_tune(10, 0);
-    c.repo_size_run_limit_for_tests(350);
-    let today = chrono::Local::now().date_naive();
-    assert_eq!(tick(&c, at(today, "12:00")).await, vec!["prod".to_string()]);
+    assert_eq!(c.handle(json!({ "type": "REPO_SIZE_RUN", "clusterId": "prod" })).await["started"], json!(true));
+    wait_until("the first snapshot asked", || asked(&es) >= 1).await;
+    c.repo_size_run_limit_for_tests(0);
     let g = wait_idle(&c, "prod").await;
     assert!(g["lastRun"]["stopped"].as_str().unwrap_or("").contains("time limit"), "{g}");
     let (counted, more) = (g["counts"]["counted"].as_u64().unwrap(), g["counts"]["more"].as_u64().unwrap());
     assert!(counted >= 1 && more >= 1, "what it measured is kept, the rest left: {g}");
-    assert_eq!(g["lastScheduledDay"], Value::Null, "{g}");
-    assert!(tick(&c, at(today, "12:05")).await.is_empty(), "a try spent: 15 minutes");
+    assert!(g["size"]["why"].to_string().contains(&format!("{counted} of 6 snapshots measured")), "{g}");
+    assert_eq!(last_run(&c, "prod").await["status"], json!("deferred"));
     c.repo_size_run_limit_for_tests(60_000);
-    assert_eq!(tick(&c, at(today, "12:16")).await, vec!["prod".to_string()]);
+    run_now(&c, "prod").await;
     let g = wait_idle(&c, "prod").await;
     assert_eq!(g["counts"]["counted"], json!(6), "{g}");
-    assert_eq!(g["lastScheduledDay"], json!(today.format("%Y-%m-%d").to_string()));
+    assert_eq!(asked(&es), 6, "only the rest asked");
 }
 
-/// A night cluster's run that reaches 06:00 stops there and goes on when its hours open again.
+/// A night cluster's run that reaches 06:00 stops there; Measure again when its hours open goes on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_run_that_crosses_into_closed_heavy_hours_stops_and_goes_on_when_they_open() {
+async fn a_run_that_crosses_into_closed_heavy_hours_stops_and_the_next_measure_goes_on() {
     let mode: Shared = Arc::new(Mutex::new(Mode { status_delay: 120, ..Default::default() }));
     let es = fake(six(), mode).await;
     let dir = TempDir::new("repo-size-heavy");
     let c = portable(&dir, json!([{ "id": "night", "url": es.url(), "collection": { "heavyHours": { "from": 22, "to": 6 } } }])).await;
     c.repo_size_tune(10, 0);
     let today = chrono::Local::now().date_naive();
-    assert_eq!(tick(&c, at(today, "05:59")).await, vec!["night".to_string()]);
+    c.repo_size_clock_for_tests(Some(at(today, "05:59")));
+    assert_eq!(c.handle(json!({ "type": "REPO_SIZE_RUN", "clusterId": "night" })).await["started"], json!(true));
     wait_until("the first snapshot asked", || asked(&es) >= 1).await;
     c.repo_size_clock_for_tests(Some(at(today, "06:00")));
     let g = wait_idle(&c, "night").await;
     assert!(asked(&es) < 6, "stopped before the rest");
     assert!(g["lastRun"]["stopped"].as_str().unwrap_or("").contains("heavy-job hours closed"), "{g}");
-    assert_eq!(g["lastScheduledDay"], Value::Null, "{g}");
     assert_eq!(last_run(&c, "night").await["status"], json!("deferred"));
     let done = g["counts"]["counted"].as_u64().unwrap() as usize;
-    // Closed: it waits. Open again: it goes on with what is left.
     let before = asked(&es);
-    assert!(tick(&c, at(today, "06:01")).await.is_empty());
-    assert_eq!(tick(&c, at(today, "22:00")).await, vec!["night".to_string()]);
+    c.repo_size_clock_for_tests(Some(at(today, "22:00")));
+    run_now(&c, "night").await;
     let g = wait_idle(&c, "night").await;
     let r = last_run(&c, "night").await;
     assert_eq!(g["counts"]["counted"], json!(6), "{g}\nthe last run: {r}");
     assert_eq!(asked(&es) - before, 6 - done, "only the rest asked");
 }
 
-/// An unreachable cluster and a red one are not started by the timer; a person's Measure of the
-/// unreachable one is refused with why.
+/// A person's Measure of a cluster that is not answering is refused with why; nothing is asked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unreachable_or_red_cluster_is_not_measured() {
+async fn an_unreachable_cluster_is_not_measured() {
     // Nothing listens there: no answer at all (an HTTP error is an answer).
     let down = format!("http://127.0.0.1:{}", support::dead_port().await);
-    let red = fake(six(), Arc::new(Mutex::new(Mode { health: "red", ..Default::default() }))).await;
     let dir = TempDir::new("repo-size-reach");
-    let c = portable(&dir, json!([{ "id": "down", "url": down }, { "id": "red", "url": red.url() }])).await;
+    let c = portable(&dir, json!([{ "id": "down", "url": down }])).await;
     c.start_fleet_poller();
     let d = c.handle(json!({ "type": "CLUSTER_DATASET", "clusterId": "down", "dataset": "health", "wait": true })).await;
     assert_eq!(d["reach"]["state"], json!("unreachable"), "{d}");
-    let r = c.handle(json!({ "type": "CLUSTER_DATASET", "clusterId": "red", "dataset": "health", "wait": true })).await;
-    assert_eq!(r["reach"]["state"], json!("reachable"), "{r}");
-    let today = chrono::Local::now().date_naive();
-    assert!(tick(&c, at(today, "12:00")).await.is_empty(), "neither is started");
     assert_eq!(c.handle(json!({ "type": "REPO_SIZE_RUN", "clusterId": "down" })).await["kind"], json!("unreachable"));
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    assert_eq!(ours(&red), 0, "nothing asked");
+    let j = c.handle(json!({ "type": "JOB_RUN", "jobId": "repo.size", "clusterIds": ["down"] })).await;
+    assert!(j["started"].as_array().is_some_and(|a| a.is_empty()), "{j}");
 }
 
 /// Three requests in a row the cluster fails end the run, instead of marking every snapshot
@@ -596,36 +547,36 @@ async fn an_unreadable_file_is_left_as_it_is_and_another_address_starts_afresh()
     // The run's record is written before the cluster is free (repo_size_start): wait for that too.
     wait_idle(&c, "prod").await;
     let j = c.handle(json!({ "type": "JOB_RUN", "jobId": "repo.size", "clusterIds": ["prod"] })).await;
+    assert_eq!(j["started"], json!(["prod"]), "{j}");
     let g = wait_idle(&c, "prod").await;
     assert_eq!(g["counts"]["counted"], json!(6), "{g}\nJOB_RUN: {j}\nthe last run: {}", last_run(&c, "prod").await);
     let other = fake(Arc::new(Mutex::new(vec![])), Arc::default()).await;
     let p = c.handle(json!({ "type": "PRIME", "readOnly": true, "clusters": [{ "id": "prod", "url": other.url() }] })).await;
     assert_eq!(p["ok"], true, "{p}");
     let g = c.handle(json!({ "type": "REPO_SIZE_GET", "clusterId": "prod" })).await;
-    assert_eq!((g["measuredAt"].clone(), g["counts"]["of"].clone()), (Value::Null, json!(0)), "another cluster's sizes are not shown: {g}");
+    assert_eq!((g["measuredAt"].clone(), g["counts"]["of"].clone(), g["size"].clone()), (Value::Null, json!(0), Value::Null), "another cluster's sizes are not shown: {g}");
 }
 
-/// A repository whose listing could not be read was not measured: the timer's run is not the
-/// day's run, and is tried again 15 minutes later.
+/// A repository whose listing could not be read was not measured: the run failed, the figure
+/// says nothing it does not know, and the next Measure lists it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_listing_that_cannot_be_read_does_not_count_as_the_days_run() {
+async fn a_listing_that_cannot_be_read_is_said_and_the_next_measure_lists_it() {
     let mode: Shared = Arc::new(Mutex::new(Mode { bad_listing: true, ..Default::default() }));
     let es = fake(six(), mode.clone()).await;
     let dir = TempDir::new("repo-size-unlisted");
     let c = portable(&dir, json!([{ "id": "prod", "url": es.url() }])).await;
     c.repo_size_tune(10, 0);
-    let today = chrono::Local::now().date_naive();
-    assert_eq!(tick(&c, at(today, "12:00")).await, vec!["prod".to_string()]);
+    assert_eq!(c.handle(json!({ "type": "REPO_SIZE_RUN", "clusterId": "prod" })).await["started"], json!(true));
     let g = wait_idle(&c, "prod").await;
     assert_eq!(g["unlisted"], json!(["nightly"]), "{g}");
-    assert_eq!(g["lastScheduledDay"], Value::Null, "{g}");
+    assert_eq!((g["size"]["bytes"].clone(), g["size"]["atLeast"].clone()), (Value::Null, Value::Null), "nothing known is not 0: {g}");
+    assert!(g["size"]["why"].to_string().contains("its listing could not be read"), "{g}");
     let r = last_run(&c, "prod").await;
     assert_eq!(r["status"], json!("failed"), "{r}");
     assert!(r["error"].as_str().unwrap_or("").contains("1 repository could not be listed (nightly)"), "{r}");
     mode.lock().unwrap().bad_listing = false;
-    assert!(tick(&c, at(today, "12:05")).await.is_empty(), "a try spent: 15 minutes");
-    assert_eq!(tick(&c, at(today, "12:16")).await, vec!["prod".to_string()]);
+    run_now(&c, "prod").await;
     let g = wait_idle(&c, "prod").await;
     assert_eq!(g["counts"]["counted"], json!(6), "{g}");
-    assert_eq!(g["lastScheduledDay"], json!(today.format("%Y-%m-%d").to_string()));
+    assert_eq!(g["size"]["bytes"], json!(150), "{g}");
 }

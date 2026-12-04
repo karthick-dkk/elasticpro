@@ -1,33 +1,45 @@
-//! The size of each snapshot, measured by the core and kept per cluster (docs/HANDBOOK.md
-//! "Backup disk", docs/JOBS.md `repo.size`).
+//! The space a cluster's snapshot repositories use, measured by the core when a person presses
+//! Measure, and kept per cluster (docs/HANDBOOK.md "Snapshot sizes", docs/JOBS.md `repo.size`).
 //!
-//! Elasticsearch does not report how big a snapshot repository is. The best figure it allows is
-//! worked out per repository from each snapshot's sizes (one `_snapshot/<repo>/<snapshot>/_status`
-//! per snapshot): the oldest kept snapshot's **total** bytes (everything it needs) plus each
-//! later snapshot's **incremental** bytes (what it added). A finished snapshot never changes
-//! size, so each is asked once and kept: the next run asks only about the new ones.
+//! Elasticsearch does not report how big a snapshot repository is. What it does report, per
+//! snapshot and per shard (`_snapshot/<repo>/<snapshot>/_status`), is `incremental` — the files
+//! that snapshot uploaded, none of them in the repository before it — and `total` — every file
+//! it references. From those, over every kept snapshot, made by hand or by SLM alike (owner,
+//! 2026-12-04: "size should calculate by repo size used, not because manual or automated"):
 //!
 //! ```text
-//!   tick (60 s, hosted) ─┐                REPO_SIZE_RUN (a person, ≤ 1/min/cluster) ─┐
-//!                        └── due? ──▶ measure(cluster) ◀─────────────────────────────┘
-//!         (every EVERY_DAYS days,       ├── GET /_snapshot?local=false           repositories, where
-//!          its place in 02:00–04:00)    ├── GET /_cat/snapshots/<repo>           each listing: id, status, start
-//!                                       ├── prune what is no longer listed
-//!                                       └── GET …/<snap>/_status × ≤ cap         new finished snapshots only,
-//!                                                                                one at a time, paced
-//!   <data>/repo-size/<escaped cluster id>.json
+//!   per shard, kept snapshots oldest first:   L = 0;  for each:  L = max(L + incremental, total)
+//!   the repository:                           the sum of L over its shards
 //! ```
 //!
-//! What is kept is the per-snapshot measurement (incremental and total bytes), never a sum:
-//! the pages add them up against the listing they hold (`ui/js/core/volume.js` repoBytesOf —
-//! the one definition of the repository size), so a sum is never shown for snapshots it does
-//! not cover. A snapshot still running is not asked (its size is not final)
-//! and not stored; one that could not be measured is `error`, never 0.
+//! That is the space used by the kept snapshots as their statistics show it. Never above what
+//! they use: what a snapshot uploaded was in no snapshot before it, so it adds to what L already
+//! stands for, and every file it references is held. It reads "at least" only on direct evidence
+//! that it is short (`repo_figure`), each with its own reason.
 //!
-//! Pure here: the format, the reading of Elasticsearch's answers, what to ask next and when the
-//! timer is due. The core's side (requests, the timer, the messages) is `bridge/repo_size_api.rs`.
+//! Measured only when a person asks (owner, 2026-12-04: "size measurement, required only by
+//! manual, not automated"): `REPO_SIZE_RUN` (Snapshots › Backup disk, Reports), or the job's Run
+//! now on Jobs. Nothing measures on a timer.
+//!
+//! ```text
+//!   REPO_SIZE_RUN (a person, ≤ 1/min/cluster) ──▶ measure(cluster)
+//!                                                   ├── GET /_snapshot?local=false        repositories, where, read-only
+//!                                                   ├── GET /_cat/snapshots/<repo>        each listing: id, status, start
+//!                                                   ├── prune what is no longer listed
+//!                                                   ├── GET …/<snap>/_status × ≤ cap      new finished snapshots only,
+//!                                                   │                                     one at a time, paced
+//!                                                   └── size_of: the figure, kept with when and by whom
+//!   <data>/repo-size/<escaped cluster id>.json         per snapshot: incremental, total; the figure
+//!   <data>/repo-size/shards/<escaped cluster id>.json  per snapshot and shard (ShardBook), read only by a run
+//! ```
+//!
+//! The figure is worked out here, once, at the end of each run, and kept: the pages and the
+//! scraper only show it (one definition). A snapshot still running is not asked (its size is not
+//! final) and not stored; one that could not be measured is `error`, never 0.
+//!
+//! Pure here: the format, the reading of Elasticsearch's answers, what to ask next and the
+//! figure. The core's side (requests, the messages) is `bridge/repo_size_api.rs`.
 
-use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -35,14 +47,14 @@ use std::path::{Path, PathBuf};
 
 /// `<data>/repo-size/`: one file per cluster.
 pub const DIR: &str = "repo-size";
+/// `<data>/repo-size/shards/`: one per-shard file per cluster.
+pub const SHARDS_DIR: &str = "shards";
 pub const FORMAT_VERSION: u32 = 1;
-/// The background measurement runs once every this many days per cluster (owner, 2026-12-02).
-pub const EVERY_DAYS: i64 = 5;
-/// Where the timer's window starts, server local time; each cluster has its place in the two
-/// hours after it (`jobs::spread`).
-pub const AT: (u32, u32) = (2, 0);
-pub const WINDOW_MS: u64 = 2 * 3_600_000;
-/// `_status` calls one run sends one cluster, at most. A person's Measure goes on from there.
+pub const BOOK_VERSION: u32 = 2;
+/// Which definition the kept figure was worked out by (the pages' `REPO_SIZE_DEF`, Play's
+/// `repoSize.def`). 3: the space used by the kept snapshots, per shard, every kept snapshot.
+pub const SIZE_DEF: u32 = 3;
+/// `_status` calls one run sends one cluster, at most. Measure again goes on from there.
 pub const CAP_PER_RUN: usize = 300;
 /// The pause between two `_status` calls of a run: one at a time, never a burst.
 pub const PACE_MS: u64 = 500;
@@ -54,10 +66,6 @@ pub const LIST_TIMEOUT_MS: u64 = 60_000;
 pub const RUN_LIMIT_MS: u64 = 20 * 60_000;
 /// The least time between two runs a person starts for one cluster.
 pub const RUN_EVERY_MS: u64 = 60_000;
-/// The timer's tries a cluster gets in one due day, 15 minutes apart, when the repositories
-/// cannot be read.
-pub const TICK_TRIES: u32 = 3;
-pub const RETRY_WAIT_MS: i64 = 15 * 60_000;
 /// A run stops after this many requests in a row the cluster refused or failed (401, 403, 5xx,
 /// no connection, a timeout): it is the cluster, not the snapshots, and marking every snapshot
 /// left as failing would say otherwise. A 404 (deleted since listed) does not count.
@@ -68,6 +76,9 @@ pub const SAVE_EVERY: usize = 20;
 pub const ORIGIN: &str = "repo-size";
 /// Where a person sets the capacity the pages compare the size with.
 pub const CAPACITY_WHERE: &str = "Edit cluster › backupCapacity";
+/// More shards than this in one snapshot are not kept per shard: its repository's figure is then
+/// from the snapshot totals, "at least".
+pub const MAX_SHARDS: usize = 20_000;
 
 /* ------------------------------------------ the file ------------------------------------------ */
 
@@ -93,16 +104,21 @@ pub struct Snap {
     /// Why the last ask failed; it is asked again by a later run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// The sizes per index and shard (since 0.3.104): index → [inc0, tot0, inc1, tot1, …] by
-    /// shard number, finished shards only (0, 0 for one that failed). The pages' proof of the
-    /// repository size (`ui/js/core/repo-proof.js`). Absent in a file written before: such a
-    /// snapshot is asked again, after the new ones.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shards: Option<BTreeMap<String, Vec<u64>>>,
-    /// Asked, and the answer had no per-index sizes to keep (or more than `MAX_SHARDS`): not
-    /// asked again for them.
+    /// Its per-shard sizes are in the cluster's `ShardBook`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub per_shard: bool,
+    /// Asked, and the answer had no per-shard sizes (or more than `MAX_SHARDS`): not asked again
+    /// for them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_shards: bool,
+    /// Shards of its answer that did not finish (a stage other than DONE), or carried no sizes:
+    /// what they wrote is in no figure.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unfinished: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl Snap {
@@ -112,7 +128,7 @@ impl Snap {
 
     /// Measured, and per shard as far as the answer allowed: never asked again.
     pub fn complete(&self) -> bool {
-        self.measured() && (self.shards.is_some() || self.no_shards)
+        self.measured() && (self.per_shard || self.no_shards)
     }
 }
 
@@ -125,6 +141,9 @@ pub struct Repo {
     /// The fs location, or bucket/base_path, from the repository's settings.
     #[serde(rename = "where", default, skip_serializing_if = "Option::is_none")]
     pub where_: Option<String>,
+    /// Registered read-only on this cluster (`settings.readonly`): another cluster writes to it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub readonly: bool,
     /// The listing could not be read on the last run: the snapshots kept are those of the run
     /// before, not pruned, and the figure is not whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -144,7 +163,7 @@ pub struct Repo {
 pub struct RunSummary {
     pub started_at: i64,
     pub ended_at: i64,
-    /// `timer`, `manual:<user>`, `retry`.
+    /// `manual:<user>`, `retry`.
     pub trigger: String,
     /// `_status` calls this run sent.
     pub asked: u64,
@@ -168,6 +187,64 @@ pub struct RunSummary {
     pub error: Option<String>,
 }
 
+/// One repository's figure (`repo_figure`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RepoFigure {
+    /// The space its kept snapshots use, when nothing says the figure is short.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    /// Else the figure as a lower bound ("at least"); `None` when nothing is measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_least: Option<u64>,
+    /// Why it is "at least", each reason in words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub why: Vec<String>,
+    /// Finished snapshots listed, measured, failing, not asked yet; running when listed.
+    pub of: u64,
+    pub counted: u64,
+    pub failed: u64,
+    pub more: u64,
+    pub in_progress: u64,
+    /// Measuring again could take a reason away (snapshots not measured, not per shard yet, a
+    /// listing not read).
+    pub again: bool,
+    /// Worked out from the per-shard sizes (else from the snapshot totals).
+    pub per_shard: bool,
+    /// Registered at the same place as this repository (the same type and location): the same
+    /// files, counted once in the cluster's figure, under that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_as: Option<String>,
+}
+
+/// The cluster's figure, worked out at the end of a run and kept until the next.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Size {
+    /// `SIZE_DEF` when it was worked out.
+    pub def: u32,
+    /// When (the run's end, epoch ms) and by whom (`None`: a retry from Jobs).
+    pub at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    /// Every repository together, one registered twice at one place counted once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_least: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub why: Vec<String>,
+    pub of: u64,
+    pub counted: u64,
+    pub failed: u64,
+    pub more: u64,
+    pub in_progress: u64,
+    pub again: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlisted: Vec<String>,
+    pub repos: BTreeMap<String, RepoFigure>,
+}
+
 /// One cluster's file.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -181,12 +258,11 @@ pub struct ClusterFile {
     /// When a run last read the repositories (epoch ms); `None`: never.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measured_at: Option<i64>,
-    /// The server-local day of the last scheduled run that read the repositories: the next is
-    /// due `EVERY_DAYS` later.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_scheduled_day: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run: Option<RunSummary>,
+    /// The figure the last run worked out (`size_of`); `None`: never measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<Size>,
     #[serde(default)]
     pub repos: BTreeMap<String, Repo>,
 }
@@ -223,11 +299,6 @@ impl ClusterFile {
     pub fn unlisted(&self) -> Vec<String> {
         self.repos.iter().filter(|(_, r)| r.error.is_some()).map(|(n, _)| n.clone()).collect()
     }
-
-    /// The local day of the last scheduled run.
-    pub fn last_day(&self) -> Option<NaiveDate> {
-        self.last_scheduled_day.as_deref().and_then(crate::volume::schedule::parse_day)
-    }
 }
 
 /* ------------------------------------- reading the answers ------------------------------------- */
@@ -253,13 +324,35 @@ pub fn repo_where(settings: &Value) -> Option<String> {
     s("url").or_else(|| s("path")).map(String::from)
 }
 
-/// The repositories of a `GET /_snapshot` answer: name, type, where.
-pub fn parse_repos(v: &Value) -> Result<Vec<(String, String, Option<String>)>, String> {
+/// `settings.readonly`, as Elasticsearch gives it (a string, or a boolean).
+fn repo_readonly(settings: &Value) -> bool {
+    match settings.get("readonly") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => s.eq_ignore_ascii_case("true"),
+        _ => false,
+    }
+}
+
+/// One repository of a `GET /_snapshot` answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Registered {
+    pub name: String,
+    pub kind: String,
+    pub where_: Option<String>,
+    pub readonly: bool,
+}
+
+/// The repositories of a `GET /_snapshot` answer.
+pub fn parse_repos(v: &Value) -> Result<Vec<Registered>, String> {
     let o = v.as_object().ok_or("the repository list is not an object")?;
     Ok(o.iter().map(|(name, r)| {
-        let kind = r.get("type").and_then(Value::as_str).unwrap_or("").to_string();
-        let w = r.get("settings").and_then(repo_where);
-        (name.clone(), kind, w)
+        let settings = r.get("settings");
+        Registered {
+            name: name.clone(),
+            kind: r.get("type").and_then(Value::as_str).unwrap_or("").to_string(),
+            where_: settings.and_then(repo_where),
+            readonly: settings.is_some_and(repo_readonly),
+        }
     }).collect())
 }
 
@@ -299,40 +392,41 @@ pub fn parse_listing(v: &Value) -> Result<Vec<Listed>, String> {
     }).collect())
 }
 
-/// More shards than this in one snapshot are not kept per shard (the file stays small enough to
-/// send to a page): the size of such a repository stays "at least".
-pub const MAX_SHARDS: usize = 20_000;
+/// The per-shard sizes of one `_status` answer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShardFigs {
+    /// `<index>#<shard>` → (incremental, total), finished shards only. `#` is never in an index
+    /// name, so the key is the shard's.
+    pub figs: Vec<(String, u64, u64)>,
+    /// Shards that did not finish (stage other than DONE) or carried no sizes: left out, never
+    /// counted as 0 bytes of something.
+    pub unfinished: u32,
+}
 
-/// The per-shard sizes of a `_status` answer: index → [inc0, tot0, inc1, tot1, …] by shard
-/// number. A shard that did not finish (stage other than DONE) is 0, 0: what it uploaded may be
-/// referenced by nothing, and counting it could pass the real size. `None` when the answer has no
-/// per-index sizes, or more than `MAX_SHARDS` shards.
-pub fn parse_shards(v: &Value) -> Option<BTreeMap<String, Vec<u64>>> {
+/// The per-shard sizes of a `_status` answer. A shard that did not finish is left out (what it
+/// uploaded may be referenced by nothing) and counted in `unfinished`. `None` when the answer has
+/// no per-index sizes, or more than `MAX_SHARDS` shards.
+pub fn parse_shards(v: &Value) -> Option<ShardFigs> {
     let s = v.get("snapshots").and_then(Value::as_array).and_then(|a| a.first())?;
     let indices = s.get("indices").and_then(Value::as_object)?;
-    let mut out = BTreeMap::new();
+    let mut out = ShardFigs::default();
     let mut n_shards = 0usize;
     for (name, ix) in indices {
-        let shards = ix.get("shards").and_then(Value::as_object);
-        let ids: Vec<(usize, &Value)> = shards.into_iter().flatten().filter_map(|(k, x)| k.parse::<usize>().ok().map(|n| (n, x))).collect();
-        let n = ids.iter().map(|(n, _)| n.saturating_add(1)).max().unwrap_or(0);
-        n_shards = n_shards.saturating_add(n);
+        let Some(shards) = ix.get("shards").and_then(Value::as_object) else { continue };
+        n_shards = n_shards.saturating_add(shards.len());
         if n_shards > MAX_SHARDS {
             return None;
         }
-        let mut flat = vec![0u64; 2 * n];
-        for (id, x) in ids {
-            if !x.get("stage").and_then(Value::as_str).unwrap_or("DONE").eq_ignore_ascii_case("DONE") {
-                continue;
-            }
+        for (id, x) in shards {
+            let Ok(id) = id.parse::<u32>() else { continue };
+            let done = x.get("stage").and_then(Value::as_str).unwrap_or("DONE").eq_ignore_ascii_case("DONE");
             let inc = x.pointer("/stats/incremental/size_in_bytes").and_then(Value::as_u64);
             let tot = x.pointer("/stats/total/size_in_bytes").and_then(Value::as_u64);
-            if let (Some(i), Some(t)) = (inc, tot) {
-                flat[2 * id] = i;
-                flat[2 * id + 1] = t;
+            match (done, inc, tot) {
+                (true, Some(i), Some(t)) => out.figs.push((format!("{name}#{id}"), i, t)),
+                _ => out.unfinished = out.unfinished.saturating_add(1),
             }
         }
-        out.insert(name.clone(), flat);
     }
     Some(out)
 }
@@ -369,7 +463,7 @@ pub fn failure_reason(res: &Value) -> String {
 /// What a failed request says about the cluster.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FailKind {
-    /// 429, or the core's own request gate is full: busy, tried again when it eases.
+    /// 429, or the core's own request gate is full: busy, asked again by a later Measure.
     Busy,
     /// 404: this one thing is gone; the cluster is fine.
     Gone,
@@ -426,7 +520,8 @@ pub fn apply_listing(repo: &mut Repo, listed: &[Listed]) -> usize {
 
 /// What a run asks, in order, at most `cap`: finished snapshots never measured — newest first,
 /// so the last days' rate is known soonest — then those that failed before, then those measured
-/// before 0.3.104 without their per-shard sizes. A complete one is never asked again.
+/// whose per-shard sizes are not kept (the per-shard file was lost). A complete one is never
+/// asked again.
 pub fn plan(file: &ClusterFile, cap: usize) -> Vec<(String, String)> {
     type Row<'a> = (Option<i64>, &'a String, &'a String);
     let (mut fresh, mut again, mut reshard): (Vec<Row>, Vec<Row>, Vec<Row>) = (vec![], vec![], vec![]);
@@ -445,36 +540,11 @@ pub fn plan(file: &ClusterFile, cap: usize) -> Vec<(String, String)> {
     fresh.into_iter().chain(again).chain(reshard).take(cap).map(|(_, r, s)| (r.clone(), s.clone())).collect()
 }
 
-/// Whether the timer's run of a cluster is due at `local`: its place `planned` has come today
-/// and the last scheduled run is `EVERY_DAYS` days back or more (or there was none).
-/// `any_time`: the cluster's heavy-job window leaves its place out, so it runs whenever the
-/// window is open on a due day.
-pub fn due(local: NaiveDateTime, planned: NaiveTime, last: Option<NaiveDate>, any_time: bool) -> bool {
-    let day_due = last.is_none_or(|l| local.date() >= l + Duration::days(EVERY_DAYS));
-    day_due && (any_time || local.time() >= planned)
-}
-
-/// When the timer next runs a cluster, local time: now when due, else the place on the due day.
-pub fn next_due(local: NaiveDateTime, planned: NaiveTime, last: Option<NaiveDate>) -> NaiveDateTime {
-    match last {
-        None if local.time() >= planned => local,
-        None => local.date().and_time(planned),
-        Some(l) => {
-            let day = l + Duration::days(EVERY_DAYS);
-            if day < local.date() || (day == local.date() && local.time() >= planned) { local } else { day.and_time(planned) }
-        }
-    }
-}
-
-pub fn at_time() -> NaiveTime {
-    NaiveTime::from_hms_opt(AT.0, AT.1, 0).unwrap_or_default()
-}
-
-/// The note a run's record carries: "measured 60 of 212 snapshots · 152 left for the next run".
+/// The note a run's record carries: "60 of 212 snapshots measured · 152 left for the next Measure".
 pub fn note(c: &Counts, unlisted: usize) -> String {
     let mut parts = vec![format!("{} of {} snapshots measured", c.counted, c.of)];
     if c.more > 0 {
-        parts.push(format!("{} left for the next run", c.more));
+        parts.push(format!("{} left for the next Measure", c.more));
     }
     if c.failed > 0 {
         parts.push(format!("{} could not be measured", c.failed));
@@ -486,6 +556,395 @@ pub fn note(c: &Counts, unlisted: usize) -> String {
         parts.push(format!("{unlisted} repositories not listed"));
     }
     parts.join(" · ")
+}
+
+/* ------------------------------------------ the figure ------------------------------------------ */
+
+fn plural(n: u64, one: &str, many: &str) -> String {
+    if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
+}
+
+/// A repository's kept snapshots, oldest first (by start; one with no start last, then by name).
+pub fn kept_oldest_first(r: &Repo) -> Vec<(&String, &Snap)> {
+    let mut kept: Vec<(&String, &Snap)> = r.snapshots.iter().collect();
+    kept.sort_by(|a, b| a.1.start.unwrap_or(i64::MAX).cmp(&b.1.start.unwrap_or(i64::MAX)).then(a.0.cmp(b.0)));
+    kept
+}
+
+/// One shard of one snapshot: its key in the book, incremental and total bytes.
+pub type ShardFig = (u32, u64, u64);
+/// One repository's snapshots in the book: name → its shards, by key.
+type SnapFigs = BTreeMap<String, Vec<ShardFig>>;
+
+/// The per-shard figure over a repository's measured snapshots (oldest first), and the
+/// evidence that it is short: a snapshot referencing more files that were in the repository
+/// before it (total − incremental) than the kept snapshots before it hold for that shard (L).
+/// They came from snapshots no longer kept: with an earlier kept snapshot of the shard, one
+/// deleted between them (`deleted`, the two names); without one, a shard arriving with old files
+/// (`arrived`, the snapshot's name).
+struct Chain {
+    bytes: u64,
+    deleted: Vec<(String, String)>,
+    arrived: Vec<String>,
+}
+
+fn shard_chain(snaps: &[(&String, &[ShardFig])]) -> Chain {
+    let mut l: HashMap<u32, u64> = HashMap::new();
+    let mut holder: HashMap<u32, usize> = HashMap::new();
+    let (mut deleted, mut arrived) = (vec![], vec![]);
+    for (n, (name, figs)) in snaps.iter().enumerate() {
+        let (mut from, mut fresh) = (None::<usize>, false);
+        for &(k, inc, tot) in figs.iter() {
+            let prev = l.get(&k).copied().unwrap_or(0);
+            if n > 0 && tot.saturating_sub(inc) > prev {
+                match holder.get(&k) {
+                    Some(&h) => from = Some(from.map_or(h, |f: usize| f.max(h))),
+                    None => fresh = true,
+                }
+            }
+            l.insert(k, prev.saturating_add(inc).max(tot));
+            holder.insert(k, n);
+        }
+        if let Some(h) = from {
+            deleted.push((snaps[h].0.clone(), (*name).clone()));
+        }
+        if fresh {
+            arrived.push((*name).clone());
+        }
+    }
+    Chain { bytes: l.values().fold(0u64, |a, v| a.saturating_add(*v)), deleted, arrived }
+}
+
+/// The same over the snapshot totals, for a repository without per-shard sizes: every shard as
+/// one. Also never above what the kept snapshots use, and less tight.
+fn total_chain(snaps: &[(u64, u64)]) -> u64 {
+    snaps.iter().fold(0u64, |l, &(inc, tot)| l.saturating_add(inc).max(tot))
+}
+
+fn names(v: &[&String]) -> String {
+    let shown: Vec<&str> = v.iter().take(2).map(|s| s.as_str()).collect();
+    if v.len() > 2 { format!("{} and {} more", shown.join(", "), v.len() - 2) } else { shown.join(", ") }
+}
+
+/// One repository's figure: the space used by its kept snapshots as their statistics show it
+/// (the module's head), whether a snapshot was taken by hand or by SLM. "At least" — and why —
+/// only on direct evidence that the figure is short: a snapshot not measured (or not read), a
+/// snapshot without per-shard sizes, a shard that did not finish, the per-shard evidence of
+/// files from snapshots no longer kept, a listing not read, or another cluster writing to the
+/// repository (registered read-only here).
+pub fn repo_figure(name: &str, r: &Repo, book: &ShardBook) -> RepoFigure {
+    let kept = kept_oldest_first(r);
+    let mut f = RepoFigure { of: kept.len() as u64, in_progress: r.in_progress, ..Default::default() };
+    let measured: Vec<(&String, &Snap)> = kept.iter().copied().filter(|(_, s)| s.measured()).collect();
+    f.counted = measured.len() as u64;
+    f.failed = kept.iter().filter(|(_, s)| !s.measured() && s.error.is_some()).count() as u64;
+    f.more = f.of - f.counted - f.failed;
+    let mut why = vec![];
+    if let Some(e) = &r.error {
+        why.push(format!("its listing could not be read on the last Measure ({e}): the snapshots counted are those listed before"));
+        f.again = true;
+    }
+    if r.readonly {
+        why.push("it is registered read-only here, so another cluster writes to it: Elasticsearch's statistics do not say which cluster an index is from, and files from that cluster's deleted snapshots can hide behind its indices of the same name".into());
+    }
+    if f.counted < f.of {
+        let mut t = format!("{} of {} measured", f.counted, plural(f.of, "snapshot", "snapshots"));
+        if f.failed > 0 {
+            t.push_str(&format!(" ({} could not be read)", f.failed));
+        }
+        why.push(t);
+        f.again = true;
+    }
+    let complete = f.counted == f.of && r.error.is_none();
+    let no_shards: Vec<&String> = measured.iter().filter(|(_, s)| s.no_shards).map(|(n, _)| *n).collect();
+    let per: Vec<Option<&[ShardFig]>> = measured.iter()
+        .map(|(n, s)| if s.per_shard { book.get(name, n) } else { None }).collect();
+    let not_yet = measured.iter().zip(&per).filter(|((_, s), p)| !s.no_shards && p.is_none()).count() as u64;
+    let figure = if measured.is_empty() {
+        None
+    } else if no_shards.is_empty() && not_yet == 0 {
+        f.per_shard = true;
+        let snaps: Vec<(&String, &[ShardFig])> = measured.iter().zip(&per).map(|((n, _), p)| (*n, p.unwrap_or(&[]))).collect();
+        let c = shard_chain(&snaps);
+        // Evidence is read only over every kept snapshot: with one missing, a file it holds
+        // would be taken for one a deleted snapshot left.
+        if complete {
+            for (before, after) in c.deleted.iter().take(2) {
+                why.push(format!("{after} uses files that no kept snapshot before it has: a snapshot between {before} and {after} was deleted, and what it left is not in the statistics"));
+            }
+            if c.deleted.len() > 2 {
+                why.push(format!("and {} more snapshots like it", c.deleted.len() - 2));
+            }
+            if let Some(a) = c.arrived.first() {
+                let more = if c.arrived.len() > 1 { format!(" (and {} more)", c.arrived.len() - 1) } else { String::new() };
+                why.push(format!("{a}{more} has indices with files from snapshots no longer kept (a second set of indices in this repository, or snapshots deleted), which the statistics do not show in full"));
+            }
+        }
+        Some(c.bytes)
+    } else {
+        if !no_shards.is_empty() {
+            why.push(format!("{} answered with no per-shard sizes ({}), so the figure is from the snapshot totals",
+                             plural(no_shards.len() as u64, "snapshot", "snapshots"), names(&no_shards)));
+        }
+        if not_yet > 0 {
+            why.push(format!("{} not yet measured per shard, so the figure is from the snapshot totals", plural(not_yet, "snapshot is", "snapshots are")));
+            f.again = true;
+        }
+        let snaps: Vec<(u64, u64)> = measured.iter().map(|(_, s)| (s.incremental.unwrap_or(0), s.total.unwrap_or(0))).collect();
+        Some(total_chain(&snaps))
+    };
+    let unfinished: Vec<&String> = measured.iter().filter(|(_, s)| s.unfinished > 0).map(|(n, _)| *n).collect();
+    if !unfinished.is_empty() {
+        why.push(format!("{} with a shard that did not finish ({}): what it wrote is not in the statistics",
+                         plural(unfinished.len() as u64, "snapshot", "snapshots"), names(&unfinished)));
+    }
+    match figure {
+        // Listed and holding no snapshot: 0, measured.
+        None if f.of == 0 && r.error.is_none() => f.bytes = Some(0),
+        None => {}
+        Some(b) if why.is_empty() => f.bytes = Some(b),
+        Some(b) => f.at_least = Some(b),
+    }
+    f.why = why;
+    f
+}
+
+/// Repositories registered at the same place (the same type and location, or bucket and base
+/// path): the second (and later, by name) → the first. They hold the same files, so they count
+/// once. The same rule as the pages' `ui/js/core/volume.js` sameLocation.
+pub fn same_place(repos: &BTreeMap<String, Repo>) -> BTreeMap<String, String> {
+    let (mut first, mut out) = (HashMap::new(), BTreeMap::new());
+    for (name, r) in repos {
+        let Some(w) = r.where_.as_deref().filter(|w| !w.is_empty()) else { continue };
+        let key = (r.kind.to_ascii_lowercase(), w.to_string());
+        match first.get(&key) {
+            Some(f) => { out.insert(name.clone(), String::clone(f)); }
+            None => { first.insert(key, name.clone()); }
+        }
+    }
+    out
+}
+
+/// The cluster's figure: every repository's (`repo_figure`), summed with one registered twice at
+/// one place counted once. Whole only when every repository's is; else "at least" the sum of
+/// what is known, with each repository's reasons; nothing measured anywhere is `None`.
+pub fn size_of(file: &ClusterFile, book: &ShardBook, at: i64, by: Option<String>) -> Size {
+    let twice = same_place(&file.repos);
+    let mut s = Size { def: SIZE_DEF, at, by, unlisted: file.unlisted(), ..Default::default() };
+    let counted_repos = file.repos.keys().filter(|n| !twice.contains_key(*n)).count();
+    let (mut sum, mut whole, mut any) = (0u64, true, false);
+    for (name, r) in &file.repos {
+        let mut fig = repo_figure(name, r, book);
+        fig.same_as = twice.get(name).cloned();
+        if fig.same_as.is_none() {
+            s.of += fig.of;
+            s.counted += fig.counted;
+            s.failed += fig.failed;
+            s.more += fig.more;
+            s.in_progress += fig.in_progress;
+            s.again |= fig.again;
+            let prefix = if counted_repos > 1 { format!("{name}: ") } else { String::new() };
+            match (fig.bytes, fig.at_least) {
+                (Some(b), _) => { sum = sum.saturating_add(b); any = true; }
+                (None, Some(b)) => { sum = sum.saturating_add(b); any = true; whole = false; }
+                (None, None) => {
+                    whole = false;
+                    if fig.why.is_empty() {
+                        s.why.push(format!("{prefix}not measured yet"));
+                    }
+                }
+            }
+            s.why.extend(fig.why.iter().map(|w| format!("{prefix}{w}")));
+        }
+        s.repos.insert(name.clone(), fig);
+    }
+    if whole {
+        s.bytes = Some(sum);
+        s.why.clear();
+    } else if any {
+        s.at_least = Some(sum);
+    }
+    s
+}
+
+/* -------------------------------------- the per-shard book -------------------------------------- */
+
+/// Every measured snapshot's per-shard sizes, one cluster: what `repo_figure` reads. Kept apart
+/// from the cluster's file and read only by a run (it is the large part: 168 snapshots of 1,500
+/// shards are 252,000 figures), so a page's read never parses it.
+#[derive(Clone, Debug, Default)]
+pub struct ShardBook {
+    keys: Vec<String>,
+    ix: HashMap<String, u32>,
+    /// repo → snapshot → (key, incremental, total), by key.
+    repos: BTreeMap<String, SnapFigs>,
+}
+
+/// The book on disk: the shard keys once, then each repository's snapshots oldest first, each
+/// with the figures that differ from the snapshot before it (`d`: key, incremental, total, …)
+/// and the keys whose figures are the same as there (`s`, runs of consecutive keys as pairs:
+/// the gap from the end of the run before, and the run's length). Keys are numbered in the order
+/// they first appear, so the shards a snapshot did not change — most of them — are a few runs.
+#[derive(Serialize, Deserialize, Default)]
+struct BookFile {
+    version: u32,
+    keys: Vec<String>,
+    repos: BTreeMap<String, Vec<BookSnap>>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct BookSnap {
+    n: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    d: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    s: Vec<u32>,
+}
+
+impl ShardBook {
+    fn key(&mut self, k: &str) -> u32 {
+        if let Some(&i) = self.ix.get(k) {
+            return i;
+        }
+        let i = self.keys.len() as u32;
+        self.keys.push(k.to_string());
+        self.ix.insert(k.to_string(), i);
+        i
+    }
+
+    /// Keep one snapshot's figures.
+    pub fn put(&mut self, repo: &str, snap: &str, figs: &[(String, u64, u64)]) {
+        let mut v: Vec<ShardFig> = figs.iter().map(|(k, i, t)| (self.key(k), *i, *t)).collect();
+        v.sort_unstable_by_key(|e| e.0);
+        v.dedup_by_key(|e| e.0);
+        self.repos.entry(repo.to_string()).or_default().insert(snap.to_string(), v);
+    }
+
+    pub fn get(&self, repo: &str, snap: &str) -> Option<&[ShardFig]> {
+        self.repos.get(repo).and_then(|r| r.get(snap)).map(Vec::as_slice)
+    }
+
+    pub fn remove(&mut self, repo: &str, snap: &str) {
+        if let Some(r) = self.repos.get_mut(repo) {
+            r.remove(snap);
+        }
+    }
+
+    /// Snapshots it holds figures for.
+    pub fn len(&self) -> usize {
+        self.repos.values().map(BTreeMap::len).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Only what the file still lists, measured per shard: a pruned snapshot's figures go.
+    pub fn retain_listed(&mut self, file: &ClusterFile) {
+        self.repos.retain(|rn, snaps| {
+            let Some(r) = file.repos.get(rn) else { return false };
+            snaps.retain(|sn, _| r.snapshots.get(sn).is_some_and(|s| s.per_shard && s.measured()));
+            !snaps.is_empty()
+        });
+    }
+
+    /// The book as written, in the order of `file` (oldest first per repository), the keys
+    /// numbered afresh: one no snapshot uses any more is gone.
+    pub fn to_bytes(&self, file: &ClusterFile) -> Result<Vec<u8>, String> {
+        let mut out = BookFile { version: BOOK_VERSION, ..Default::default() };
+        let mut renum: HashMap<u32, u32> = HashMap::new();
+        for (rn, snaps) in &self.repos {
+            let order: Vec<&String> = match file.repos.get(rn) {
+                Some(r) => {
+                    let mut o: Vec<&String> = kept_oldest_first(r).into_iter().map(|(n, _)| n).filter(|n| snaps.contains_key(*n)).collect();
+                    // Anything the file does not name, after, by name.
+                    o.extend(snaps.keys().filter(|n| !r.snapshots.contains_key(*n)));
+                    o
+                }
+                None => snaps.keys().collect(),
+            };
+            let mut prev: HashMap<u32, (u64, u64)> = HashMap::new();
+            let mut list = vec![];
+            for n in order {
+                let mut cur: Vec<ShardFig> = snaps[n].iter().map(|&(k, i, t)| {
+                    let next = renum.len() as u32;
+                    let nk = *renum.entry(k).or_insert_with(|| {
+                        out.keys.push(self.keys[k as usize].clone());
+                        next
+                    });
+                    (nk, i, t)
+                }).collect();
+                cur.sort_unstable_by_key(|e| e.0);
+                let mut b = BookSnap { n: n.clone(), ..Default::default() };
+                // The open run of unchanged keys (start, length), and where the one before ended.
+                let (mut run, mut end) = (None::<(u32, u32)>, 0u32);
+                for &(k, i, t) in &cur {
+                    if prev.get(&k) == Some(&(i, t)) {
+                        run = match run {
+                            Some((st, len)) if st + len == k => Some((st, len + 1)),
+                            Some((st, len)) => {
+                                b.s.extend([st - end, len]);
+                                end = st + len;
+                                Some((k, 1))
+                            }
+                            None => Some((k, 1)),
+                        };
+                    } else {
+                        b.d.extend([k as u64, i, t]);
+                    }
+                }
+                if let Some((st, len)) = run {
+                    b.s.extend([st - end, len]);
+                }
+                prev = cur.iter().map(|&(k, i, t)| (k, (i, t))).collect();
+                list.push(b);
+            }
+            out.repos.insert(rn.clone(), list);
+        }
+        serde_json::to_vec(&out).map_err(|e| e.to_string())
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Result<ShardBook, String> {
+        let f: BookFile = serde_json::from_slice(b).map_err(|e| e.to_string())?;
+        if f.version != BOOK_VERSION {
+            return Err(format!("written as version {}, read as {BOOK_VERSION}", f.version));
+        }
+        let n_keys = f.keys.len() as u64;
+        let mut book = ShardBook { ix: f.keys.iter().enumerate().map(|(i, k)| (k.clone(), i as u32)).collect(), keys: f.keys, ..Default::default() };
+        for (rn, list) in f.repos {
+            let mut prev: HashMap<u32, (u64, u64)> = HashMap::new();
+            let snaps = book.repos.entry(rn).or_default();
+            for b in list {
+                if !b.d.len().is_multiple_of(3) {
+                    return Err(format!("snapshot {}: its figures are not in threes", b.n));
+                }
+                let mut cur: Vec<ShardFig> = Vec::with_capacity(b.d.len() / 3 + b.s.len());
+                for t in b.d.as_chunks::<3>().0 {
+                    if t[0] >= n_keys {
+                        return Err(format!("snapshot {}: shard {} is not in the key list", b.n, t[0]));
+                    }
+                    cur.push((t[0] as u32, t[1], t[2]));
+                }
+                if !b.s.len().is_multiple_of(2) {
+                    return Err(format!("snapshot {}: its unchanged runs are not in pairs", b.n));
+                }
+                let mut end = 0u32;
+                for r in b.s.as_chunks::<2>().0 {
+                    let out = || format!("snapshot {}: a shard number out of range", b.n);
+                    let st = end.checked_add(r[0]).ok_or_else(out)?;
+                    end = st.checked_add(r[1]).ok_or_else(out)?;
+                    for k in st..end {
+                        let &(i, t) = prev.get(&k).ok_or_else(|| format!("snapshot {}: shard {k} is said to be unchanged, but the snapshot before has none", b.n))?;
+                        cur.push((k, i, t));
+                    }
+                }
+                cur.sort_unstable_by_key(|e| e.0);
+                prev = cur.iter().map(|&(k, i, t)| (k, (i, t))).collect();
+                snaps.insert(b.n, cur);
+            }
+        }
+        Ok(book)
+    }
 }
 
 /* ------------------------------------------ the store ------------------------------------------ */
@@ -501,6 +960,10 @@ impl Store {
 
     fn path(&self, cluster: &str) -> PathBuf {
         self.root.join(format!("{}.json", crate::fleet::store::escape(cluster)))
+    }
+
+    fn book_path(&self, cluster: &str) -> PathBuf {
+        self.root.join(SHARDS_DIR).join(format!("{}.json", crate::fleet::store::escape(cluster)))
     }
 
     /// The cluster's file; empty when there is none. Any other failure (unreadable, not this
@@ -524,6 +987,25 @@ impl Store {
         crate::volume::store::write_atomic(&self.path(cluster), &body)
     }
 
+    /// The cluster's per-shard book; empty when there is none. One that cannot be read is an
+    /// error: the run then asks the snapshots again for their per-shard sizes and writes it anew
+    /// (nothing is lost that a Measure cannot ask again).
+    pub fn read_book(&self, cluster: &str) -> Result<ShardBook, String> {
+        match std::fs::read(self.book_path(cluster)) {
+            Ok(b) => ShardBook::from_bytes(&b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ShardBook::default()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub fn write_book(&self, cluster: &str, book: &ShardBook, f: &ClusterFile) -> Result<(), String> {
+        crate::volume::store::write_atomic(&self.book_path(cluster), &book.to_bytes(f)?)
+    }
+
+    pub fn remove_book(&self, cluster: &str) {
+        let _ = std::fs::remove_file(self.book_path(cluster));
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -542,31 +1024,19 @@ pub struct RunState {
     pub asked_at: Option<u64>,
 }
 
-/// A cluster's last scheduled day as read from its file, with the address it was read for.
-pub(crate) type LastDay = (Option<String>, Option<NaiveDate>);
-
-/// The core's handle: the store, the runs going, the timer's memory.
+/// The core's handle: the store and the runs going.
 pub struct RepoSize {
     pub store: Option<Store>,
     pub(crate) runs: parking_lot::Mutex<HashMap<String, RunState>>,
     /// One cluster measured at a time, whoever started it.
     pub(crate) permits: std::sync::Arc<tokio::sync::Semaphore>,
-    pub(crate) ticking: std::sync::atomic::AtomicBool,
-    /// The timer's tries per cluster on its due day: (local day, tries, last try ms).
-    pub(crate) tries: parking_lot::Mutex<HashMap<String, (String, u32, i64)>>,
-    /// Busy waits per cluster today: from the second, it moves to its quietest hour.
-    pub(crate) deferrals: parking_lot::Mutex<HashMap<String, (String, u32)>>,
-    pub(crate) quiet: parking_lot::Mutex<HashMap<String, NaiveDateTime>>,
-    /// The last scheduled day per cluster, read from its file once and kept, with the address
-    /// it was read for.
-    pub(crate) last_day: parking_lot::Mutex<HashMap<String, LastDay>>,
     /// Calls per run and the pause between them (tests make them small).
     pub(crate) cap: std::sync::atomic::AtomicUsize,
     pub(crate) pace_ms: std::sync::atomic::AtomicU64,
     /// A run's time limit (tests make it small).
     pub(crate) run_limit_ms: std::sync::atomic::AtomicU64,
     /// Tests: the server local time the gates read, in place of the clock.
-    pub(crate) clock: parking_lot::Mutex<Option<NaiveDateTime>>,
+    pub(crate) clock: parking_lot::Mutex<Option<chrono::NaiveDateTime>>,
 }
 
 impl RepoSize {
@@ -575,11 +1045,6 @@ impl RepoSize {
             store: data_dir.map(|d| Store::new(d.join(DIR))),
             runs: Default::default(),
             permits: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-            ticking: Default::default(),
-            tries: Default::default(),
-            deferrals: Default::default(),
-            quiet: Default::default(),
-            last_day: Default::default(),
             cap: std::sync::atomic::AtomicUsize::new(CAP_PER_RUN),
             pace_ms: std::sync::atomic::AtomicU64::new(PACE_MS),
             run_limit_ms: std::sync::atomic::AtomicU64::new(RUN_LIMIT_MS),
@@ -639,15 +1104,18 @@ mod tests {
     }
 
     #[test]
-    fn where_is_the_location_or_the_bucket_and_base_path() {
+    fn where_is_the_location_or_the_bucket_and_base_path_and_read_only_is_read() {
         assert_eq!(repo_where(&json!({ "location": "/mnt/backup/es" })).as_deref(), Some("/mnt/backup/es"));
         assert_eq!(repo_where(&json!({ "bucket": "logs-archive", "base_path": "es-snapshots" })).as_deref(), Some("logs-archive/es-snapshots"));
         assert_eq!(repo_where(&json!({ "bucket": "b" })).as_deref(), Some("b"));
         assert_eq!(repo_where(&json!({ "container": "c", "base_path": "p" })).as_deref(), Some("c/p"));
         assert_eq!(repo_where(&json!({ "url": "http://x/y" })).as_deref(), Some("http://x/y"));
         assert_eq!(repo_where(&json!({})), None);
-        let r = parse_repos(&json!({ "nightly": { "type": "fs", "settings": { "location": "/mnt/a" } }, "s3": { "type": "s3", "settings": { "bucket": "b", "base_path": "p" } } })).unwrap();
-        assert_eq!(r, vec![("nightly".into(), "fs".into(), Some("/mnt/a".into())), ("s3".into(), "s3".into(), Some("b/p".into()))]);
+        let r = parse_repos(&json!({ "nightly": { "type": "fs", "settings": { "location": "/mnt/a" } },
+                                     "s3": { "type": "s3", "settings": { "bucket": "b", "base_path": "p", "readonly": "true" } },
+                                     "ro": { "type": "fs", "settings": { "location": "/x", "readonly": true } } })).unwrap();
+        let reg = |name: &str, kind: &str, w: &str, readonly: bool| Registered { name: name.into(), kind: kind.into(), where_: Some(w.into()), readonly };
+        assert_eq!(r, vec![reg("nightly", "fs", "/mnt/a", false), reg("ro", "fs", "/x", true), reg("s3", "s3", "b/p", true)]);
         assert!(parse_repos(&json!([])).is_err());
     }
 
@@ -681,10 +1149,10 @@ mod tests {
     }
 
     #[test]
-    fn the_plan_never_asks_a_measured_snapshot_and_stops_at_the_cap() {
+    fn the_plan_never_asks_a_complete_snapshot_and_stops_at_the_cap() {
         let mut f = ClusterFile::default();
         let mut r = Repo::default();
-        r.snapshots.insert("m".into(), Snap { shards: Some(BTreeMap::new()), ..measured(1, 1) });
+        r.snapshots.insert("m".into(), Snap { per_shard: true, ..measured(1, 1) });
         r.snapshots.insert("a".into(), Snap { start: Some(1000), state: "SUCCESS".into(), ..Default::default() });
         r.snapshots.insert("b".into(), Snap { start: Some(3000), state: "SUCCESS".into(), ..Default::default() });
         r.snapshots.insert("e".into(), Snap { start: Some(9000), state: "FAILED".into(), error: Some("x".into()), ..Default::default() });
@@ -695,49 +1163,42 @@ mod tests {
         assert!(!all.iter().any(|(_, s)| s == "m"), "never asked twice");
         let c = f.counts();
         assert_eq!((c.of, c.counted, c.failed, c.more), (4, 1, 1, 2));
-        assert_eq!(note(&c, 0), "1 of 4 snapshots measured · 2 left for the next run · 1 could not be measured");
+        assert_eq!(note(&c, 0), "1 of 4 snapshots measured · 2 left for the next Measure · 1 could not be measured");
     }
 
     #[test]
-    fn the_per_shard_sizes_are_kept_finished_shards_only_and_none_past_the_limit() {
+    fn the_per_shard_sizes_are_finished_shards_only_and_none_past_the_limit() {
         let st = |i: u64, t: u64| json!({ "incremental": { "size_in_bytes": i }, "total": { "size_in_bytes": t } });
         let v = json!({ "snapshots": [{ "stats": st(1, 2), "indices": {
             "logs": { "shards": { "1": { "stage": "DONE", "stats": st(3, 30) }, "0": { "stage": "DONE", "stats": st(1, 10) } } },
-            "bad": { "shards": { "0": { "stage": "FAILURE", "stats": st(9, 90) }, "2": { "stage": "DONE", "stats": st(2, 20) } } } } }] });
-        let s = parse_shards(&v).unwrap();
-        assert_eq!(s["logs"], vec![1, 10, 3, 30], "by shard number");
-        assert_eq!(s["bad"], vec![0, 0, 0, 0, 2, 20], "a shard that did not finish is 0, 0; one not in the answer too");
+            "bad": { "shards": { "0": { "stage": "FAILURE", "stats": st(9, 90) }, "2": { "stage": "DONE", "stats": st(2, 20) }, "3": { "stage": "DONE" } } } } }] });
+        let mut s = parse_shards(&v).unwrap();
+        s.figs.sort();
+        assert_eq!(s.figs, vec![("bad#2".into(), 2, 20), ("logs#0".into(), 1, 10), ("logs#1".into(), 3, 30)]);
+        assert_eq!(s.unfinished, 2, "the failed shard and the one without sizes: left out, counted");
         assert_eq!(parse_shards(&json!({ "snapshots": [{ "stats": st(1, 2) }] })), None, "no per-index sizes");
         assert_eq!(parse_shards(&json!({ "snapshots": [] })), None);
         let many: serde_json::Map<String, Value> = (0..=MAX_SHARDS).map(|n| (n.to_string(), json!({ "stage": "DONE", "stats": st(1, 1) }))).collect();
         assert_eq!(parse_shards(&json!({ "snapshots": [{ "indices": { "big": { "shards": many } } }] })), None, "past the limit: not kept");
-        for id in ["4000000000", "18446744073709551615"] {
-            assert_eq!(parse_shards(&json!({ "snapshots": [{ "indices": { "odd": { "shards": { id: { "stage": "DONE", "stats": st(1, 1) } } } } }] })), None,
-                       "a shard number past the limit allocates nothing, and does not overflow");
-        }
+        // A shard number past u32: skipped, nothing allocated for it.
+        let odd = parse_shards(&json!({ "snapshots": [{ "indices": { "odd": { "shards": { "18446744073709551615": { "stage": "DONE", "stats": st(1, 1) } } } } }] })).unwrap();
+        assert!(odd.figs.is_empty());
     }
 
     #[test]
-    fn a_snapshot_measured_before_the_per_shard_sizes_is_asked_again_once_after_the_new_ones() {
+    fn a_measured_snapshot_without_its_per_shard_sizes_is_asked_again_once_after_the_new_ones() {
         let mut f = ClusterFile::default();
         let mut r = Repo::default();
         r.snapshots.insert("old".into(), Snap { start: Some(5000), ..measured(1, 1) });
-        r.snapshots.insert("done".into(), Snap { start: Some(6000), shards: Some(BTreeMap::new()), ..measured(1, 1) });
+        r.snapshots.insert("done".into(), Snap { start: Some(6000), per_shard: true, ..measured(1, 1) });
         r.snapshots.insert("none".into(), Snap { start: Some(7000), no_shards: true, ..measured(1, 1) });
         r.snapshots.insert("new".into(), Snap { start: Some(1000), state: "SUCCESS".into(), ..Default::default() });
         r.snapshots.insert("err".into(), Snap { start: Some(2000), error: Some("x".into()), ..Default::default() });
         f.repos.insert("r".into(), r);
         assert_eq!(plan(&f, 10), vec![("r".into(), "new".into()), ("r".into(), "err".into()), ("r".into(), "old".into())]);
-        assert!(!f.repos["r"].snapshots["old"].complete() && f.repos["r"].snapshots["none"].complete() && f.repos["r"].snapshots["done"].complete());
         assert_eq!(f.counts().counted, 3, "its sizes stay counted meanwhile");
-        // A 0.3.103 entry reads as measured, not complete; the new fields round-trip, absent when empty.
-        let old: Snap = serde_json::from_value(json!({ "start": 1, "state": "SUCCESS", "incremental": 1, "total": 2 })).unwrap();
-        assert!(old.measured() && !old.complete());
-        let s = Snap { shards: Some([("i".to_string(), vec![1, 2])].into()), ..measured(1, 2) };
-        let v = serde_json::to_value(&s).unwrap();
-        assert_eq!((v["shards"].clone(), v.get("noShards")), (json!({ "i": [1, 2] }), None));
-        assert_eq!(serde_json::from_value::<Snap>(v).unwrap(), s);
-        assert_eq!(serde_json::to_value(Snap { no_shards: true, ..measured(1, 2) }).unwrap()["noShards"], json!(true));
+        let v = serde_json::to_value(Snap { per_shard: true, unfinished: 2, ..measured(1, 2) }).unwrap();
+        assert_eq!((v["perShard"].clone(), v["unfinished"].clone(), v.get("noShards")), (json!(true), json!(2), None));
     }
 
     #[test]
@@ -773,38 +1234,25 @@ mod tests {
     }
 
     #[test]
-    fn due_every_five_days_at_its_place() {
-        let at = |s: &str| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap();
-        let d = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
-        let place = NaiveTime::from_hms_opt(2, 30, 0).unwrap();
-        assert!(!due(at("2026-12-01 02:29"), place, None, false), "not before its place");
-        assert!(due(at("2026-12-01 02:30"), place, None, false), "never measured: the first day");
-        assert!(!due(at("2026-12-05 09:00"), place, Some(d("2026-12-01")), false), "four days on: not yet");
-        assert!(!due(at("2026-12-06 02:29"), place, Some(d("2026-12-01")), false));
-        assert!(due(at("2026-12-06 02:30"), place, Some(d("2026-12-01")), false), "five days on, at its place");
-        assert!(due(at("2026-12-09 11:00"), place, Some(d("2026-12-01")), false), "missed: the first tick after");
-        assert!(due(at("2026-12-06 00:10"), place, Some(d("2026-12-01")), true), "a window that leaves its place out: any time open");
-        assert_eq!(next_due(at("2026-12-03 10:00"), place, Some(d("2026-12-01"))), at("2026-12-06 02:30"));
-        assert_eq!(next_due(at("2026-12-09 10:00"), place, Some(d("2026-12-01"))), at("2026-12-09 10:00"), "overdue: now");
-        assert_eq!(next_due(at("2026-12-01 01:00"), place, None), at("2026-12-01 02:30"));
-    }
-
-    #[test]
     fn the_file_round_trips_and_reads_empty_when_missing() {
         let dir = std::env::temp_dir().join(format!("ep-repo-size-{}", std::process::id()));
         let s = Store::new(dir.clone());
         assert_eq!(s.read("a/b"), Ok(ClusterFile::default()));
-        let mut f = ClusterFile { measured_at: Some(5), last_scheduled_day: Some("2026-12-01".into()), ..Default::default() };
+        assert!(s.read_book("a/b").unwrap().is_empty());
+        let mut f = ClusterFile { measured_at: Some(5), ..Default::default() };
         f.repos.insert("r".into(), Repo { kind: "fs".into(), where_: Some("/x".into()), snapshots: [("s".to_string(), measured(1, 2))].into(), ..Default::default() });
+        f.size = Some(size_of(&f, &ShardBook::default(), 9, Some("ann".into())));
         s.write("a/b", &f).unwrap();
         let back = s.read("a/b").unwrap();
-        assert_eq!(back.repos, f.repos);
+        assert_eq!((back.repos.clone(), back.size.clone()), (f.repos.clone(), f.size.clone()));
         assert_eq!(back.version, FORMAT_VERSION);
-        assert_eq!(back.last_day(), NaiveDate::from_ymd_opt(2026, 12, 1));
         assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains('/')));
         // Not this format: an error, never an empty file.
         std::fs::write(s.path("bad"), b"{ not json").unwrap();
         assert!(s.read("bad").is_err());
+        std::fs::create_dir_all(s.book_path("bad").parent().unwrap()).unwrap();
+        std::fs::write(s.book_path("bad"), b"{ not json").unwrap();
+        assert!(s.read_book("bad").is_err());
         // Written by a version with fewer fields: every missing one is its default.
         std::fs::write(s.path("old"), br#"{"version":1,"lastRun":{"startedAt":5},"repos":{"r":{"snapshots":{"s":{}}}}}"#).unwrap();
         let old = s.read("old").unwrap();
@@ -832,5 +1280,326 @@ mod tests {
         for r in [json!({ "status": 401 }), json!({ "status": 403 }), json!({ "status": 503 }), json!({ "status": 0, "kind": "timeout" }), json!({ "status": 0, "kind": "network" })] {
             assert_eq!(fail_kind(&r), FailKind::Cluster, "{r}");
         }
+    }
+
+    /* ------------------------------------------ the figure ------------------------------------------ */
+
+    /// A repository of snapshots `(name, start, per-shard figures)`, every one measured per shard;
+    /// the snapshot sizes are the sums of its shards'.
+    type TestSnap<'a> = (&'a str, i64, &'a [(&'a str, u64, u64)]);
+    fn repo_of(snaps: &[TestSnap], book: &mut ShardBook, repo: &str) -> Repo {
+        let mut r = Repo { kind: "fs".into(), where_: Some(format!("/mnt/{repo}")), ..Default::default() };
+        for (name, start, figs) in snaps {
+            let figs: Vec<(String, u64, u64)> = figs.iter().map(|(k, i, t)| (k.to_string(), *i, *t)).collect();
+            let (inc, tot) = figs.iter().fold((0, 0), |(a, b), (_, i, t)| (a + i, b + t));
+            book.put(repo, name, &figs);
+            r.snapshots.insert(name.to_string(), Snap { start: Some(*start), per_shard: true, ..measured(inc, tot) });
+        }
+        r
+    }
+
+    #[test]
+    fn the_figure_is_every_kept_snapshot_per_shard_whoever_took_it() {
+        let mut book = ShardBook::default();
+        // a#0 grows; b#0 is new in s2; s3 was taken by hand — nothing about that matters.
+        let r = repo_of(&[("s1", 1, &[("a#0", 100, 100)]), ("s2", 2, &[("a#0", 10, 110), ("b#0", 50, 50)]),
+                          ("hand", 3, &[("a#0", 0, 110), ("b#0", 5, 55)])], &mut book, "r");
+        let f = repo_figure("r", &r, &book);
+        assert_eq!((f.bytes, f.at_least, f.why.clone(), f.per_shard), (Some(165), None, vec![], true), "{f:?}");
+        assert_eq!((f.of, f.counted, f.failed, f.more, f.again), (3, 3, 0, 0, false));
+        // With the oldest deleted (retention): the next is the first, its total all of it.
+        let mut book = ShardBook::default();
+        let r = repo_of(&[("s2", 2, &[("a#0", 10, 110), ("b#0", 50, 50)]), ("hand", 3, &[("a#0", 0, 110), ("b#0", 5, 55)])], &mut book, "r");
+        assert_eq!(repo_figure("r", &r, &book).bytes, Some(165));
+        // Listed with no snapshot: 0, measured. Nothing measured: neither.
+        assert_eq!(repo_figure("e", &Repo::default(), &book).bytes, Some(0));
+        let mut r = Repo::default();
+        r.snapshots.insert("x".into(), Snap { start: Some(1), state: "SUCCESS".into(), ..Default::default() });
+        let f = repo_figure("x", &r, &book);
+        assert_eq!((f.bytes, f.at_least, f.again), (None, None, true));
+        assert_eq!(f.why, vec!["0 of 1 snapshot measured".to_string()]);
+    }
+
+    #[test]
+    fn at_least_only_on_direct_evidence_each_with_its_reason() {
+        // A shard reusing more than the kept snapshots before it hold: s2 deleted between s1 and s3.
+        let mut book = ShardBook::default();
+        let r = repo_of(&[("s1", 1, &[("a#0", 100, 100)]), ("s3", 3, &[("a#0", 5, 160)])], &mut book, "r");
+        let f = repo_figure("r", &r, &book);
+        assert_eq!((f.bytes, f.at_least), (None, Some(160)));
+        assert!(f.why[0].contains("a snapshot between s1 and s3 was deleted"), "{f:?}");
+        assert!(!f.again, "measuring again cannot change it");
+        // A new index arriving with old files.
+        let mut book = ShardBook::default();
+        let r = repo_of(&[("s1", 1, &[("a#0", 100, 100)]), ("s2", 2, &[("a#0", 0, 100), ("b#0", 10, 80)])], &mut book, "r");
+        let f = repo_figure("r", &r, &book);
+        assert_eq!(f.at_least, Some(180));
+        assert!(f.why[0].starts_with("s2 has indices with files from snapshots no longer kept"), "{f:?}");
+        // A shard that did not finish.
+        let mut book = ShardBook::default();
+        let mut r = repo_of(&[("s1", 1, &[("a#0", 100, 100)])], &mut book, "r");
+        r.snapshots.get_mut("s1").unwrap().unfinished = 1;
+        let f = repo_figure("r", &r, &book);
+        assert_eq!(f.at_least, Some(100));
+        assert_eq!(f.why, vec!["1 snapshot with a shard that did not finish (s1): what it wrote is not in the statistics".to_string()]);
+        // No per-shard sizes: from the totals, chained the same way.
+        let mut r = Repo::default();
+        r.snapshots.insert("s1".into(), Snap { start: Some(1), no_shards: true, ..measured(100, 100) });
+        r.snapshots.insert("s2".into(), Snap { start: Some(2), ..measured(10, 105) });
+        let f = repo_figure("r", &r, &ShardBook::default());
+        assert_eq!((f.at_least, f.per_shard, f.again), (Some(110), false, true));
+        assert!(f.why[0].starts_with("1 snapshot answered with no per-shard sizes (s1)") && f.why[1].starts_with("1 snapshot is not yet measured per shard"), "{f:?}");
+        // Not every snapshot measured: at least, and no evidence read over the gap.
+        let mut book = ShardBook::default();
+        let mut r = repo_of(&[("s1", 1, &[("a#0", 100, 100)]), ("s3", 3, &[("a#0", 5, 160)])], &mut book, "r");
+        r.snapshots.insert("s2".into(), Snap { start: Some(2), state: "SUCCESS".into(), error: Some("HTTP 500".into()), ..Default::default() });
+        let f = repo_figure("r", &r, &book);
+        assert_eq!(f.why, vec!["2 of 3 snapshots measured (1 could not be read)".to_string()], "the gap may hold the files: no deletion claimed");
+        // Registered read-only: another cluster writes to it.
+        let mut book = ShardBook::default();
+        let mut r = repo_of(&[("s1", 1, &[("a#0", 100, 100)])], &mut book, "r");
+        r.readonly = true;
+        let f = repo_figure("r", &r, &book);
+        assert_eq!(f.at_least, Some(100));
+        assert!(f.why[0].contains("another cluster writes to it"), "{f:?}");
+    }
+
+    #[test]
+    fn the_cluster_figure_counts_a_repository_twice_at_one_place_once() {
+        let mut book = ShardBook::default();
+        let mut f = ClusterFile::default();
+        f.repos.insert("a".into(), repo_of(&[("s1", 1, &[("x#0", 100, 100)])], &mut book, "a"));
+        let mut twin = repo_of(&[("s1", 1, &[("x#0", 100, 100)])], &mut book, "b");
+        twin.where_ = Some("/mnt/a".into());
+        f.repos.insert("b".into(), twin);
+        f.repos.insert("c".into(), repo_of(&[("t1", 1, &[("y#0", 7, 7)])], &mut book, "c"));
+        let s = size_of(&f, &book, 5, Some("ann".into()));
+        assert_eq!((s.bytes, s.at_least, s.def, s.at, s.by.as_deref()), (Some(107), None, 3, 5, Some("ann")));
+        assert_eq!(s.repos["b"].same_as.as_deref(), Some("a"));
+        assert_eq!((s.of, s.counted), (2, 2), "the twin's snapshots are the same ones");
+        // One repository not measured: the cluster "at least" what is known, and why.
+        f.repos.get_mut("c").unwrap().snapshots.get_mut("t1").unwrap().incremental = None;
+        let s = size_of(&f, &book, 5, None);
+        assert_eq!((s.bytes, s.at_least), (None, Some(100)));
+        assert_eq!(s.why, vec!["c: 0 of 1 snapshot measured".to_string()]);
+        assert!(s.again);
+    }
+
+    #[test]
+    fn the_book_round_trips_and_an_unchanged_shard_costs_its_key_only() {
+        let mut book = ShardBook::default();
+        let mut f = ClusterFile::default();
+        let figs = |n: u64| -> Vec<(String, u64, u64)> { (0..50).map(|i| (format!("logs-{i}#0"), if i == n { 7 } else { 0 }, 1000 + i)).collect() };
+        let mut r = Repo::default();
+        for n in 0..10u64 {
+            let name = format!("s{n}");
+            book.put("r", &name, &figs(n));
+            r.snapshots.insert(name, Snap { start: Some(n as i64), per_shard: true, ..measured(1, 1) });
+        }
+        f.repos.insert("r".into(), r);
+        let b = book.to_bytes(&f).unwrap();
+        let back = ShardBook::from_bytes(&b).unwrap();
+        for n in 0..10 {
+            assert_eq!(back.get("r", &format!("s{n}")).unwrap().len(), 50);
+            let k = |name: &str| back.ix[name];
+            let mut want: Vec<ShardFig> = figs(n).iter().map(|(name, i, t)| (k(name), *i, *t)).collect();
+            want.sort_unstable_by_key(|e| e.0);
+            assert_eq!(back.get("r", &format!("s{n}")).unwrap(), want.as_slice());
+        }
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        // Each later snapshot: two shards changed (the one it added to, the one the one before
+        // added to), the rest by key alone.
+        assert_eq!(v["repos"]["r"][5]["d"].as_array().unwrap().len(), 6, "{}", v["repos"]["r"][5]);
+        assert_eq!(v["repos"]["r"][5]["s"], serde_json::json!([0, 4, 2, 44]), "the 48 unchanged as two runs");
+        // A pruned snapshot's figures go, and with them keys nobody uses.
+        f.repos.get_mut("r").unwrap().snapshots.retain(|n, _| n == "s9");
+        book.retain_listed(&f);
+        assert_eq!(book.len(), 1);
+        // Broken: an error, never a wrong figure.
+        assert!(ShardBook::from_bytes(br#"{"version":2,"keys":[],"repos":{"r":[{"n":"a","s":[0,1]}]}}"#).is_err());
+        assert!(ShardBook::from_bytes(br#"{"version":2,"keys":["k"],"repos":{"r":[{"n":"a","s":[0]}]}}"#).is_err());
+        assert!(ShardBook::from_bytes(br#"{"version":2,"keys":["k"],"repos":{"r":[{"n":"a","d":[5,1,1]}]}}"#).is_err());
+        assert!(ShardBook::from_bytes(br#"{"version":2,"keys":["k"],"repos":{"r":[{"n":"a","d":[0,1,1]},{"n":"b","s":[4294967295,2]}]}}"#).is_err());
+        assert!(ShardBook::from_bytes(br#"{"version":1,"keys":[],"repos":{}}"#).is_err(), "another version: read afresh, never guessed");
+    }
+
+    /// The storage a realistic large repository needs (Fable MED 5): 168 daily snapshots of
+    /// 1,500 one-shard indices — 50 index patterns kept 30 days — each snapshot adding today's 50
+    /// and finishing yesterday's. Printed with --nocapture.
+    #[test]
+    fn the_book_of_168_snapshots_of_1500_shards_stays_small() {
+        let mut book = ShardBook::default();
+        let mut r = Repo::default();
+        for day in 0..168u64 {
+            let mut figs = vec![];
+            for back in 0..30u64 {
+                let Some(d) = (day + 30).checked_sub(back) else { continue };
+                for p in 0..50u64 {
+                    let name = format!("logs-pattern{p:02}-2026.{:03}#0", d);
+                    let t = 4_000_000_000 + p * 1_000_003 + d * 7;
+                    // Half written by its first snapshot, the rest by the next; unchanged after.
+                    let (inc, tot) = match back { 0 => (t / 2, t / 2), 1 => (t - t / 2, t), _ => (0, t) };
+                    figs.push((name, inc, tot));
+                }
+            }
+            let name = format!("nightly-{day:03}");
+            book.put("r", &name, &figs);
+            r.snapshots.insert(name, Snap { start: Some(day as i64), per_shard: true, ..measured(1, 1) });
+        }
+        let mut f = ClusterFile::default();
+        f.repos.insert("r".into(), r);
+        let b = book.to_bytes(&f).unwrap();
+        let entries: usize = book.repos["r"].values().map(Vec::len).sum();
+        let main = serde_json::to_vec(&f).unwrap().len();
+        eprintln!("168 snapshots x 1500 shards: {entries} figures; per-shard file {} bytes ({:.0} KiB); cluster file {} bytes",
+                  b.len(), b.len() as f64 / 1024.0, main);
+        assert_eq!(entries, 168 * 1500);
+        assert!(b.len() < 1_000_000, "{} bytes", b.len());
+        let t = std::time::Instant::now();
+        let back = ShardBook::from_bytes(&b).unwrap();
+        let s = size_of(&f, &back, 1, None);
+        eprintln!("read and worked out in {:?}: {:?}", t.elapsed(), s.bytes);
+        assert!(s.bytes.is_some(), "{s:?}");
+    }
+
+    /* ----------------------------------------- the model ----------------------------------------- */
+
+    /// A repository simulated file by file, as Elasticsearch keeps it: each shard's live files;
+    /// a snapshot references them all, its incremental the files the repository did not hold
+    /// (held = referenced by a snapshot kept at the time); deleting a snapshot drops the files no
+    /// kept snapshot references. The kept-snapshot usage is the bytes of the files the kept
+    /// snapshots reference.
+    struct Model {
+        rng: rand::rngs::StdRng,
+        next_file: u64,
+        sizes: HashMap<u64, u64>,
+        /// shard key → live files.
+        live: BTreeMap<String, Vec<u64>>,
+        /// kept snapshots, oldest first: name, start, shard → files.
+        kept: Vec<(String, i64, BTreeMap<String, Vec<u64>>)>,
+        figs: HashMap<String, Vec<(String, u64, u64)>>,
+        taken: i64,
+    }
+
+    impl Model {
+        fn new(seed: u64) -> Model {
+            use rand::SeedableRng;
+            let mut m = Model { rng: rand::rngs::StdRng::seed_from_u64(seed), next_file: 0, sizes: HashMap::new(), live: BTreeMap::new(), kept: vec![], figs: HashMap::new(), taken: 0 };
+            for i in 0..4 {
+                let f = (0..3).map(|_| m.file()).collect();
+                m.live.insert(format!("ix{i}#0"), f);
+            }
+            m
+        }
+
+        fn file(&mut self) -> u64 {
+            use rand::Rng;
+            self.next_file += 1;
+            self.sizes.insert(self.next_file, self.rng.gen_range(1..1000));
+            self.next_file
+        }
+
+        /// Indexing between snapshots: new segments, a merge now and then, an index rolled over.
+        fn churn(&mut self) {
+            use rand::Rng;
+            let keys: Vec<String> = self.live.keys().cloned().collect();
+            for k in keys {
+                if self.rng.gen_bool(0.5) {
+                    let f = self.file();
+                    self.live.get_mut(&k).unwrap().push(f);
+                }
+                if self.rng.gen_bool(0.2) {
+                    // A merge: some files go, one new takes their place.
+                    let n = self.rng.gen_range(1..=self.live[&k].len());
+                    let f = self.file();
+                    let v = self.live.get_mut(&k).unwrap();
+                    v.drain(..n);
+                    v.push(f);
+                }
+            }
+            if self.rng.gen_bool(0.15) {
+                let i = self.next_file;
+                let f = vec![self.file()];
+                self.live.insert(format!("new{i}#0"), f);
+            }
+        }
+
+        fn held(&self, key: &str) -> std::collections::HashSet<u64> {
+            self.kept.iter().filter_map(|(_, _, s)| s.get(key)).flatten().copied().collect()
+        }
+
+        fn take(&mut self) {
+            self.taken += 1;
+            let name = format!("s{:04}", self.taken);
+            let mut figs = vec![];
+            for (k, files) in &self.live {
+                let held = self.held(k);
+                let tot: u64 = files.iter().map(|f| self.sizes[f]).sum();
+                let inc: u64 = files.iter().filter(|f| !held.contains(f)).map(|f| self.sizes[f]).sum();
+                figs.push((k.clone(), inc, tot));
+            }
+            self.figs.insert(name.clone(), figs);
+            self.kept.push((name, self.taken, self.live.clone()));
+        }
+
+        fn used(&self) -> u64 {
+            let mut all = std::collections::HashSet::new();
+            for (_, _, s) in &self.kept {
+                for files in s.values() {
+                    all.extend(files.iter().copied());
+                }
+            }
+            all.iter().map(|f| self.sizes[f]).sum()
+        }
+
+        fn figure(&self) -> RepoFigure {
+            let mut book = ShardBook::default();
+            let mut r = Repo { kind: "fs".into(), ..Default::default() };
+            for (name, start, _) in &self.kept {
+                let figs = &self.figs[name];
+                let (inc, tot) = figs.iter().fold((0, 0), |(a, b), (_, i, t)| (a + i, b + t));
+                book.put("r", name, figs);
+                r.snapshots.insert(name.clone(), Snap { start: Some(*start), per_shard: true, ..measured(inc, tot) });
+            }
+            // Through the file on disk and back, as a run reads it.
+            let mut f = ClusterFile::default();
+            f.repos.insert("r".into(), r);
+            let book = ShardBook::from_bytes(&book.to_bytes(&f).unwrap()).unwrap();
+            repo_figure("r", &f.repos["r"], &book)
+        }
+    }
+
+    /// Random histories: never above the kept snapshots' usage; equal to it when every deletion
+    /// is of the oldest kept snapshot (retention), whoever took the snapshots; when one in the
+    /// middle goes, never above it still, and "at least" whenever the statistics show the gap.
+    #[test]
+    fn the_figure_is_never_above_the_kept_snapshots_usage_and_is_it_under_retention() {
+        use rand::Rng;
+        let (mut exact, mut caught, mut short_unseen) = (0, 0, 0);
+        for seed in 0..300u64 {
+            let mut m = Model::new(seed);
+            let middle = seed % 2 == 1;
+            for _ in 0..m.rng.gen_range(3..14) {
+                m.churn();
+                m.take();
+                if m.kept.len() > 4 && m.rng.gen_bool(0.5) {
+                    let at = if middle { m.rng.gen_range(0..m.kept.len() - 1) } else { 0 };
+                    m.kept.remove(at);
+                }
+            }
+            let (f, used) = (m.figure(), m.used());
+            let fig = f.bytes.or(f.at_least).unwrap();
+            assert!(fig <= used, "seed {seed}: {fig} above the {used} the kept snapshots use: {f:?}");
+            if !middle {
+                assert_eq!((f.bytes, f.why.clone()), (Some(used), vec![]), "seed {seed}: retention only, the figure is the usage");
+                exact += 1;
+            } else if f.at_least.is_some() {
+                caught += 1;
+            } else if fig < used {
+                short_unseen += 1;
+            }
+        }
+        eprintln!("model: {exact} exact under retention; middle deletions: {caught} read \"at least\", {short_unseen} short with no evidence in the statistics");
+        assert_eq!(exact, 150);
     }
 }

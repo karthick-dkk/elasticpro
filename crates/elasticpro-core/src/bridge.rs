@@ -328,7 +328,7 @@ pub struct Core {
     pub(crate) zbx_push: parking_lot::Mutex<crate::zbx_push::PushStatus>,
     /// The daily index-volume record: its files and the runs in progress. See `volume`.
     pub(crate) volume: crate::volume::Volume,
-    /// Each snapshot's size, measured every few days and on a person's Measure. See `repo_size`.
+    /// The space the snapshot repositories use, measured when a person presses Measure. See `repo_size`.
     pub(crate) repo_size: crate::repo_size::RepoSize,
     /// Volume reports: the job queue, its files, the mail server and the mailed schedule.
     /// See `report`.

@@ -180,8 +180,9 @@ const SNAPSHOTS = Array.from({ length: SCALE ? (Number(process.env.MOCK_SNAPSHOT
 /**
  * GET /_snapshot/<repo>/<snapshot>/_status: what one snapshot added to the repository
  * (stats.incremental) and everything it needs to restore (stats.total), the two sizes the
- * Backup disk card and the core's repo.size job read. Fixed per name, so every run agrees:
- * incremental 1–4 GiB, total 40–60 GiB. A name ending in "-nosize" answers without stats.
+ * core's Measure (repo.size) reads. Fixed per name, so every run agrees: incremental 1–4 GiB,
+ * total 40–60 GiB. A name ending in "-nosize" answers without stats. No per-shard `indices`:
+ * the core's figure for this fixture is "at least", with "no per-shard figures" as the reason.
  */
 const SNAPSHOT_STATUS = /^\/_snapshot\/[^/]+\/[^/?]+\/_status/;
 function snapshotStatus(url) {

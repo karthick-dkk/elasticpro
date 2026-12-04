@@ -1,7 +1,26 @@
 import { plural, gbDigits } from '../lib/fmt.js';
 import { nodeRoles } from './cluster-detail.js';
-import { restorableIndices, spanText, repoListing, reposRead } from './snapshot-restorable.js';
-import { shardChain, slmComplete, shardFigures } from './repo-proof.js';
+import { restorableIndices, spanText } from './snapshot-restorable.js';
+
+/**
+ * Which definition a repository size was worked out by (the core's `repo_size::SIZE_DEF`, and
+ * Play's shared `repoSize.def`). 3 (owner, 2026-12-04): the space used by the kept snapshots,
+ * per shard, every kept snapshot whoever took it, measured only when a person presses Measure.
+ * A figure by another definition is not shown.
+ */
+export const REPO_SIZE_DEF = 3;
+
+/** What the figure is, in the words every page, the CSV and XLSX notes and the handbook use. */
+export const REPO_SIZE_DEFINITION = "space used by the kept snapshots, from Elasticsearch's snapshot statistics";
+
+/** The ⓘ of a repository's size, on the Snapshots page's Size column and Backup disk's tile, and the Clusters page. */
+export const REPO_SIZE_INFO = `The ${REPO_SIZE_DEFINITION}. Per shard, over every kept snapshot (made by hand or by SLM alike), oldest first: `
+  + 'what each snapshot uploaded new, and what it still uses of the files before it. Measured only when someone presses Measure; '
+  + 'the figure is from then. Elasticsearch does not report the space a repository takes on disk, and files still held from deleted '
+  + 'snapshots (or left by a failed delete, which Clean up removes) are not visible in its statistics: that is why the figure is the space '
+  + 'the kept snapshots use. "At least", with why, when the statistics show it is short: a snapshot not measured, a snapshot without '
+  + 'per-shard sizes, a shard that did not finish, files from snapshots no longer kept, or another cluster writing to the repository.';
+
 /**
  * Capacity arithmetic: how much a cluster ingests per day, and what that means for the
  * disk it has and the retention it promises.
@@ -243,7 +262,7 @@ export function volumeReport(cluster, data = {}, indices = [], repoBytes = null,
   const snapWindow = snapshotWindow(data);
 
   const repoGB = repoBytes === null || repoBytes === undefined ? null : bytesToGB(repoBytes);
-  // Not proven exact: the lower bound and why, for the notes only (never in a figure column).
+  // Only "at least": the lower bound and why, for the notes only (never in a figure column).
   const repoAtLeastGB = repoGB === null && typeof opts.repoAtLeast === 'number' && isFinite(opts.repoAtLeast) ? bytesToGB(opts.repoAtLeast) : null;
   const repos = data.repos || [];
 
@@ -298,6 +317,8 @@ export function volumeReport(cluster, data = {}, indices = [], repoBytes = null,
     liveLogsLeftOut: vol.leftOut,
 
     repoGB, repoAtLeastGB, repoWhy: repoAtLeastGB !== null ? String(opts.repoWhy || '') : '',
+    // When the size was measured (a person's Measure): the figure is from then.
+    repoAt: typeof opts.repoAt === 'number' && isFinite(opts.repoAt) ? opts.repoAt : null,
     repoSummary: repos.length
       ? repos.map((r) => `${r.name} (${r.type}${r.location ? ` @ ${r.location}` : ''})`).join('; ')
       : 'none registered',
@@ -722,12 +743,13 @@ export const SHEET_COLUMNS = [
         + 'point or a bucket, and only you know how big it is — so it comes from backupCapacity in the cluster '
         + 'config, written as "2TB", "500 GB" or a bare number of GB.' },
   { group: 'Backups (snapshots)', label: 'Backup space used', unit: 'GB', kind: 'num', get: (r) => gbDigits(r.repoGB),
-    // Exact only when proven (repoBytesOf); a lower bound is said in the note, never as the figure.
-    note: (r) => (r.repoGB !== null ? 'exact: every check of the repository size passed'
-      : r.repoAtLeastGB !== null ? `at least ${gb(r.repoAtLeastGB)}${r.repoWhy ? ` — ${r.repoWhy}` : ''}` : 'press Measure on the cluster card'),
-    help: 'What the repository holds now. Elasticsearch will not total this cheaply, so it is read on demand with '
-        + 'the Measure button — one call per snapshot. Snapshots are incremental, so this is far less than the '
-        + 'sum of the indices in them.' },
+    // The core's figure (repoSizeOf); a lower bound is said in the note, never as the figure.
+    note: (r) => (r.repoGB !== null ? `${REPO_SIZE_DEFINITION}${r.repoAt ? ` (measured ${dayOf(r.repoAt)})` : ''}`
+      : r.repoAtLeastGB !== null ? `at least ${gb(r.repoAtLeastGB)}${r.repoWhy ? ` — ${r.repoWhy}` : ''}` : 'not measured yet: press Measure (Snapshots › Backup disk, or Measure here)'),
+    help: `The ${REPO_SIZE_DEFINITION}: per shard, every kept snapshot, made by hand or by SLM. Measured only when `
+        + 'someone presses Measure — one call per snapshot not measured before — and shown as of then. Snapshots are '
+        + 'incremental, so this is far less than the sum of the indices in them. Files still held from deleted snapshots '
+        + 'are not visible in the statistics, which is why it is the space the kept snapshots use.' },
   { group: 'Backups (snapshots)', label: 'Backup space free', unit: 'GB', kind: 'num', get: (r) => gbDigits(r.backupFreeGB),
     note: (r) => (r.backupFreeGB !== null ? 'available − used'
       : r.backupCapacityGB !== null && r.repoAtLeastGB !== null ? `at most ${gb(Math.max(0, r.backupCapacityGB - r.repoAtLeastGB))}: the size is only "at least"`
@@ -870,56 +892,6 @@ export function clientPlanValues(r) {
   });
 }
 
-/**
- * What the snapshot repositories of one cluster hold, in bytes (repoBytesOf, the one definition).
- *
- * Elasticsearch does not report a repository's size. One _status call per snapshot gives its
- * INCREMENTAL bytes (what it added) and its TOTAL bytes (everything it needs); at most `cap`
- * calls per repository a run (a snapshot already in the cache costs none, so the next run goes
- * on where this one stopped). The base snapshot of a repository (its oldest successful one) needs
- * its total, so it is asked again when only its incremental is cached. Since 0.3.104 the core measures them too,
- * every few days and on a person's Measure (REPO_SIZE_*, core/repo-size.js), and the cache is
- * seeded from what it holds.
- *
- * `cache`, when given, is a Map of `repo/snapshot` → incremental bytes and `totals` one of
- * `repo/snapshot` → total bytes; `shards` one → the per-shard figures (a snapshot without them is
- * asked again). A finished snapshot never changes size, so a caller that runs often need only ask
- * about the new ones. Same answer as repoBytesOf.
- */
-export async function measureRepoBytes(cl, data, { cap = 60, cache = null, totals = null, shards = null } = {}) {
-  const map = cache || new Map();
-  const tot = totals || new Map();
-  const per = shards || new Map();
-  const failed = new Set();
-  for (const repo of (data && data.repos) || []) {
-    const listing = repoListing(data, repo);
-    if (!listing.rows) continue;
-    const kept = keptSnapshots(listing.rows);
-    const base = baseSnapshot(kept);
-    let calls = 0;
-    for (const s of kept) {
-      const id = `${repo.name}/${s.id}`;
-      const known = map.has(id) && (s !== base || tot.has(id)) && per.has(id);
-      if (known || calls >= cap) continue;
-      calls++;
-      try {
-        const st = await cl.snapshotStatus(repo.name, s.id);
-        const one = (st.snapshots || [])[0];
-        const stats = (one && one.stats) || {};
-        const inc = stats.incremental ? stats.incremental.size_in_bytes : null;
-        const all = stats.total ? stats.total.size_in_bytes : null;
-        // No size in the answer is not a size of 0.
-        if (typeof inc !== 'number' || !isFinite(inc)) { failed.add(id); continue; }
-        map.set(id, inc);
-        if (typeof all === 'number' && isFinite(all)) tot.set(id, all);
-        // Null when the answer has no per-index sizes: known, not asked again for them.
-        per.set(id, shardFigures(one));
-      } catch (_) { failed.add(id); }
-    }
-  }
-  return repoBytesOf(data, map, failed, { totals: tot, shards: per });
-}
-
 const snapshotRunning = (s) => String((s && s.status) || '').toUpperCase() === 'IN_PROGRESS';
 
 /** A repository's finished snapshots, oldest first (by start; one with no start last, then by name). */
@@ -929,41 +901,83 @@ export function keptSnapshots(rows) {
     .sort((a, b) => { const x = at(a), y = at(b); return x !== y ? (x < y ? -1 : 1) : String(a.id).localeCompare(String(b.id)); });
 }
 
-const snapshotOk = (s) => String((s && s.status) || '').toUpperCase() === 'SUCCESS';
+/**
+ * The repository size as the core worked it out at the end of the last Measure (REPO_SIZE_GET
+ * `size`; crates/elasticpro-core/src/repo_size.rs size_of is the one definition — the pages, the
+ * CSV and the scraper only show it). `store` is the core's answer (core/repo-size.js); `only`
+ * one repository's figure.
+ *
+ * `{total, atLeast, why, counted, of, failed, more, running, unlisted, again, at, by, sameAs, measured}`:
+ * `total` the space used by the kept snapshots when nothing says it is short; else null, and
+ * `atLeast` the figure as a lower bound with `why` (each reason in words); both null when nothing is
+ * measured. `measured` false: never measured (or by another definition, or the repository was
+ * registered since). `again`: measuring again could take a reason away. `at`/`by`: when the
+ * figure was worked out, and by whom (null for a retry from Jobs).
+ */
+export function repoSizeOf(store, only = null) {
+  const s = store && store.size;
+  const n = (v) => (typeof v === 'number' && isFinite(v) ? v : null);
+  const none = { total: null, atLeast: null, why: [], counted: 0, of: 0, failed: 0, more: 0, running: 0, unlisted: [], again: true,
+    at: null, by: null, sameAs: null, measured: false };
+  if (!s || s.def !== REPO_SIZE_DEF) return none;
+  const f = only === null ? s : (s.repos && s.repos[only]) || null;
+  if (!f) return { ...none, at: n(s.at), by: s.by || null };
+  const total = n(f.bytes);
+  return {
+    total, atLeast: total === null ? n(f.atLeast) : null, why: Array.isArray(f.why) ? f.why.map(String) : [],
+    counted: n(f.counted) || 0, of: n(f.of) || 0, failed: n(f.failed) || 0, more: n(f.more) || 0, running: n(f.inProgress) || 0,
+    unlisted: only === null && Array.isArray(s.unlisted) ? s.unlisted : [], again: !!f.again,
+    at: n(s.at), by: s.by || null, sameAs: only !== null ? f.sameAs || null : null, measured: true,
+  };
+}
 
-/** The snapshot whose total is the base of a repository's size: its oldest SUCCESS one (kept oldest first), or null. */
-export function baseSnapshot(kept) {
-  return (kept || []).find(snapshotOk) || null;
+/** "at least 4.1 TB · 60 of 212 snapshots measured", for a figure that is not whole; '' when it is. */
+export function repoMeasureText(m, fmt) {
+  if (!m || m.total !== null) return '';
+  if (!m.measured) return 'not measured yet: press Measure';
+  const parts = [m.atLeast === null ? 'not measured' : `at least ${fmt(m.atLeast)}`, ...m.why];
+  if (m.running) parts.push(`${plural(m.running, 'snapshot')} running, not counted`);
+  return parts.join(' · ');
 }
 
 /**
- * Which definition a shared repository size (Play's `repoSize`, PLAY_SHARE_PUT) was worked out
- * by. 2: repoBytesOf's (0.3.104: exact only when proven, else "at least"). A shared figure
- * without it is an older sum of the added bytes alone, which was too low, and is not shown.
+ * Whether measuring again could make a figure that is not whole whole (something listed is not
+ * measured, not per shard yet, or not listed); false when it is "at least" only for what
+ * measuring cannot change (a shard that did not finish, files from snapshots no longer kept).
  */
-export const REPO_SIZE_DEF = 2;
-
-/**
- * Whether a repoBytesOf answer (`m`, over `data`) may be shared with Play: only one worked out
- * from listings read in full. A listing not read (yet, switched off, failed) or cut short is no
- * evidence the size changed, so it never replaces what another page shared.
- */
-export function repoShareable(data, m) {
-  return !!m && reposRead(data) && !m.more && !(m.unlisted && m.unlisted.length);
+export function repoMeasureLeft(m) {
+  return !!m && m.total === null && (!m.measured || m.again);
 }
+
+/** "measured 3 days ago by ann", or "not measured yet". */
+export function repoMeasuredText(m, now = Date.now()) {
+  if (!m || !m.at) return 'not measured yet';
+  return `measured ${agoText(m.at, now)}${m.by ? ` by ${m.by}` : ''}`;
+}
+
+function agoText(t, now) {
+  const ms = Math.max(0, now - t);
+  if (ms < 3600000) return `${Math.max(1, Math.round(ms / 60000))} min ago`;
+  if (ms < 86400000) return `${Math.round(ms / 3600000)} h ago`;
+  const d = Math.floor(ms / 86400000);
+  return `${d} day${d === 1 ? '' : 's'} ago`;
+}
+
+/** The day (UTC, YYYY-MM-DD) of an epoch-ms time. */
+function dayOf(t) { return new Date(t).toISOString().slice(0, 10); }
 
 /**
  * What Snapshots and Reports share with Play for one cluster (PLAY_SHARE_PUT `repoSize`), from a
- * repoBytesOf answer: the size when it is whole; else `bytes` null and "at least" (or null, when
- * nothing is measured). Shared either way, so an exact figure shared earlier never outlives the
- * page's own "at least". `sizesAt`: when the snapshot sizes were measured.
+ * repoSizeOf answer: the size when it is whole; else `bytes` null and "at least" (or null, when
+ * nothing is measured). Shared either way, so a figure shared earlier never outlives the core's.
+ * `sizesAt`: when it was measured.
  */
-export function repoShareData(m, sizesAt) {
+export function repoShareData(m) {
   const whole = !!m && m.total !== null;
-  // `why`: the first reason a fully measured size is only "at least" (repoBytesOf), for Play's hover.
+  // `why`: the first reason it is only "at least", for Play's hover.
   const why = !whole && m && m.why && m.why.length ? String(m.why[0]).slice(0, 300) : null;
   return { def: REPO_SIZE_DEF, bytes: whole ? m.total : null, atLeast: whole || !m ? null : m.atLeast,
-    counted: m ? m.counted : 0, failed: m ? m.failed : 0, sizesAt: typeof sizesAt === 'number' && isFinite(sizesAt) ? sizesAt : null, why };
+    counted: m ? m.counted : 0, failed: m ? m.failed : 0, sizesAt: m && typeof m.at === 'number' && isFinite(m.at) ? m.at : null, why };
 }
 
 /** Where a repository keeps its data, as one key: its type and location (or bucket/base_path); '' when not said. */
@@ -972,7 +986,8 @@ const placeKey = (r) => (r && r.location ? `${String(r.type || '').toLowerCase()
 /**
  * Repositories registered twice at one place (the same type and location, or bucket and base
  * path): `Map` of the second (and later) name → the first's. They hold the same files, so they
- * count once against the capacity and in a cluster's size.
+ * count once against the capacity and in a cluster's size. The core's figure uses the same rule
+ * (repo_size.rs same_place).
  */
 export function sameLocation(repos) {
   const first = new Map(), out = new Map();
@@ -984,169 +999,6 @@ export function sameLocation(repos) {
   return out;
 }
 
-/** The ⓘ of a repository's size, on the Snapshots page's Size column and Backup disk's tile. */
-export const REPO_SIZE_INFO = "Elasticsearch does not report the space a repository uses on disk. Worked out from each snapshot's sizes, per shard where the server measured them: the oldest kept successful snapshot's full size, plus what each later one added or still uses. Never above what the repository holds. Exact only when proven: every snapshot from the oldest successful one on is successful, no file comes from a snapshot no longer kept, and every later snapshot is an SLM run with none of its runs missing. Otherwise \"at least\", and why. One thing no figure shows: a snapshot taken by hand and deleted again, whose files a later one still uses; then even an \"exact\" size is that much short. Files a failed delete left behind are in no figure (Clean up removes them).";
-
-/**
- * The one definition of a repository's size, from what is already measured and nothing else (the
- * Clusters page, Reports, Play's backups and the Snapshots page's backup disk all read it).
- *
- * Per repository, from its oldest kept SUCCESS snapshot (the base) on: with each snapshot's sizes
- * per shard (the server's measurement), the per-shard bound of core/repo-proof.js; without them,
- * the base's TOTAL bytes plus the INCREMENTAL bytes of every kept snapshot taken after it. Either
- * is a lower bound of what the repository holds — never above it. It is the size ("exact") only
- * when proven (owner, 2026-12-04): the base is the oldest kept snapshot, it and every later one
- * are SUCCESS, the shard figures show no file from a snapshot no longer kept, and every later
- * snapshot is an SLM run whose schedule shows none missing since the base. Otherwise "at least",
- * with why. Summed over the repositories, a repository registered twice at one place counted once
- * (sameLocation). Files a failed delete left behind are in no figure.
- *
- * Snapshots older than the base (PARTIAL, FAILED) are measured but not added: the base usually
- * references what they wrote, so adding it could pass the real size. With no successful snapshot
- * at all, every kept one's incremental is added: what each wrote new, no file twice.
- *
- * `sizes` is a Map of `repo/snapshot` → incremental bytes, `totals` one → total bytes, `shards`
- * one → the per-shard figures ({index: [inc0, tot0, inc1, tot1, …]}); `failed` the keys whose
- * measurement failed. `only`, when given, limits it to one repository. The SLM policies are the
- * cluster's (`data.slm`), each listing row's `policy` its snapshot's metadata.
- *
- * `{total, atLeast, counted, failed, of, more, unlisted, running, oldestUnknown, notBase,
- * unproven, why, checks}`: `total` only when every figure it needs is measured and the figure is
- * proven, else null — `atLeast` is then the bound of what was measured (null when nothing that
- * adds to it was). `of` is how many finished snapshots the listings name, `more` that a listing
- * was cut, `unlisted` the repositories with no listing, `running` the snapshots still running —
- * not asked and not counted — `oldestUnknown` the repositories whose base's total is not
- * measured, `notBase` those whose oldest kept snapshot is not successful, `unproven` those
- * measured in full but not proven exact, `why` their reasons in words, `checks` what was checked
- * ({what, ok}) for the ⓘ. A short sum is never passed off as a complete one (repoMeasureText).
- */
-export function repoBytesOf(data, sizes, failed = new Set(), { only = null, totals = null, shards = null } = {}) {
-  let sum = 0, low = 0, counted = 0, nFailed = 0, of = 0, more = false, running = 0, seen = 0, oldestUnknown = 0, notBase = 0, unproven = 0, shardsLeft = 0;
-  let got = false;   // a figure went into "at least" (older-than-base ones are counted but add nothing)
-  const unlisted = [], why = [], checks = [];
-  const num = (m, k) => (m && m.has(k) ? Number(m.get(k)) : NaN);
-  const repos = (data && data.repos) || [];
-  const twice = only === null ? sameLocation(repos) : new Map();
-  const many = repos.filter((r) => (only === null || r.name === only) && !twice.has(r.name)).length > 1;
-  for (const repo of repos) {
-    if (only !== null && repo.name !== only) continue;
-    if (twice.has(repo.name)) continue;
-    seen++;
-    const listing = repoListing(data, repo);
-    if (!listing.rows) { unlisted.push(repo.name); continue; }
-    if (listing.cut) more = true;
-    const kept = keptSnapshots(listing.rows);
-    running += listing.rows.length - kept.length;
-    const base = baseSnapshot(kept);
-    if (kept.length && kept[0] !== base) notBase++;
-    let rSum = 0, rLow = 0, rCounted = 0, rGot = false, rBaseKnown = !base;
-    let beforeBase = base !== null;
-    for (const s of kept) {
-      of++;
-      const id = `${repo.name}/${s.id}`;
-      const inc = num(sizes, id);
-      if (s === base) {
-        beforeBase = false;
-        // The base: everything it needs, the files other ones share with it included.
-        const all = num(totals, id);
-        if (isFinite(all)) { rSum += all; rLow += all; rCounted++; rGot = true; rBaseKnown = true; continue; }
-        oldestUnknown++;
-        if (isFinite(inc)) { rLow += inc; rGot = true; } else if (failed && failed.has(id)) nFailed++;
-        continue;
-      }
-      if (beforeBase) {
-        // Older than the base (PARTIAL, FAILED): the base usually still holds what it wrote, so
-        // adding it could say more than the repository holds. Measured, never added.
-        if (isFinite(inc)) rCounted++; else if (failed && failed.has(id)) nFailed++;
-        continue;
-      }
-      if (isFinite(inc)) { rSum += inc; rLow += inc; rCounted++; rGot = true; } else if (failed && failed.has(id)) nFailed++;
-    }
-    const complete = rCounted === kept.length && rBaseKnown;
-    // The proof, once every figure it needs is measured: the base and what came after it.
-    const name = many ? `${repo.name}: ` : '';
-    if (base && complete) {
-      const chain = kept.slice(kept.indexOf(base));
-      const after = chain.slice(1);
-      const sc = shardChainOf(shards, repo.name, chain);
-      // With the shard figures, their bound; never below the plain sum (both are lower bounds).
-      if (sc.bound !== null) { rSum = Math.max(rSum, sc.bound); rLow = rSum; }
-      const reasons = [];
-      const okAfter = after.every(snapshotOk);
-      if (!okAfter) reasons.push('a later snapshot is partial or failed');
-      if (after.length && sc.missing) { shardsLeft += sc.missing; reasons.push(`${plural(sc.missing, 'snapshot')} not yet measured per index (the server measures them on its next run)`); }
-      if (after.length && sc.none) reasons.push(`${plural(sc.none, 'snapshot')} answered with no per-index sizes, so a deleted snapshot cannot be ruled out`);
-      for (const d of sc.deleted.slice(0, 2)) reasons.push(`a snapshot between ${d.before.id} and ${d.after.id} was deleted (${d.after.id} uses files that no kept snapshot before it has)`);
-      if (sc.deleted.length > 2) reasons.push(`and ${sc.deleted.length - 2} more like it`);
-      if (sc.series.length) reasons.push(`this repository holds more than one set of indices (${sc.series[0].after.id} has indices the oldest kept snapshot has not, with files from snapshots no longer kept)`);
-      const slm = slmComplete(base, after, data && data.slm);
-      reasons.push(...slm.why);
-      checks.push({ what: `${name}the oldest kept snapshot (${base.id}) is successful`, ok: kept[0] === base },
-        { what: `${name}every later snapshot is successful`, ok: okAfter });
-      if (after.length) {
-        checks.push({ what: `${name}the per-index sizes show no file from a deleted snapshot`, ok: sc.bound !== null && !sc.deleted.length && !sc.series.length },
-          { what: `${name}every later snapshot is an SLM run, and no run is missing since ${base.id}`, ok: slm.ok });
-      }
-      if (reasons.length && kept[0] === base) { unproven++; why.push(...reasons.map((r) => name + r)); }
-    }
-    sum += rSum; low += rLow; counted += rCounted; got = got || rGot;
-  }
-  // Repositories read and holding no snapshot: 0, measured. A list nobody read: not known.
-  const whole = (only !== null ? seen > 0 : reposRead(data)) && counted === of && !more && !unlisted.length && !notBase && !unproven;
-  // Nothing that adds measured (only snapshots older than an unread base): not "at least 0 B".
-  return { total: whole ? sum : null, atLeast: got ? low : null, counted, failed: nFailed, of, more, unlisted, running, oldestUnknown, notBase, unproven, shardsLeft, why, checks };
-}
-
-/**
- * shardChain over a repository's chain, remembered per `shards` Map while the chain and each of its
- * figures are the same objects: every page draws the size several times, and a repository can
- * hold many snapshots of thousands of shards.
- */
-const chainMemo = new WeakMap();
-function shardChainOf(shards, repoName, chain) {
-  const figs = chain.map((s) => (shards && shards.has(`${repoName}/${s.id}`) ? shards.get(`${repoName}/${s.id}`) : undefined));
-  const of = new Map(chain.map((s, i) => [s, figs[i]]));
-  if (!shards) return shardChain(chain, (s) => of.get(s));
-  let m = chainMemo.get(shards);
-  if (!m) { m = new Map(); chainMemo.set(shards, m); }
-  const key = `${repoName}\u0000${chain.map((s) => s.id).join('\u0000')}`;
-  const hit = m.get(key);
-  if (hit && hit.figs.length === figs.length && hit.figs.every((f, i) => f === figs[i])) return hit.r;
-  const r = shardChain(chain, (s) => of.get(s));
-  if (m.size > 200) m.clear();
-  m.set(key, { figs, r });
-  return r;
-}
-
-/** The ⓘ of a size: what it is, then each check and whether it passed. */
-export function repoProofText(m) {
-  if (!m || !m.checks || !m.checks.length) return REPO_SIZE_INFO;
-  return `${REPO_SIZE_INFO}\n${m.checks.map((c) => `${c.ok ? '✓' : '✗'} ${c.what}`).join('\n')}`;
-}
-
-/** "measured 60 of 212 snapshots: at least 4.1 TB", for a measurement that is not whole; '' when it is. */
-export function repoMeasureText(m, fmt) {
-  if (!m || m.total !== null) return '';
-  if (!m.of && !m.more && !m.unlisted.length) return 'not measured: the repositories have not been read';
-  const all = m.counted === m.of && !m.more;
-  const parts = [m.atLeast === null ? `measured ${m.counted} of ${m.of}${m.more ? '+' : ''} snapshots`
-    : all ? `at least ${fmt(m.atLeast)}` : `measured ${m.counted} of ${m.of}${m.more ? '+' : ''} snapshots: at least ${fmt(m.atLeast)}`];
-  if (m.failed) parts.push(`${m.failed} could not be read`);
-  if (m.oldestUnknown) parts.push(m.oldestUnknown === 1 ? "the oldest snapshot's full size not measured" : `the oldest snapshot's full size not measured in ${m.oldestUnknown} repositories`);
-  if (m.notBase) parts.push(m.notBase === 1 ? 'the oldest kept snapshot is not successful, so the size is only "at least"' : `the oldest kept snapshot is not successful in ${m.notBase} repositories, so the size is only "at least"`);
-  if (m.why && m.why.length) parts.push(...m.why);
-  if (m.unlisted && m.unlisted.length) parts.push(`${plural(m.unlisted.length, 'repository', 'repositories')} not listed`);
-  if (m.running) parts.push(`${plural(m.running, 'snapshot')} running, not counted`);
-  return parts.join(' · ');
-}
-/**
- * Whether measuring again could make a measurement that is not whole whole (something listed is
- * not measured, or could not be read); false when it is "at least" only for what measuring cannot
- * change: an oldest kept snapshot that is not successful.
- */
-export function repoMeasureLeft(m) {
-  return !!m && (m.counted < m.of || m.failed > 0 || m.oldestUnknown > 0 || m.shardsLeft > 0);
-}
 function round1(v) { return v === null || v === undefined || !isFinite(v) ? null : Math.round(v * 10) / 10; }
 function floorOrNull(v) { return v === null || v === undefined || !isFinite(v) ? null : Math.floor(v); }
 

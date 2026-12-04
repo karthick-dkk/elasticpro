@@ -130,17 +130,20 @@ export function lastRunOf(ids) {
 
 /* ------------------------------- repository size ------------------------------- */
 
-/** Measured repository sizes this session (Measure on the Storage plan), bytes, per cluster. */
+/** Repository sizes the core measured (read on arrival, and after Measure on the Storage plan), bytes, per cluster. */
 export const repoBytes = new Map();
-/** The last measurement that was not whole (core/volume.js measureRepoBytes), per cluster. */
+/** The last figure that was not whole (core/volume.js repoSizeOf), per cluster. */
 export const repoPartial = new Map();
+/** The last figure read, whole or not (its `at` and `by`: when and by whom it was measured), per cluster. */
+export const repoMeasured = new Map();
 
 /**
- * Keep a cluster's measurement (core/volume.js measureRepoBytes) as the one figure it is: whole,
- * the size (and no "at least" with it); not whole, "at least" — and an exact size an earlier
- * measurement left goes, or the table and the CSV would still show it.
+ * Keep a cluster's figure (core/volume.js repoSizeOf, the core's) as the one figure it is: whole,
+ * the size (and no "at least" with it); not whole, "at least" — and an exact size kept earlier
+ * goes, or the table and the CSV would still show it.
  */
 export function keepRepoMeasure(id, m) {
+  if (m) repoMeasured.set(id, m); else repoMeasured.delete(id);
   if (m && m.total !== null) { repoBytes.set(id, m.total); repoPartial.delete(id); }
   else { repoBytes.delete(id); if (m) repoPartial.set(id, m); else repoPartial.delete(id); }
 }

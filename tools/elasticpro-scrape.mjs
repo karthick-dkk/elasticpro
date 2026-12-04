@@ -38,10 +38,12 @@
  *   --send HOST:PORT  push each cluster's client storage plan to its own Zabbix host on the
  *                     server's trapper port (10051), for the "ElasticPro client plan"
  *                     template. Needs no zabbix_sender: see tools/zabbix-sender.mjs.
- *   --measure-repos   also measure what the snapshot repositories hold (one _status call
- *                     per snapshot) — the plan's "backup storage store upto" needs it.
- *   --repo-cache PATH remember measured snapshot sizes between runs; a snapshot never
- *                     changes size once taken, so later runs only ask about new ones.
+ *   --measure-repos   also send what the snapshot repositories hold — the plan's "backup
+ *                     storage store upto" needs it. The scraper measures nothing itself: it
+ *                     reads the figure the core kept from the last time a person pressed
+ *                     Measure (REPO_SIZE_GET), and sends it with when it was measured.
+ *   --repo-cache PATH accepted and ignored since 0.3.104 (the core keeps the sizes), so an
+ *                     older command line still runs.
  *   --memory PATH     what one run has to hand the next: who was master, how big the disk
  *                     was, and the last log-delay measurement. Without it every run starts
  *                     from nothing, and "master moved" or "capacity changed" can never fire
@@ -105,7 +107,7 @@ if (tokenFile) {
 }
 const sendTo = arg('--send', '');
 const measureRepos = process.argv.includes('--measure-repos');
-const repoCachePath = arg('--repo-cache', '');
+arg('--repo-cache', '');   // ignored since 0.3.104: the core keeps the sizes
 const memoryPath = arg('--memory', '');
 const delayEveryMs = (Number(arg('--delay-every', '15')) || 15) * 60000;
 const indicesEveryMs = (Number(arg('--indices-every', '30')) || 30) * 60000;
@@ -146,7 +148,8 @@ const { client, alerts, setDelaySummary, delaySummaryFor } = await import(path.j
 const { preflight, measureDelay, summarise, delayItemValues } = await import(path.join(UI, 'core/log-delay.js'));
 const { loadLevels } = await import(path.join(UI, 'core/delay-levels.js'));
 const { zabbixAlertsToSend, zabbixAlertsCleared, alertHostsToClear, ZABBIX_ALERT_RULES } = await import(path.join(UI, 'core/zabbix-alerts.js'));
-const { volumeReport, clientPlanValues, measureRepoBytes, repoMeasureText } = await import(path.join(UI, 'core/volume.js'));
+const { volumeReport, clientPlanValues, repoSizeOf, repoMeasureText } = await import(path.join(UI, 'core/volume.js'));
+const { getRepoSizes } = await import(path.join(UI, 'core/repo-size.js'));
 
 /* ---------------------------------- gather ---------------------------------- */
 
@@ -245,36 +248,24 @@ await runAutomation();
 
 // The Volume report's Client plan, one row per client (cluster), from the same
 // CLIENT_COLUMNS the page draws — a figure in Zabbix and on the page are one calculation.
-// `repo/snapshot` → incremental bytes, and → total bytes (the oldest kept snapshot's total is part
-// of a repository's size, core/volume.js repoBytesOf), and → the per-shard figures its proof needs
-// (null: the answer had none). On disk {inc, total, shards}; a file from before totals were kept is
-// the flat incremental map, one from before the shard figures has none (each snapshot is asked again).
-const repoCache = new Map();
-const repoTotals = new Map();
-const repoShards = new Map();
-if (repoCachePath) {
-  try {
-    const kept = JSON.parse(fs.readFileSync(repoCachePath, 'utf8'));
-    const two = kept && typeof kept.inc === 'object' && typeof kept.total === 'object';
-    for (const [k, v] of Object.entries(two ? kept.inc : kept)) repoCache.set(k, v);
-    if (two) for (const [k, v] of Object.entries(kept.total)) repoTotals.set(k, v);
-    if (two && kept.shards && typeof kept.shards === 'object') for (const [k, v] of Object.entries(kept.shards)) repoShards.set(k, v);
-  } catch { /* first run, or unreadable: measure afresh */ }
-}
 const plan = [];
 for (const c of activeClusters()) {
   const data = state.data.get(c.id) || {};
-  let repoBytes = null;
-  if (measureRepos && data.reachable) {
-    try {
-      const m = await measureRepoBytes(client(c.id), data, { cache: repoCache, totals: repoTotals, shards: repoShards });
+  let repoBytes = null, repoSize = null;
+  if (measureRepos) {
+    // The figure the core kept from the last Measure a person pressed, with when and by whom.
+    const g = await getRepoSizes(c.id, { sizeOnly: true });
+    if (!g.ok) problems.push(`${c.name}: repository size not read — ${g.why}`);
+    else {
+      const m = repoSizeOf(g.store);
       repoBytes = m.total;
-      // A short sum is not the repository's size: the backup figures stay unknown until it is whole.
+      repoSize = { bytes: m.total, atLeast: m.atLeast, measuredAt: m.at, by: m.by, why: m.why };
+      // "At least" is not the repository's size: the backup figures stay unknown until it is whole.
       if (m.total === null) problems.push(`${c.name}: backup figures not sent, ${repoMeasureText(m, (n) => `${(n / 1024 ** 3).toFixed(1)} GB`)}`);
-    } catch (e) { problems.push(`${c.name}: repository measurement failed — ${e.message || e}`); }
+    }
   }
-  const r = volumeReport(c, data, state.indices.get(c.id) || [], repoBytes);
-  plan.push({ id: c.id, name: c.name, reachable: !!data.reachable, values: clientPlanValues(r),
+  const r = volumeReport(c, data, state.indices.get(c.id) || [], repoBytes, { repoAt: repoSize ? repoSize.measuredAt : null });
+  plan.push({ id: c.id, name: c.name, reachable: !!data.reachable, values: clientPlanValues(r), repoSize,
               zabbixHost: (c.zabbix && c.zabbix.host) || null,
               delay: measuredNow.has(c.id) ? delayItemValues((delaySummaryFor(c.id) || {}).summary) : [],
               // The same alerts() the Alerts page lists, as the rules Zabbix raises.
@@ -312,10 +303,6 @@ if (memoryPath) {
   }
   nextMemory = next;
   saveMemory();
-}
-if (repoCachePath) {
-  try { fs.writeFileSync(repoCachePath, JSON.stringify({ inc: Object.fromEntries(repoCache), total: Object.fromEntries(repoTotals), shards: Object.fromEntries(repoShards) })); }
-  catch (e) { problems.push(`cannot write ${repoCachePath}: ${e.message || e}`); }
 }
 
 /* ----------------------------------- shape ----------------------------------- */
@@ -389,6 +376,9 @@ const doc = {
   plan: Object.fromEntries(plan.map((p) => [p.id, {
     name: p.name, reachable: p.reachable,
     values: Object.fromEntries(p.values.map((v) => [v.key, v.value])),
+    // The repository size the core kept (--measure-repos): bytes when whole, else atLeast and
+    // why; measuredAt and by — the last Measure a person pressed. null: not asked or not read.
+    repoSize: p.repoSize,
     alerts: p.alerts,
   }])),
   discovery: {

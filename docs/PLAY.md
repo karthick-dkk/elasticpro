@@ -308,17 +308,15 @@ late; none when none is) — about 54–58, from about 95.
   Size-capped (delay records ≤ 2,000 per cluster), kept 48 h, memory-light (on disk,
   `<data>/play/share/`). Cluster visibility applies.
   A `repoSize` record's data is `{def, bytes, atLeast, counted, failed, sizesAt, why}`: `def` is
-  the definition the size was worked out by (`ui/js/core/volume.js` `REPO_SIZE_DEF`, 2 since
-  0.3.104: per shard from the oldest kept successful snapshot on, exact only when proven —
-  docs/HANDBOOK.md "Snapshot sizes"); `why` the first reason a size is only "at least" (Play's
-  hover);
-  Play shows no record without it (an older sum of the added bytes alone). `measuredAt` is when
-  the figure was worked out; `sizesAt` when the snapshot sizes it rests on were measured.
-  `bytes` is the size when it is whole, else null with `atLeast` (null when nothing is
-  measured): Snapshots and Reports share that too, so a size that turned "at least" replaces the
-  exact one, and Play shows "≥ …" or "not measured", never the older exact figure. Only a figure
-  worked out from listings read in full is shared (`repoShareable`): a listing not read yet,
-  switched off, failed or cut short is no news of the size and leaves the shared one as it is.
+  the definition the size was worked out by (`ui/js/core/volume.js` `REPO_SIZE_DEF`, 3 since
+  0.3.104: the space used by the kept snapshots, from Elasticsearch's snapshot statistics, worked
+  out by the core when a person presses Measure — docs/HANDBOOK.md "Snapshot sizes"); `why` the
+  first reason a size is only "at least" (Play's hover). Play shows no record of another
+  definition (an older sum of the added bytes alone, or the 0.3.104 drafts). `measuredAt` is when
+  the record was shared; `sizesAt` when the Measure it comes from ended. `bytes` is the size when
+  it is whole, else null with `atLeast` (null when nothing is measured): Snapshots and Reports share
+  the core's figure as it is, so a size that turned "at least" replaces the exact one, and Play
+  shows "≥ …" or "not measured", never an older exact figure.
 
 ### PLAY_STATE
 

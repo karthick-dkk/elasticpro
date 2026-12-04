@@ -10,7 +10,7 @@ import { CLUSTER_TYPES, clusterKind, clusterKindRev } from '../core/cluster-kind
 import { heapOverHigh, HEAP_HIGH_PERCENT, HEAP_CLEAR_PERCENT, HEAP_RAISE_READINGS } from '../core/alert-rules.js';
 import { isSnapshotMode } from '../core/snapshot.js';
 import { navigateTo, canOpenPage } from '../core/intent.js';
-import { seededSizeCache, EVERY_DAYS } from '../core/repo-size.js';
+import { getRepoSizes } from '../core/repo-size.js';
 import { compareNames } from '../lib/cluster-order.js';
 import { compareSortValues, ariaSort as ariaSortOf, sortArrow } from '../core/sort.js';
 import { tableSort } from '../lib/table-sort.js';
@@ -36,7 +36,7 @@ import { nodeFreeBytes, isDataNode, roleChips, nodesSummary, problemIndices, pro
          unassignedByIndex, unassignedText, explainLine, reasonFor, donutSegments, shardCard, ilmCard, slmCard } from '../core/cluster-boxes.js';
 import { sumKnown } from '../core/index-figures.js';
 import { repoOverview, spanTitle } from '../core/snapshot-evidence.js';
-import { leftOutShort, repoBytesOf, repoMeasureText, repoMeasureLeft, repoProofText } from '../core/volume.js';
+import { leftOutShort, repoSizeOf, repoMeasureText, repoMeasureLeft, repoMeasuredText, REPO_SIZE_INFO } from '../core/volume.js';
 import { logMapButton } from '../ui/log-map.js';
 import { repoListing, cutText, spanText, reposRead, noRepository } from '../core/snapshot-restorable.js';
 // Clusters › Overview, the page's other section (#/clusters/overview): one cluster on one screen.
@@ -44,7 +44,7 @@ import * as board from './cluster-overview.js';
 import { clustersSection, overviewHash, OVERVIEW, LIST } from '../core/cluster-overview.js';
 
 /** Where a repository size not measured yet gets measured. */
-const MEASURE_HINT = `Press Measure on Snapshots › Backup disk; the server also measures new snapshots every ${EVERY_DAYS} days.`;
+const MEASURE_HINT = 'Press Measure on Snapshots › Backup disk.';
 
 let host = null;
 /** The section on screen: the List (this file) or the Overview (pages/cluster-overview.js). */
@@ -249,6 +249,7 @@ export function render(el) {
   if (section === OVERVIEW) { listLeave(); board.render(el); return; }
   board.onLeave();
   host = el; el.classList.add('dense'); trackHeadHeight();
+  sizeStores.clear();   // a Measure pressed elsewhere since: its figure, read again
   // "Go to" from an unreachable alert (core/alert-goto.js): that cluster's row, in view.
   const f = takeFocus('overview');
   focusDown = f && f.section === 'unreachable' ? { cluster: f.cluster || null, prepared: false } : null;
@@ -423,7 +424,7 @@ function rowSig(r) {
   const q = requestsFor(r.c.id);
   const L = live.get(r.c.id);
   return [clusterRev(r.c.id), objId(r.d), objId(r.cl), r.cl && r.cl.state, objId(r.c), isOpen(r.c.id), L ? L.at : 0,
-    objId(prefs && prefs.details), (sizeCaches.get(r.c.id) || {}).size || 0,
+    objId(prefs && prefs.details), (sizeStores.get(r.c.id) || {}).rev || 0,
     (alertCounts && alertCounts.get(r.c.id)) || 0, q.last5m, q.perMinute.toFixed(1), minute(), objId(state.defaults),
     objId(state.indices.get(r.c.id)), clusterKindRev()].join('|');
 }
@@ -838,7 +839,7 @@ function buildCard() {
         h('button#cl-columns.btn.sm', { type: 'button', 'aria-haspopup': 'dialog', 'aria-expanded': 'false',
           title: 'Show or hide the columns, the tiles and the sections of an open row', onclick: (e) => openColumns(e.currentTarget) }, 'Columns \u25be'),
         h('button.btn.sm', { type: 'button', onclick: exportSummary, title: 'The rows on screen, in the columns on screen' }, 'Export CSV'),
-        isSnapshotMode() ? null : refreshButton(() => refreshAll({ force: true, selected: true }), { title: 'read every cluster on screen again', id: 'cl-refresh' }))),
+        isSnapshotMode() ? null : refreshButton(() => { sizeStores.clear(); return refreshAll({ force: true, selected: true }); }, { title: 'read every cluster on screen again', id: 'cl-refresh' }))),
     h('div.body', h('div.cl-tbl-holder'), h('div.cl-end')));
   return shell;
 }
@@ -1183,19 +1184,22 @@ function stopLiveForClosed() {
 }
 
 /**
- * The per-snapshot size cache (lib/idb.js), seeded from the sizes the server measures
- * (core/repo-size.js): an open row reads a repository's size from it and never measures on its own.
+ * Each cluster's repository size as the core worked it out (REPO_SIZE_GET, the figure only): read
+ * once when a row opens; an open row never measures on its own (Measure is a person's, on Snapshots).
  */
-const sizeCaches = new Map();
-function sizeCacheFor(c) {
-  let cache = sizeCaches.get(c.id);
-  if (!cache) {
-    cache = seededSizeCache(c.id);
-    cache.size = 0;
-    sizeCaches.set(c.id, cache);
-    cache.ready.then(() => { cache.size = cache.map.size; if (host && host.isConnected && cache.size) draw(); });
+const sizeStores = new Map();
+function sizeStoreFor(c) {
+  let e = sizeStores.get(c.id);
+  if (!e) {
+    e = { loading: true, store: null, why: '', rev: 0 };
+    sizeStores.set(c.id, e);
+    getRepoSizes(c.id, { sizeOnly: true }).then((g) => {
+      if (sizeStores.get(c.id) !== e) return;
+      Object.assign(e, { loading: false, store: g.ok ? g.store : null, why: g.ok ? '' : g.why, rev: 1 });
+      if (host && host.isConnected) draw();
+    });
   }
-  return cache;
+  return e;
 }
 
 /** Where a jump-host cluster's tunnel goes: the host as the config file names it. */
@@ -1553,7 +1557,7 @@ function repoSection(c, d) {
   }
   if (!repos.length) return h('div.cl-sec', { 'data-section': 'repo' }, secHead('Snapshot repositories', 'not read yet', h('span.cl-sec-links', logMapButton(c))));
   const cols = detailShown(prefs, 'repo');
-  const cache = sizeCacheFor(c);
+  const sz = sizeStoreFor(c);
   const mayRestore = roleMayWrite() && !isSnapshotMode();
   const trs = repos.map((rp) => {
     // Switched off for this cluster, or not listed yet: the figures are not known, never 0.
@@ -1564,7 +1568,7 @@ function repoSection(c, d) {
     const snaps = unlisted ? [] : l.rows;
     const newest = snaps[0];
     const policies = slmForRepo(d.slm, rp.name);
-    const sized = unlisted ? null : repoBytesOf(d, cache.map, undefined, { only: rp.name, totals: cache.totals, shards: cache.shards });
+    const sized = unlisted || sz.loading ? null : repoSizeOf(sz.store, rp.name);
     const size = sized ? sized.total : null;
     const span = repoOverview(rp, unlisted ? null : snaps, d.slm || []).span;
     const cell = {
@@ -1586,13 +1590,15 @@ function repoSection(c, d) {
       last: () => h('td', unlisted ? unlisted() : newest
         ? [statusPill(newest), ' ', h('span.muted', { title: `Snapshot ${newest.id} started ${dt(newest.start)}` }, `${clock(newest.start)} · ${ago(newest.start)}`)]
         : h('span.muted', 'none')),
-      // Unknown is not a figure: the size once everything it needs is measured, else "at least"
-      // with why (the Snapshots page's Size column says the same), else not measured.
-      // Its finished snapshots only (repoBytesOf): one still running is not in the figure.
-      size: () => h('td.num', size !== null ? h('span.mono', { title: `${repoProofText(sized)}\n${sized.counted} finished snapshot(s)${sized.running ? `; ${sized.running} running, not counted` : ''}.` }, bytes(size))
-        : sized && sized.atLeast !== null
-          ? h('span.muted', { title: `${repoMeasureText(sized, bytes)}.${repoMeasureLeft(sized) ? ` ${MEASURE_HINT}` : ''}${(sized.checks || []).map((x) => `\n${x.ok ? '✓' : '✗'} ${x.what}`).join('')}` }, `≥ ${bytes(sized.atLeast)}`)
-          : h('span.muted', { title: `${sized && sized.counted ? `${repoMeasureText(sized, bytes)}.` : 'Not every snapshot is measured yet.'} ${MEASURE_HINT}` }, 'not measured')),
+      // Unknown is not a figure: the core's size of the kept snapshots (core/volume.js repoSizeOf,
+      // the Snapshots page's Size column says the same), else "at least" with why, else not measured.
+      size: () => h('td.num', sz.loading && !unlisted ? h('span.muted', { title: 'Reading the measured size' }, '…')
+        : unlisted ? unlisted()
+        : !sz.store ? h('span.muted', { title: `The measured size could not be read: ${sz.why}` }, 'not known')
+        : size !== null ? h('span.mono', { title: `${REPO_SIZE_INFO}\n${sized.counted} finished snapshot(s)${sized.running ? `; ${sized.running} running, not counted` : ''}; ${repoMeasuredText(sized)}.` }, bytes(size))
+        : sized.atLeast !== null
+          ? h('span.muted', { title: `${repoMeasureText(sized, bytes)}; ${repoMeasuredText(sized)}.${repoMeasureLeft(sized) ? ` ${MEASURE_HINT}` : ''}` }, `≥ ${bytes(sized.atLeast)}`)
+          : h('span.muted', { title: `${sized.measured ? `${repoMeasureText(sized, bytes)}; ${repoMeasuredText(sized)}.` : 'Not measured yet.'} ${MEASURE_HINT}` }, 'not measured')),
       actions: () => h('td.num', h('div.cl-acts',
         canOpenPage('snapshots')
           ? h('a.cl-lnk', { href: '#/snapshots', title: 'Open Snapshots: list, take, restore, delete, SLM policies',

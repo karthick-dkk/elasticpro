@@ -3,22 +3,23 @@
  * every repository of one cluster together — how big it is, how big it may get (backupCapacity),
  * what is free, what was added in the last 7 days and how long the free space lasts at that rate.
  *
- * Every figure is worked out here, once, from:
- *   - the listing the page holds (`data`, core/state.js) and the measured snapshot sizes (`sizes`,
- *     `repo/snapshot` → incremental bytes, and `totals` → total bytes; the server's,
- *     core/repo-size.js) — the size itself is core/volume.js repoBytesOf (exact only when
- *     proven, else "at least" and why), the one definition the Clusters page, Reports and Play
- *     use too; a repository registered twice at one place counts once;
+ * Worked out here, once, from:
+ *   - the size the core worked out at the end of the last Measure (`store`, REPO_SIZE_GET,
+ *     core/repo-size.js; core/volume.js repoSizeOf reads it — the space used by the kept snapshots,
+ *     the one definition the Clusters page, Reports and Play show too), and each snapshot's
+ *     measured incremental bytes for the last 7 days;
+ *   - the listing the page holds (`data`, core/state.js), for which snapshots are in those days;
  *   - `capacity`, core/volume.js parseSize(cluster.backupCapacity), or null when it is not set;
  *   - `lines`, the node disk levels (core/alert-tuning.js diskLines: High 80 / Critical 90).
  *
- * Unknown is not zero: a size not proven exact is "at least" and never the size; then the free
- * space is "at most" and "lasts" too, and there is no used % and no bar; with the capacity unknown
- * there is no free and no "lasts"; "lasts" is an estimate and blank when the last 7 days' rate is
- * not known or is 0.
+ * Unknown is not zero: a size that is only "at least" is never the size; then the free space is
+ * "at most" and "lasts" too, and there is no used % and no bar; with the capacity unknown there is
+ * no free and no "lasts"; "lasts" is an estimate and blank when the last 7 days' rate is not known
+ * or is 0.
  */
 
-import { repoBytesOf, parseSize, keptSnapshots, sameLocation } from './volume.js';
+import { repoSizeOf, repoMeasuredText, parseSize, keptSnapshots, sameLocation } from './volume.js';
+import { sizesFrom } from './repo-size.js';
 import { repoListing } from './snapshot-restorable.js';
 import { diskLevel } from './alert-tuning.js';
 
@@ -112,20 +113,20 @@ export function lastsDays(free, perDay) {
 }
 
 /**
- * The card's figures. `sizes` Map `repo/snapshot` → incremental bytes, `totals` → total bytes;
- * `failed` the keys asked and not measured. Returns `{m, size, atLeast, capacity, free, usedPct, level, added, lasts,
- * freeAtMost, lastsAtMost, state, objectOnly, repos}` (the last two while the size is only "at least") where `state` is the design's: 'unread' (repositories not read),
- * 'none' (no repository), 'notMeasured' (A), 'part' (B), 'noCapacity' (C), 'object' (D, object
- * storage with no capacity) or 'full' (every figure).
+ * The card's figures. `store` is the core's REPO_SIZE_GET answer (null: not read). Returns `{m, size,
+ * atLeast, capacity, free, usedPct, level, added, lasts, freeAtMost, lastsAtMost, state, objectOnly,
+ * repos}` (the "at most" two while the size is only "at least") where `state` is the design's:
+ * 'unread' (repositories not read), 'none' (no repository), 'notMeasured' (A), 'part' (B, "at
+ * least"), 'noCapacity' (C), 'object' (D, object storage with no capacity) or 'full' (every figure).
  */
-export function backupDisk({ data, sizes, totals = null, shards = null, failed = new Set(), capacity = null, lines = {}, now = Date.now() }) {
+export function backupDisk({ data, store = null, capacity = null, lines = {}, now = Date.now() }) {
   const repos = (data && data.repos) || [];
-  const m = repoBytesOf(data, sizes || new Map(), failed, { totals, shards });
+  const m = repoSizeOf(store);
   const size = m.total;
   const free = size !== null && capacity !== null ? capacity - size : null;
   const usedPct = size !== null && capacity !== null && capacity > 0 ? (size / capacity) * 100 : null;
   const level = usedPct === null ? null : diskLevel(usedPct, null, lines);
-  const added = addedLastDays(data, sizes, now);
+  const added = addedLastDays(data, sizesFrom(store).inc, now);
   const lasts = lastsDays(free, added.perDay);
   // The size only "at least": the free space is then at most capacity − that, and lasts at most as
   // long at the same rate (owner 2026-12-04). Never a used % or a bar from a lower bound.
@@ -142,31 +143,10 @@ export function backupDisk({ data, sizes, totals = null, shards = null, failed =
 /** The bar's colour class (the node disk's, ui/css .disk-fill): critical red, high (and warning) amber. */
 export const levelClass = (level) => (level === 'critical' ? 'high' : level === 'high' || level === 'warning' ? 'low' : 'ok');
 
-/** "measured 3 days ago · next in 2 days" — when the figure is from and when the background one is due. */
+/** "measured 3 days ago by ann · measuring now": when the figure is from, by whom, and whether a Measure is going. */
 export function whenText(store, now = Date.now()) {
-  const parts = [];
-  const at = store && Number(store.measuredAt);
-  if (at > 0) parts.push(`measured ${agoDays(at, now)}`);
-  else parts.push('not measured yet');
-  const next = store && Number(store.nextDueAt);
+  const parts = [repoMeasuredText(repoSizeOf(store), now)];
   if (store && store.running) parts.push('measuring now');
   else if (store && store.queued) parts.push('queued: measured when the cluster before it is done');
-  else if (next > 0) parts.push(next <= now + 60000 ? 'next due now' : `next in ${inDays(next, now)}`);
   return parts.join(' · ');
-}
-
-function agoDays(t, now) {
-  const ms = Math.max(0, now - t);
-  if (ms < 3600000) return `${Math.max(1, Math.round(ms / 60000))} min ago`;
-  if (ms < DAY_MS) return `${Math.round(ms / 3600000)} h ago`;
-  const d = Math.floor(ms / DAY_MS);
-  return `${d} day${d === 1 ? '' : 's'} ago`;
-}
-
-function inDays(t, now) {
-  const ms = t - now;
-  if (ms < 3600000) return `${Math.max(1, Math.round(ms / 60000))} min`;
-  if (ms < DAY_MS) return `${Math.round(ms / 3600000)} h`;
-  const d = Math.round(ms / DAY_MS);
-  return `${d} day${d === 1 ? '' : 's'}`;
 }

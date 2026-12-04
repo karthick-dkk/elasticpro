@@ -1371,7 +1371,7 @@ await goOne('snapshots');
   ok(!heads.includes('Location'), 'snapshots: the Repositories table shows a Location column');
   ok(heads.includes('Where'), 'snapshots: the Repositories table has no "Where" column');
   const sizeHead = [...panel('Repositories').querySelectorAll('thead th')].find((x) => /^Size/.test(x.textContent.trim()));
-  ok(!!sizeHead && sizeHead.textContent.includes('ⓘ') && /Exact only when proven/.test(sizeHead.title || '') && /Never above what the repository holds/.test(sizeHead.title || ''),
+  ok(!!sizeHead && sizeHead.textContent.includes('ⓘ') && /space used by the kept snapshots/.test(sizeHead.title || '') && /Measured only when someone presses Measure/.test(sizeHead.title || ''),
     'snapshots: the Size header does not carry its meaning in its hover, with an ⓘ');
   ok(!/Snapshots share files|Where: /.test(panel('Repositories').textContent), 'snapshots: a footnote under Repositories is back');
 
@@ -1398,10 +1398,9 @@ await goOne('snapshots');
     }
   }
 
-  // Play's size from Snapshots (0.3.104): shared only from listings read in full. The page's own
-  // share path, with a measurement kept on the server (REPO_SIZE_GET answered with one): opened
-  // on the whole listing it shares; a listing cut short or not read is no news of the size, so a
-  // good exact size Reports shared stays.
+  // Play's size from Snapshots (0.3.104): the core's figure (REPO_SIZE_GET answered with one,
+  // def 3) is shared when the page opens; the listing read again (cut short, or not read) is no
+  // news of the size, so it is not shared again and a size Reports shared since stays.
   {
     const st = await load('core/state.js');
     const api = await load('play/api.js');
@@ -1415,17 +1414,18 @@ await goOne('snapshots');
     globalThis.fetch = async (input, init) => {
       const body = init && typeof init.body === 'string' ? (() => { try { return JSON.parse(init.body); } catch (_) { return {}; } })() : {};
       if (body.type === 'REPO_SIZE_GET') gets++;
-      if (body.type === 'REPO_SIZE_GET') return stubReply({ ok: true, clusterId: body.clusterId, measuredAt: Date.now() - 60000, running: false, queued: false, repos: {} });
+      if (body.type === 'REPO_SIZE_GET') {
+        const at = Date.now() - 60000;
+        return stubReply({ ok: true, clusterId: body.clusterId, measuredAt: at, running: false, queued: false, repos: {},
+          size: { def: DEF, at, by: 'ann', bytes: 5 * 1024 ** 3, atLeast: null, why: [], counted: 3, of: 3, failed: 0, more: 0, inProgress: 0, again: false, unlisted: [], repos: {} } });
+      }
       if (body.type === 'PLAY_SHARE_PUT' && body.kind === 'repoSize') puts.push(body);
       return realFetch(input, init);
     };
     try {
       await go('reports'); await goOne('snapshots'); await settleFor(1200);
-      const now = st.state.data.get(id);
-      const VOL = await load('core/volume.js');
-      const m = VOL.repoBytesOf(now, new Map());
-      ok(repos.length === 0 || puts.some((x) => x.clusterId === id && x.data && x.data.def === DEF),
-        `snapshots: opened on a listing read in full, Backup disk does not share its figure with Play (selected ${st.state.selected}, page cluster ${id}; shareable ${VOL.repoShareable(now, m)}: unlisted ${JSON.stringify(m.unlisted)}, more ${m.more}, of ${m.of}; REPO_SIZE_GET asked ${gets}; puts ${JSON.stringify(puts.map((x) => [x.clusterId, x.data && x.data.def]))}; card: ${((panel('Backup disk') || {}).textContent || 'none').slice(0, 160)})`);
+      ok(repos.length === 0 || puts.some((x) => x.clusterId === id && x.data && x.data.def === DEF && x.data.bytes === 5 * 1024 ** 3),
+        `snapshots: Backup disk does not share the core's figure with Play (selected ${st.state.selected}, page cluster ${id}; REPO_SIZE_GET asked ${gets}; puts ${JSON.stringify(puts.map((x) => [x.clusterId, x.data]))}; card: ${((panel('Backup disk') || {}).textContent || 'none').slice(0, 160)})`);
       // Reports shares a good, exact size afterwards.
       await api.sharePut('repoSize', id, Date.now(), { def: DEF, bytes: 9 * 1024 ** 3, atLeast: null, counted: 3, failed: 0, sizesAt: Date.now() });
       const n = puts.length;

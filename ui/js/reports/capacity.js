@@ -14,14 +14,14 @@ import { nodeCache, objId } from '../lib/keyed.js';
 import { bytes, toCsv, download, plural } from '../lib/fmt.js';
 import { state, client, fetchIndices, ensureFullSnapshots, demandDataset, fleetMode, isOnDemand, clusterRev } from '../core/state.js';
 import { runBounded } from '../core/fleet.js';
-import { card, snapshotStatusByKey } from '../pages/common.js';
-import { volumeReport, reportRows, SHEET_COLUMNS, CLIENT_COLUMNS, sheetCell, measureRepoBytes, repoMeasureText, repoMeasureLeft, liveHeldDays, parseRetention, leftOutText, leftOutShort, repoShareData, repoShareable } from '../core/volume.js';
+import { card } from '../pages/common.js';
+import { volumeReport, reportRows, SHEET_COLUMNS, CLIENT_COLUMNS, sheetCell, repoSizeOf, repoMeasureText, repoMeasureLeft, repoMeasuredText, liveHeldDays, parseRetention, leftOutText, leftOutShort, repoShareData, REPO_SIZE_INFO, REPO_SIZE_DEFINITION } from '../core/volume.js';
 import { utcDay } from '../core/volume-daily.js';
 import { popover } from '../ui/menu.js';
-import { seededSizeCache } from '../core/repo-size.js';
+import { getRepoSizes, measureNow, waitMeasured } from '../core/repo-size.js';
 import { sharePut } from '../play/api.js';
 import { columnsMenu } from '../lib/columns.js';
-import { clusterFigures, repoBytes, repoPartial, keepRepoMeasure, RATE_DAYS, recordState } from './record.js';
+import { clusterFigures, repoBytes, repoPartial, repoMeasured, keepRepoMeasure, RATE_DAYS, recordState } from './record.js';
 import { layoutOf, setLocalLayout, layoutNote, canShare, shareWhy, shareLayout } from './layouts.js';
 import { layoutTable, layoutCsv, layoutSortCols } from './table.js';
 import { tableSort, sortTh } from '../lib/table-sort.js';
@@ -66,39 +66,48 @@ export function capacityArrive(list, redrawFn) {
   if (sig === asked) return;
   asked = sig;
   ensureIndices(list);
+  readSizes(list);
+}
+
+/** Each cluster's repository size as the core last measured it (REPO_SIZE_GET, the figure only). */
+async function readSizes(list) {
+  await runBounded(list, async (c) => {
+    const g = await getRepoSizes(c.id, { sizeOnly: true });
+    if (g.ok) keepRepoMeasure(c.id, repoSizeOf(g.store));
+  }, { limit: 6 });
+  redraw();
 }
 export function capacityReset() { asked = ''; }
 
 /**
- * Repository size is not a number Elasticsearch reports: the oldest kept successful snapshot's
- * total plus what each later one added, one _status call per snapshot, behind a button and cached
- * per snapshot (core/volume.js measureRepoBytes / repoBytesOf, the Clusters page's same figure).
+ * Repository size is not a number Elasticsearch reports: the core measures it when a person
+ * presses Measure (REPO_SIZE_RUN, the same figure as Snapshots › Backup disk and the Clusters
+ * page), and keeps it with when and by whom. Here: start it, wait for it, read it.
  */
 async function measureRepos(c) {
-  const cl = client(c.id);
-  const d = state.data.get(c.id) || {};
   ui.measuring.add(c.id); redraw();
-  let counted = 0, failed = 0;
-  // The browser's cache, seeded with what the server measured (core/repo-size.js): only the rest is asked.
-  const cache = seededSizeCache(c.id);
   try {
-    await cache.ready;
-    const m = await measureRepoBytes(cl, d, { cache: cache.map, totals: cache.totals, shards: cache.shards });
-    ({ counted, failed } = m);
-    // Only a whole measurement is the repository's size; a short one is shown as "at least".
+    const r = await measureNow(c.id);
+    if (!r.ok && r.kind !== 'already_running') {
+      const el = $('#rp-cap-msg');
+      if (el) mount(el, h('div.banner.warn', `${c.name}: ${r.why}`));
+      return;
+    }
+    await waitMeasured(c.id);
+    const g = await getRepoSizes(c.id, { sizeOnly: true });
+    if (!g.ok) return;
+    const m = repoSizeOf(g.store);
+    // The size, or "at least" in place of any exact one kept before.
     keepRepoMeasure(c.id, m);
-    // Play gets the same: the size, or "at least" in place of any exact one shared before.
-    // Every listed snapshot is measured (or asked) as of now.
-    // Only from listings read in full: an unread or cut one is no news of the size.
-    if (repoShareable(d, m)) sharePut('repoSize', c.id, Date.now(), repoShareData(m, Date.now())).catch(() => {});
-    await cache.flush((key) => snapshotStatusByKey(d, key));
+    // Play gets the same figure (play/backups.js).
+    if (m.measured) sharePut('repoSize', c.id, Date.now(), repoShareData(m)).catch(() => {});
+    if (m.failed) {
+      const el = $('#rp-cap-msg');
+      if (el) mount(el, h('div.banner.warn', `${c.name}: ${m.counted} snapshot(s) measured, ${m.failed} could not be read.`));
+    }
   } finally {
     ui.measuring.delete(c.id);
     redraw();
-  }
-  if (failed) {
-    const el = $('#rp-cap-msg');
-    if (el) mount(el, h('div.banner.warn', `${c.name}: ${counted} snapshot(s) measured, ${failed} could not be read.`));
   }
 }
 
@@ -199,16 +208,17 @@ function backupPolicyText(r) {
 function backupDiskCell(r) {
   if (r.plan.ulm) return tag('in S3', 'grey', 'Archived to S3 by ULM: nothing here measures S3');
   if (r.plan.backupCapacity === null) return amber('not measured · set backupCapacity', 'Elasticsearch cannot say how big a repository is: set backupCapacity on the cluster, e.g. "8TB"');
-  if (r.plan.repoBytes !== null) return diskBar(r.plan.repoBytes, r.plan.backupCapacity, { what: 'Backup repository' });
+  const kept = repoMeasured.get(r.cluster.id);
+  if (r.plan.repoBytes !== null) return h('span', { title: `${REPO_SIZE_INFO}\n${repoMeasuredText(kept)}.` }, diskBar(r.plan.repoBytes, r.plan.backupCapacity, { what: 'Backup repository' }));
   const repos = (r.data && r.data.repos) || [];
   const measuring = ui.measuring.has(r.cluster.id);
   const part = repoMeasureText(repoPartial.get(r.cluster.id), bytes);
   return h('span.rp-measure', amber(part ? `${part} · of ${bytes(r.plan.backupCapacity)}` : `size not measured · of ${bytes(r.plan.backupCapacity)}`,
     part ? (repoMeasureLeft(repoPartial.get(r.cluster.id))
-      ? 'Not every figure the size needs is known: Measure again asks the snapshots not measured yet (at most 60 of a repository a press). Some stay "at least" whatever is asked: see why after the figure'
-      : 'Every snapshot is measured, but the size cannot be proven exact (why after the figure): it is a lower bound') : null),
+      ? `Not every figure the size needs is known (${repoMeasuredText(kept)}): Measure again asks the snapshots not measured yet. Some stay "at least" whatever is asked: see why after the figure`
+      : `${repoMeasuredText(kept)}; it is "at least" for the reason after the figure, which measuring again does not change`) : null),
     ' ', h('button.linkish', { type: 'button', disabled: measuring || !repos.length,
-      title: repos.length ? "Ask each snapshot's size, one call per snapshot, and work out the repository size: per shard, the oldest kept successful snapshot's full size plus what each later one added or still uses — exact only when proven" : 'No repository registered on this cluster',
+      title: repos.length ? `Measure on the server: it asks the snapshots not measured before and works out the ${REPO_SIZE_DEFINITION}` : 'No repository registered on this cluster',
       onclick: () => measureRepos(r.cluster) }, measuring ? 'Measuring…' : part ? 'Measure the rest' : 'Measure'));
 }
 
@@ -256,7 +266,7 @@ export function reportsOf(clusters) {
     const part = repoPartial.get(c.id);
     return volumeReport(c, f.data, state.indices.get(c.id) || [], repoBytes.has(c.id) ? repoBytes.get(c.id) : null,
       { perDayBytes: f.perDay, disk: f.disk, repoAtLeast: part && part.atLeast !== null ? part.atLeast : null,
-        repoWhy: part ? repoMeasureText(part, bytes) : '' });
+        repoWhy: part ? repoMeasureText(part, bytes) : '', repoAt: (repoMeasured.get(c.id) || {}).at });
   });
 }
 

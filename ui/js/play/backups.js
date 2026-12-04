@@ -3,8 +3,8 @@
  * (play/snapshots.js backupState), the good and failed clusters per day, and per cluster the
  * last 14 days (the same days the Snapshots page draws), the age of the last good snapshot
  * against the stale window (snapshotStaleHours, 26 h, the window the snapshot alert uses), the
- * day its data reaches to and the backup size (the last measureRepoBytes result shared through
- * the core). A ULM cluster with SLM not used is its own group, not a missing backup
+ * day its data reaches to and the backup size (the core's figure, measured when a person pressed
+ * Measure, shared through the core). A ULM cluster with SLM not used is its own group, not a missing backup
  * (core/cluster-kind.js); so is a cluster with no repository.
  */
 
@@ -67,14 +67,14 @@ export const phaseKey = (ctx) => String(pageNow(ctx, ctx.clusters.length).index)
 function row(ctx, r, strip) {
   const { c, d, state } = r;
   const repo = ctx.repoSize.get(c.id);
-  // The size as worked out (repoBytesOf); when its snapshot sizes were measured, in its hover.
+  // The core's size (core/volume.js repoSizeOf, shared by Snapshots and Reports); when it was measured, in its hover.
   // Not whole: "at least", as Snapshots › Backup disk says it, never a figure it no longer has.
-  const when = repo && repo.sizesAt ? `Snapshot sizes measured ${ago(repo.sizesAt)}` : '';
+  const when = repo && repo.sizesAt ? `Measured ${ago(repo.sizesAt)}` : '';
   const size = repo && typeof repo.bytes === 'number'
     ? h('span', { title: when }, bytes(repo.bytes))
     : repo && typeof repo.atLeast === 'number'
-      ? h('span', { title: `At least: ${repo.why || 'not every figure the size needs is known, or the size is not proven exact'}; Snapshots › Backup disk says why.${when ? ` ${when}.` : ''}` }, `≥ ${bytes(repo.atLeast)}`)
-      : unknown('not measured', 'Measured on Snapshots › Backup disk, Reports (Measure size) or by the scraper');
+      ? h('span', { title: `At least: ${repo.why || 'not every figure the size needs is known'}; Snapshots › Backup disk says why.${when ? ` ${when}.` : ''}` }, `≥ ${bytes(repo.atLeast)}`)
+      : unknown('not measured', 'Measured only when somebody presses Measure: Snapshots › Backup disk or Reports › Capacity');
   if (state === 'ulm') {
     const k = clusterKind(c);
     return h('div.pl-bkrow', { dataset: { cluster: c.id } }, h('b', c.name), h('span.pl-bkwide', h('span.pl-pill.blue', `ULM${k.ulm.bucket ? ` · s3 ${k.ulm.bucket}` : ''}`),

@@ -168,7 +168,6 @@ impl Core {
                 Ok(None) => none("no cluster to collect, or no data directory"),
                 Err(e) => (None, Some(format!("not known: {e}"))),
             },
-            NextRun::RepoSize => self.repo_size_next_any(),
             NextRun::HostsDaily => match self.hosts_next_at() {
                 Some(t) => (Some(t), None),
                 None => none("not known: the hosts schedule's time does not exist today (a clock change)"),

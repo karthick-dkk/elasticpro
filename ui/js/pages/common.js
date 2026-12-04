@@ -463,24 +463,6 @@ export function diskCell(d, settings, { dataNodes = false, compact = false } = {
       w.known ? h('i.disk-tick', { style: { left: `${Math.min(100, w.high)}%` } }) : null));
 }
 
-/**
- * The status of the snapshot a repo-size cache key names, or '' when it is not known.
- *
- * The cache (lib/idb.js's repoSizeCache) is keyed exactly the way measureRepoBytes
- * (core/volume.js) keys its own in-memory one: `${repoName}/${snapshotId}`. Both pages
- * that measure repository size — Clusters and Volume report — need to ask the same
- * question before persisting an entry ("is this snapshot still running?"), so it is
- * answered once here rather than each parsing the key its own way.
- */
-export function snapshotStatusByKey(data, key) {
-  const slash = key.indexOf('/');
-  if (slash < 0) return '';
-  const repo = key.slice(0, slash), id = key.slice(slash + 1);
-  const list = (data && data.snapshots && data.snapshots[repo]) || [];
-  const s = list.find((x) => x.id === id);
-  return s ? String(s.status || '').toUpperCase() : '';
-}
-
 export function lastSnapshotOf(data) {
   let best = null;
   Object.entries(data.snapshots || {}).forEach(([repo, list]) => {

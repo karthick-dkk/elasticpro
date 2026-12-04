@@ -140,9 +140,6 @@ pub enum NextRun {
     ZabbixSync,
     /// The push timer's `nextAt`.
     ZabbixPush,
-    /// The earliest cluster's next measurement: `repo_size::EVERY_DAYS` after its last
-    /// scheduled one, at its place in the window from 02:00 (`repo_size::next_due`).
-    RepoSize,
 }
 
 /// Requests a job may have in flight at once, per the plan's defaults (PR 4's governor moves
@@ -245,9 +242,9 @@ pub static REGISTRY: [Descriptor; 14] = [
         next_run: NextRun::HostsDaily, priority: Priority::Medium, pausable: true, requests: req(1, 2), report: None, cluster_scoped: true, admin_details: false,
     },
     Descriptor {
-        id: REPO_SIZE, name: "Snapshot size measurement", kind: JobKind::Automatic, owner: Owner::Core,
-        schedule: "every 5 days per cluster, each at its fixed place in the two hours from 02:00 server local time; only snapshots not measured before, at most 300 a cluster a run, one at a time; Measure on Snapshots › Repositories runs one cluster now",
-        next_run: NextRun::RepoSize, priority: Priority::Low, pausable: true, requests: req(1, 1), report: None, cluster_scoped: true, admin_details: false,
+        id: REPO_SIZE, name: "Snapshot size measurement", kind: JobKind::Manual, owner: Owner::Core,
+        schedule: "only when a person presses Measure (Snapshots › Backup disk, Reports › Capacity, or Run now here), never on a timer; only snapshots not measured before, at most 300 a cluster a run, one at a time",
+        next_run: NextRun::OnRequest, priority: Priority::Low, pausable: false, requests: req(1, 1), report: None, cluster_scoped: true, admin_details: false,
     },
     Descriptor {
         id: REPORT_RUN, name: "Report runs", kind: JobKind::Manual, owner: Owner::Worker,
