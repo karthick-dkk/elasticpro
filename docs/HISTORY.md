@@ -182,8 +182,10 @@ refused as malformed (`mapper_parsing_exception`, `document_parsing_exception`,
   unmeasuredSizeIndices, unreadableIndices}}, error, aggregatedAt, totalsAt, writtenAt`, and since 0.3.89
   `unreadableIndices, closedIndices, goneIndices, eventMissingDocs, subMissingDocs`. Sizes are `Day::sizes`
   (`null` while not measured) so a direct reader never takes the dated part for the day.
-- `capacity` (`<prefix>-capacity-YYYY.MM`, `_id` `cluster|day`, day = UTC day of the cluster's
-  scheduled daily run, written after that run only): `dataNodeDiskTotal/Used/Free, dataNodes,
+- `capacity` (`<prefix>-capacity-YYYY.MM`, `_id` `cluster|day`, day = the UTC day of the volume
+  window session's opening, written after that session's scheduled run only — the retry window's
+  when the main one sent none, so in IST a retry document measured about 02:30 UTC on D is filed
+  under D-1; `dataNodeDiskAt` and `writtenAt` carry the real times, docs/JOBS.md): `dataNodeDiskTotal/Used/Free, dataNodes,
   dataNodeDiskAt` (fleet cache `nodes` dataset: rows whose `node.role` has `d s h w c f`, each
   figure from `_cat/allocation` for the node else `_cat/nodes`; any unreadable data node makes
   that sum `null`), `liveRetentionHeldDays` (days from the first day of the record's current run of `live` days to

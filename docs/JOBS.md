@@ -689,6 +689,10 @@ Settings page and the mails' waits alike.
   (`Core::volume_capacity_day`), whichever run sends it: in IST the 03:00 opening is the UTC day
   before and the 08:00 retry is not, so the clock's day would leave the failed run's day without
   one. Its id is the cluster and that day, so a second one for the same day replaces the first.
+  So a document the retry window sends is filed under the UTC day before the one it was measured
+  on: in IST, the session opening 03:00 on D is 21:30 UTC on D-1, and its 08:00 retry measures at
+  about 02:30 UTC on D — under day D-1. Its own times say so: `dataNodeDiskAt` (when the disk
+  figures were read) and `writtenAt` (when it was written) are the real ones, never the day's.
 - **The mails** keep their own schedule and never collect. They wait for each cluster's run in
   today's main window, but never past that window's close, and then send what is held. A mailed
   report sent before the retry window has run (09:00 by default) can carry the newest day not yet
