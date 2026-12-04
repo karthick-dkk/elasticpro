@@ -269,6 +269,9 @@ pub struct DayDigest {
 /// large part, and only the trend and the weekly counts read it).
 pub type Masks = BTreeMap<String, [u32; 2]>;
 
+/// One reading of a line: its log type, state, raw minutes and event time.
+type Reading<'a> = (Option<String>, &'a str, Option<f64>, Option<i64>);
+
 /// Builds a day's digest from its measurement lines, one at a time.
 pub struct DigestBuilder {
     day: NaiveDate,
@@ -316,7 +319,7 @@ impl DigestBuilder {
         let row_type = line.get("log_type").and_then(Value::as_str);
         let row_event = line.get("event_time").and_then(Value::as_i64);
         // Its readings: one per log type when read by log types, else the row itself.
-        let mut readings: Vec<(Option<String>, &str, Option<f64>, Option<i64>)> = vec![];
+        let mut readings: Vec<Reading<'_>> = vec![];
         match line.get("types").and_then(Value::as_array).filter(|t| !t.is_empty()) {
             Some(types) => {
                 for t in types {
@@ -731,6 +734,9 @@ fn days_words(days: &[NaiveDate], of: usize) -> String {
     }
 }
 
+/// A week's By device key: cluster id, device, log type.
+type DeviceKey = (String, String, Option<String>);
+
 /// A week's report: `days[i]` is each cluster's input for the week's i-th day, in the same
 /// cluster order; `measured_week` the devices measured in the week, distinct (`union_count`).
 pub fn week_report(thu: NaiveDate, days: &[Vec<ClusterDay<'_>>], measured_week: u64) -> WeekReport {
@@ -749,7 +755,7 @@ pub fn week_report(thu: NaiveDate, days: &[Vec<ClusterDay<'_>>], measured_week: 
         by_day.extend(r.rows);
     }
     // By device: every device and log type late at least once in the week.
-    let mut dev: BTreeMap<(String, String, Option<String>), (Vec<&Row>, f64, u32)> = BTreeMap::new();
+    let mut dev: BTreeMap<DeviceKey, (Vec<&Row>, f64, u32)> = BTreeMap::new();
     for list in days {
         for c in list {
             for a in &c.digest.late {

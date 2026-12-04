@@ -417,6 +417,7 @@ impl Core {
     }
 
     /// Build one report's file (blocking work in a blocking thread). `scheduled`: by the timer.
+    #[allow(clippy::too_many_arguments)]
     async fn ldr_build(&self, which: Which, period: NaiveDate, list: Vec<LdCluster>, armed: bool, by: &str, scheduled: bool,
                        chosen: Option<Vec<String>>) -> Result<(Vec<u8>, Value), String> {
         let data = self.data_dir().ok_or("no data directory")?.to_path_buf();
