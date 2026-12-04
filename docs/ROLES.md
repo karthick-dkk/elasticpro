@@ -272,3 +272,24 @@ until then the tables show each person's groups as their last sign-in said (`gro
 `zabbix sign-in code issued` now carries `source` (`group` | `zabbixRole`), `via` (the group)
 and `pinned`; `role changed: no access` is the pin; `zabbix role map changed` carries
 `admins_after`; a refused map logs `zabbix role map refused`.
+
+## What a guest may read from a cluster
+
+A guest's `ES` reads go through one allowlist, `auth::guest_may_read`: cluster health with no
+index name in the answer. Anything not named is refused ("the guest role can see cluster health
+only"). Since 0.3.105 it is matched exactly, not as a prefix:
+
+- `/`, `/_cluster/health`, `/_cluster/stats`, `/_cat/health`, `/_cat/nodes`, `/_cat/allocation`,
+  `/_cat/master` — no sub-path (`/_cluster/health/<index>` names the index it asks about);
+- `/_nodes/stats[/<metrics>[/<index metrics>]]` with metrics from `indices, thread_pool, breaker,
+  jvm, fs, os` (index metrics `docs, store, indexing, get, search, merge, refresh, flush,
+  fielddata, query_cache, request_cache, segments`), and `/_nodes/_all/os,thread_pool` — not
+  `/_nodes` itself (settings, process, plugins, addresses) nor `hot_threads`;
+- query parameters only `format, h, v, s, bytes, time, filter_path, human, pretty, local,
+  master_timeout, timeout`, and `level` only as `cluster` — so no `level=indices|shards`, `fields`,
+  `groups` or `wait_for_*`. Parameters are decoded before they are read (`%6Cevel` is `level`).
+- The path must be plain name characters: a `%` escape, `..`, `\` or an empty segment (`//`) is
+  refused, so the check and Elasticsearch read the same path.
+
+The fleet catalogue asks the same function (`Dataset::guest_may_read`): a guest gets the
+`health` and `nodes` datasets and nothing else.
