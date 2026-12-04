@@ -3886,3 +3886,71 @@ td.la-bad { color: var(--critical-ink); font-weight: 600; }
 .la-dayfoot { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; align-items: center; }
 .la-day-modal .modal-foot { flex-wrap: wrap; }
 @media (max-width: 520px) { .la-mrow { grid-template-columns: 46px repeat(31, minmax(0, 1fr)); gap: 1px; } .la-ym { font-size: 10px; white-space: nowrap; } .la-c { height: 12px; } .la-seg { font-size: 0; } }
+
+/* ---------------- Log Delay › Reports (0.3.106, logdelay/reports.js) ---------------- */
+.ldr .ldr-segs { display: flex; flex-wrap: wrap; gap: 4px; margin: 4px 0 8px; }
+.ldr .ldr-segs a[aria-current="page"] { background: var(--surface-3); border-color: var(--border-strong); font-weight: 600; }
+.ldr .ldr-controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 0 0 8px; min-width: 0; }
+.ldr .ldr-ctl-label { font-weight: 600; font-size: 12px; }
+.ldr .ldr-def { flex: 1 1 100%; font-size: 12px; }
+.ldr .ldr-steps { display: inline-flex; flex-wrap: wrap; gap: 2px; }
+.ldr .ldr-steps .btn[aria-pressed="true"], .ldr-bigview .ldr-steps .btn[aria-pressed="true"] { background: var(--surface-3); border-color: var(--border-strong); font-weight: 600; }
+.ldr .ldr-pill { font-size: 12px; padding: 2px 8px; border-radius: 10px; white-space: nowrap; }
+.ldr .ldr-pill-built { background: #e3f4e6; color: #1f7a3a; border: 1px solid #8fd19a; }
+.ldr .ldr-daypick { position: relative; }
+.ldr .ldr-cal { position: absolute; z-index: 30; top: calc(100% + 4px); left: 0; width: 260px; max-width: calc(100vw - 24px); background: var(--surface-0); border: 1px solid var(--border-strong); border-radius: 6px; padding: 8px; box-shadow: 0 6px 18px rgba(0, 0, 0, .14); }
+.ldr .ldr-cal-head, .ldr .ldr-cal-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px; font-size: 12px; }
+.ldr .ldr-cal-foot { margin: 6px 0 0; }
+.ldr .ldr-cal-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 2px; text-align: center; }
+.ldr .ldr-cal-dow { font-size: 11px; color: var(--text-muted); }
+.ldr .ldr-cal-day { position: relative; border: 1px solid transparent; background: none; border-radius: 4px; padding: 4px 0 7px; font-size: 12px; cursor: pointer; color: var(--text-primary); }
+.ldr .ldr-cal-day[data-out="1"] { color: var(--text-muted); }
+.ldr .ldr-cal-day:disabled { opacity: .35; cursor: default; }
+.ldr .ldr-cal-day[data-on="1"] { border-color: #1f7a3a; font-weight: 600; }
+.ldr .ldr-cal-day[data-today="1"] { text-decoration: underline; }
+.ldr .ldr-dot { display: inline-block; width: 5px; height: 5px; border-radius: 50%; background: #3fae5a; }
+.ldr .ldr-cal-day .ldr-dot { position: absolute; left: 50%; bottom: 2px; transform: translateX(-50%); }
+.ldr .ldr-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 8px; margin: 0 0 8px; }
+.ldr .ldr-tile { border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; background: var(--surface-1); min-width: 0; }
+.ldr .ldr-tile-label { font-size: 12px; color: var(--text-secondary); }
+.ldr .ldr-tile-value { font-size: 22px; font-weight: 600; }
+.ldr .ldr-tile-sub { font-size: 11px; }
+.ldr .ldr-tile-delay .ldr-tile-value { color: #3fae5a; }
+.ldr .ldr-tile-crit .ldr-tile-value { color: #2f7fd6; }
+.ldr .card-h { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: baseline; }
+.ldr .card-h .ldr-find, .ldr .card-h .ldr-big, .ldr .card-h label { margin-left: auto; }
+.ldr .ldr-find, .ldr-export .ldr-find, .ldr-bigview .ldr-find { max-width: 100%; min-width: 0; width: 220px; }
+/* Tables fit the page: no sideways scrollbar at any width (tools/fit-check.mjs). */
+.ldr .ldr-table { width: 100%; table-layout: fixed; }
+.ldr .ldr-table th, .ldr .ldr-table td { overflow-wrap: anywhere; word-break: break-word; white-space: normal; }
+.ldr .ldr-table td.ldr-min { font-variant-numeric: tabular-nums; }
+.ldr .ldr-table tr[data-level="critical"] td.ldr-min { color: #2f7fd6; font-weight: 600; }
+.ldr .ldr-table tr[data-level="delay"] td.ldr-min { color: #1f7a3a; font-weight: 600; }
+.ldr .ldr-click { cursor: pointer; }
+.ldr .ldr-click[data-on="1"] { background: var(--surface-2); }
+.ldr .ldr-foot { font-size: 12px; margin: 8px 0; }
+.ldr .ldr-graph-wrap, .ldr-bigview .ldr-graph-wrap { width: 100%; min-width: 0; }
+.ldr-graph { width: 100%; height: auto; display: block; overflow: visible; }
+.ldr-graph .ldr-grid { stroke: var(--border); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.ldr-graph .ldr-axis { font-size: 10px; fill: var(--text-muted); }
+.ldr-graph .ldr-pt { opacity: 0; }
+.ldr-graph .ldr-pt:hover { opacity: 1; }
+.ldr-legend { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; margin-top: 4px; }
+.ldr-legend i { display: inline-block; width: 16px; height: 0; border-top: 4px solid currentColor; vertical-align: middle; margin-right: 4px; }
+.ldr-ticks { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 2px 10px; max-height: 240px; overflow-y: auto; margin: 6px 0; }
+.ldr-tick { display: flex; gap: 6px; align-items: center; min-width: 0; font-size: 12px; }
+.ldr-tick span:first-of-type { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.ldr-export .ldr-choice { display: flex; flex-wrap: wrap; gap: 4px; align-items: baseline; margin: 4px 0; }
+.ldr-export .ldr-pick-btns { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 6px 0; }
+.ldr-bigview .ldr-controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 8px; }
+.modal.ldr-full { max-width: 100vw !important; width: 100vw !important; height: 100vh; max-height: 100vh; border-radius: 0; }
+.modal-overlay:has(.ldr-full) { padding: 0; }
+@media (max-width: 900px) {
+  /* A phone reads each row as a card: the column's name beside its value. */
+  .ldr .ldr-table thead { display: none; }
+  .ldr .ldr-table, .ldr .ldr-table tbody, .ldr .ldr-table tr, .ldr .ldr-table td { display: block; width: 100%; }
+  .ldr .ldr-table tr { border: 1px solid var(--border); border-radius: 6px; margin: 0 0 6px; padding: 4px 8px; }
+  .ldr .ldr-table td { display: flex; gap: 8px; border: 0; padding: 2px 0; text-align: left; }
+  .ldr .ldr-table td::before { content: attr(data-label); flex: 0 0 40%; color: var(--text-muted); font-size: 11px; }
+  .ldr .ldr-find { width: 100%; margin-left: 0; }
+}

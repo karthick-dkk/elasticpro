@@ -3257,7 +3257,7 @@ await go('log-delay');
     const g = (id) => doc.getElementById(id);
     const tabOf = (id) => pane.querySelector(`.ld-tabs a[data-tab="${id}"]`);
     const tabText = [...pane.querySelectorAll('.ld-tabs a')].map((a) => a.textContent.trim()).join('|');
-    ok(tabText === 'Dashboard|Summary|Devices|Live' && !tabOf('watch') && !tabOf('fixes'), `log delay: the tabs read ${tabText} (Live replaces Live Watch and Live logs)`);
+    ok(tabText === 'Dashboard|Summary|Devices|Live|Reports' && !tabOf('watch') && !tabOf('fixes'), `log delay: the tabs read ${tabText} (Live replaces Live Watch and Live logs)`);
     // Everything the page sends, recorded on its way to the bridge.
     const realFetch = globalThis.fetch;
     const sent = [];
@@ -3464,6 +3464,164 @@ await go('log-delay');
     `the cluster's own reason should survive, got "${thrown.error}"`);
   ok(thrown.missing.length === 0,
     'an unasked cluster must not claim fields are missing — it does not know');
+}
+
+/* ---------- Log Delay › Reports (0.3.106): pressed; every figure the core's, unknown never zero ---------- */
+
+await go('log-delay');
+{
+  const pane = doc.getElementById('view');
+  const g = (id) => doc.getElementById(id);
+  const q = (sel) => pane.querySelector(sel);
+  const cl = config.clusters;
+  const realFetch = globalThis.fetch;
+  const lsent = [];
+  // Two days back (IST): pickable on the calendar whatever day the check runs.
+  const B2 = new Date(Date.now() + 330 * 60_000 - 2 * 86_400_000).toISOString().slice(0, 10);
+  const built = new Set([B2]);
+  const row = (over) => ({ day: '2026-12-03', date: '03-12-2026', cluster: cl[0].id, clusterName: 'Alpha', company: null, branch: 'DC1', logType: 'syslog', zone: 'UTC',
+    deviceIp: '10.0.0.1', srcHostname: 'pci-app', device: 'linux', deviceStatus: 'Low', delayMin: 330.059, level: 'critical', otherTz: true,
+    eventCreated: '2026-12-03 14:07:31', readingsLate: 3, readings: 3, beforeFields: false, ...over });
+  const rows = [row({}), row({ srcHostname: 'fw-edge-01', delayMin: 42.5, level: 'delay', otherTz: false, zone: '5.30 IST', company: 'Acme' })];
+  const nm = [{ cluster: cl[1].id, name: 'Beta', when: 'all day', days: ['2026-12-03'], tries: 3, failed: 3, reason: 'connection refused', code: 'unreachable', todo: { label: 'Edit cluster', text: 'check its address', page: 'settings' } }];
+  const per = [{ cluster: cl[0].id, name: 'Alpha', measured: true, lateRows: 2, devicesLate: 2 }, { cluster: cl[1].id, name: 'Beta', measured: false, lateRows: 0, devicesLate: 0 }];
+  const tiles = { devicesLate: 2, devicesMeasured: 40, delay: 1, critical: 1, criticalOtherTz: 1, clustersMeasured: 1, clusters: 2 };
+  const pctOf = (late, measured) => ({ late, measured, pct: measured ? Math.round((1000 * late) / measured) / 10 : null });
+  const tableRow = (id, name, today) => ({ id, name, devices: today.measured || null, h2: pctOf(0, 0), h6: today, h12: today, today, yesterday: pctOf(1, 40), week: today, lastWeek: pctOf(0, 0), trend: 'rising', days: [null, 1, 2, 2, 3, 3, 4, today.pct] });
+  const answer = (b) => {
+    if (b.type === 'LOGDELAY_REPORT_DAY') {
+      const day = b.day || '2026-12-03';
+      return { ok: true, day, date: day.split('-').reverse().join('-'), tiles, rows: rows.map((r) => ({ ...r, day })), rowsTotal: 2, notMeasured: nm, perCluster: per, linesBeforeFields: 12,
+        built: built.has(day) ? { id: 'k1', at: Date.parse('2026-12-04T19:30:00Z'), by: 'ann', scheduled: false } : null, builtPeriods: [...built], today: '2026-12-04', settled: true };
+    }
+    if (b.type === 'LOGDELAY_REPORT_WEEK') {
+      const week = b.week || '2026-11-26';
+      const days = Array.from({ length: 7 }, (_, i) => ({ day: `d${i}`, date: '', label: `D${i}`, devicesLate: i, delay: i, critical: i % 2, clustersMeasured: i === 3 ? 0 : 1, notMeasured: i === 3 ? ['Beta'] : [] }));
+      return { ok: true, week, label: '26 Nov – 2 Dec', from: '', to: '', tiles, days, byDay: rows, byDevice: [{ ...rows[0], daysLate: 7, weekAvg: 329.9, highest: 330.059, highestOn: 'Thu 26 Nov', highestDate: '26-11-2026' }],
+        rowsTotal: 2, devicesTotal: 1, notMeasured: nm, perCluster: per, linesBeforeFields: 0, built: null, builtPeriods: [], today: '2026-12-04', settled: true };
+    }
+    if (b.type === 'LOGDELAY_TREND') {
+      const table = [tableRow(cl[0].id, 'Alpha', pctOf(3, 40)), tableRow(cl[1].id, 'Beta', pctOf(0, 0))];
+      const points = [{ from: 1, to: 2, label: 'P1' }, { from: 2, to: 3, label: 'P2' }, { from: 3, to: 4, label: 'P3' }];
+      const ids = b.series && b.series.length ? b.series : [cl[0].id];
+      return { ok: true, at: Date.parse('2026-12-04T10:00:00Z'), step: b.step, days: b.days, table, pending: 0,
+        series: { step: b.step, points, clusters: ids.map((id) => ({ id, name: id === cl[0].id ? 'Alpha' : 'Beta', values: [pctOf(1, 10), null, pctOf(2, 10)] })) },
+        detail: b.detail ? { id: b.detail, name: 'Alpha', row: table[0], topToday: rows, lateToday: 2 } : null };
+    }
+    if (b.type === 'LOGDELAY_REPORT_LIST') {
+      return { ok: true, keepDays: 90, schedules: { datewise: { hosted: true, paused: false, nextAt: Date.parse('2026-12-04T19:30:00Z'), mail: 'to the log delay report’s 2 recipients' }, weekly: { hosted: true, paused: false, nextAt: null, mail: 'x' } },
+        reports: [{ id: 'k1', kind: 'datewise', period: '2026-12-02', label: '02-12-2026', builtAt: 5, by: 'ann', scheduled: false, clusters: [cl[0].id], rows: 2, fileKept: true, mayDownload: true },
+          { id: 'k0', kind: 'weekly', period: '2026-09-03', label: 'x', builtAt: 4, by: '(schedule)', scheduled: true, clusters: [cl[0].id], rows: 9, fileKept: false, mayDownload: true,
+            mail: { at: 4, ok: true, to: 2, error: null } }] };
+    }
+    if (b.type === 'LOGDELAY_REPORT_GENERATE') { built.add(b.day || b.week); return { ok: true, report: { label: '03-12-2026' } }; }
+    if (b.type === 'LOGDELAY_REPORT_XLSX') return { ok: true, name: `ldr-${b.report}.xlsx`, mime: 'application/octet-stream', bytes: 3, base64: 'YWJj' };
+    if (b.type === 'LOGDELAY_REPORT_FILE') return { ok: true, name: 'kept.xlsx', mime: 'application/octet-stream', bytes: 3, base64: 'YWJj' };
+    return { ok: false, kind: 'bad_message' };
+  };
+  globalThis.fetch = async (input, init) => {
+    let body = null;
+    try { body = init && init.body ? JSON.parse(init.body) : null; } catch (_) { body = null; }
+    if (body && /^LOGDELAY_REPORT_|^LOGDELAY_TREND$/.test(body.type)) { lsent.push(body); return stubReply(answer(body)); }
+    if (body && body.type === 'REPORT_JOBS') {
+      return stubReply({ ok: true, jobs: [{ id: 'j1', report: 'log_delay', status: 'done', file: { name: 'h.xlsx', bytes: 3 }, fileKept: false, by: '(schedule)', endedAt: 3, period: { label: '4 Dec 10:00' } },
+        { id: 'j2', report: 'log_delay', status: 'done', file: { name: 'h2.xlsx', bytes: 3 }, by: 'ann', endedAt: 2, period: { label: '4 Dec 09:00' } }] });
+    }
+    return realFetch(input, init);
+  };
+  const last = (t) => lsent.filter((m) => m.type === t).at(-1);
+  try {
+    const tabText = [...pane.querySelectorAll('.ld-tabs a')].map((a) => a.textContent.trim()).join('|');
+    ok(tabText === 'Dashboard|Summary|Devices|Live|Reports', `reports: the tabs read ${tabText}`);
+    location.hash = '#/log-delay/reports';
+    await waitFor(() => q('.ldr [data-ldr="rows"] tbody tr'), 'reports: Date-wise did not draw its rows');
+    ok(!q('.ld-bar .ld-tools-range') && !q('.ld-bar-right .ld-fetch, .ld-bar-right [data-ld="fetch"]'), 'reports: the boards’ range or Fetch now shows on Reports');
+    const heads = [...q('.ldr [data-ldr="rows"] thead tr').children].map((t) => t.textContent);
+    ok(heads.join('|') === 'Date (IST)|company|branch|log_type|zone|device_ip|src_hostname|device|device_status|delay_min|event_created (IST)', `reports: the columns read ${heads.join(' · ')}`);
+    const first = q('.ldr [data-ldr="rows"] tbody tr');
+    ok(/330\.059/.test(first.textContent) && /—/.test(first.textContent), `reports: the raw minutes or the "—" for a field not in the logs is missing (${first.textContent})`);
+    const sections = [...pane.querySelectorAll('.ldr > section, .ldr > p.ldr-foot')];
+    const nmAt = sections.findIndex((s) => s.dataset.ldr === 'not-measured');
+    ok(nmAt === sections.length - 2 && /3 of 3/.test(sections[nmAt].textContent) && /connection refused/.test(sections[nmAt].textContent),
+      'reports: the clusters with no reading are not listed at the end, with their tries and reason');
+    ok(!/Beta/.test(q('.ldr [data-ldr="rows"]').textContent), 'reports: a cluster with no reading shows as rows');
+    ok(/raw minutes/.test(q('.ldr-foot').textContent) && /12 readings were stored before/.test(q('.ldr-foot').textContent), 'reports: the footnote does not say raw minutes, or the readings before the fields');
+    ok(q('.ldr-pill').dataset.built === '0', 'reports: an unbuilt day shows as built');
+    // The calendar: a dot on a built day; a day pressed is asked for.
+    press(q('[data-ldr="day"]')); await settleFor(100);
+    const dot = q(`.ldr-cal-day[data-day="${B2}"]`);
+    ok(dot && dot.dataset.built === '1' && dot.querySelector('.ldr-dot'), 'reports: the calendar has no dot on a built day');
+    if (dot && !dot.disabled) {
+      press(dot);
+      await waitFor(() => last('LOGDELAY_REPORT_DAY') && last('LOGDELAY_REPORT_DAY').day === B2 && q('.ldr-pill[data-built="1"]'), 'reports: picking a built day did not ask for it, or show the built pill');
+      ok(/Built .* IST/.test(q('.ldr-pill').textContent), `reports: the built pill reads ${q('.ldr-pill').textContent}`);
+    }
+    // + Generate new report: built for the day on screen; the pill turns green after.
+    const dayNow = (last('LOGDELAY_REPORT_DAY') || {}).day;
+    press(q('[data-ldr="generate"]'));
+    await waitFor(() => last('LOGDELAY_REPORT_GENERATE'), 'reports: Generate sent nothing');
+    ok(last('LOGDELAY_REPORT_GENERATE').report === 'datewise' && last('LOGDELAY_REPORT_GENERATE').day === dayNow, 'reports: Generate built another day');
+    // .xlsx asks first: Specific clusters, one ticked, one file.
+    press(q('[data-ldr="xlsx"]'));
+    await waitFor(() => doc.querySelector('.ldr-export'), 'reports: .xlsx did not ask first');
+    const dlg = doc.querySelector('.ldr-export');
+    const tick = dlg.querySelector('.ldr-ticks input[type="checkbox"]');
+    tick.checked = true; tick.dispatchEvent(new window.Event('change', { bubbles: true }));
+    const before = files.length;
+    press(dlg.querySelector('[data-ldr="download"]'));
+    await waitFor(() => last('LOGDELAY_REPORT_XLSX'), 'reports: Download sent nothing');
+    const x = last('LOGDELAY_REPORT_XLSX');
+    ok(x.report === 'datewise' && Array.isArray(x.clusterIds) && x.clusterIds.length === 1 && x.clusterIds[0] === cl[0].id, `reports: the export asked ${JSON.stringify(x)}`);
+    await settleFor(100);
+    ok(files.length === before + 1 && files.at(-1).name === 'ldr-datewise.xlsx', 'reports: no .xlsx was saved');
+    ok(!doc.querySelector('.ldr-export'), 'reports: the export dialog stayed open');
+    // Weekly: the graph in the owner's colours and weight; By device; a day with no reading is a gap.
+    location.hash = '#/log-delay/reports/weekly';
+    await waitFor(() => q('.ldr [data-ldr="by-device"]'), 'reports: Weekly did not draw');
+    const lines = [...pane.querySelectorAll('.ldr-graph polyline')];
+    ok(lines.length >= 2 && lines.every((l) => l.getAttribute('stroke-width') === '4' && l.getAttribute('stroke-linejoin') === 'round'), 'reports: the lines are not bold with round joins');
+    ok(lines.some((l) => l.getAttribute('stroke') === '#3fae5a') && lines.some((l) => l.getAttribute('stroke') === '#2f7fd6'), 'reports: Delay is not #3fae5a or Critical not #2f7fd6');
+    ok(lines.filter((l) => l.getAttribute('stroke') === '#3fae5a').length === 2, 'reports: a day with no reading was drawn as zero, not a gap');
+    ok(/7 of 7/.test(q('[data-ldr="by-device"]').textContent), 'reports: By device has no days late');
+    // ⤢ on the weekly graph opens the bigger view.
+    press(q('.ldr-graph-card [data-ldr="big"]'));
+    await waitFor(() => doc.querySelector('.ldr-bigview'), 'reports: ⤢ did not open the bigger view');
+    press(doc.querySelector('.ldr-bigview .modal-foot .btn')); await settleFor(80);
+    // Trend: steps asked as pressed; no data is never 0 %; a cluster's details; the big view's tick limit.
+    location.hash = '#/log-delay/reports/trend';
+    await waitFor(() => q('[data-ldr="trend-table"] tbody tr'), 'reports: Trend did not draw');
+    ok(/no data/.test(q('[data-ldr="trend-table"] tbody tr[data-cluster="' + cl[1].id + '"]').textContent), 'reports: a window with nothing measured is not "no data"');
+    press(q('.ldr-steps [data-step="6h"]'));
+    await waitFor(() => last('LOGDELAY_TREND') && last('LOGDELAY_TREND').step === '6h', 'reports: the 6 h step was not asked for');
+    press(q(`[data-ldr="trend-table"] tbody tr[data-cluster="${cl[0].id}"]`));
+    await waitFor(() => q('[data-ldr="detail"]'), 'reports: a cluster pressed opened no details');
+    ok(last('LOGDELAY_TREND').detail === cl[0].id && /pci-app/.test(q('[data-ldr="detail"]').textContent), 'reports: the details do not list the top devices');
+    press(q('[data-ldr="trend-table"] [data-ldr="big"]'));
+    await waitFor(() => doc.querySelector('.ldr-bigview .ldr-ticks input'), 'reports: the trend’s bigger view has no cluster list');
+    const bv = doc.querySelector('.ldr-bigview');
+    const range = [...bv.querySelectorAll('.ldr-steps .btn')].find((b) => b.textContent === '90 d');
+    press(range);
+    await waitFor(() => last('LOGDELAY_TREND').days === 90, 'reports: the bigger view did not ask 90 days');
+    const full = [...bv.querySelectorAll('.btn')].find((b) => b.textContent === '⛶');
+    press(full); await settleFor(50);
+    ok(bv.classList.contains('ldr-full'), 'reports: full screen did nothing');
+    press(bv.querySelector('.modal-foot .btn')); await settleFor(80);
+    // All reports: a file no longer kept gets no Download, the hourly report's too (fileKept false).
+    location.hash = '#/log-delay/reports/all';
+    await waitFor(() => q('[data-ldr="kept"] tbody tr'), 'reports: All reports did not draw');
+    const kept = [...pane.querySelectorAll('[data-ldr="kept"] tbody tr')];
+    ok(kept.length === 4, `reports: ${kept.length} built reports listed, expected 4`);
+    ok(kept.filter((r) => r.querySelector('[data-ldr="file"]')).length === 2, 'reports: a file no longer kept has a Download');
+    ok(kept.filter((r) => r.querySelector('[data-ldr="gone"]')).length === 2, 'reports: a file no longer kept is not said so');
+    const dl = kept.find((r) => /Date-wise/.test(r.textContent)).querySelector('[data-ldr="file"]');
+    press(dl);
+    await waitFor(() => last('LOGDELAY_REPORT_FILE'), 'reports: .xlsx of a kept file asked nothing');
+    ok(last('LOGDELAY_REPORT_FILE').id === 'k1', 'reports: the wrong file was asked for');
+  } finally {
+    globalThis.fetch = realFetch;
+    location.hash = '#/log-delay';
+    await settleFor(200);
+  }
 }
 
 /* ------------- an alert hands over the cluster, not just the page ------------- */
