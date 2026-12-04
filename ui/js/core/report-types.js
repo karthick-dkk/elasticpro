@@ -226,6 +226,12 @@ export function notFinalBannerText(days) {
   return `Not final: ${parts.join(' ')}`;
 }
 
+/** "2026-11-01, 2026-11-02: final (read by an older version; …)": held final days an older version collected. '' when none. */
+export function olderReadText(days) {
+  const list = (Array.isArray(days) ? days : []).filter((d) => d && d.finalNote);
+  return list.length ? `${list.map((d) => d.day).join(', ')}: ${list[0].finalNote}.` : '';
+}
+
 /** A HOSTS_QUERY reply as the view reads it; every missing figure stays null. */
 export function hostsOf(res) {
   const t = (res && res.totals) || {};
@@ -235,6 +241,8 @@ export function hostsOf(res) {
     notes: asList(d.notes), failed: d.failed ? String(d.failed) : null, collecting: !!d.collecting,
     // False only when the core says so: an older one says nothing about it.
     notFinal: !!d.held && d.final === false, readAt: num(d.readAt), notFinalWhy: notFinalWhyOf(d), notFinalCause: notFinalCauseOf(d),
+    // A held final day an older version collected: the core's words (`finalNote`), no copy here.
+    finalNote: d.held && d.final === true && d.readByOlder === true && typeof d.finalNote === 'string' ? d.finalNote : null,
   }));
   const fill = (res && res.fill) || {};
   return {
@@ -255,6 +263,7 @@ export function hostsOf(res) {
     incompleteDays: res && Array.isArray(res.incompleteDays) ? res.incompleteDays : days.filter((d) => d.incomplete).map((d) => d.day),
     failedDays: days.filter((d) => !d.held && d.failed),
     notFinalDays: days.filter((d) => d.notFinal),
+    olderDays: days.filter((d) => d.finalNote),
     collectingDays: days.filter((d) => !d.held && d.collecting),
     days,
     fill: { clientId: fill.clientId ?? null, branchDefault: fill.branchDefault ?? null },

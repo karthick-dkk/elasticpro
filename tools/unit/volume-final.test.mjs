@@ -19,6 +19,7 @@ const V = await import(pathToFileURL(path.join(ROOT, 'ui/js/core/volume-daily.js
 
 const TODAY = '2026-12-03';
 const READ = Date.parse('2026-11-21T06:00:00Z');
+const OLDER = 'final (read by an older version; whether every index was read is not recorded)';
 const status = (d) => V.dayStatus({ day: '2026-11-20', eventBytes: 100, docs: 10, indices: 2, readAt: READ, ...d }, { today: TODAY });
 
 test('documents without event_logsize: final, said plainly, never "incomplete"', () => {
@@ -76,12 +77,13 @@ test('the Reports daily CSV says the same as the table', () => {
 });
 
 test('a final day an older version read: final, and says whether every index was read is not recorded', () => {
-  const s = status({ final: true, readByOlder: true, notes: ['read by an older version; whether every index was read is not recorded'] });
-  assert.deepEqual([s.text, s.kind], ['final (read by an older version; whether every index was read is not recorded)', 'ok']);
-  assert.equal(s.text, V.READ_BY_OLDER_TEXT);
+  // The words are the core's (`finalNote`): the page keeps no copy of them.
+  const s = status({ final: true, readByOlder: true, finalNote: OLDER, notes: ['read by an older version; whether every index was read is not recorded'] });
+  assert.deepEqual([s.text, s.kind], [OLDER, 'ok']);
+  assert.equal(V.READ_BY_OLDER_TEXT, undefined, 'no copy in the page');
   assert.equal(status({ final: true }).text, 'final', 'a day this version read whole');
   // Documents without event_logsize are said beside it, as on any final day.
-  assert.equal(status({ final: true, readByOlder: true, docs: 10, eventMissingDocs: 3 }).text, `${V.READ_BY_OLDER_TEXT} · 3 documents have no event_logsize`);
+  assert.equal(status({ final: true, readByOlder: true, finalNote: OLDER, docs: 10, eventMissingDocs: 3 }).text, `${OLDER} · 3 documents have no event_logsize`);
 });
 
 test('indices deleted before the day is over by 24 hours: said on any day, today too, in the core\'s one wording, never "deleted before the final read"', () => {
@@ -107,4 +109,19 @@ test('Capacity\'s per-day rate says when days of its window are not final, as th
   assert.match(shown.title || '', /2 days not final in the last 7 days/);
   const whole = def.cell(row(0));
   assert.doesNotMatch(typeof whole === 'string' ? whole : whole.textContent, /not final/);
+});
+
+test('Capacity\'s CSV carries the same "not final" marker as its cell', async () => {
+  const CAP = await import(pathToFileURL(path.join(ROOT, 'ui/js/reports/capacity.js')).href);
+  const def = CAP.capacityDefs().find((d) => d.key === 'perDay');
+  const row = (perDayNotFinal) => ({ record: {}, perDayNotFinal, plan: { perDay: 1024 ** 3 } });
+  assert.match(String(def.csv(row(2))), /not final/);
+  assert.doesNotMatch(String(def.csv(row(0))), /not final/);
+});
+
+test('a final day an older version read with indices it could not read stays a warning', () => {
+  const s = status({ final: true, readByOlder: true, finalNote: OLDER, indices: 3, unreadableIndices: 1 });
+  assert.equal(s.kind, 'warn');
+  assert.equal(s.text, `${OLDER} · 1 of 3 indices unreadable when read`);
+  assert.equal(status({ final: true, readByOlder: true, finalNote: OLDER, indices: 3 }).kind, 'ok');
 });

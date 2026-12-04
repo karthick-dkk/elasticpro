@@ -131,3 +131,14 @@ test('a Volume by host day not final says why when its read fell short (the dail
   assert.doesNotMatch(text.split('2026-11-04')[1].split('.')[0], /read once more/);
   assert.equal(T.notFinalBannerText([]), '');
 });
+
+test('a held final day an older version collected is said in the core\'s words, beside the not-final banner', () => {
+  const note = 'final (read by an older version; whether every index was read is not recorded)';
+  const r = T.hostsOf({ ok: true, days: [
+    { day: '2026-11-01', held: true, final: true, readByOlder: true, finalNote: note },
+    { day: '2026-11-02', held: true, final: true, readByOlder: false, finalNote: null },
+  ] });
+  assert.deepEqual(r.olderDays.map((d) => d.day), ['2026-11-01']);
+  assert.equal(T.olderReadText(r.olderDays), `2026-11-01: ${note}.`);
+  assert.equal(T.olderReadText([]), '');
+});

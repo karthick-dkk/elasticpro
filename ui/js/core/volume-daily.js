@@ -642,8 +642,6 @@ export function dayStatus(d, { today = utcDay() } = {}) {
   return del ? { ...s, text: `${s.text} · ${del}` } : s;
 }
 
-/** The final status of a day an older version read (core `READ_BY_OLDER`). */
-export const READ_BY_OLDER_TEXT = 'final (read by an older version; whether every index was read is not recorded)';
 
 /**
  * "2 indices of this day were deleted (04 Dec 14:05 server time)": indices of a day deleted while
@@ -661,7 +659,7 @@ function statusOf(d, today) {
   const notes = notesOf(d);
   const title = notes.join('\n') || err;
   if (d.final === false) {
-    if (d.live === false || count(d.goneBeforeFinal) > 0 || /went before|deleted before the final read/.test(err)) {
+    if (d.notFinalCause === 'gone' || d.live === false || count(d.goneBeforeFinal) > 0) {
       const at = readAtText(d.readAt ?? d.aggregatedAt ?? d.totalsAt);
       return { text: `not final · indices deleted before the final read${at ? ` (last read ${at})` : ''}`, kind: 'warn', title };
     }
@@ -680,7 +678,13 @@ function statusOf(d, today) {
   }
   if (eventBytesOf(d) === null) return { text: 'not measured', kind: 'na', title: notes.join('\n') || 'No event_logsize for this day: the field is not in the mapping.' };
   const missing = missingFieldText(d);
-  if (d.readByOlder === true) return { text: `${READ_BY_OLDER_TEXT}${missing ? ` · ${missing}` : ''}`, kind: 'ok', title };
+  if (d.readByOlder === true) {
+    // The core's words (`finalNote`). One that also lacked indices when it was read stays a warning.
+    const unreadable = count(d.unreadableIndices);
+    const lacked = unreadable > 0 ? `${unreadable} of ${count(d.indices)} ${count(d.indices) === 1 ? 'index' : 'indices'} unreadable when read` : '';
+    const text = [typeof d.finalNote === 'string' ? d.finalNote : 'final', lacked, missing].filter(Boolean).join(' · ');
+    return { text, kind: lacked ? 'warn' : 'ok', title };
+  }
   if (missing) return { text: `final · ${missing}`, kind: 'ok', title };
   return notes.length ? { text: 'final · note', kind: 'ok', title } : { text: 'final', kind: 'ok' };
 }

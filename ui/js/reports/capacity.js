@@ -128,7 +128,9 @@ export function capacityDefs(rows = []) {
     { key: 'perDay', label: 'Per day', num: true, title: `event_logsize per day, ${RATE_DAYS}-day average`,
       cell: (r) => (r.plan.perDay === null ? waitingSize(r) : r.perDayNotFinal > 0
         ? h('span', { title: `${notFinalText(r.perDayNotFinal)} in the last ${RATE_DAYS} days` }, bytes(r.plan.perDay), ' ', muted('not final'))
-        : bytes(r.plan.perDay)), csv: (r) => gbCell(r.plan.perDay), csvLabel: gb },
+        : bytes(r.plan.perDay)),
+      // The same marker as the cell: a rate over days not all final says so in the file too.
+      csv: (r) => (r.plan.perDay !== null && r.perDayNotFinal > 0 ? `${gbCell(r.plan.perDay)} not final` : gbCell(r.plan.perDay)), csvLabel: gb },
     { key: 'buffered', label: bufferLabel(rows), num: true, title: 'Per day × (1 + volumeHeadroomPercent ÷ 100)',
       cell: (r) => (r.plan.buffered === null ? waitingSize(r) : h('span', { title: `+${r.plan.headroomPercent}%` }, bytes(r.plan.buffered))),
       csv: (r) => gbCell(r.plan.buffered), csvLabel: gb },
