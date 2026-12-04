@@ -191,11 +191,44 @@ const GUEST_NODE_INFO: &[&str] = &["os", "thread_pool"];
 
 /// The query parameters a guest may send: output format and trimming only. Nothing that
 /// turns on per-index or per-shard output (`level=indices|shards`, `fields`, `groups`, …)
-/// or waits on the cluster; `level` only as `cluster`.
+/// or waits on the cluster; `level` only as `cluster`; `h` only on a `_cat` list, with that
+/// list's own columns (`guest_columns`).
 const GUEST_PARAMS: &[&str] = &[
     "format", "h", "v", "s", "bytes", "time", "filter_path", "human", "pretty", "local",
     "master_timeout", "timeout", "level",
 ];
+
+/// The `_cat/nodes` columns a guest may ask for by `h=`: what the Nodes dataset itself asks
+/// (fleet/catalogue.rs `NODE_COLS`, and ui/js/core/es.js `nodes()`: `id`, `ip`, `version` and
+/// `jdk` among them, an existing design) and plain figures. Never `*`, `port`, `http_address`,
+/// `pid`, `build` or any other address or process column.
+const GUEST_CAT_NODES_COLS: &[&str] = &[
+    "id", "name", "ip", "version", "jdk", "node.role", "master",
+    "heap.percent", "heap.current", "heap.max", "ram.percent", "ram.current", "ram.max", "cpu",
+    "load_1m", "load_5m", "load_15m", "disk.used", "disk.avail", "disk.total", "disk.used_percent", "uptime",
+];
+/// `_cat/allocation` by `h=`: the figures and the node's name.
+const GUEST_CAT_ALLOCATION_COLS: &[&str] = &[
+    "shards", "disk.indices", "disk.used", "disk.avail", "disk.total", "disk.percent", "node", "node.role",
+];
+/// `_cat/master` by `h=`: the master's id and name.
+const GUEST_CAT_MASTER_COLS: &[&str] = &["id", "node"];
+/// `_cat/health` by `h=`: the cluster's figures.
+const GUEST_CAT_HEALTH_COLS: &[&str] = &[
+    "epoch", "timestamp", "cluster", "status", "node.total", "node.data", "shards", "pri", "relo",
+    "init", "unassign", "pending_tasks", "max_task_wait_time", "active_shards_percent",
+];
+
+/// The columns `h=` may name on this path; `None` where `h` is not a guest's at all.
+fn guest_columns(bare: &str) -> Option<&'static [&'static str]> {
+    match bare {
+        "/_cat/nodes" => Some(GUEST_CAT_NODES_COLS),
+        "/_cat/allocation" => Some(GUEST_CAT_ALLOCATION_COLS),
+        "/_cat/master" => Some(GUEST_CAT_MASTER_COLS),
+        "/_cat/health" => Some(GUEST_CAT_HEALTH_COLS),
+        _ => None,
+    }
+}
 
 /// The guest rule before 0.3.105: an allowlist entry exactly or as a path prefix, any query.
 /// Kept only for the test that shows what it let through (index names under
@@ -253,7 +286,8 @@ fn all_in(list: &str, allowed: &[&str]) -> bool {
 /// matched, exactly, against the list. The query may hold no `;` or `#`, raw or escaped
 /// (Elasticsearch 7 reads `;` as a separator too, so `pretty=true;level=indices` would carry a
 /// second parameter past a split on `&`). Every parameter is decoded and must be one of
-/// `GUEST_PARAMS`, its value only `[A-Za-z0-9_.,*:-]`, `level` only `cluster`.
+/// `GUEST_PARAMS`, its value only `[A-Za-z0-9_.,*:-]`, `level` only `cluster`, `h` only the
+/// columns of that `_cat` list.
 pub fn guest_may_read(path: &str) -> bool {
     let (raw, query) = match path.split_once('?') {
         Some((p, q)) => (p, Some(q)),
@@ -289,7 +323,14 @@ pub fn guest_may_read(path: &str) -> bool {
     query.split('&').filter(|kv| !kv.is_empty()).all(|kv| {
         let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
         let (Some(k), Some(v)) = (percent_decode(k), percent_decode(v)) else { return false };
-        GUEST_PARAMS.contains(&k.as_str()) && value_ok(&v) && (k != "level" || v == "cluster")
+        if !GUEST_PARAMS.contains(&k.as_str()) || !value_ok(&v) {
+            return false;
+        }
+        match k.as_str() {
+            "level" => v == "cluster",
+            "h" => guest_columns(bare).is_some_and(|cols| all_in(&v, cols)),
+            _ => true,
+        }
     })
 }
 
@@ -3173,6 +3214,12 @@ mod tests {
             "/_nodes/stats/%69ndices", "//_cluster/health", "/_cluster//health", "/_nodes//stats",
             "/_cat//nodes", "/_cat/nodes/../indices", "_cluster/health", "/_cluster/health#x", "/_cat/nodes\\..\\indices",
             "/_cat/allocation/node-1", "/_cat/health?bogus=1", "/_cluster/health?pretty=%ZZ",
+            // `h` names only that list's own columns
+            "/_cat/nodes?h=*", "/_cat/nodes?h=name,*", "/_cat/nodes?h=ip,http_address,port,pid,version,jdk,build",
+            "/_cat/nodes?h=name,port", "/_cat/nodes?h=name,http_address", "/_cat/nodes?h=pid", "/_cat/nodes?h=build",
+            "/_cat/nodes?h=heap*", "/_cat/nodes?h=n,i", "/_cat/nodes?h=name%2Cport", "/_cat/nodes?h=",
+            "/_cat/allocation?h=host,ip", "/_cat/allocation?h=node,ip", "/_cat/master?h=host", "/_cat/master?h=ip",
+            "/_cat/health?h=status,host", "/_cluster/health?h=status", "/_nodes/stats/fs?h=name",
             // a `;` carries a second parameter past a split on `&` (Elasticsearch 7 reads it as one)
             "/_cluster/health?pretty=true;level=indices", "/_nodes/stats/indices?human=1;level=shards",
             "/_cluster/health?pretty=true%3Blevel=indices", "/_cluster/health?pretty#level=indices",
@@ -3190,6 +3237,9 @@ mod tests {
             "/_cluster/health?filter_path=status,initializing_shards,relocating_shards,unassigned_shards",
             "/_cluster/stats?filter_path=indices.docs,indices.store,nodes.count,nodes.jvm.mem,nodes.os.mem,nodes.fs",
             "/_cat/health?v", "/_cat/master?format=json", "/_cat/allocation?v&s=disk.percent:desc&bytes=gb",
+            "/_cat/master?h=id,node", "/_cat/allocation?h=node,disk.percent,shards", "/_cat/health?h=cluster,status,active_shards_percent",
+            "/_cat/nodes?v&h=name,ip,node.role,master,uptime", "/_cat/nodes?v&h=name,node.role,master,heap.percent,ram.percent,cpu,load_1m,disk.used_percent",
+            "/_cat/nodes?format=json&bytes=b&h=id%2Cname%2Cip%2Cversion%2Cjdk%2Cnode.role%2Cmaster%2Cheap.percent%2Cheap.current%2Cheap.max%2Cram.percent%2Ccpu%2Cload_1m%2Cload_5m%2Cdisk.used%2Cdisk.avail%2Cdisk.total%2Cdisk.used_percent%2Cuptime",
             "/_cat/nodes?format=json&bytes=b&h=id%2Cname%2Cip", "/_cat/nodes?v&h=name,heap.percent,heap.max,ram.percent,cpu&s=heap.percent:desc",
             "/_nodes/stats/fs", "/_nodes/stats/jvm,fs,os?human",
             // the circuit-breaker playbook's request (ui/js/core/alert-playbooks.js)
