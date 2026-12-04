@@ -109,7 +109,6 @@ test('the hover view: every box, card, section and column shown by default excep
   assert.deepEqual(V.detailShown(p, 'sections').map((x) => x.id), ['repo', 'nodes']);
   assert.ok(!V.detailShown(p, 'nodes').some((x) => x.id === 'id'), 'the node id starts hidden');
   assert.equal(V.detailItems(p, 'repo')[0].fixed, true, 'the repository name is the row');
-  assert.equal(V.expandByDefault(p), false);
 });
 
 test('hide a tile, a section and a column; the name columns stay; reset clears it all', () => {
@@ -117,27 +116,22 @@ test('hide a tile, a section and a column; the name columns stay; reset clears i
   p = V.setDetailShown(p, 'sections', 'nodes', false);
   p = V.setDetailShown(p, 'nodes', 'id', true);
   p = V.setDetailShown(p, 'repo', 'name', false);
-  p = V.setExpandByDefault(p, true);
   assert.ok(!V.detailShown(p, 'tiles').some((x) => x.id === 'bucket'));
   assert.deepEqual(V.detailShown(p, 'sections').map((x) => x.id), ['repo']);
   assert.ok(V.detailShown(p, 'nodes').some((x) => x.id === 'id'));
   assert.equal(V.detailShown(p, 'repo')[0].id, 'name', 'a fixed column cannot be hidden');
-  assert.equal(V.expandByDefault(p), true);
   // Round trip through storage, as the page does.
   const store = new Map();
   V.writePrefs({ getItem: (k) => store.get(k), setItem: (k, v) => store.set(k, v) }, 'ann', p);
   const back = V.readPrefs({ getItem: (k) => store.get(k) }, 'ANN');
-  assert.equal(V.expandByDefault(back), true);
   assert.deepEqual(V.detailShown(back, 'sections').map((x) => x.id), ['repo']);
   const reset = V.resetColumns(back);
-  assert.equal(V.expandByDefault(reset), false);
   assert.deepEqual(V.detailShown(reset, 'sections').map((x) => x.id), ['repo', 'nodes']);
   assert.ok(!V.detailShown(reset, 'nodes').some((x) => x.id === 'id'));
 });
 
 test('junk in storage is dropped, not trusted', () => {
-  const p = V.sanitizePrefs({ details: { tiles: { url: 'no', jump: false }, bogus: { a: true } }, expand: 'yes' });
+  const p = V.sanitizePrefs({ details: { tiles: { url: 'no', jump: false }, bogus: { a: true } } });
   assert.ok(V.detailShown(p, 'tiles').some((x) => x.id === 'url'), 'a string is not a boolean');
   assert.ok(!V.detailShown(p, 'tiles').some((x) => x.id === 'jump'));
-  assert.equal(V.expandByDefault(p), false);
 });

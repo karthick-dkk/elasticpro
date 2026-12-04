@@ -141,3 +141,16 @@ test('the Clusters list sorts "Shards" by the same whole as every card, and Play
   const p = st.problems.find((q) => q.family === 'health');
   assert.ok(p && p.why.startsWith(`${a.unassigned} shards have no node`), JSON.stringify(p));
 });
+
+/* ---- 9. the expanded row's "open every row" choice is gone with the expanded row ---- */
+
+const CV = await at('ui/js/core/cluster-view.js');
+
+test('a stored "expand" choice is dropped harmlessly; nothing reads or writes it', () => {
+  assert.equal(CV.expandByDefault, undefined);
+  assert.equal(CV.setExpandByDefault, undefined);
+  const p = CV.sanitizePrefs({ expand: true, columns: { order: ['name', 'health'] } });
+  assert.ok(!('expand' in p), 'not carried into the preferences');
+  assert.deepEqual(p.columns.order, ['name', 'health'], 'the rest of what was stored is kept');
+  assert.ok(!('expand' in CV.resetColumns({ expand: true })));
+});

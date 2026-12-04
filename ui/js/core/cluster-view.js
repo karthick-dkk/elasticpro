@@ -94,7 +94,7 @@ export const DETAIL_GROUPS = { tiles: DETAIL_TILES, sections: DETAIL_SECTIONS, r
 export const MAX_NAME = 40;
 
 const EMPTY = () => ({ v: 1, columns: { order: [], shown: {}, names: {} },
-  details: { tiles: {}, sections: {}, repo: {}, nodes: {} }, expand: false });
+  details: { tiles: {}, sections: {}, repo: {}, nodes: {} } });
 
 /** What was stored, made safe to use: wrong types dropped, nothing assumed. */
 export function sanitizePrefs(raw) {
@@ -116,7 +116,7 @@ export function sanitizePrefs(raw) {
     if (!d[g] || typeof d[g] !== 'object') continue;
     for (const [k, v] of Object.entries(d[g])) if (typeof v === 'boolean') out.details[g][k] = v;
   }
-  out.expand = raw.expand === true;
+  // `expand` (open every row expanded) went with the expanded row in 0.3.107: a stored one is dropped.
   return out;
 }
 
@@ -228,7 +228,6 @@ export function renameColumn(prefs, id, name, defs = SUMMARY_COLUMNS) {
 export function resetColumns(prefs) {
   const p = withColumns(prefs, (c) => { c.order = []; c.shown = {}; c.names = {}; });
   p.details = EMPTY().details;
-  p.expand = false;
   return p;
 }
 
@@ -261,13 +260,3 @@ export function setDetailShown(prefs, group, id, on) {
   return p;
 }
 
-/** Whether every cluster row opens expanded when the page is drawn. */
-export function expandByDefault(prefs) {
-  return sanitizePrefs(prefs).expand;
-}
-
-export function setExpandByDefault(prefs, on) {
-  const p = sanitizePrefs(prefs);
-  p.expand = !!on;
-  return p;
-}
