@@ -15,13 +15,12 @@ import { bytes, toCsv, download, plural } from '../lib/fmt.js';
 import { state, client, fetchIndices, ensureFullSnapshots, demandDataset, fleetMode, isOnDemand, clusterRev } from '../core/state.js';
 import { runBounded } from '../core/fleet.js';
 import { card } from '../pages/common.js';
-import { volumeReport, reportRows, SHEET_COLUMNS, CLIENT_COLUMNS, sheetCell, repoSizeOf, repoMeasureText, repoMeasureLeft, repoMeasuredText, liveHeldDays, parseRetention, leftOutText, leftOutShort, repoShareData, REPO_SIZE_INFO, REPO_SIZE_DEFINITION } from '../core/volume.js';
+import { volumeReport, reportRows, SHEET_COLUMNS, CLIENT_COLUMNS, sheetCell, repoSizeOf, repoMeasureText, repoMeasureLeft, repoMeasuredText, liveHeldDays, parseRetention, leftOutText, leftOutShort, REPO_SIZE_INFO, REPO_SIZE_DEFINITION } from '../core/volume.js';
 import { utcDay } from '../core/volume-daily.js';
 import { popover } from '../ui/menu.js';
 import { getRepoSizes, measureNow, waitMeasured } from '../core/repo-size.js';
-import { sharePut } from '../play/api.js';
 import { columnsMenu } from '../lib/columns.js';
-import { clusterFigures, repoBytes, repoPartial, repoMeasured, keepRepoMeasure, RATE_DAYS, recordState } from './record.js';
+import { clusterFigures, repoBytes, repoPartial, repoMeasured, repoUnread, keepRepoMeasure, RATE_DAYS, recordState } from './record.js';
 import { layoutOf, setLocalLayout, layoutNote, canShare, shareWhy, shareLayout } from './layouts.js';
 import { layoutTable, layoutCsv, layoutSortCols } from './table.js';
 import { tableSort, sortTh } from '../lib/table-sort.js';
@@ -73,7 +72,7 @@ export function capacityArrive(list, redrawFn) {
 async function readSizes(list) {
   await runBounded(list, async (c) => {
     const g = await getRepoSizes(c.id, { sizeOnly: true });
-    if (g.ok) keepRepoMeasure(c.id, repoSizeOf(g.store));
+    if (g.ok) { repoUnread.delete(c.id); keepRepoMeasure(c.id, repoSizeOf(g.store)); } else repoUnread.set(c.id, g.why || 'the core did not answer');
   }, { limit: 6 });
   redraw();
 }
@@ -95,12 +94,12 @@ async function measureRepos(c) {
     }
     await waitMeasured(c.id);
     const g = await getRepoSizes(c.id, { sizeOnly: true });
-    if (!g.ok) return;
+    if (!g.ok) { repoUnread.set(c.id, g.why || 'the core did not answer'); return; }
+    repoUnread.delete(c.id);
     const m = repoSizeOf(g.store);
-    // The size, or "at least" in place of any exact one kept before.
+    // The size, or "at least" in place of any exact one kept before. Play reads the same figure
+    // from the core (REPO_SIZE_GET): nothing to hand it.
     keepRepoMeasure(c.id, m);
-    // Play gets the same figure (play/backups.js).
-    if (m.measured) sharePut('repoSize', c.id, Date.now(), repoShareData(m)).catch(() => {});
     if (m.failed) {
       const el = $('#rp-cap-msg');
       if (el) mount(el, h('div.banner.warn', `${c.name}: ${m.counted} snapshot(s) measured, ${m.failed} could not be read.`));
@@ -176,7 +175,7 @@ export function capacityDefs(rows = []) {
     { key: 'backupDisk', label: 'Backup disk (repository)', group: GROUP_BACKUP, title: 'The snapshot repository: its size now against its capacity (backupCapacity)',
       cell: (r) => backupDiskCell(r),
       csv: (r) => (r.plan.ulm ? 'in S3' : r.plan.backupCapacity === null ? 'not measured · set backupCapacity'
-        : r.plan.repoBytes === null ? `size ${repoMeasureText(repoPartial.get(r.cluster.id), bytes) || 'not measured'} of ${gbCell(r.plan.backupCapacity)} GB`
+        : r.plan.repoBytes === null ? `size ${backupDiskWords(r.cluster.id)} of ${gbCell(r.plan.backupCapacity)} GB`
           : `${gbCell(r.plan.repoBytes)} of ${gbCell(r.plan.backupCapacity)} GB`),
       sortType: 'bytes', sortValue: (r) => (r.plan.ulm ? null : r.plan.repoBytes) },
     { key: 'backupRequired', label: 'Required backup disk', num: true, group: GROUP_BACKUP, title: 'Per day × backup retention × buffer',
@@ -205,6 +204,13 @@ function backupPolicyText(r) {
     : { text: 'not set', node: amber('not set', 'Set snapshotRetention on the cluster') };
 }
 
+/** A size that is not whole, in words: could not be read, not measured yet, or "at least …" with why (the cell and the CSV alike). */
+function backupDiskWords(id) {
+  if (repoUnread.has(id)) return 'could not be read';
+  const pm = repoPartial.get(id);
+  return pm && pm.measured ? repoMeasureText(pm, bytes) : 'not measured yet';
+}
+
 function backupDiskCell(r) {
   if (r.plan.ulm) return tag('in S3', 'grey', 'Archived to S3 by ULM: nothing here measures S3');
   if (r.plan.backupCapacity === null) return amber('not measured · set backupCapacity', 'Elasticsearch cannot say how big a repository is: set backupCapacity on the cluster, e.g. "8TB"');
@@ -212,14 +218,22 @@ function backupDiskCell(r) {
   if (r.plan.repoBytes !== null) return h('span', { title: `${REPO_SIZE_INFO}\n${repoMeasuredText(kept)}.` }, diskBar(r.plan.repoBytes, r.plan.backupCapacity, { what: 'Backup repository' }));
   const repos = (r.data && r.data.repos) || [];
   const measuring = ui.measuring.has(r.cluster.id);
-  const part = repoMeasureText(repoPartial.get(r.cluster.id), bytes);
-  return h('span.rp-measure', amber(part ? `${part} · of ${bytes(r.plan.backupCapacity)}` : `size not measured · of ${bytes(r.plan.backupCapacity)}`,
-    part ? (repoMeasureLeft(repoPartial.get(r.cluster.id))
+  const of = ` · of ${bytes(r.plan.backupCapacity)}`;
+  // Three states, each said as it is: the stored figure could not be read (it may exist); never
+  // measured; measured, and only "at least".
+  const unread = repoUnread.get(r.cluster.id);
+  const pm = repoPartial.get(r.cluster.id);
+  const part = !unread && pm && pm.measured ? backupDiskWords(r.cluster.id) : '';
+  const cell = unread ? amber(`size ${backupDiskWords(r.cluster.id)}${of}`, `The core's stored size could not be read: ${unread}. It is not "not measured": the figure may be there.`)
+    : part ? amber(`${part}${of}`, repoMeasureLeft(pm)
       ? `Not every figure the size needs is known (${repoMeasuredText(kept)}): Measure again asks the snapshots not measured yet. Some stay "at least" whatever is asked: see why after the figure`
-      : `${repoMeasuredText(kept)}; it is "at least" for the reason after the figure, which measuring again does not change`) : null),
+      : `${repoMeasuredText(kept)}; it is "at least" for the reason after the figure, which measuring again does not change`)
+    : amber(`not measured yet${of}`, 'Nobody has pressed Measure for this cluster yet');
+  const label = measuring ? 'Measuring…' : part && repoMeasureLeft(pm) ? 'Measure the rest' : part ? 'Measure again' : 'Measure';
+  return h('span.rp-measure', cell,
     ' ', h('button.linkish', { type: 'button', disabled: measuring || !repos.length,
       title: repos.length ? `Measure on the server: it asks the snapshots not measured before and works out the ${REPO_SIZE_DEFINITION}` : 'No repository registered on this cluster',
-      onclick: () => measureRepos(r.cluster) }, measuring ? 'Measuring…' : part ? 'Measure the rest' : 'Measure'));
+      onclick: () => measureRepos(r.cluster) }, label));
 }
 
 let menuState = null;

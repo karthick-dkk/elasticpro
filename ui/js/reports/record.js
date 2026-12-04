@@ -136,6 +136,8 @@ export const repoBytes = new Map();
 export const repoPartial = new Map();
 /** The last figure read, whole or not (its `at` and `by`: when and by whom it was measured), per cluster. */
 export const repoMeasured = new Map();
+/** Why the core's stored figure could not be read, per cluster (never "not measured": it may be). */
+export const repoUnread = new Map();
 
 /**
  * Keep a cluster's figure (core/volume.js repoSizeOf, the core's) as the one figure it is: whole,

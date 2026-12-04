@@ -3,10 +3,11 @@
  * (core/backup-disk.js over core/volume.js repoSizeOf). The size itself is the core's
  * (crates/elasticpro-core/src/repo_size.rs size_of, its own tests): measured only when a person
  * presses Measure, kept with when and by whom; the page only shows it. Unknown is never 0: a size
- * that is only "at least" leaves free and "lasts" as "at most", and used % blank.
+ * that is only "at least" leaves free "at most" (and its days at the current rate), and used % blank.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -34,7 +35,7 @@ function dataOf({ days = 10, repo = 'daily', type = 'fs', extra = [] } = {}) {
 }
 
 /**
- * A REPO_SIZE_GET answer: the core's figure (`size`, def 3) and each listed snapshot's
+ * A REPO_SIZE_GET answer: the core's figure (`size`, REPO_SIZE_DEF) and each listed snapshot's
  * incremental bytes (`incOf(row)`) for the "added in the last 7 days".
  */
 function storeOf(d, { bytes = null, atLeast = null, why = [], again = false, at = NOW - DAY, by = 'ann', incOf = () => GiB, repo = 'daily', def = VOL.REPO_SIZE_DEF } = {}) {
@@ -55,7 +56,7 @@ test('the figure is the core\'s, shown as it is: whole, "at least" with why, or 
   assert.equal(VOL.repoMeasureText(low, String), 'at least 900 · a shard did not finish');
   assert.equal(VOL.repoMeasureLeft(low), false, 'what measuring cannot change does not send anyone to Measure');
   assert.equal(VOL.repoMeasureLeft(VOL.repoSizeOf(storeOf(d, { atLeast: 900, why: ['1 snapshot not measured'], again: true }))), true);
-  for (const store of [null, { ok: true }, { ok: true, size: null }, storeOf(d, { bytes: 5, def: 2 })]) {
+  for (const store of [null, { ok: true }, { ok: true, size: null }, storeOf(d, { bytes: 5, def: 2 }), storeOf(d, { bytes: 5, def: 3 })]) {
     const m = VOL.repoSizeOf(store);
     assert.deepEqual([m.total, m.atLeast, m.measured], [null, null, false], 'no figure, or one of an older definition: not measured');
     assert.equal(VOL.repoMeasureText(m, String), 'not measured yet: press Measure');
@@ -71,9 +72,16 @@ test('the figure is the core\'s, shown as it is: whole, "at least" with why, or 
 });
 
 test('the definition and the ⓘ: space used by the kept snapshots, nothing about schedules or "exact"', () => {
-  assert.equal(VOL.REPO_SIZE_DEF, 3);
-  assert.equal(VOL.REPO_SIZE_DEFINITION, "space used by the kept snapshots, from Elasticsearch's snapshot statistics");
+  assert.equal(VOL.REPO_SIZE_DEF, 4);
+  assert.equal(VOL.REPO_SIZE_DEFINITION, "space used by the kept snapshots, worked out from Elasticsearch's snapshot statistics for the kept snapshots");
   assert.ok(VOL.REPO_SIZE_INFO.includes(VOL.REPO_SIZE_DEFINITION));
+  // The one limit, said wherever the figure is explained (and in the handbook, word for word).
+  assert.equal(VOL.REPO_SIZE_LIMIT, 'After a snapshot in the middle was deleted before ElasticPro first measured, or an index was deleted and '
+    + 'created again under the same name, the figure can be short without a sign.');
+  assert.ok(VOL.REPO_SIZE_INFO.endsWith(VOL.REPO_SIZE_LIMIT));
+  const handbook = fs.readFileSync(path.join(ROOT, 'docs', 'HANDBOOK.md'), 'utf8').replace(/\s+/g, ' ');
+  assert.ok(handbook.includes(VOL.REPO_SIZE_LIMIT), 'the handbook says the limit in the same words');
+  assert.ok(handbook.includes(VOL.REPO_SIZE_DEFINITION), 'and the definition');
   assert.ok(!VOL.REPO_SIZE_INFO.includes('even an "exact" size is that much short'));
   assert.doesNotMatch(VOL.REPO_SIZE_INFO, /SLM schedule|proven|every \d+ days/);
   assert.match(VOL.REPO_SIZE_INFO, /Measured only when someone presses Measure/);
@@ -109,11 +117,11 @@ test('free, used % and the level follow the capacity; over it, nothing is free',
   assert.equal(B.capacityBytes({ backupCapacity: 'lots' }), null);
 });
 
-test('"at least": free and lasts are "at most", no used % and no level', () => {
+test('"at least": free is "at most", its days at the current rate, no used % and no level', () => {
   const d = dataOf({ days: 10 });
   const low = B.backupDisk({ data: d, store: storeOf(d, { atLeast: 1000 * GiB, why: ['files from snapshots no longer kept'], incOf: () => 100 * GiB }),
     capacity: 1250 * GiB, lines: LINES, now: NOW });
-  assert.deepEqual([low.state, low.size, low.atLeast, low.free, low.usedPct, low.level, low.lasts, low.freeAtMost, low.lastsAtMost],
+  assert.deepEqual([low.state, low.size, low.atLeast, low.free, low.usedPct, low.level, low.lasts, low.freeAtMost, low.lastsAtRate],
     ['part', null, 1000 * GiB, null, null, null, null, 250 * GiB, 2]);
 });
 
@@ -201,19 +209,29 @@ test('keepRepoMeasure keeps one figure per cluster, with when it was measured', 
   assert.deepEqual([R.repoBytes.has('prod'), R.repoPartial.has('prod'), R.repoMeasured.has('prod')], [false, false, false]);
 });
 
-test('what is shared with Play: the size, or "at least" in its place, with when it was measured', () => {
-  const d = dataOf({ days: 3 });
-  const whole = VOL.repoShareData(VOL.repoSizeOf(storeOf(d, { bytes: 1500, at: 1000 })));
-  assert.deepEqual(whole, { def: VOL.REPO_SIZE_DEF, bytes: 1500, atLeast: null, counted: 3, failed: 0, sizesAt: 1000, why: null });
-  const part = VOL.repoShareData(VOL.repoSizeOf(storeOf(d, { atLeast: 1100, why: ['a shard did not finish'], at: 1000 })));
-  assert.deepEqual([part.bytes, part.atLeast, part.why], [null, 1100, 'a shard did not finish'], 'an "at least" is shared, so it replaces an exact size shared before');
-  const none = VOL.repoShareData(null);
-  assert.deepEqual([none.bytes, none.atLeast, none.sizesAt], [null, null, null]);
+test('one "same place" rule with the core: tools/unit/fixtures/same-place.json', () => {
+  const cases = JSON.parse(fs.readFileSync(path.join(ROOT, 'tools', 'unit', 'fixtures', 'same-place.json'), 'utf8'));
+  for (const c of cases) {
+    assert.deepEqual(Object.fromEntries(VOL.sameLocation(c.repos)), c.twins, c.case);
+  }
+  // The state's shape: a url repository is read-only by its type, a readonly setting by itself.
+  assert.deepEqual(Object.fromEntries(VOL.sameLocation([{ name: 'a', type: 'fs', location: '/m', settings: { readonly: 'true' } },
+    { name: 'b', type: 'fs', location: '/m/', settings: {} }])), { a: 'b' });
+});
+
+test('the client plan values made from the repository size are the ones the scraper clocks by the Measure', () => {
+  const c = { id: 'c', name: 'c', backupCapacity: '1TB' };
+  const keyed = (repo) => Object.fromEntries(VOL.clientPlanValues(VOL.volumeReport(c, dataOf({ days: 3 }), [], repo, { repoAt: 1 })).map((v) => [v.key, v.value]));
+  const without = keyed(null), withSize = keyed(512 * GiB);
+  const changed = Object.keys(withSize).filter((k) => JSON.stringify(withSize[k]) !== JSON.stringify(without[k]));
+  for (const k of changed) assert.ok(VOL.REPO_SIZE_PLAN_KEYS.includes(k), `${k} changes with the size but is not in REPO_SIZE_PLAN_KEYS`);
+  assert.deepEqual(VOL.REPO_SIZE_PLAN_KEYS, ['backup.days']);
 });
 
 test('the Every parameter sheet says what the size is and when it was measured', () => {
   const col = VOL.SHEET_COLUMNS.find((c) => c.label === 'Backup space used');
   assert.ok(col, 'the column is there');
   const r = VOL.volumeReport({ id: 'c', name: 'c', backupCapacity: '1TB' }, dataOf({ days: 3 }), [], 512 * GiB, { repoAt: Date.UTC(2026, 11, 1) });
-  assert.equal(col.note(r), `${VOL.REPO_SIZE_DEFINITION} (measured 2026-12-01)`);
+  assert.equal(col.note(r), `${VOL.REPO_SIZE_DEFINITION} (measured 2026-12-01). ${VOL.REPO_SIZE_LIMIT}`);
+  assert.equal(col.help, VOL.REPO_SIZE_INFO, 'the CSV/XLSX help is the ⓘ, one wording');
 });

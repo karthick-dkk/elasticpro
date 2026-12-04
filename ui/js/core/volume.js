@@ -3,23 +3,28 @@ import { nodeRoles } from './cluster-detail.js';
 import { restorableIndices, spanText } from './snapshot-restorable.js';
 
 /**
- * Which definition a repository size was worked out by (the core's `repo_size::SIZE_DEF`, and
- * Play's shared `repoSize.def`). 3 (owner, 2026-12-04): the space used by the kept snapshots,
- * per shard, every kept snapshot whoever took it, measured only when a person presses Measure.
- * A figure by another definition is not shown.
+ * Which definition a repository size was worked out by (the core's `repo_size::SIZE_DEF`). 4: the
+ * space used by the kept snapshots, per shard, every kept snapshot whoever took it, oldest first
+ * by start in milliseconds (ties taken low), a snapshot in the middle deleted between two Measures
+ * read as "at least"; measured only when a person presses Measure. A figure by another
+ * definition is not shown.
  */
-export const REPO_SIZE_DEF = 3;
+export const REPO_SIZE_DEF = 4;
 
 /** What the figure is, in the words every page, the CSV and XLSX notes and the handbook use. */
-export const REPO_SIZE_DEFINITION = "space used by the kept snapshots, from Elasticsearch's snapshot statistics";
+export const REPO_SIZE_DEFINITION = "space used by the kept snapshots, worked out from Elasticsearch's snapshot statistics for the kept snapshots";
 
-/** The ⓘ of a repository's size, on the Snapshots page's Size column and Backup disk's tile, and the Clusters page. */
+/** The one limit of the figure, said wherever it is explained (docs/HANDBOOK.md "Snapshot sizes"). */
+export const REPO_SIZE_LIMIT = 'After a snapshot in the middle was deleted before ElasticPro first measured, or an index was deleted and '
+  + 'created again under the same name, the figure can be short without a sign.';
+
+/** The ⓘ of a repository's size, on the Snapshots page's Size column and Backup disk's tile, the Clusters page, Reports and the CSV/XLSX. */
 export const REPO_SIZE_INFO = `The ${REPO_SIZE_DEFINITION}. Per shard, over every kept snapshot (made by hand or by SLM alike), oldest first: `
   + 'what each snapshot uploaded new, and what it still uses of the files before it. Measured only when someone presses Measure; '
-  + 'the figure is from then. Elasticsearch does not report the space a repository takes on disk, and files still held from deleted '
-  + 'snapshots (or left by a failed delete, which Clean up removes) are not visible in its statistics: that is why the figure is the space '
-  + 'the kept snapshots use. "At least", with why, when the statistics show it is short: a snapshot not measured, a snapshot without '
-  + 'per-shard sizes, a shard that did not finish, files from snapshots no longer kept, or another cluster writing to the repository.';
+  + 'the figure is from then. Elasticsearch does not report the space a repository takes on disk. "At least", with why, when there '
+  + 'is a sign it is short: a snapshot not measured, a snapshot without per-shard sizes, a shard that did not finish, a snapshot in '
+  + 'the middle deleted between two Measures (or shown deleted by the statistics), snapshots that started at the same moment, or '
+  + `another cluster writing to the repository. ${REPO_SIZE_LIMIT}`;
 
 /**
  * Capacity arithmetic: how much a cluster ingests per day, and what that means for the
@@ -744,12 +749,9 @@ export const SHEET_COLUMNS = [
         + 'config, written as "2TB", "500 GB" or a bare number of GB.' },
   { group: 'Backups (snapshots)', label: 'Backup space used', unit: 'GB', kind: 'num', get: (r) => gbDigits(r.repoGB),
     // The core's figure (repoSizeOf); a lower bound is said in the note, never as the figure.
-    note: (r) => (r.repoGB !== null ? `${REPO_SIZE_DEFINITION}${r.repoAt ? ` (measured ${dayOf(r.repoAt)})` : ''}`
+    note: (r) => (r.repoGB !== null ? `${REPO_SIZE_DEFINITION}${r.repoAt ? ` (measured ${dayOf(r.repoAt)})` : ''}. ${REPO_SIZE_LIMIT}`
       : r.repoAtLeastGB !== null ? `at least ${gb(r.repoAtLeastGB)}${r.repoWhy ? ` — ${r.repoWhy}` : ''}` : 'not measured yet: press Measure (Snapshots › Backup disk, or Measure here)'),
-    help: `The ${REPO_SIZE_DEFINITION}: per shard, every kept snapshot, made by hand or by SLM. Measured only when `
-        + 'someone presses Measure — one call per snapshot not measured before — and shown as of then. Snapshots are '
-        + 'incremental, so this is far less than the sum of the indices in them. Files still held from deleted snapshots '
-        + 'are not visible in the statistics, which is why it is the space the kept snapshots use.' },
+    help: REPO_SIZE_INFO },
   { group: 'Backups (snapshots)', label: 'Backup space free', unit: 'GB', kind: 'num', get: (r) => gbDigits(r.backupFreeGB),
     note: (r) => (r.backupFreeGB !== null ? 'available − used'
       : r.backupCapacityGB !== null && r.repoAtLeastGB !== null ? `at most ${gb(Math.max(0, r.backupCapacityGB - r.repoAtLeastGB))}: the size is only "at least"`
@@ -871,6 +873,13 @@ const CLIENT_VIEW = [
   { from: 'Newest index day backed up',         group: 'Backup storage', label: 'Snapshot Indices To',                    key: 'backup.to' },
 ];
 
+/**
+ * The client plan values made from the repository size (repoBytes): the scraper sends them with
+ * the clock of the Measure they are from, once per Measure (tools/elasticpro-scrape.mjs). A unit
+ * test holds this list to what clientPlanValues actually changes with the size.
+ */
+export const REPO_SIZE_PLAN_KEYS = ['backup.days'];
+
 export const CLIENT_COLUMNS = CLIENT_VIEW.map(({ from, group, label, key }) => {
   const src = SHEET_COLUMNS.find((c) => c.label === from);
   if (!src) throw new Error(`client storage plan: no report column named "${from}"`);
@@ -912,7 +921,7 @@ export function keptSnapshots(rows) {
  * `atLeast` the figure as a lower bound with `why` (each reason in words); both null when nothing is
  * measured. `measured` false: never measured (or by another definition, or the repository was
  * registered since). `again`: measuring again could take a reason away. `at`/`by`: when the
- * figure was worked out, and by whom (null for a retry from Jobs).
+ * figure was worked out, and by whom (the person who pressed Measure, Run now or Retry).
  */
 export function repoSizeOf(store, only = null) {
   const s = store && store.size;
@@ -967,34 +976,42 @@ function agoText(t, now) {
 function dayOf(t) { return new Date(t).toISOString().slice(0, 10); }
 
 /**
- * What Snapshots and Reports share with Play for one cluster (PLAY_SHARE_PUT `repoSize`), from a
- * repoSizeOf answer: the size when it is whole; else `bytes` null and "at least" (or null, when
- * nothing is measured). Shared either way, so a figure shared earlier never outlives the core's.
- * `sizesAt`: when it was measured.
+ * Where a repository keeps its data, as one key: its kind and location (or bucket/base_path). An
+ * `fs` location and a `url` repository's `file:` URL of it are one kind of place; a trailing `/`
+ * does not make another. '' when not said. The core's rule (repo_size.rs place_key); both are held
+ * to tools/unit/fixtures/same-place.json.
  */
-export function repoShareData(m) {
-  const whole = !!m && m.total !== null;
-  // `why`: the first reason it is only "at least", for Play's hover.
-  const why = !whole && m && m.why && m.why.length ? String(m.why[0]).slice(0, 300) : null;
-  return { def: REPO_SIZE_DEF, bytes: whole ? m.total : null, atLeast: whole || !m ? null : m.atLeast,
-    counted: m ? m.counted : 0, failed: m ? m.failed : 0, sizesAt: m && typeof m.at === 'number' && isFinite(m.at) ? m.at : null, why };
+export function placeKey(type, location) {
+  let w = String(location || '').trim();
+  const kind = String(type || '').trim().toLowerCase();
+  let cls = kind;
+  if (kind === 'url') {
+    if (w.slice(0, 5).toLowerCase() === 'file:') { cls = 'fs'; w = w.slice(5).replace(/^(\/\/)+/, ''); } else cls = 'url';
+  }
+  const trimmed = w.replace(/\/+$/, '');
+  w = trimmed === '' && w.startsWith('/') ? '/' : trimmed;
+  return w ? `${cls}|${w}` : '';
 }
 
-/** Where a repository keeps its data, as one key: its type and location (or bucket/base_path); '' when not said. */
-const placeKey = (r) => (r && r.location ? `${String(r.type || '').toLowerCase()}|${r.location}` : '');
+/** Registered read-only: `settings.readonly`, or a `url` repository (always read-only). */
+function repoReadOnly(r) {
+  const ro = r && (r.readonly !== undefined ? r.readonly : r.settings && r.settings.readonly);
+  return String((r && r.type) || '').toLowerCase() === 'url' || ro === true || String(ro).toLowerCase() === 'true';
+}
 
 /**
- * Repositories registered twice at one place (the same type and location, or bucket and base
- * path): `Map` of the second (and later) name → the first's. They hold the same files, so they
- * count once against the capacity and in a cluster's size. The core's figure uses the same rule
- * (repo_size.rs same_place).
+ * Repositories registered twice at one place (`placeKey`): `Map` of the second (and later) name →
+ * the first's, the first being one the cluster writes to before a read-only one, then by name.
+ * They hold the same files, so they count once against the capacity and in a cluster's size.
+ * The core's figure uses the same rule (repo_size.rs same_place).
  */
 export function sameLocation(repos) {
+  const all = (repos || []).map((r) => ({ name: String(r.name), ro: repoReadOnly(r), key: placeKey(r.type, r.location) }))
+    .filter((r) => r.key)
+    .sort((a, b) => (a.ro !== b.ro ? (a.ro ? 1 : -1) : a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   const first = new Map(), out = new Map();
-  for (const r of repos || []) {
-    const k = placeKey(r);
-    if (!k) continue;
-    if (first.has(k)) out.set(r.name, first.get(k)); else first.set(k, r.name);
+  for (const r of all) {
+    if (first.has(r.key)) out.set(r.name, first.get(r.key)); else first.set(r.key, r.name);
   }
   return out;
 }

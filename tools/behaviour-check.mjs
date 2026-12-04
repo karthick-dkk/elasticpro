@@ -1398,51 +1398,30 @@ await goOne('snapshots');
     }
   }
 
-  // Play's size from Snapshots (0.3.104): the core's figure (REPO_SIZE_GET answered with one,
-  // def 3) is shared when the page opens; the listing read again (cut short, or not read) is no
-  // news of the size, so it is not shared again and a size Reports shared since stays.
+  // Play reads the size from the core itself (0.3.104's review): Snapshots hands it nothing — no
+  // PLAY_SHARE_PUT, whatever the core's figure is.
   {
     const st = await load('core/state.js');
-    const api = await load('play/api.js');
     const DEF = (await load('core/volume.js')).REPO_SIZE_DEF;
-    const id = st.state.selected;
-    const was = st.state.data.get(id);
-    const repos = (was && was.repos) || [];
     const realFetch = globalThis.fetch;
     const puts = [];
     let gets = 0;
     globalThis.fetch = async (input, init) => {
       const body = init && typeof init.body === 'string' ? (() => { try { return JSON.parse(init.body); } catch (_) { return {}; } })() : {};
-      if (body.type === 'REPO_SIZE_GET') gets++;
       if (body.type === 'REPO_SIZE_GET') {
+        gets++;
         const at = Date.now() - 60000;
         return stubReply({ ok: true, clusterId: body.clusterId, measuredAt: at, running: false, queued: false, repos: {},
           size: { def: DEF, at, by: 'ann', bytes: 5 * 1024 ** 3, atLeast: null, why: [], counted: 3, of: 3, failed: 0, more: 0, inProgress: 0, again: false, unlisted: [], repos: {} } });
       }
-      if (body.type === 'PLAY_SHARE_PUT' && body.kind === 'repoSize') puts.push(body);
+      if (body.type === 'PLAY_SHARE_PUT') puts.push(body);
       return realFetch(input, init);
     };
     try {
       await go('reports'); await goOne('snapshots'); await settleFor(1200);
-      ok(repos.length === 0 || puts.some((x) => x.clusterId === id && x.data && x.data.def === DEF && x.data.bytes === 5 * 1024 ** 3),
-        `snapshots: Backup disk does not share the core's figure with Play (selected ${st.state.selected}, page cluster ${id}; REPO_SIZE_GET asked ${gets}; puts ${JSON.stringify(puts.map((x) => [x.clusterId, x.data]))}; card: ${((panel('Backup disk') || {}).textContent || 'none').slice(0, 160)})`);
-      // Reports shares a good, exact size afterwards.
-      await api.sharePut('repoSize', id, Date.now(), { def: DEF, bytes: 9 * 1024 ** 3, atLeast: null, counted: 3, failed: 0, sizesAt: Date.now() });
-      const n = puts.length;
-      const cut = { ...was, snapshotTotals: Object.fromEntries(repos.map((r) => [r.name, { total: ((was.snapshots || {})[r.name] || []).length + 1000 }])) };
-      for (const [why, data] of [['cut short', cut], ['not read', { ...was, snapshots: {} }]]) {
-        st.state.data.set(id, data);
-        st.bus.emit('data', id);
-        await settleFor(400);
-        ok(puts.length === n, `snapshots: a listing ${why} replaced the size shared with Play (${JSON.stringify(puts.slice(n).map((m) => m.data))})`);
-      }
-      const got = await api.shareGet('repoSize', [id]);
-      const kept = got.ok && got.byCluster.get(id);
-      ok(!!kept && kept.data && kept.data.bytes === 9 * 1024 ** 3, `snapshots: the good size shared with Play did not stay (${JSON.stringify(kept && kept.data)})`);
+      ok(puts.length === 0, `snapshots: Backup disk still hands Play a size (${JSON.stringify(puts.map((x) => [x.kind, x.clusterId]))}; REPO_SIZE_GET asked ${gets}; selected ${st.state.selected})`);
     } finally {
       globalThis.fetch = realFetch;
-      st.state.data.set(id, was);
-      st.bus.emit('data', id);
       await settleFor(200);
     }
   }
@@ -1944,7 +1923,13 @@ await go('reports');
       const bar = panel('Storage plan').querySelector('td[data-col="liveDisk"] .rp-disk');
       ok(!!bar && /\d+ %/.test(bar.querySelector('.rp-dp').textContent) && / of .+, .+ avail/.test(bar.querySelector('.rp-dl').textContent),
         'reports capacity: the live disk bar has no bold % or "used of total, avail" label');
-      ok(/not measured · set backupCapacity|in S3|size not measured/.test(panel('Storage plan').textContent), 'reports capacity: the backup disk does not say why it is unknown');
+      ok(/not measured · set backupCapacity|in S3|not measured yet|could not be read|at least/.test(panel('Storage plan').textContent), 'reports capacity: the backup disk does not say why it is unknown');
+      // Never measured: the cell says so and its button reads "Measure", not "Measure the rest".
+      for (const m of panel('Storage plan').querySelectorAll('.rp-measure')) {
+        const btn = m.querySelector('button');
+        if (/not measured yet/.test(m.textContent)) ok(!!btn && btn.textContent.trim() === 'Measure', `reports capacity: a never-measured cluster's button reads "${btn && btn.textContent}"`);
+        ok(!/not measured yet: press Measure/.test(m.textContent), 'reports capacity: the cell repeats "press Measure" beside the button');
+      }
       ok(!panel('Will the indices fit on disk?') && !panel('Will the backups fit?'), 'reports capacity: the fit cards are back (docs/REPORTS.md: none)');
       // A reorder that mixes the groups hides the band.
       doc.getElementById('rp-cols-capacity').click();
@@ -7783,14 +7768,12 @@ if (viaFleet) {
     data: M.shareData({ records: devices, truncated: 0 }) });
   ok(putD.ok && putD.kept, `play: the core refused the page's own delay payload: ${JSON.stringify(putD)}`);
   const REPO_SIZE_DEF = (await load('core/volume.js')).REPO_SIZE_DEF;
-  // Worked out now, as Reports' Measure does: the core keeps the newest per cluster, and the
-  // Snapshots page earlier in this run shared its own (not whole) figure for this cluster.
-  const putR = await core({ type: 'PLAY_SHARE_PUT', kind: 'repoSize', clusterId: shown.id, measuredAt: Date.now(),
-    data: { def: REPO_SIZE_DEF, bytes: 5 * 1024 ** 3, atLeast: null, sizesAt: Date.now() - 3 * 86400000 } });
-  ok(putR.ok && putR.kept === true, `play: the core refused, or did not keep, a repository size: ${JSON.stringify(putR)}`);
-  // A size shared before 0.3.104 (the added bytes alone, too low) carries no definition: not shown.
+  // The core's kept figure, as REPO_SIZE_GET sizeOnly answers Play (0.3.104's review: Play reads
+  // it from the core; nothing is relayed). Another cluster's is of an older definition: not shown.
+  const sizeOf = (fig) => ({ def: REPO_SIZE_DEF, at: Date.now() - 3 * 86400000, by: 'ann', why: [], counted: 3, of: 3, failed: 0, more: 0, inProgress: 0, again: false, unlisted: [], repos: {}, ...fig });
   const legacy = list.find((c) => c !== shown && c !== hidden);
-  if (legacy) await core({ type: 'PLAY_SHARE_PUT', kind: 'repoSize', clusterId: legacy.id, measuredAt: Date.now() - 600000, data: { bytes: 7 * 1024 ** 3 } });
+  const repoSz = { [shown.id]: sizeOf({ bytes: 5 * 1024 ** 3, atLeast: null }) };
+  if (legacy) repoSz[legacy.id] = sizeOf({ def: 3, bytes: 7 * 1024 ** 3, atLeast: null });
   globalThis.fetch = async (input, init) => {
     const body = init && init.body ? JSON.parse(init.body) : {};
     const t = String(body.type || '');
@@ -7804,6 +7787,12 @@ if (viaFleet) {
       }
       if (t === 'ACK_LIST') return stubReply({ ok: true, acks: play.notesOnly || {} });
       return realFetch(input, init);
+    }
+    if (t === 'REPO_SIZE_GET') {
+      sent.push(body);
+      if (play.older) return stubReply(older);
+      if (body.sizeOnly !== true) return stubReply({ ok: false, kind: 'forbidden', message: 'a display link only shows Play' });
+      return stubReply({ ok: true, clusterId: body.clusterId, running: false, queued: false, size: repoSz[body.clusterId] || null });
     }
     if (t === 'LOGDELAY_BOARD') {
       sent.push(body);
@@ -7888,8 +7877,10 @@ if (viaFleet) {
       ok(others.length === list.length - 2 && others.every((r) => /not read/.test(r.textContent)), 'play: a cluster with no record is not said to be not read');
     }
     for (let i = 0; i < 14 && titleText() !== 'Backups'; i++) { key('ArrowRight'); await settleFor(100); }
-    ok(/5\.00 GB/.test(viewText()), 'play: Backups does not show the shared backup size');
-    ok(!/7\.00 GB/.test(viewText()), 'play: Backups shows a size shared by the old definition (no def)');
+    ok(/5\.00 GB/.test(viewText()), 'play: Backups does not show the core\'s backup size');
+    ok(!/7\.00 GB/.test(viewText()), 'play: Backups shows a size of an older definition');
+    ok(sent.some((m) => m.type === 'REPO_SIZE_GET' && m.sizeOnly === true) && !sent.some((m) => m.type === 'PLAY_SHARE_GET' && m.kind === 'repoSize'),
+      'play: the backup size is not read from the core (REPO_SIZE_GET sizeOnly), or still from the shared cache');
     ok(/not measured/.test(viewText()) || list.length - 1 === 1, 'play: a cluster with no shared size should read "not measured"');
     for (let i = 0; i < 14 && titleText() !== 'Volume and capacity'; i++) { key('ArrowRight'); await settleFor(100); }
     ok(sent.some((m) => m.type === 'VOLUME_DAILY' && m.days === 30 && m.avgDays === 7), 'play: the volume record was not asked (30 days, 7-day average)');
@@ -7973,16 +7964,14 @@ if (viaFleet) {
       await settleFor(300);
     }
 
-    // A size that turned "at least" (Snapshots and Reports share that too, bytes null): Play
-    // shows "≥ …" in place of the exact size shared before, never the old one.
+    // A size that turned "at least" (the core's figure, bytes null): Play shows "≥ …" in place
+    // of the exact size it showed before, never the old one.
     {
-      const putL = await core({ type: 'PLAY_SHARE_PUT', kind: 'repoSize', clusterId: shown.id, measuredAt: Date.now(),
-        data: { def: REPO_SIZE_DEF, bytes: null, atLeast: 3 * 1024 ** 3, counted: 4, failed: 0, sizesAt: Date.now() - 86400000 } });
-      ok(putL.ok && putL.kept === true, `play: the core refused, or did not keep, an "at least" repository size: ${JSON.stringify(putL)}`);
+      repoSz[shown.id] = sizeOf({ bytes: null, atLeast: 3 * 1024 ** 3, why: ['a snapshot between a and c was deleted'], at: Date.now() - 86400000 });
       await go('overview'); await go('play'); await settleFor(3200);   // the sizes are read 2.5 s after opening
       for (let i = 0; i < 14 && titleText() !== 'Backups'; i++) { key('ArrowRight'); await settleFor(100); }
-      ok(/≥ 3\.00 GB/.test(viewText()), `play: Backups does not show a shared "at least" size as "≥ …" (${titleText()})`);
-      ok(!/5\.00 GB/.test(viewText()), 'play: Backups still shows the exact size shared before it turned "at least"');
+      ok(/≥ 3\.00 GB/.test(viewText()), `play: Backups does not show the core's "at least" size as "≥ …" (${titleText()})`);
+      ok(!/5\.00 GB/.test(viewText()), 'play: Backups still shows the exact size it showed before it turned "at least"');
     }
 
     // a display link: no Exit, Escape stays

@@ -26,11 +26,10 @@ import { slmExempt, ulmLabel, ULM_WHY, clusterKindRev } from '../core/cluster-ki
 import { takeFocus, revealFocus } from '../core/focus.js';
 import { isOff, offText } from '../core/collection.js';
 import { listingTitle, listingEmptyText, repoOverview, openRepo, spanTitle, repoEmptyFacts } from '../core/snapshot-evidence.js';
-import { leftOutShort, leftOutText, repoSizeOf, repoMeasureText, repoMeasureLeft, repoMeasuredText, repoShareData, sameLocation, REPO_SIZE_INFO } from '../core/volume.js';
+import { leftOutShort, leftOutText, repoSizeOf, repoMeasureText, repoMeasureLeft, repoMeasuredText, sameLocation, REPO_SIZE_INFO } from '../core/volume.js';
 import { backupDisk, capacityBytes, levelClass, whenText, objectStorage, RATE_DAYS } from '../core/backup-disk.js';
 import { measureNow, getRepoSizes, waitMeasured, sizesFrom } from '../core/repo-size.js';
 import { diskLines } from '../core/alert-tuning.js';
-import { sharePut } from '../play/api.js';
 import { logMapButton } from '../ui/log-map.js';
 import { ensureAvailabilityData, availabilityInput, tilesView, bandView, dataSig } from '../ui/log-availability-view.js';
 import { logAvailability, DEFAULT_PATTERN } from '../core/log-availability.js';
@@ -434,8 +433,6 @@ function repositoriesView(c, d, repos) {
  * after a Measure.
  */
 const sized = new Map();
-/** The figure last shared with Play per cluster: the same figure read again is not shared again. */
-const sharedKey = new Map();
 let sizesRev = 0;
 const bump = () => { sizesRev++; if (onScreen()) draw(); };
 
@@ -488,17 +485,7 @@ function backupCard(c, d) {
   const repos = d.repos || [];
   const queued = e.measuring ? !!e.queued : !!(store && store.queued && !store.running);
   const running = e.measuring || !!(store && (store.running || store.queued));
-  // Play's backups slide shows the same figure (play/backups.js): the core's, the size when whole,
-  // else "at least", shared whenever it changes, so Play never keeps a figure this page no longer
-  // has. When it was measured goes with it, `sizesAt`, and Play says that one.
-  if (!e.loading && f.m.measured) {
-    const data = repoShareData(f.m);
-    const key = `${data.bytes}|${data.atLeast}|${data.sizesAt}`;
-    if (sharedKey.get(c.id) !== key) {
-      sharedKey.set(c.id, key);
-      sharePut('repoSize', c.id, Date.now(), data).catch(() => {});
-    }
-  }
+  // Play's backups slide reads the same figure from the core (REPO_SIZE_GET): nothing to hand it.
   const sub = [repos.length > 1 ? `all ${repos.length} repositories together` : '',
     e.loading ? 'reading the measurements…' : store ? whenText(store) : e.why,
     f.m.of ? `${num(f.m.counted)} of ${num(f.m.of)} snapshots` : ''].filter(Boolean).join(' · ');
@@ -527,10 +514,10 @@ function backupBody(c, d, f, e, lines) {
       : h('span', `Repository size not measured yet · Measure asks one request per snapshot${running}`));
     case 'part': {
       const most = f.freeAtMost === null ? ''
-        : `Free at most ${f.freeAtMost <= 0 ? 'none' : bytes(f.freeAtMost)}${f.lastsAtMost === null || f.freeAtMost <= 0 ? '' : ` · lasts at most about ${plural(f.lastsAtMost, 'day')}`}`;
+        : `Free at most ${f.freeAtMost <= 0 ? 'none' : bytes(f.freeAtMost)}${f.lastsAtRate === null || f.freeAtMost <= 0 ? '' : ` · about ${plural(f.lastsAtRate, 'day')} at the current upload rate, before retention frees anything`}`;
       return h('div',
         line(h('b', repoMeasureText(f.m, bytes)), running),
-        most ? line(h('span', { title: 'Capacity − the "at least" size: the free space can only be less, and lasts no longer.' }, most)) : null,
+        most ? line(h('span', { title: `Capacity − the "at least" size: the free space can only be less. The days: that free space filled at the last ${RATE_DAYS} days' upload rate, before retention frees anything.` }, most)) : null,
         note(`${f.freeAtMost === null ? 'Free, used % and "lasts" stay blank' : 'Used % and the bar stay blank'} while the size is only "at least": a lower bound is not the size.`));
     }
     case 'noCapacity': return h('div',
@@ -556,7 +543,7 @@ function backupBody(c, d, f, e, lines) {
     : f.added.perDay <= 0 ? `nothing was added in the last ${RATE_DAYS} days` : `estimate, at the last ${RATE_DAYS} days' rate`;
   return h('div',
     h('div.bk-tiles',
-      tileTitled(statTile(infoLabel('Repository size'), bytes(f.size), 'used by the kept snapshots (ⓘ)'), REPO_SIZE_INFO),
+      tileTitled(statTile(infoLabel('Repository size'), bytes(f.size), 'kept snapshots, from their statistics (ⓘ)'), REPO_SIZE_INFO),
       statTile('Capacity', bytes(f.capacity), 'Edit cluster › backupCapacity'),
       statTile('Free', f.free <= 0 ? 'none' : bytes(f.free), f.free < 0 ? `over by ${bytes(-f.free)}` : 'capacity − repository size'),
       tileTitled(statTile(`Added, last ${RATE_DAYS} days`, f.added.bytes === null ? 'not known' : bytes(f.added.bytes),
