@@ -25,7 +25,7 @@
 //! a week Thursday 00:00 → Thursday 00:00 IST.
 
 use super::levels::Levels;
-use super::NO_LOG_TYPE;
+use super::levels::NO_LOG_TYPE;
 use chrono::{Datelike, Duration, NaiveDate, TimeZone, Timelike};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};

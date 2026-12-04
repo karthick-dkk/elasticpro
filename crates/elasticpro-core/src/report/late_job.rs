@@ -19,7 +19,7 @@ use crate::logdelay::late_io::{self, Budget};
 use crate::logdelay::levels::Levels;
 use crate::logdelay::store::Store;
 use crate::logdelay::{levels_for, thresholds_in_config};
-use crate::report::ReportKind;
+use super::jobs::ReportKind;
 use chrono::{Duration, NaiveDate};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -628,7 +628,7 @@ impl Core {
                 let by = caller.map(|c| c.name.clone()).unwrap_or_else(|| "local".into());
                 let report = msg.get("report").and_then(Value::as_str).unwrap_or("datewise");
                 if report == "trend" {
-                    let mut v = Box::pin(self.ldr_msg("LOGDELAY_TREND", msg, caller)).await;
+                    let v = Box::pin(self.ldr_msg("LOGDELAY_TREND", msg, caller)).await;
                     if v["ok"] != json!(true) {
                         return v;
                     }
