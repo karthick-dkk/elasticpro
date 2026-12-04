@@ -723,6 +723,10 @@ table.cl-tbl > tbody > tr.cl-detail-row > td { white-space: normal; }
 /* Unreachable clusters are rows in the table. One line above it points at the Alerts page,
    where the reasons, Retry and Diagnose are. Tints are mixed from the theme's own status
    colours, so they follow every theme. */
+/* A pinned hover view that had to close says so in the list (0.3.107 review), until ✕. */
+.cl-hv-closed { display: flex; align-items: center; gap: 8px; margin: 0 0 6px; padding: 4px 10px; font-size: 12px;
+  color: var(--text-secondary); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius); }
+.cl-hv-closed > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .cl-down-note {
   display: flex; align-items: center; gap: 9px; flex-wrap: wrap; min-width: 0;
   padding: 8px 12px; margin-bottom: 12px; font-size: 13px; color: var(--text-primary);

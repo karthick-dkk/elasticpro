@@ -10215,6 +10215,79 @@ for (const id of ['snapshots', 'indices', 'shards', 'jobs', 'console']) {
     ok(st.state.selected === named, `clusters: after a link to ${named}, Reports shows ${st.state.selected}`);
     await go('overview');
   }
+  // The 0.3.107 review. Esc with a dialog, a menu or a popover over a pinned view is theirs, not the view's.
+  const first = () => rowsUp()[0];
+  const pinFirst = async () => {
+    if (panel()) return;
+    const row = await waitFor(() => first(), 'hover: a reachable row to pin');
+    if (row) { row.querySelector('td:nth-child(4)').click(); await settleFor(250); }
+  };
+  {
+    await pinFirst();
+    for (const cls of ['modal', 'menu-pop', 'popover']) {
+      const layer = doc.createElement('div'); layer.className = cls; doc.body.append(layer);
+      doc.body.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await settleFor(120);
+      ok(!!panel(), `keyboard: Esc with a .${cls} open closed the pinned hover view under it`);
+      layer.remove();
+      await pinFirst();
+    }
+    const handled = new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    handled.preventDefault();
+    doc.body.dispatchEvent(handled); await settleFor(120);
+    ok(!!panel(), 'keyboard: an Esc another handler already took closed the pinned hover view');
+    await pinFirst();
+    doc.body.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await settleFor(120);
+    ok(!panel(), 'keyboard: Esc with nothing over the view did not close it');
+  }
+  // A pinned view is rebuilt only when what it shows changed: a minute passing keeps it, and the keyboard
+  // with it; a real change rebuilds it with the keyboard on the same control.
+  {
+    const search = () => doc.getElementById('clusters-search');
+    const redraw = () => search().dispatchEvent(new window.Event('input', { bubbles: true }));
+    // The search box is drawn once opened; typing in it redraws the list (draw(), then the open view).
+    if (!search()) { const sb = doc.getElementById('clusters-search-btn'); if (sb) sb.click(); await settleFor(150); }
+    ok(!!search(), 'hover: the search box did not open');
+    await pinFirst();
+    const id = first().dataset.cluster;
+    // The clock crosses a minute and nothing else: first to 5 s before the next minute (the view's own
+    // live reading falls due there and is let finish), then just past it — before that reading is due again.
+    const realNow = Date.now;
+    const boundary = Math.ceil((realNow() + 40_000) / 60_000) * 60_000;
+    let pin = null, was = null;
+    try {
+      Date.now = () => boundary - 5_000;
+      redraw(); await settleFor(800);
+      pin = panel() && panel().querySelector('.cl-hv-pin');
+      if (pin) pin.focus();
+      was = panel() && panel().querySelector('.cl-hv-body').firstElementChild;
+      Date.now = () => boundary + 1;
+      redraw(); await settleFor(150);
+    } finally { Date.now = realNow; }
+    ok(!!panel() && !!was && panel().querySelector('.cl-hv-body').firstElementChild === was && doc.activeElement === pin,
+      `hover: a minute passing rebuilt the pinned view or dropped the keyboard (on ${doc.activeElement && (doc.activeElement.className || doc.activeElement.tagName)})`);
+    const d0 = st.state.data.get(id);
+    if (d0 && d0.health) {
+      st.state.data.set(id, { ...d0, health: { ...d0.health, active_shards: Number(d0.health.active_shards) + 7 } });
+      redraw(); await settleFor(150);
+      const now = panel() && panel().querySelector('.cl-hv-pin');
+      ok(!!panel() && panel().querySelector('.cl-hv-body').firstElementChild !== was && !!now && doc.activeElement === now,
+        `hover: after a real change the keyboard is not back on Pin (on ${doc.activeElement && (doc.activeElement.className || doc.activeElement.tagName)})`);
+      st.state.data.set(id, d0);
+      redraw(); await settleFor(150);
+    } else ok(false, `hover: ${id} has no health to change`);
+    // Filtered out: the pinned view closes and the list says so, with the cluster's name.
+    const name = (st.clusters().find((c) => c.id === id) || {}).name || id;
+    search().value = 'zz-no-cluster-has-this-zz'; redraw(); await settleFor(200);
+    const note = doc.querySelector('#view .cl-hv-closed');
+    ok(!panel() && !!note && note.textContent.includes(name) && /filtered out/.test(note.textContent),
+      `hover: a pinned view whose row was filtered out closed without a word (${note ? note.textContent : 'no note'})`);
+    search().value = ''; redraw(); await settleFor(200);
+    const x = doc.querySelector('#view .cl-hv-closed button');
+    if (x) { x.click(); await settleFor(150); }
+    ok(!doc.querySelector('#view .cl-hv-closed'), 'hover: the closed-view note does not go away');
+    const sb = doc.getElementById('clusters-search-btn');
+    if (search() && sb) { sb.click(); await settleFor(150); }
+  }
 }
 
 /* -------- Indices › Documents: the list's paging choice, the name link, the view, the fields, the read-only ⋯ menu -------- */

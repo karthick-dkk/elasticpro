@@ -142,6 +142,43 @@ test('the Clusters list sorts "Shards" by the same whole as every card, and Play
   assert.ok(p && p.why.startsWith(`${a.unassigned} shards have no node`), JSON.stringify(p));
 });
 
+/* ---- 6. the hover view's place: in the window always, never under the sticky heads ---- */
+
+const rect = (top, height = 32, left = 20) => ({ top, bottom: top + height, left, right: left + 900, height });
+const fits = (p, view) => p.top >= view.top && p.top + p.maxHeight <= view.bottom;
+
+test('hover placement: under its row when there is room, above it when there is more room there', () => {
+  const view = { vw: 1280, vh: 800, top: 90, bottom: 800 };
+  const b = CO.hoverPlacement(rect(200), view, 300);
+  assert.equal(b.side, 'below');
+  assert.equal(b.top, 235, 'just under the row (3 px)');
+  assert.ok(fits(b, { top: 90, bottom: 792 }), JSON.stringify(b));
+  const a = CO.hoverPlacement(rect(700), view, 400);
+  assert.equal(a.side, 'above');
+  assert.equal(a.top + Math.min(400, a.maxHeight), 697, 'its foot 3 px over the row');
+  assert.ok(a.top >= 90, 'not under the sticky heads');
+});
+
+test('hover placement: a short window clamps the view to the room there is; it scrolls inside', () => {
+  // 200 px window, heads to 100: 47 px below the row, 7 above. The old floor of 120 px ran 65 px off the window.
+  const p = CO.hoverPlacement(rect(110), { vw: 1280, vh: 200, top: 100, bottom: 200 }, 900);
+  assert.equal(p.side, 'below');
+  assert.ok(p.top + p.maxHeight <= 192, `ends at ${p.top + p.maxHeight}, past the window's 200 (8 px edge)`);
+  // Above: never reaches up under the heads.
+  const q = CO.hoverPlacement(rect(400), { vw: 1280, vh: 450, top: 100, bottom: 450 }, 1000);
+  assert.equal(q.side, 'above');
+  assert.ok(q.top >= 100, `starts at ${q.top}, under the heads that end at 100`);
+});
+
+test('hover placement: a row scrolled under the sticky heads hides the view (not closed); a row in view shows it', () => {
+  const view = { vw: 1280, vh: 800, top: 100, bottom: 800 };
+  assert.equal(CO.hoverPlacement(rect(66), view, 300).hidden, true, 'the row sits wholly under the heads (66–98)');
+  assert.equal(CO.hoverPlacement(rect(810), view, 300).hidden, true, 'below the window');
+  assert.equal(CO.hoverPlacement(rect(90), view, 300).hidden, false, 'partly showing under the heads: shown');
+  const w = CO.hoverPlacement(rect(200, 32, 1200), { vw: 1280, vh: 800, top: 0, bottom: 800 }, 100);
+  assert.ok(w.left >= 8 && w.left + w.width <= 1272, 'in the window sideways');
+});
+
 /* ---- 9. the expanded row's "open every row" choice is gone with the expanded row ---- */
 
 const CV = await at('ui/js/core/cluster-view.js');

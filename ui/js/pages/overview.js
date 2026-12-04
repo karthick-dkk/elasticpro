@@ -253,6 +253,7 @@ export function onData() {
 /** The page's own timers stop with it: the badge tick, the hover view and its live readings. */
 export function onLeave() {
   unwireHover();
+  hvClosed = null;
   wantedRow = null;
   if (ageTimer) { clearInterval(ageTimer); ageTimer = null; }
   for (const L of live.values()) if (L.timer) { clearTimeout(L.timer); L.timer = null; }
@@ -452,10 +453,18 @@ function draw() {
   // A row is rebuilt when what it reads changes; the keyboard on its ▸ stays there.
   const act = document.activeElement;
   const keepChevron = act && host.contains(act) && act.matches('button.cl-chev') ? act.closest('tr').dataset.cluster : null;
+  // A pinned view whose row is filtered out, or whose cluster stopped answering, closes — and says so.
+  if (hv.id && hv.pinned) {
+    const open = all.find((x) => x.c.id === hv.id);
+    const why = !open ? 'the cluster is no longer listed' : isDown(open) ? 'the cluster stopped answering'
+      : !rows.includes(open) ? 'its row is filtered out by the search or a filter' : null;
+    if (why) { hvClosed = { name: open ? open.c.name : hv.id, why }; closeHover(); }
+  }
   built.begin();
 
   mount(host,
     downNote(unreachableRows(rows).length),
+    closedNote(),
     summaryCard(rows, all),
   );
   built.end();
@@ -979,7 +988,9 @@ export const HOVER_GRACE_MS = 250;
  * from. `dwell` is the half-second wait for a row the pointer rests on; nothing is read for a
  * row until it has passed (no storm of requests as the pointer crosses the list).
  */
-const hv = { id: null, pinned: false, el: null, body: null, sig: '', dwell: null, dwellId: null, close: null };
+const hv = { id: null, pinned: false, el: null, body: null, sig: '', print: '', dwell: null, dwellId: null, close: null };
+/** A pinned view that had to close (its row filtered out, its cluster gone quiet): said in the list until dismissed. */
+let hvClosed = null;
 const isOpen = (id) => hv.id === id;
 
 /** The ▸ and the row of the open cluster are marked; every other row is not. In place, nothing rebuilt. */
@@ -1003,7 +1014,8 @@ function openHover(id, { pinned = false, focus = false } = {}) {
   if (!host || !host.isConnected) return;
   clearTimeout(hv.dwell); hv.dwell = null; hv.dwellId = null;
   clearTimeout(hv.close); hv.close = null;
-  if (hv.id !== id) { closeHover(); hv.id = id; hv.sig = ''; }
+  if (hv.id !== id) { closeHover(); hv.id = id; hv.sig = ''; hv.print = ''; }
+  hvClosed = null;
   hv.pinned = pinned || hv.pinned;
   if (!hv.el) {
     hv.body = h('div.cl-hv-body');
@@ -1032,7 +1044,7 @@ function closeHover({ restoreFocus = false } = {}) {
     window.removeEventListener('resize', placeHover);
     hv.el.remove();
   }
-  hv.el = null; hv.body = null; hv.id = null; hv.pinned = false; hv.sig = '';
+  hv.el = null; hv.body = null; hv.id = null; hv.pinned = false; hv.sig = ''; hv.print = '';
   paintOpenMarks();
   stopLiveForClosed();
   if (restoreFocus && id) {
@@ -1085,9 +1097,18 @@ function onDocDown(e) {
   if ((hv.el && hv.el.contains(t)) || t.closest('tr.cl-row, .menu-pop, .popover, .modal, dialog, .fix-pop')) return;
   closeHover();
 }
-/** Esc closes the panel and gives the keyboard back to its row (app.js asks the page first). */
+/**
+ * What may be open over the view and owns Esc: a dialog, a menu, a popover. Those built on ui/modal.js
+ * and ui/menu.js stop Esc before it reaches the page; this is for any that does not.
+ */
+const OVER_VIEW = '.modal, .modal-overlay, .menu-pop, .popover, dialog[open], .fix-pop:not([hidden])';
+/**
+ * Esc closes the panel and gives the keyboard back to its row (app.js asks the page first) — unless
+ * something open over it takes Esc, or another handler already did.
+ */
 export function onKey(e) {
-  if (e.key !== 'Escape' || !hv.id) return false;
+  if (e.key !== 'Escape' || !hv.id || e.defaultPrevented) return false;
+  if (document.querySelector(OVER_VIEW)) return false;
   closeHover({ restoreFocus: true });
   return true;
 }
@@ -1111,10 +1132,29 @@ function unwireHover() {
 }
 
 /**
- * Just under its row, never over it; above it when there is no room below (and more above); in the
- * window always — taller than the room it has, it scrolls inside. Hidden, not closed, while its
- * row is scrolled out of view.
+ * Where the view goes (pure): just under its row, never over it; above it when there is no room
+ * below and more above. `view` is the band the list is seen through — `top` under the sticky top bar
+ * and column heads, `bottom` the window's foot — and the view stays inside it: taller than the room
+ * it has, it scrolls inside (maxHeight is that room, never more). A row wholly outside the band
+ * (scrolled under the heads, or below the window) hides the view: `{hidden: true}`, not closed.
+ *   → { hidden: false, left, width, top, maxHeight, side: 'below' | 'above' }
  */
+export function hoverPlacement(rr, { vw, vh, top = 0, bottom = vh }, need) {
+  const GAP = 3, EDGE = 8;
+  if (rr.bottom <= top || rr.top >= bottom) return { hidden: true };
+  const width = Math.max(0, Math.min(1040, vw - 2 * EDGE));
+  const left = Math.max(EDGE, Math.min(rr.left + 28, vw - width - EDGE));
+  const floor = Math.min(bottom, vh) - EDGE;
+  const ceil = Math.max(top, 0) + EDGE;
+  const below = Math.max(0, floor - (rr.bottom + GAP));
+  const above = Math.max(0, (rr.top - GAP) - ceil);
+  const down = need <= below || below >= above;
+  const room = down ? below : above;
+  const height = Math.min(need, room);
+  return { hidden: false, left, width, top: down ? rr.bottom + GAP : rr.top - GAP - height, maxHeight: room, side: down ? 'below' : 'above' };
+}
+
+/** The view placed by hoverPlacement, against the window under the top bar and the list's sticky heads. */
 function placeHover() {
   const el = hv.el;
   if (!el) return;
@@ -1123,26 +1163,60 @@ function placeHover() {
   const rr = row.getBoundingClientRect();
   const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
   const vh = window.innerHeight || document.documentElement.clientHeight || 800;
-  const out = rr.bottom <= 0 || rr.top >= vh;
-  el.style.visibility = out ? 'hidden' : '';
-  if (out) return;
-  const GAP = 3, EDGE = 8;
-  const width = Math.min(1040, vw - 2 * EDGE);
-  const left = Math.max(EDGE, Math.min(rr.left + 28, vw - width - EDGE));
-  el.style.left = `${Math.round(left)}px`;
-  el.style.width = `${Math.round(width)}px`;
+  const heads = [document.querySelector('.head-fix'), host && host.querySelector('.cl-head')].filter(Boolean);
+  const view = { vw, vh, top: Math.max(0, ...heads.map((x) => x.getBoundingClientRect().bottom)), bottom: vh };
+  const at = hoverPlacement(rr, view, 0);
+  el.style.visibility = at.hidden ? 'hidden' : '';
+  if (at.hidden) return;
+  // The width first: the height it needs depends on it.
+  el.style.left = `${Math.round(at.left)}px`;
+  el.style.width = `${Math.round(at.width)}px`;
   el.style.maxHeight = '';
-  const need = el.scrollHeight || el.offsetHeight || 0;
-  const below = vh - rr.bottom - GAP - EDGE, above = rr.top - GAP - EDGE;
-  const down = need <= below || below >= above;
-  const room = Math.max(120, down ? below : above);
-  el.style.maxHeight = `${Math.round(room)}px`;
-  const height = Math.min(need, room);
-  el.style.top = `${Math.round(down ? rr.bottom + GAP : rr.top - GAP - height)}px`;
-  el.dataset.side = down ? 'below' : 'above';
+  const p = hoverPlacement(rr, view, el.scrollHeight || el.offsetHeight || 0);
+  el.style.maxHeight = `${Math.round(p.maxHeight)}px`;
+  el.style.top = `${Math.round(p.top)}px`;
+  el.dataset.side = p.side;
 }
 
-/** The panel's content, again only when what it is drawn from changed (the row's own signature). */
+/** The texts in the view that move with the clock alone ("read 2 min ago", "… · 3 h ago"). */
+const AGES = '.cl-hv-age, .cl-ago';
+const agesIn = (kids) => kids.flatMap((k) => (k && k.nodeType === 1 ? [...(k.matches(AGES) ? [k] : []), ...k.querySelectorAll(AGES)] : []));
+/**
+ * What the view shows, as text to compare: its markup with the ages left out, so a minute passing
+ * is not a change. Pure over the nodes given; they are left as they were.
+ */
+export function hoverPrint(kids) {
+  const ages = agesIn(kids);
+  const kept = ages.map((a) => [a.textContent, a.getAttribute('title')]);
+  ages.forEach((a) => { a.textContent = ''; a.removeAttribute('title'); });
+  const print = kids.map((k) => (k && k.nodeType === 1 ? k.outerHTML : String((k && k.textContent) || ''))).join('\u0000');
+  ages.forEach((a, i) => { a.textContent = kept[i][0]; if (kept[i][1] !== null) a.setAttribute('title', kept[i][1]); });
+  return print;
+}
+const FOCUSABLE = 'a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"])';
+const focusKey = (el) => `${el.tagName}|${el.className}|${el.getAttribute('aria-label') || ''}|${el.textContent.trim().slice(0, 60)}`;
+/** Where the keyboard is inside `box`, as something to find again in a rebuilt one; null when not in it. */
+export function focusMark(box) {
+  const a = document.activeElement;
+  if (!box || !a || a === box || !box.contains(a)) return null;
+  return { at: [...box.querySelectorAll(FOCUSABLE)].indexOf(a), key: focusKey(a) };
+}
+/** The keyboard back on the same control in a rebuilt `box`: the one that looks the same nearest its old place, else the one there. */
+export function refocus(box, mark, fallback = null) {
+  if (!mark || !box) return;
+  const all = [...box.querySelectorAll(FOCUSABLE)];
+  const same = all.filter((el) => focusKey(el) === mark.key);
+  const near = (el) => Math.abs(all.indexOf(el) - mark.at);
+  const to = same.length ? same.reduce((b, el) => (near(el) < near(b) ? el : b)) : all[mark.at] || fallback;
+  if (to) to.focus({ preventScroll: true });
+}
+
+/**
+ * The panel's content, again only when what it shows changed: the row's signature says when to
+ * look (it moves every minute, and with each read), the print says whether anything did. Only the
+ * age moved: it is said in place and nothing is rebuilt. Rebuilt: the keyboard goes back to the
+ * same control.
+ */
 function fillHover() {
   if (!hv.el) return;
   const c = activeClusters().find((x) => x.id === hv.id);
@@ -1152,9 +1226,34 @@ function fillHover() {
   if (sig !== hv.sig) {
     hv.sig = sig;
     hv.el.setAttribute('aria-label', `Details of ${c.name}`);
-    mount(hv.body, ...hoverContent(r));
+    const kids = hoverContent(r);
+    const print = hoverPrint(kids);
+    if (print !== hv.print || !hv.body.firstChild) {
+      hv.print = print;
+      const mark = focusMark(hv.body);
+      mount(hv.body, ...kids);
+      refocus(hv.body, mark, hv.el);
+    } else {
+      // Only the ages moved: said in place, one for one (the same print has the same ages in the same order).
+      const now = [...hv.body.querySelectorAll(AGES)];
+      agesIn(kids).forEach((fresh, i) => {
+        const age = now[i];
+        if (!age) return;
+        if (age.textContent !== fresh.textContent) age.textContent = fresh.textContent;
+        const t = fresh.getAttribute('title');
+        if (t) age.setAttribute('title', t); else age.removeAttribute('title');
+      });
+    }
   }
   placeHover();
+}
+
+/** The line in the list that says a pinned view closed, and why; ✕ puts it away. */
+function closedNote() {
+  if (!hvClosed) return null;
+  return h('div.cl-hv-closed', { role: 'status' },
+    h('span', `The pinned details of ${hvClosed.name} closed: ${hvClosed.why}.`),
+    h('button.btn.sm.ghost', { type: 'button', 'aria-label': 'Dismiss this note', title: 'Dismiss', onclick: () => { hvClosed = null; draw(); } }, '✕'));
 }
 
 function hoverContent(r) {
@@ -1769,7 +1868,7 @@ function repoSection(c, d) {
         : span.unknown ? h('span.muted', { title: 'This repository was read with _cat, which does not name the indices. The Snapshots page reads them in full.' }, 'unknown')
         : h('span.muted', { title: snaps.length ? 'No index that can be restored from these snapshots carries a date in its name' : 'No snapshots' }, '–')),
       last: () => h('td', unlisted ? unlisted() : newest
-        ? [statusPill(newest), ' ', h('span.muted', { title: `Snapshot ${newest.id} started ${dt(newest.start)}` }, `${clock(newest.start)} · ${ago(newest.start)}`)]
+        ? [statusPill(newest), ' ', h('span.muted.cl-ago', { title: `Snapshot ${newest.id} started ${dt(newest.start)}` }, `${clock(newest.start)} · ${ago(newest.start)}`)]
         : h('span.muted', 'none')),
       // Unknown is not a figure: a size is shown only once every snapshot has been measured.
       size: () => h('td.num', size !== null ? h('span.mono', { title: `Sum of the incremental bytes of ${snaps.length} snapshot(s), measured on the Reports page` }, bytes(size))
