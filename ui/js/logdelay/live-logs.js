@@ -115,8 +115,6 @@ export function liveLeave() {
 
 export const liveBusy = () => ui.running;
 
-/** The range changed above: a tail over a custom range has nothing new to follow. Nothing is searched. */
-export function liveRangeChanged() { if (ui.tail && ctx.range().id === 'custom') { stopTail(); bump(); } }
 
 /** Narrow the filters to one device (Watch, or an address): its name in the device field, an address in the address field; and to one log type (a log type's Open in logs). */
 export function liveNarrow({ clusterId, device, logType = '', noType = false }, repaint = true) {
@@ -228,7 +226,6 @@ async function search({ silent = false } = {}) {
   const c = cluster();
   if (!c) return;
   const b = rangeBounds(ctx.range());
-  if (!b) { ui.error = 'Set both ends of the custom range.'; ui.searched = true; bump(); return; }
   if (searchCtl) searchCtl.abort();
   searchCtl = typeof AbortController === 'undefined' ? null : new AbortController();
   const signal = searchCtl ? searchCtl.signal : undefined;
@@ -499,10 +496,10 @@ export function liveCard(strip) {
     const s = `${c.name}${narrowWords} · one cluster’s documents · times in ${z.words}${z.ltz && z.ltz.mode === 'none' ? ` · cluster time zone ${timeZoneShort(z.ltz)}: delay as measured` : ''}`;
     if (title.textContent !== t) title.textContent = t;
     if (sub.textContent !== s) sub.textContent = s;
-    const custom = ctx.range().id === 'custom';
-    mount(acts, L.get('live:acts', `${ui.tail}|${custom}|${ui.hits.length > 0}`, () => [
-      h('button.btn.sm#ld-live-tail', { type: 'button', disabled: custom, 'aria-pressed': String(ui.tail),
-        title: custom ? 'A custom range does not move: pick a “Last …” range to follow new documents' : 'Search again on every refresh interval, until stopped',
+    // The Live range is always a "Last …" one (LIVE_RANGES has no Custom), so the tail can always follow it.
+    mount(acts, L.get('live:acts', `${ui.tail}|${ui.hits.length > 0}`, () => [
+      h('button.btn.sm#ld-live-tail', { type: 'button', 'aria-pressed': String(ui.tail),
+        title: 'Search again on every refresh interval, until stopped',
         onclick: () => (ui.tail ? (stopTail(), bump()) : startTail()) },
       ui.tail ? icon(['M6 5h4v14H6z', 'M14 5h4v14h-4z'], 'currentColor') : icon(['M7 4v16l13-8z'], 'currentColor'), ui.tail ? ' Stop live tail' : ' Start live tail'),
       h('button.btn.sm#ld-live-csv', { type: 'button', disabled: !ui.hits.length, onclick: () => exportHits(c) }, icon(['M12 4v12', 'M6 11l6 6 6-6', 'M5 20h14']), ' Export CSV'),
@@ -513,9 +510,9 @@ export function liveCard(strip) {
         ui.resolved.exact ? `${ui.resolved.list.length} daily ${ui.resolved.list.length === 1 ? 'index' : 'indices'}: ` : 'No matching daily indices cached — the pattern ',
         h('code.inline', ui.resolved.list.slice(0, 3).join(', ') + (ui.resolved.list.length > 3 ? ` +${ui.resolved.list.length - 3} more` : ''))) : null,
       ui.error ? h('div.banner.err.ld-flat#ld-live-error', h('div', h('div.ttl', 'Not searched'), h('div', ui.error))) : null) : null));
-    const stopped = L.get('live:stopped', `${ui.tailStopped}|${custom}`, () => (ui.tailStopped === 'idle' ? h('div.ld-live-stopped#ld-live-tail-stopped', { role: 'status' },
+    const stopped = L.get('live:stopped', `${ui.tailStopped}`, () => (ui.tailStopped === 'idle' ? h('div.ld-live-stopped#ld-live-tail-stopped', { role: 'status' },
       `Live tail stopped after ${idleWords()} without activity · `,
-      h('button.linkish#ld-live-tail-again', { type: 'button', disabled: custom, onclick: () => startTail() }, 'Start again')) : null));
+      h('button.linkish#ld-live-tail-again', { type: 'button', onclick: () => startTail() }, 'Start again')) : null));
     let results;
     if (!ui.searched) {
       results = L.get('live:idle', `${!!n}`, () => h('div.ld-lidle#ld-live-idle', 'Nothing searched yet. Set filters and press ', h('b', 'Search'),

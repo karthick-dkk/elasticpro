@@ -54,7 +54,7 @@ import {
   pickId, boardsSetWindow, boardsInfo, boardsZoneRows, boardsMajorityPercent,
 } from '../logdelay/boards.js';
 import { watchCard, watchStrip, watchEnter, watchLeave, watchBusy } from '../logdelay/watch.js';
-import { liveCard, liveEnter, liveLeave, liveBusy, liveRangeChanged } from '../logdelay/live-logs.js';
+import { liveCard, liveEnter, liveLeave, liveBusy } from '../logdelay/live-logs.js';
 import { fetchNowControl, fetchNowLeave, fetchNowBusy } from '../logdelay/fetch-now.js';
 
 let host = null;
@@ -98,7 +98,6 @@ function setRange(r) {
   const kind = rangeKind();
   ranges[kind] = normaliseRange(r, kind === 'live' ? LIVE_RANGES : BOARD_RANGES);
   try { localStorage.setItem(RANGE_KEY, JSON.stringify(ranges)); } catch (_) { /* kept for this visit */ }
-  if (ldTab(route.view) === 'live') liveRangeChanged();
   draw();
 }
 
