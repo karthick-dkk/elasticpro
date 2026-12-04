@@ -358,6 +358,66 @@ export function processFigures(process) {
   };
 }
 
+/**
+ * What a job's skip of an unreachable cluster costs (Jobs, "Clusters not answering", board 5,
+ * owner-approved): whether its next good run makes the missed work up, in words. One definition,
+ * read by the page's line per cluster. A job not named here says only that it runs again.
+ */
+const CATCH_UP = Object.freeze({
+  'volume.daily': { yes: true, text: 'yes: its next good run collects the missed days' },
+  'hosts.collect': { yes: true, text: 'yes: its next good run collects the missing days' },
+  'logdelay.measure': { yes: false, text: 'no: that slot stays "not measured", never 0' },
+});
+export function catchUpOf(jobId) {
+  return CATCH_UP[jobId] || { yes: null, text: 'it is tried again on its next run' };
+}
+
+/** The clusters JOBS_LIST holds unreachable now (`unreachable`), as a Set of ids; empty when none. */
+export function downClusters(list) {
+  const u = list && Array.isArray(list.unreachable) ? list.unreachable : [];
+  return new Set(u.map((x) => x && x.cluster).filter(Boolean));
+}
+
+/**
+ * One line per unreachable cluster (board 5): the core's own list (`JOBS_LIST.unreachable`,
+ * confirmed down: two failed health checks in a row, the last within 10 minutes — the core
+ * drops a cluster from it the moment that stops being true), oldest outage first. Each with
+ * since when, when the last failed check was (`checkedAt`, its age) and its reason, and the
+ * jobs whose runs skipped it since then, with the newest such run's time and what the skip
+ * costs. Nothing here is a guess: a field the core did not send stays null.
+ */
+export function unreachableLines(list) {
+  const u = list && Array.isArray(list.unreachable) ? list.unreachable : [];
+  const runs = [];
+  for (const j of (list && list.jobs) || []) {
+    const st = j && j.state ? j.state : {};
+    if (st.lastRun) runs.push(st.lastRun);
+    if (st.current) runs.push(st.current);
+  }
+  for (const r of (list && list.runs) || []) runs.push(r);
+  return u.filter((x) => x && x.cluster).map((x) => {
+    const since = num(x.unreachableSince);
+    const skipped = (Array.isArray(x.skipped) ? x.skipped : []).map((jobId) => {
+      const job = ((list && list.jobs) || []).find((j) => j.id === jobId) || null;
+      // The newest run of the job that left this cluster out since it went down.
+      let at = null;
+      for (const r of runs) {
+        if (!r || r.jobId !== jobId || !Array.isArray(r.unreachable)) continue;
+        if (!r.unreachable.some((v) => v && v.cluster === x.cluster && (since === null || num(v.unreachableSince) === null || num(v.unreachableSince) >= since))) continue;
+        const t = num(r.startedAt) ?? num(r.endedAt) ?? num(r.createdAt);
+        if (t !== null && (at === null || t > at)) at = t;
+      }
+      return { jobId, name: job ? job.name : jobId, at, catchUp: catchUpOf(jobId) };
+    });
+    return { cluster: x.cluster, since, checkedAt: num(x.checkedAt), reason: x.reason ? String(x.reason) : null, skipped };
+  }).sort((a, b) => (a.since ?? Infinity) - (b.since ?? Infinity) || String(a.cluster).localeCompare(String(b.cluster)));
+}
+
+/** How many of a run's clusters it skipped because they were unreachable (its `unreachable`). */
+export function unreachableCount(run) {
+  return run && Array.isArray(run.unreachable) ? new Set(run.unreachable.map((u) => u && u.cluster).filter(Boolean)).size : 0;
+}
+
 /** One busy cluster as a line: "prod — 429: the cluster answered 429 (since 5 min ago)". */
 export function busyText(b, nameOf = (id) => id, now = Date.now()) {
   if (!b) return '';

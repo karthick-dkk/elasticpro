@@ -385,9 +385,12 @@ A running job's `state` also has `allocation` (`null` while it does not run):
   `hosts.collect` also carry their own `windows: {main, retry}` (text), and their `schedule` names
   them ("Windows" below).
 - `unreachable` (0.3.104): the clusters the caller sees that the server holds unreachable now:
-  `[{cluster, unreachableSince, skipped: [jobId, …]}]`, `skipped` the jobs whose runs (of those
-  this answer read) left it out since then — empty while none has come due ("Unreachable clusters"
-  below). The Jobs page shows those runs as it shows any skipped run.
+  `[{cluster, unreachableSince, checkedAt, reason, skipped: [jobId, …]}]`, `skipped` the jobs
+  whose runs (of those this answer read) left it out since then — empty while none has come due
+  ("Unreachable clusters" below). `checkedAt` (0.3.105) is when its health check last failed and
+  `reason` the words it failed with (the poller's; both `null` when not known). Confirmed down
+  only, and judged at each read: a cluster that answers again is gone from the next answer. The
+  Jobs page draws one line per cluster from it ("Jobs page", *Clusters not answering*).
 - `governor` and each job's `state.allocation`: "Governor" below. `governor` is `null` in role
   core while the worker's heartbeat is missing or late — never a stale figure shown as now.
 - The Zabbix sync's `nextRunAt` is the timer's own: it says when it wakes next each time it goes
@@ -1063,6 +1066,18 @@ by default) before its `JOB_*` message.
     the next run dashed at the right edge, a "now" line; a bar's hover has the job, its clusters,
     start, duration, result and error. From `JOBS_LIST` paged 200 at a time (at most six pages)
     back to the window's start — the run log the core already keeps; nothing new is recorded.
+  - *Clusters not answering* (0.3.105, board 5, owner-approved; under Now, only while one is):
+    one line per cluster in `JOBS_LIST.unreachable` — oldest outage first, "Unreachable", its
+    name, "unreachable since HH:MM · last check failed HH:MM (N min ago) · K jobs skipped", the
+    reason, and *Check address or jump host ›* (Config › Clusters). ▸ opens the jobs that skipped
+    it: the newest such run's time, "skipped: no request sent" and whether the job's next good run
+    makes the work up (`J.catchUpOf`: daily volume and hosts collection yes, the log delay
+    measurement no — that slot stays *not measured*, never 0). Such a cluster has no red line
+    under each job in *All jobs*: a run's error is shown without the words about clusters held
+    unreachable now (`D.troubleOf` with `J.downClusters`), and a run about them only has none; a
+    real error on a cluster that answers stays. Its result carries "N unreachable ↑", which
+    scrolls to the card. Nothing here is kept by the page: a cluster that answers again leaves at
+    the next read.
   - *Slow searches now* (0.3.81, under Now; "Slow searches" above): three tiles — how many
     searches run long and on how many clusters (and how many were not read), the longest (cluster
     · node), the cluster slowest now (most long searches) — then the searches, longest first:

@@ -9463,7 +9463,11 @@ await settleFor(300);
   // hosts collection run deferred for a busy cluster — a warning, never an "Error:".
   const ldRun = { id: 'be9229a1', jobId: 'logdelay.measure', owner: 'core', trigger: 'timer', status: 'completed', createdAt: now - 3 * 3600e3, startedAt: now - 3 * 3600e3,
     endedAt: now - 3 * 3600e3 + 91_000, progress: null, done: 71, total: 71, records: 16238, error: null, clusters: [cid(0)],
-    parts: { succeeded: 67, partial: 1, failed: 3, deferred: 0, skipped: 0 } };
+    parts: { succeeded: 67, partial: 1, failed: 3, deferred: 0, skipped: 0 }, unreachable: [{ cluster: 'edge-x', unreachableSince: now - 4 * 3600e3 }] };
+  // Board 5 (0.3.105): a person's report run that failed only on the cluster held unreachable —
+  // its error is said on that cluster's line, not again under the job.
+  const downReport = { id: 'run-rep', jobId: 'report.run', owner: 'worker', trigger: 'manual:ann', status: 'failed', createdAt: now - 900e3, startedAt: now - 900e3,
+    endedAt: now - 899e3, progress: null, done: null, total: null, records: null, error: 'edge-x: connection refused', clusters: ['edge-x'] };
   const deferredRun = { id: 'run-def', jobId: 'hosts.collect', owner: 'worker', trigger: 'timer', status: 'deferred', createdAt: now - 600e3, startedAt: null, endedAt: now - 600e3,
     progress: null, done: null, total: null, records: null, error: `${cid(1)} is busy: response time 15.7 s exceeded the 8 s threshold; tried again when it eases`, clusters: [cid(1)],
     deferred: { cluster: cid(1), signal: 'slow', reason: 'response time 15.7 s exceeded the 8 s threshold', since: now - 600e3 }, parts: { succeeded: 0, partial: 0, failed: 0, deferred: 1, skipped: 0 } };
@@ -9488,7 +9492,7 @@ await settleFor(300);
     mkJob('volume.daily', 'Daily volume collection', {}, { current: running(), activeRuns: 1, nextRunAt: now + 5 * 3600e3,
       allocation: withGov ? { requests: 2, min: 1, max: 4, auto: true, reason: 'share' } : null }),
     mkJob('hosts.collect', 'Hosts collection', { requests: { min: 1, max: 2 } }, { current: stale, activeRuns: 1, nextRunNote: 'not known: a clock change', lastRun: deferredRun }),
-    mkJob('report.run', 'Report runs', { kind: 'manual', pausable: false }, { nextRunNote: 'runs when a person asks' }),
+    mkJob('report.run', 'Report runs', { kind: 'manual', pausable: false }, { nextRunNote: 'runs when a person asks', lastRun: downReport }),
     mkJob('housekeeping', 'Housekeeping', { priority: 'low', requests: { min: 1, max: 1 }, owner: 'core', clusterScoped: false }, { current: counting, activeRuns: 1, nextRunAt: now + 40 * 60e3 }),
     mkJob('settings.backup', 'Settings backup', { owner: 'core', clusterScoped: false }, { lastRun: failed, nextRunAt: now + 26 * 3600e3 }),
     mkJob('zabbix.sync', 'Zabbix sync', { priority: 'low' }, { paused: true, pausedBy: 'ann', pausedAt: now - 600e3, nextRunNote: 'paused by ann (JOB_RESUME starts the timer again)' }),
@@ -9499,6 +9503,7 @@ await settleFor(300);
     const runs = body.before === 'p2' ? Array.from({ length: 5 }, (_, i) => hrun(60 + i)) : [running(), counting, stale, failed, ...Array.from({ length: 10 }, (_, i) => hrun(i + 1))];
     return { ok: true, role: 'core', jobs: jobs(), runs: body.jobId ? runs.filter((r) => r.jobId === body.jobId) : runs, next: body.before === 'p2' ? null : 'p2',
       busy: [{ cluster: cid(0), signal: '429', reason: 'the cluster answered 429 Too Many Requests', since: now - 300e3 }],
+      unreachable: [{ cluster: 'edge-x', unreachableSince: now - 4 * 3600e3, checkedAt: now - 120e3, reason: 'connection refused via jump host jh-dc2', skipped: ['logdelay.measure'] }],
       governor: withGov ? { auto: true, inUse: 3, total: 8, mostAtOnce: 4, jobsRunning: 2, lastChange: { at: now - 20e3, from: 16, to: 8, reason: 'people_waiting' },
         signals: { cpuPct: 41.2, memoryPct: null, peopleWaiting: 2, queue: 0, avgPageMs: 840 } } : null,
       process: { core: { role: 'core', cpuPct: 3.1, memoryPct: 19.7, gate: { running: 2, queued: 0 } }, worker: { state: 'up', cpuPct: 41, memoryPct: 23.8 } }, problems: [] };
@@ -9555,6 +9560,16 @@ await settleFor(300);
     ok(/41 %/.test(tv('worker-cpu') || ''), `jobs: worker CPU reads "${tv('worker-cpu')}"`);
     ok(tv('running') === '3' && tv('queued') === '0', `jobs: Now counts ${tv('running')} running · ${tv('queued')} queued`);
     ok(tv('busy') === '1' && /429/.test(tileOf('busy').title), 'jobs: the busy cluster is not shown with its reason');
+    // Clusters not answering (board 5): one line for the cluster, since when, its last failed check
+    // and reason; opened, the job that skipped it and whether it catches up.
+    const downLine = () => doc.querySelector('.jb-ux-c[data-cluster="edge-x"]');
+    ok(doc.querySelectorAll('.jb-ux-c').length === 1 && downLine(), 'jobs: no single line for the unreachable cluster');
+    ok(downLine() && /Unreachable/.test(downLine().textContent) && /unreachable since/.test(downLine().textContent) && /last check failed .* \(2 min ago\)/.test(downLine().textContent)
+      && /connection refused via jump host jh-dc2/.test(downLine().textContent) && /1 job skipped/.test(downLine().textContent), `jobs: the unreachable line reads "${downLine() && downLine().textContent}"`);
+    ok(downLine() && !downLine().querySelector('.jb-ux-job'), 'jobs: the unreachable line opens by itself');
+    downLine().querySelector('.jb-x').click(); await settleFor(100);
+    const skip = downLine() && downLine().querySelector('.jb-ux-job[data-skip="logdelay.measure"]');
+    ok(skip && /Log delay measurement/.test(skip.textContent) && /skipped: no request sent/.test(skip.textContent) && /not measured/.test(skip.textContent), `jobs: the skipped job reads "${skip && skip.textContent}"`);
     ok(tv('slots') === '—' && /not reporting/.test(tileOf('slots').textContent), `jobs: a governor figure is drawn though the core reports none: "${tileOf('slots') && tileOf('slots').textContent}"`);
     // The 24-hour tile: from the runs read (here 10 history runs, 3 failed, and the failed backup 2 h ago).
     ok(/%/.test(tv('day') || '') && /failed of \d+/.test(tileOf('day').textContent), `jobs: Last 24 hours reads "${tileOf('day') && tileOf('day').textContent}"`);
@@ -9611,7 +9626,9 @@ await settleFor(300);
     const slowRow = await waitFor(() => doc.querySelector('[data-card="slow"] tr[data-task="node-1:4712"]'), 'jobs: the slow searches card listing the mock\'s 42 s search', 9000);
     ok(count('SLOW_SEARCHES', (m) => m.minMs === 30000) >= 1, 'jobs: the slow searches card did not ask SLOW_SEARCHES at 30 s');
     const cards = [...doc.querySelectorAll('.jb-page section.card')].map((c) => (c.querySelector('header h2') || {}).textContent);
-    ok(cards.indexOf('Slow searches now') === cards.indexOf('Now') + 1, `jobs: the slow searches card is not under Now: ${cards.join(' | ')}`);
+    // Under Now (board 5, 0.3.105): Clusters not answering while one is down, then Slow searches now.
+    ok(cards.indexOf('Clusters not answering') === cards.indexOf('Now') + 1 && cards.indexOf('Slow searches now') === cards.indexOf('Now') + 2,
+      `jobs: Clusters not answering and then the slow searches card are not under Now: ${cards.join(' | ')}`);
     if (slowRow) {
       ok(/metrics-\*/.test(slowRow.textContent) && /\*error\*/.test(slowRow.querySelector('.jb-q').textContent) && /^4\ds$/.test(slowRow.querySelector('td:nth-child(2)').textContent),
         `jobs: the slow search row reads "${slowRow.textContent}"`);
@@ -9667,6 +9684,11 @@ await settleFor(300);
     const ldRow = panel('All jobs').querySelector('tbody tr[data-job="logdelay.measure"]');
     ok(/Partial · 4 of 71 clusters/.test(cell(ldRow, 7)) && ldRow.querySelector('td:nth-child(7) .pill.yellow'), `jobs: the log delay result reads "${cell(ldRow, 7)}"`);
     ok(cell(ldRow, 5) === '1m 31s', `jobs: the log delay duration reads "${cell(ldRow, 5)}"`);
+    // Board 5: the run's skip of the unreachable cluster is a mark beside its result, not a red line;
+    // a report run that failed only on that cluster has no line of its own; a real error keeps its.
+    ok(ldRow && ldRow.querySelector('td:nth-child(7) .jb-ux-up') && /1 unreachable ↑/.test(cell(ldRow, 7)), `jobs: the log delay result has no unreachable mark: "${cell(ldRow, 7)}"`);
+    ok(!panel('All jobs').querySelector('tbody tr[data-sub="report.run"]'), 'jobs: the unreachable cluster\'s error is repeated under the report run');
+    ok(panel('All jobs').querySelector('tbody tr[data-sub="settings.backup"] .jb-err'), 'jobs: a real error went with the unreachable ones');
     // Deferred, cluster busy: amber, a warning — never a red "Error:".
     const defSub = panel('All jobs').querySelector('tbody tr[data-sub="hosts.collect"]');
     ok(defSub && defSub.querySelector('.jb-warn') && !defSub.querySelector('.jb-err') && !/Error:/.test(defSub.textContent) && /deferred — response time 15\.7 s/.test(defSub.textContent)

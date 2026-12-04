@@ -89,7 +89,8 @@ impl Core {
                     .map(|(_, r)| r.job_id.as_str()).collect();
                 skipped.sort();
                 skipped.dedup();
-                json!({ "cluster": cluster, "unreachableSince": since, "skipped": skipped })
+                let (checked_at, reason) = self.cluster_unreachable_check(&cluster);
+                json!({ "cluster": cluster, "unreachableSince": since, "checkedAt": checked_at, "reason": reason, "skipped": skipped })
             }).collect();
         let (mut page, next) = jobs::page(runs, &p, who);
         for r in &mut page {

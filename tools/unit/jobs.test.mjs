@@ -289,3 +289,40 @@ test('history filter and truncation', () => {
   assert.equal(J.truncate('abc', 5), 'abc');
   assert.equal(J.truncate(null), '');
 });
+
+/* ---- Clusters not answering (board 5, 0.3.105): one line per unreachable cluster ---- */
+
+test('an unreachable cluster is one line: since, its last failed check, the reason, the jobs that skipped it', () => {
+  const skippedRun = (id, jobId, at, cluster, since) => run({ id, jobId, status: 'completed', startedAt: at, endedAt: at + 1000, unreachable: [{ cluster, unreachableSince: since }] });
+  const list = {
+    jobs: [
+      { id: 'volume.daily', name: 'Daily volume collection', state: { lastRun: skippedRun('v2', 'volume.daily', NOW - 60_000, 'edge', NOW - 3_600_000) } },
+      { id: 'logdelay.measure', name: 'Log delay measurement', state: { lastRun: run({ id: 'l1', jobId: 'logdelay.measure', status: 'completed' }) } },
+    ],
+    runs: [skippedRun('v1', 'volume.daily', NOW - 600_000, 'edge', NOW - 3_600_000),
+      skippedRun('l0', 'logdelay.measure', NOW - 1_200_000, 'edge', NOW - 3_600_000),
+      // Before this outage began: not counted as a skip of it.
+      skippedRun('old', 'logdelay.measure', NOW - 9_000_000, 'edge', NOW - 9_500_000)],
+    unreachable: [
+      { cluster: 'edge', unreachableSince: NOW - 3_600_000, checkedAt: NOW - 120_000, reason: 'connection refused', skipped: ['logdelay.measure', 'volume.daily'] },
+      { cluster: 'acme', unreachableSince: NOW - 7_200_000, skipped: [] },
+    ],
+  };
+  const lines = J.unreachableLines(list);
+  assert.deepEqual(lines.map((l) => l.cluster), ['acme', 'edge'], 'the oldest outage first');
+  const edge = lines[1];
+  assert.equal(edge.checkedAt, NOW - 120_000);
+  assert.equal(edge.reason, 'connection refused');
+  const byJob = Object.fromEntries(edge.skipped.map((s) => [s.jobId, s]));
+  assert.equal(byJob['volume.daily'].at, NOW - 60_000, 'the newest run that skipped it');
+  assert.equal(byJob['logdelay.measure'].at, NOW - 1_200_000, 'not the run from before the outage');
+  assert.equal(byJob['volume.daily'].catchUp.yes, true);
+  assert.equal(byJob['logdelay.measure'].catchUp.yes, false, 'a slot not measured stays not measured');
+  // Fields the core did not send stay null, never a time made up.
+  assert.equal(lines[0].checkedAt, null);
+  assert.equal(lines[0].reason, null);
+  assert.deepEqual([...J.downClusters(list)].sort(), ['acme', 'edge']);
+  assert.deepEqual(J.unreachableLines({ jobs: [] }), [], 'none down: no lines');
+  assert.equal(J.downClusters(null).size, 0);
+  assert.equal(J.unreachableCount({ unreachable: [{ cluster: 'a' }, { cluster: 'a' }, { cluster: 'b' }] }), 2);
+});

@@ -72,13 +72,33 @@ export function resultOf(run) {
 }
 
 /**
+ * A run's error without what it says about clusters held unreachable now (`down`, a Set of ids:
+ * JOBS_LIST.unreachable): those have their one line in *Clusters not answering* (board 5), so a
+ * job's row does not say it again. The core joins per-cluster words with "; ", each starting
+ * with the cluster's id. Null when nothing else is left.
+ */
+export function errorBesidesDown(err, down) {
+  if (err === null || err === undefined || err === '') return null;
+  const s = String(err);
+  if (!down || !down.size) return s;
+  const about = (piece) => [...down].some((id) => piece === id || piece.startsWith(`${id}:`) || piece.startsWith(`${id} `));
+  const left = s.split('; ').filter((piece) => !about(piece.trim()));
+  return left.length ? left.join('; ') : null;
+}
+
+/**
  * The line under a job row about its last run's trouble: a deferral (a busy cluster) is a
  * warning in amber — "ussc deferred — …; retried automatically when it eases" — and never an
- * "Error:". Null when the run has nothing to say.
+ * "Error:". Null when the run has nothing to say. What it says about a cluster held unreachable
+ * now (`down`) is left out: that cluster has its own line (board 5); a real error on a cluster
+ * that answers stays.
  */
-export function troubleOf(run, nameOf = (id) => id) {
+export function troubleOf(run, nameOf = (id) => id, down = null) {
   if (!run || !run.error) return null;
-  const err = String(run.error);
+  // A run about unreachable clusters only: its error is theirs, said on their own lines.
+  if (down && down.size && Array.isArray(run.clusters) && run.clusters.length && run.clusters.every((c) => down.has(c))) return null;
+  const err = errorBesidesDown(run.error, down);
+  if (err === null) return null;
   const one = Array.isArray(run.clusters) && run.clusters.length === 1 ? run.clusters[0] : null;
   // The core's words start with the cluster's id; shown, they start with its name.
   const named = (id) => (id && err.startsWith(id) ? `${nameOf(id)}${err.slice(id.length)}` : err);
@@ -94,7 +114,7 @@ export function troubleOf(run, nameOf = (id) => id) {
   }
   // Switched off for the cluster (Edit cluster › Collection): skipped on purpose, never an error.
   if (run.status === 'skipped' && /switched off for this cluster/.test(err)) return { level: 'warn', text: named(one), title: err };
-  return { level: 'err', text: `Error: ${run.error}`, title: String(run.error) };
+  return { level: 'err', text: `Error: ${err}`, title: err };
 }
 
 /* ---------------------------------- the expanded row ---------------------------------- */

@@ -1188,7 +1188,13 @@ async fn an_unreachable_cluster_is_skipped_not_failed() {
     assert_eq!(runs[0]["status"], json!("skipped"), "{}", runs[0]);
     assert!(runs[0]["error"].as_str().unwrap_or("").contains("unreachable since"), "{}", runs[0]);
     assert_eq!(runs[0]["unreachable"], json!([{ "cluster": "prod", "unreachableSince": since }]), "{}", runs[0]);
-    assert_eq!(l["unreachable"], json!([{ "cluster": "prod", "unreachableSince": since, "skipped": ["volume.daily"] }]), "{l}");
+    let u = &l["unreachable"][0];
+    assert_eq!((l["unreachable"].as_array().map(Vec::len), &u["cluster"], &u["unreachableSince"], &u["skipped"]),
+               (Some(1), &json!("prod"), &json!(since), &json!(["volume.daily"])), "{l}");
+    // Its age on the Jobs page (board 5): when its health check last failed, as the poller saw it;
+    // no reason recorded here, so none is said.
+    assert!(u["checkedAt"].as_u64().is_some_and(|t| t + 60_000 > elasticpro_core::fleet::now_ms()), "{l}");
+    assert_eq!(u["reason"], Value::Null, "{l}");
     let detail = c.handle(json!({ "type": "JOB_RUN_DETAIL", "runId": runs[0]["id"] })).await;
     assert!(detail.to_string().contains("UNREACHABLE"), "{detail}");
     // It answers again before the retry window: its run goes there.

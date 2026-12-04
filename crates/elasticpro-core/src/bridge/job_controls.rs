@@ -564,6 +564,21 @@ impl Core {
         st.reach.get(cluster).and_then(|r| r.confirmed_down(crate::fleet::now_ms()))
     }
 
+    /// What the Jobs page shows beside `cluster_unreachable_since` (board 5, "Clusters not
+    /// answering"): when its health check last failed and the reason it gave — the poller's own,
+    /// so `None` in the worker, which has none (JOBS_LIST is the core's).
+    pub(crate) fn cluster_unreachable_check(&self, cluster: &str) -> (Option<u64>, Option<String>) {
+        if self.role == ProcessRole::Worker {
+            return (None, None);
+        }
+        let st = self.fleet.state.lock();
+        st.reach.get(cluster).map_or((None, None), |r| {
+            let reason = r.last_error.as_ref().and_then(|e| e.get("message").and_then(Value::as_str).filter(|m| !m.is_empty()).map(String::from)
+                .or_else(|| e.get("kind").and_then(Value::as_str).map(|k| k.replace('_', " "))));
+            (r.last_failed_at, reason)
+        })
+    }
+
     /// When the daily collections run by themselves (docs/JOBS.md "Windows"): `controls.json`'s
     /// `overall.windows`, the defaults when it says nothing. The one place every timer, every
     /// "next run" and every page reads them from.

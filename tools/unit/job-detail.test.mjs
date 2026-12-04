@@ -182,3 +182,17 @@ test('the Log Delay page\'s not-measured line is the run details\' own parts, in
   assert.equal(D.lastFinishedRun({ runs: [{ id: 's', jobId: 'logdelay.measure', status: 'skipped' }, { id: 'p', jobId: 'logdelay.measure', status: 'paused' },
     { id: 'm', jobId: 'logdelay.measure', status: 'failed' }] }).id, 'm', 'a skipped or paused run measured nothing: the last one that did');
 });
+
+test('a cluster held unreachable has its own line: a job row does not repeat its error, a real error stays', () => {
+  const down = new Set(['edge']);
+  // Only the down cluster's words: no red line.
+  assert.equal(D.troubleOf({ status: 'failed', error: 'edge: connection refused', clusters: ['edge', 'prod'] }, (id) => id, down), null);
+  assert.equal(D.troubleOf({ status: 'failed', error: 'timed out', clusters: ['edge'] }, (id) => id, down), null, 'a run about the down cluster only');
+  // A real error on a cluster that answers stays visible, without the down one's words.
+  const t = D.troubleOf({ status: 'failed', error: 'edge: connection refused; prod: search failed', clusters: ['edge', 'prod'] }, (id) => id, down);
+  assert.deepEqual([t.level, t.text], ['err', 'Error: prod: search failed']);
+  // Not down (or nothing known): the error as it was.
+  assert.equal(D.troubleOf({ status: 'failed', error: 'edge: connection refused', clusters: ['edge'] }, (id) => id, new Set()).text, 'Error: edge: connection refused');
+  assert.equal(D.troubleOf({ status: 'failed', error: 'edgeway: boom', clusters: ['edgeway'] }, (id) => id, down).text, 'Error: edgeway: boom', 'another cluster whose id begins the same');
+  assert.equal(D.errorBesidesDown('mail server answered 451', down), 'mail server answered 451');
+});
