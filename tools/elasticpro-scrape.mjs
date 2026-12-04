@@ -39,9 +39,15 @@
  *                     server's trapper port (10051), for the "ElasticPro client plan"
  *                     template. Needs no zabbix_sender: see tools/zabbix-sender.mjs.
  *   --measure-repos   also send what the snapshot repositories hold — the plan's "backup
- *                     storage store upto" needs it. The scraper measures nothing itself: it
- *                     reads the figure the core kept from the last time a person pressed
- *                     Measure (REPO_SIZE_GET), and sends it with when it was measured.
+ *                     storage store upto" (elasticpro.plan[backup.days]) needs it. The scraper
+ *                     measures nothing itself: it reads the figure the core kept from the last
+ *                     time a person pressed Measure (REPO_SIZE_GET) and sends the values made
+ *                     from it (REPO_SIZE_PLAN_KEYS) with that Measure's time as their Zabbix
+ *                     clock, once per Measure: the Measure's time last sent is kept in the
+ *                     --memory file (clusters.<id>.repoSentAt, epoch ms); without --memory they
+ *                     are sent every run, still with the Measure's clock. A size not measured
+ *                     yet, or only "at least", is not sent and is not a problem: nobody has
+ *                     measured it whole, which is a fact, not a failure.
  *   --repo-cache PATH accepted and ignored since 0.3.104 (the core keeps the sizes), so an
  *                     older command line still runs.
  *   --memory PATH     what one run has to hand the next: who was master, how big the disk
@@ -148,7 +154,7 @@ const { client, alerts, setDelaySummary, delaySummaryFor } = await import(path.j
 const { preflight, measureDelay, summarise, delayItemValues } = await import(path.join(UI, 'core/log-delay.js'));
 const { loadLevels } = await import(path.join(UI, 'core/delay-levels.js'));
 const { zabbixAlertsToSend, zabbixAlertsCleared, alertHostsToClear, ZABBIX_ALERT_RULES } = await import(path.join(UI, 'core/zabbix-alerts.js'));
-const { volumeReport, clientPlanValues, repoSizeOf, repoMeasureText } = await import(path.join(UI, 'core/volume.js'));
+const { volumeReport, clientPlanValues, repoSizeOf, REPO_SIZE_PLAN_KEYS } = await import(path.join(UI, 'core/volume.js'));
 const { getRepoSizes } = await import(path.join(UI, 'core/repo-size.js'));
 
 /* ---------------------------------- gather ---------------------------------- */
@@ -260,8 +266,8 @@ for (const c of activeClusters()) {
       const m = repoSizeOf(g.store);
       repoBytes = m.total;
       repoSize = { bytes: m.total, atLeast: m.atLeast, measuredAt: m.at, by: m.by, why: m.why };
-      // "At least" is not the repository's size: the backup figures stay unknown until it is whole.
-      if (m.total === null) problems.push(`${c.name}: backup figures not sent, ${repoMeasureText(m, (n) => `${(n / 1024 ** 3).toFixed(1)} GB`)}`);
+      // "At least" is not the repository's size: the values made from it stay unknown (null,
+      // not sent) until it is whole. Not a problem: the run did what it could.
     }
   }
   const r = volumeReport(c, data, state.indices.get(c.id) || [], repoBytes, { repoAt: repoSize ? repoSize.measuredAt : null });
@@ -291,6 +297,8 @@ if (memoryPath) {
     const d = state.data.get(c.id) || {};
     const prevIndices = memory.clusters[c.id] && memory.clusters[c.id].indices;
     next.clusters[c.id] = {
+      // The Measure whose size values Zabbix last took (push to Zabbix, below).
+      repoSentAt: (memory.clusters[c.id] || {}).repoSentAt ?? null,
       prev: Object.fromEntries(REMEMBERED.filter((k) => d[k] != null).map((k) => [k, d[k]])),
       delay: delaySummaryFor(c.id),
       // Refetched this run: remember it with THIS run's time. Skipped as still fresh:
@@ -435,14 +443,28 @@ if (sendTo) {
   const at = Math.floor(started / 1000);
   const values = [];
   const homeless = [];
+  // The values made from the repository size go with the clock of the Measure they are from,
+  // once per Measure (the --memory file keeps which one was last sent).
+  const sizeSent = [];
   for (const p of plan) {
     if (!p.zabbixHost) { homeless.push(p.name); continue; }
     values.push({ host: p.zabbixHost, key: 'elasticpro.plan.epoch', value: at, clock: at });
     values.push({ host: p.zabbixHost, key: 'elasticpro.plan.reachable', value: p.reachable ? 1 : 0, clock: at });
+    const sizeAt = p.repoSize && typeof p.repoSize.measuredAt === 'number' ? p.repoSize.measuredAt : null;
+    const lastSent = (memory.clusters[p.id] || {}).repoSentAt;
+    const sizeNew = sizeAt !== null && lastSent !== sizeAt;
+    let sizeSends = false;
     for (const v of p.values) {
       if (v.value === null || v.key === 'name') continue;
+      if (REPO_SIZE_PLAN_KEYS.includes(v.key)) {
+        if (!sizeNew) continue;
+        values.push({ host: p.zabbixHost, key: `elasticpro.plan[${v.key}]`, value: v.value, clock: Math.floor(sizeAt / 1000) });
+        sizeSends = true;
+        continue;
+      }
       values.push({ host: p.zabbixHost, key: `elasticpro.plan[${v.key}]`, value: v.value, clock: at });
     }
+    if (sizeSends) sizeSent.push([p.id, sizeAt]);
     // Log delay, when it was measured this run: template "ElasticPro log delay".
     for (const d of p.delay) values.push({ host: p.zabbixHost, key: `elasticpro.delay[${d.key}]`, value: d.value, clock: at });
     // Every rule, every run — 0 included — so a trigger resolves the run its condition does.
@@ -473,9 +495,11 @@ if (sendTo) {
       console.error(`elasticpro-scrape: sent to Zabbix ${sendTo} — processed ${r.processed ?? '?'}, `
         + `failed ${r.failed ?? '?'} of ${r.total ?? values.length}`
         + (r.failed ? ' (a failed value is an item the host does not have: link the "ElasticPro client plan" template)' : ''));
-      // Delivered: the removed clusters' clears are done, and they are forgotten.
-      if (sentHosts.clear.length && nextMemory) {
+      // Delivered: the removed clusters' clears are done, and they are forgotten; the size
+      // values sent are those of the Measure kept as sent.
+      if ((sentHosts.clear.length || sizeSent.length) && nextMemory) {
         for (const x of sentHosts.clear) delete nextMemory.zabbixSent[x.id];
+        for (const [id, sizeAt] of sizeSent) if (nextMemory.clusters[id]) nextMemory.clusters[id].repoSentAt = sizeAt;
         saveMemory();
       }
     } catch (e) {
