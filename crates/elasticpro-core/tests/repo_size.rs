@@ -111,6 +111,11 @@ async fn run_now(c: &Arc<Core>, id: &str) {
     assert_eq!(j["started"], json!([id]), "{j}");
 }
 
+/// A person, by name (an administrator: Retry and the job settings are theirs).
+fn person(name: &str) -> Caller {
+    Caller { name: name.into(), role: Role::Admin, must_change: false, scope: None, play: None }
+}
+
 /// How a fake cluster answers, changed while a test runs.
 #[derive(Clone, Default)]
 struct Mode {
@@ -211,7 +216,7 @@ async fn a_run_measures_finished_snapshots_up_to_the_cap_never_twice_and_keeps_t
     assert_eq!(g["lastRun"]["stopped"], json!("at most 2 snapshots are measured a run"), "{g}");
     // The figure, worked out by the core: "at least" while s1 is not measured, and when and by whom.
     let size = &g["size"];
-    assert_eq!((size["def"].clone(), size["bytes"].clone(), size["by"].clone()), (json!(3), Value::Null, json!("local")), "{g}");
+    assert_eq!((size["def"].clone(), size["bytes"].clone(), size["by"].clone()), (json!(4), Value::Null, json!("local")), "{g}");
     assert!(size["atLeast"].is_u64() && size["at"].as_i64().unwrap_or(0) > 0, "{size}");
     assert!(size["why"].to_string().contains("2 of 3 snapshots measured"), "{size}");
     assert_eq!(size["again"], json!(true));
@@ -226,8 +231,11 @@ async fn a_run_measures_finished_snapshots_up_to_the_cap_never_twice_and_keeps_t
 
     // The job's Run now goes on where it stopped: only s1 is asked. Every snapshot measured: the
     // figure is the kept snapshots' 120 bytes — "at least" only for s3's shard that did not finish.
-    run_now(&c, "prod").await;
+    // Kept as the figure of the person who pressed Run now.
+    let j = c.handle_as(json!({ "type": "JOB_RUN", "jobId": "repo.size", "clusterIds": ["prod"] }), Some(person("bob"))).await;
+    assert_eq!(j["started"], json!(["prod"]), "{j}");
     let g = wait_idle(&c, "prod").await;
+    assert_eq!(g["size"]["by"], json!("bob"), "{g}");
     assert_eq!(g["counts"]["counted"], json!(3), "{g}");
     assert_eq!(status_hits(&es).len(), 3, "a measured snapshot is never asked again");
     assert_eq!((g["size"]["atLeast"].clone(), g["size"]["repos"]["nightly"]["perShard"].clone()), (json!(120), json!(true)), "{g}");
@@ -394,13 +402,19 @@ async fn a_429_cuts_a_run_short_and_the_next_measure_goes_on() {
     assert_eq!(g["counts"]["failed"], json!(0), "busy is not this snapshot's failure: {g}");
     assert!(g["lastRun"]["stopped"].as_str().unwrap_or("").contains("busy"), "{g}");
     assert_eq!(g["size"]["bytes"], Value::Null, "{g}");
-    assert_eq!(last_run(&c, "prod").await["status"], json!("deferred"));
+    let first = last_run(&c, "prod").await;
+    assert_eq!(first["status"], json!("deferred"));
     mode.lock().unwrap().status = 0;
     c.load_clear_for_tests("prod");
-    run_now(&c, "prod").await;
+    // Retried from Jobs: the figure is kept as the person who pressed Retry.
+    let set = c.handle_as(json!({ "type": "JOB_SETTINGS_SET", "overall": { "retryWaitMinutes": 0 } }), Some(person("ann"))).await;
+    assert_eq!(set["ok"], json!(true), "{set}");
+    let r = c.handle_as(json!({ "type": "JOB_RETRY", "runId": first["id"] }), Some(person("ann"))).await;
+    assert_eq!(r["ok"], json!(true), "{r}");
     let g = wait_idle(&c, "prod").await;
     assert_eq!(g["counts"]["counted"], json!(6), "{g}");
     assert_eq!((g["size"]["bytes"].clone(), g["size"]["why"].clone()), (json!(150), Value::Null), "{g}");
+    assert_eq!((g["size"]["by"].clone(), g["lastRun"]["trigger"].clone()), (json!("ann"), json!("retry")), "{g}");
 }
 
 /// The time limit ends a run and keeps what it measured; the next Measure goes on with the rest.

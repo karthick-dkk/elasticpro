@@ -11,13 +11,18 @@
 //! gate is asked again before its first request. While it measures, the emergency stop, the
 //! switch, the heavy-job hours closing, the cluster going away, a busy cluster, a cancel, the
 //! time limit, or `FAIL_STOP` failures in a row end it, keeping what it measured. At its end the
-//! figure is worked out (`repo_size::size_of`) and kept with when and by whom.
+//! figure is worked out (`repo_size::size_of`) and kept with when and by whom — the person who
+//! pressed Measure, Run now or Retry.
+//!
+//! The per-shard book is the large part (up to `MAX_BOOK_FIGS` figures): it is read, encoded and
+//! written, and the figure worked out, on the blocking pool (`spawn_blocking`), never on the
+//! async threads.
 
 use super::{Caller, Core};
 use crate::fleet::now_ms;
 use crate::http::EsRequest;
 use crate::jobs::{self, Outcome, RunMeta, Trigger};
-use crate::repo_size::{self as rs, ClusterFile, Repo, RunSummary, ShardBook};
+use crate::repo_size::{self as rs, ClusterFile, RunSummary, ShardBook};
 use crate::volume::schedule as vsched;
 use chrono::NaiveDateTime;
 use serde_json::{json, Value};
@@ -26,6 +31,31 @@ use std::sync::Arc;
 
 fn bad(kind: &str, message: impl Into<String>) -> Value {
     json!({ "ok": false, "kind": kind, "message": message.into() })
+}
+
+/// Who a run's figure is kept as: the person who pressed Measure, Run now or Retry.
+fn repo_size_by(caller: Option<&Caller>) -> String {
+    caller.map(|c| c.name.clone()).unwrap_or_else(|| "local".into())
+}
+
+/// The book and the file written, the book first (the file never says a snapshot's per-shard
+/// sizes are kept before they are), on the blocking pool. The book comes back.
+async fn save_off(store: &rs::Store, id: &str, f: &ClusterFile, book: ShardBook) -> ShardBook {
+    let (store, id, f) = (store.clone(), id.to_string(), f.clone());
+    tokio::task::spawn_blocking(move || {
+        if let Err(e) = store.write_book(&id, &book, &f) {
+            tracing::warn!(cluster = %id, error = %e, "repository sizes: the per-shard file could not be written");
+        }
+        if let Err(e) = store.write(&id, &f) {
+            tracing::warn!(cluster = %id, error = %e, "repository sizes: the file could not be written");
+        }
+        book
+    }).await.unwrap_or_else(|e| {
+        // Lost with the task: the snapshots it held read "not yet measured per shard" (at least)
+        // until a Measure asks them again — never a figure it no longer has.
+        tracing::warn!(error = %e, "repository sizes: writing the files failed");
+        ShardBook::default()
+    })
 }
 
 /// Why a measurement stopped before it asked everything.
@@ -78,10 +108,15 @@ impl Core {
     /// `REPO_SIZE_GET {clusterId, statusOnly?, sizeOnly?}` (user) and `REPO_SIZE_RUN {clusterId}`
     /// (user, ≤ 1/min/cluster), on the clusters the caller sees. `statusOnly`: whether a run is
     /// going, from memory — the file is not read. `sizeOnly`: the figure without the snapshots.
+    /// A display link (Play) may read the figure only (`sizeOnly`), of its own clusters.
     pub(crate) async fn repo_size_msg(self: &Arc<Self>, t: &str, msg: &Value, caller: Option<&Caller>) -> Value {
         let id = msg.get("clusterId").and_then(Value::as_str).unwrap_or("").trim().to_string();
         if id.is_empty() {
             return bad("bad_request", "clusterId is required");
+        }
+        let size_only = msg.get("sizeOnly").and_then(Value::as_bool) == Some(true);
+        if caller.is_some_and(|c| c.play_only()) && (t != "REPO_SIZE_GET" || !size_only) {
+            return bad("forbidden", format!("{}: it may read only a cluster's repository size (sizeOnly)", crate::auth::PLAY_REFUSED));
         }
         if !self.fleet_visible(caller).contains(&id) {
             return bad("forbidden", "that is not a cluster you can see");
@@ -98,13 +133,13 @@ impl Core {
                 Ok(f) => f,
                 Err(e) => return bad("unreadable", format!("the stored repository sizes could not be read ({e}); they are left as they are and a run measures nothing until the file is readable or removed")),
             };
-            return self.repo_size_view(&id, f, msg.get("sizeOnly").and_then(Value::as_bool) == Some(true));
+            return self.repo_size_view(&id, f, size_only);
         }
-        let by = caller.map(|c| c.name.clone()).unwrap_or_else(|| "local".into());
+        let by = repo_size_by(caller);
         match self.repo_size_may_start(&id, true) {
             Err(v) => v,
             Ok(()) => {
-                let run_id = self.repo_size_start(id.clone(), Trigger::manual(&by), RunMeta::default());
+                let run_id = self.repo_size_start(id.clone(), Trigger::manual(&by), by.clone(), RunMeta::default());
                 tracing::info!(target: "audit", user = %by, cluster = %id, run = %run_id, "repository sizes: measure now");
                 json!({ "ok": true, "started": true, "clusterId": id, "runId": run_id })
             }
@@ -188,11 +223,12 @@ impl Core {
 
     /// `JOB_RUN repo.size {clusterIds?}` (a person's Run now on Jobs, or a retry they pressed):
     /// each cluster named (every one the caller sees when none is), now; one already being
-    /// measured is left be.
+    /// measured is left be. The figure is kept as the caller's, whichever they pressed.
     pub(crate) async fn repo_size_run_now(self: &Arc<Self>, msg: &Value, caller: Option<&Caller>, trigger: Trigger, meta: RunMeta) -> Value {
         if self.repo_size.store.is_none() {
             return bad("not_configured", "no data directory: repository sizes are kept only on a hosted server");
         }
+        let by = repo_size_by(caller);
         let visible = self.fleet_visible(caller);
         let ids: Vec<String> = match msg.get("clusterIds").and_then(Value::as_array) {
             Some(a) => a.iter().filter_map(Value::as_str).map(String::from).collect(),
@@ -206,7 +242,7 @@ impl Core {
             }
             match self.repo_size_may_start(&id, false) {
                 Ok(()) => {
-                    run_id.get_or_insert(self.repo_size_start(id.clone(), trigger.clone(), meta.clone()));
+                    run_id.get_or_insert(self.repo_size_start(id.clone(), trigger.clone(), by.clone(), meta.clone()));
                     started.push(id);
                 }
                 Err(v) if v["kind"] == "already_running" => already.push(id),
@@ -223,14 +259,14 @@ impl Core {
     /// clusters started while some still go). The caller has taken the cluster
     /// (`repo_size_may_start`): it is queued until it holds the permit and passes the gates
     /// again. Returns the run's id.
-    pub(crate) fn repo_size_start(self: &Arc<Self>, id: String, trigger: Trigger, meta: RunMeta) -> String {
+    pub(crate) fn repo_size_start(self: &Arc<Self>, id: String, trigger: Trigger, by: String, meta: RunMeta) -> String {
         let part = self.jobs.join_with(jobs::REPO_SIZE, trigger.clone(), &id, now_ms(), meta);
         let run_id = part.id().to_string();
         let core = self.clone();
         tokio::spawn(async move {
             let permit = core.repo_size.permits.clone().acquire_owned().await;
             let key = part.id().to_string();
-            let out = core.governed(&key, jobs::REPO_SIZE, core.repo_size_measure(&id, &trigger, &part)).await;
+            let out = core.governed(&key, jobs::REPO_SIZE, core.repo_size_measure(&id, &trigger, &by, &part)).await;
             drop(permit);
             // The record first, then the cluster free: whoever sees it free sees the run ended.
             part.end(out);
@@ -304,7 +340,7 @@ impl Core {
 
     /// The measurement of one cluster: the gates again, the repositories, each listing, then the
     /// snapshots not yet measured, one at a time; then the figure. The files are written as it goes.
-    async fn repo_size_measure(self: &Arc<Self>, id: &str, trigger: &Trigger, part: &jobs::Run) -> Outcome {
+    async fn repo_size_measure(self: &Arc<Self>, id: &str, trigger: &Trigger, by: &str, part: &jobs::Run) -> Outcome {
         let Some(store) = &self.repo_size.store else { return Outcome::skipped("no data directory") };
         if let Some(ended) = self.repo_size_gate(id) {
             return ended;
@@ -314,9 +350,12 @@ impl Core {
             Ok(f) => f,
             Err(e) => return Outcome::failed(format!("the stored repository sizes could not be read ({e}); nothing asked, the file left as it is"), Some(0)),
         };
-        // The per-shard sizes. A book that cannot be read is asked anew: the snapshots it held
-        // are asked again for them (nothing is lost that a Measure cannot ask again).
-        let mut book = store.read_book(id).unwrap_or_else(|e| {
+        // The per-shard sizes, read off the async threads. A book that cannot be read (or is
+        // larger than a run may keep) is asked anew: the snapshots it held are asked again for
+        // them (nothing is lost that a Measure cannot ask again).
+        let (st, cid) = (store.clone(), id.to_string());
+        let read = tokio::task::spawn_blocking(move || st.read_book(&cid)).await.unwrap_or_else(|e| Err(e.to_string()));
+        let mut book = read.unwrap_or_else(|e| {
             tracing::warn!(cluster = %id, error = %e, "repository sizes: the per-shard file could not be read; the snapshots are asked again for it");
             ShardBook::default()
         });
@@ -332,16 +371,8 @@ impl Core {
         self.repo_size.begin(id);
         let began = now_ms();
         f.url = self.repo_size_url(id);
+        f.book_full = false;
         let mut summary = RunSummary { started_at: began as i64, trigger: trigger.text(), ..Default::default() };
-        // The book first: the file never says a snapshot's per-shard sizes are kept before they are.
-        let save = |f: &ClusterFile, book: &ShardBook| {
-            if let Err(e) = store.write_book(id, book, f) {
-                tracing::warn!(cluster = %id, error = %e, "repository sizes: the per-shard file could not be written");
-            }
-            if let Err(e) = store.write(id, f) {
-                tracing::warn!(cluster = %id, error = %e, "repository sizes: the file could not be written");
-            }
-        };
         // The repositories.
         let repos = match self.repo_size_get(id, crate::fleet::catalogue::REPOS_PATH.into(), rs::LIST_TIMEOUT_MS).await
             .and_then(|v| rs::parse_repos(&v).map_err(Fail::answer))
@@ -352,7 +383,7 @@ impl Core {
                 summary.ended_at = now_ms() as i64;
                 summary.error = Some(why.clone());
                 f.last_run = Some(summary);
-                save(&f, &book);
+                save_off(store, id, &f, book).await;
                 if fail.kind == rs::FailKind::Busy {
                     return Outcome::deferred(format!("{id} is busy: it answered {}; press Measure again when it eases", fail.why), Some(0));
                 }
@@ -362,23 +393,38 @@ impl Core {
         let mut stop: Option<Stop> = None;
         // Requests in a row the cluster refused or failed.
         let mut fails = 0u32;
-        // Each listing; repositories no longer registered are gone from the file.
+        // Repositories no longer registered are gone from the file; the rest take what the
+        // registration says now.
         f.repos.retain(|name, _| repos.iter().any(|r| r.name == *name));
-        let (mut pruned, mut reached) = (0usize, 0usize);
         for reg in &repos {
+            let r = f.repos.entry(reg.name.clone()).or_default();
+            r.kind = reg.kind.clone();
+            r.where_ = reg.where_.clone();
+            r.readonly = reg.readonly;
+        }
+        // One registered at the same place as another holds the other's snapshots: not listed,
+        // not asked; its figure is the other's (`size_of`).
+        let twice = rs::same_place_of(&f.repos);
+        for name in twice.keys() {
+            if let Some(r) = f.repos.get_mut(name) {
+                (r.snapshots, r.deleted, r.in_progress, r.error) = (Default::default(), vec![], 0, None);
+            }
+        }
+        // Each listing.
+        let (mut pruned, mut reached) = (0usize, 0usize);
+        let listed: Vec<&rs::Registered> = repos.iter().filter(|r| !twice.contains_key(&r.name)).collect();
+        for reg in &listed {
             if let Some(s) = self.repo_size_halt(id, part, began) {
                 stop = Some(s);
                 break;
             }
             reached += 1;
-            let r = f.repos.entry(reg.name.clone()).or_insert_with(Repo::default);
-            r.kind = reg.kind.clone();
-            r.where_ = reg.where_.clone();
-            r.readonly = reg.readonly;
-            match self.repo_size_get(id, rs::listing_path(&reg.name), rs::LIST_TIMEOUT_MS).await.and_then(|v| rs::parse_listing(&v).map_err(Fail::answer)) {
+            let res = self.repo_size_get(id, rs::listing_path(&reg.name), rs::LIST_TIMEOUT_MS).await.and_then(|v| rs::parse_listing(&v).map_err(Fail::answer));
+            let r = f.repos.entry(reg.name.clone()).or_default();
+            match res {
                 Ok(rows) => {
                     fails = 0;
-                    pruned += rs::apply_listing(r, &rows);
+                    pruned += rs::apply_listing(r, &rows, &book, &reg.name);
                 }
                 Err(fail) => {
                     r.error = Some(fail.why.clone());
@@ -391,16 +437,12 @@ impl Core {
         }
         // The ones the run stopped before were not listed this time: their snapshots are those of
         // the run before, and the figure says so.
-        for reg in repos.iter().skip(reached) {
-            let r = f.repos.entry(reg.name.clone()).or_insert_with(Repo::default);
-            r.kind = reg.kind.clone();
-            r.where_ = reg.where_.clone();
-            r.readonly = reg.readonly;
-            r.error = Some("not listed: the Measure stopped before it".into());
+        for reg in listed.iter().skip(reached) {
+            f.repos.entry(reg.name.clone()).or_default().error = Some("not listed: the Measure stopped before it".into());
         }
         book.retain_listed(&f);
         f.measured_at = Some(now_ms() as i64);
-        save(&f, &book);
+        book = save_off(store, id, &f, book).await;
         // The snapshots not yet measured, newest first, at most the cap.
         let cap = self.repo_size.cap.load(Ordering::Relaxed);
         let pace = self.repo_size.pace_ms.load(Ordering::Relaxed);
@@ -418,10 +460,18 @@ impl Core {
             let res = self.repo_size_get(id, rs::status_path(repo, snap), rs::STATUS_TIMEOUT_MS).await;
             let at = now_ms() as i64;
             let Some(s) = f.repos.get_mut(repo).and_then(|r| r.snapshots.get_mut(snap)) else { continue };
-            match res.and_then(|v| rs::parse_status(&v).map(|sizes| (sizes, rs::parse_shards(&v))).map_err(Fail::answer)) {
-                Ok(((inc, total), shards)) => {
+            match res.and_then(|v| rs::parse_status(&v).map(|sizes| (sizes, rs::parse_shards(&v), rs::parse_start_ms(&v))).map_err(Fail::answer)) {
+                Ok(((inc, total), shards, start_ms)) => {
+                    // Past the bound the run stops counting: this snapshot stays unmeasured.
+                    if let Some(x) = shards.as_ref().filter(|x| !book.fits(repo, snap, x.figs.len())) {
+                        tracing::warn!(cluster = %id, figures = book.figures(), more = x.figs.len(), "repository sizes: the per-shard bound is reached; the run stops counting");
+                        f.book_full = true;
+                        stop = Some(Stop::Halt(format!("the per-shard sizes reached ElasticPro's limit for one cluster ({} shard figures); the figure is \"at least\"", rs::MAX_BOOK_FIGS)));
+                        break;
+                    }
                     s.incremental = Some(inc);
                     s.total = Some(total);
+                    s.start_ms = start_ms;
                     s.measured_at = Some(at);
                     s.error = None;
                     s.no_shards = shards.is_none();
@@ -446,7 +496,7 @@ impl Core {
                 }
             }
             if (asked as usize).is_multiple_of(rs::SAVE_EVERY) {
-                save(&f, &book);
+                book = save_off(store, id, &f, book).await;
                 part.records(measured);
             }
         }
@@ -469,15 +519,24 @@ impl Core {
             None if c.more > 0 => Some(format!("at most {cap} snapshots are measured a run")),
             None => None,
         };
-        // The figure, worked out once here and kept: the pages and the scraper only show it.
-        let by = match trigger {
-            Trigger::Manual(who) => Some(who.clone()),
-            _ => None,
+        // The figure, worked out once here (off the async threads) and kept: the pages and the
+        // scraper only show it.
+        let (fc, ended, who) = (f.clone(), summary.ended_at, by.to_string());
+        let (size, back) = match tokio::task::spawn_blocking(move || (rs::size_of(&fc, &book, ended, Some(who)), book)).await {
+            Ok(x) => x,
+            Err(e) => {
+                tracing::warn!(cluster = %id, error = %e, "repository sizes: the figure could not be worked out");
+                summary.error = Some("the figure could not be worked out; Measure again".into());
+                f.last_run = Some(summary);
+                f.size = None;
+                let _ = store.write(id, &f);
+                return Outcome::failed("the figure could not be worked out; Measure again", Some(measured));
+            }
         };
-        f.size = Some(rs::size_of(&f, &book, summary.ended_at, by));
+        f.size = Some(size);
         let text = rs::note(&c, summary.unlisted.len());
         f.last_run = Some(summary);
-        save(&f, &book);
+        save_off(store, id, &f, back).await;
         tracing::info!(cluster = %id, asked, measured, pruned, of = c.of, counted = c.counted, "repository sizes: measured");
         let records = Some(measured);
         let out = match stop {

@@ -12,10 +12,20 @@
 //!   the repository:                           the sum of L over its shards
 //! ```
 //!
-//! That is the space used by the kept snapshots as their statistics show it. Never above what
-//! they use: what a snapshot uploaded was in no snapshot before it, so it adds to what L already
-//! stands for, and every file it references is held. It reads "at least" only on direct evidence
-//! that it is short (`repo_figure`), each with its own reason.
+//! That is the space used by the kept snapshots, worked out from Elasticsearch's snapshot
+//! statistics for them. Never above what they use: what a snapshot uploaded was in no snapshot
+//! before it, so it adds to what L already stands for, and every file it references is held. It
+//! reads "at least" on direct evidence that it is short (`repo_figure`), each with its own
+//! reason — among them a snapshot in the middle that a Measure saw and a later Measure found
+//! deleted (`apply_listing`). Its limit, said wherever the figure is: after a snapshot in the
+//! middle was deleted before ElasticPro first measured, or an index was deleted and created again
+//! under the same name, the figure can be short without a sign (the statistics name shards by
+//! index name, and show only what the kept snapshots reference).
+//!
+//! "Oldest first" is by each snapshot's start in milliseconds as its `_status` answer gives it
+//! (`start_time_in_millis`), else the listing's start in seconds. Snapshots that tie are taken in
+//! the order that gives the smaller figure, no evidence is read between them, and the figure is
+//! "at least" when another order would give more.
 //!
 //! Measured only when a person asks (owner, 2026-12-04: "size measurement, required only by
 //! manual, not automated"): `REPO_SIZE_RUN` (Snapshots › Backup disk, Reports), or the job's Run
@@ -53,7 +63,9 @@ pub const FORMAT_VERSION: u32 = 1;
 pub const BOOK_VERSION: u32 = 2;
 /// Which definition the kept figure was worked out by (the pages' `REPO_SIZE_DEF`, Play's
 /// `repoSize.def`). 3: the space used by the kept snapshots, per shard, every kept snapshot.
-pub const SIZE_DEF: u32 = 3;
+/// 4: the same, ordered by start in milliseconds, ties taken low, a deletion between two Measures
+/// read as "at least", and the read-only and same-place rules of 0.3.104's review.
+pub const SIZE_DEF: u32 = 4;
 /// `_status` calls one run sends one cluster, at most. Measure again goes on from there.
 pub const CAP_PER_RUN: usize = 300;
 /// The pause between two `_status` calls of a run: one at a time, never a burst.
@@ -79,6 +91,13 @@ pub const CAPACITY_WHERE: &str = "Edit cluster › backupCapacity";
 /// More shards than this in one snapshot are not kept per shard: its repository's figure is then
 /// from the snapshot totals, "at least".
 pub const MAX_SHARDS: usize = 20_000;
+/// The per-shard figures one cluster's book holds, at most, in memory and on disk (production's
+/// core runs in 1 GB). A run that would pass it stops counting there: the snapshots left are not
+/// measured and the figure is "at least", with that reason. 1,000,000 figures are about 24 MB in
+/// memory; 168 daily snapshots of 1,500 shards, a large repository, are 252,000.
+pub const MAX_BOOK_FIGS: usize = 1_000_000;
+/// The book's file, at most, read: a larger one is not read (it is asked anew, under the bound).
+pub const MAX_BOOK_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 /* ------------------------------------------ the file ------------------------------------------ */
 
@@ -89,6 +108,10 @@ pub struct Snap {
     /// Start time, epoch ms (`_cat/snapshots` start_epoch). `None` when the listing gave none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<i64>,
+    /// Start time, epoch ms, as its `_status` answer gave it (`start_time_in_millis`): what
+    /// orders the kept snapshots once measured (`order_key`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_ms: Option<i64>,
     /// SUCCESS, PARTIAL, FAILED… as the listing said.
     #[serde(default)]
     pub state: String,
@@ -130,6 +153,39 @@ impl Snap {
     pub fn complete(&self) -> bool {
         self.measured() && (self.per_shard || self.no_shards)
     }
+
+    /// Where it stands oldest first: its start in ms from `_status`, else the listing's (whole
+    /// seconds); none last.
+    pub fn order_key(&self) -> i64 {
+        self.start_ms.or(self.start).unwrap_or(i64::MAX)
+    }
+}
+
+/// Whether two snapshots' starts cannot tell which came first: the same millisecond, or, where
+/// either is known only to the second (the listing's), the same second.
+fn tie(a: &Snap, b: &Snap) -> bool {
+    match (a.start_ms, b.start_ms) {
+        (Some(x), Some(y)) => x == y,
+        _ => a.order_key().div_euclid(1000) == b.order_key().div_euclid(1000),
+    }
+}
+
+/// A snapshot a Measure knew, found deleted by a later one while an older snapshot of its
+/// repository was still kept: its files may still be held by the snapshots after it, and the
+/// statistics do not show them. Kept (and the figure "at least") until every snapshot that
+/// started after it and was listed when it was found gone is gone too (one taken later was
+/// taken without it, and holds none of its files unseen).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Deleted {
+    pub name: String,
+    /// Its order key (`Snap::order_key`) when it was kept.
+    pub start: i64,
+    /// The kept snapshots either side of it when it was found gone.
+    pub before: String,
+    pub after: String,
+    /// The newest order key listed when it was found gone.
+    pub until: i64,
 }
 
 /// One repository as kept.
@@ -141,9 +197,13 @@ pub struct Repo {
     /// The fs location, or bucket/base_path, from the repository's settings.
     #[serde(rename = "where", default, skip_serializing_if = "Option::is_none")]
     pub where_: Option<String>,
-    /// Registered read-only on this cluster (`settings.readonly`): another cluster writes to it.
+    /// Registered read-only on this cluster (`settings.readonly`, or a `url` repository, which
+    /// is always read-only): another cluster writes to it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub readonly: bool,
+    /// Snapshots in the middle found deleted between two Measures (`Deleted`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted: Vec<Deleted>,
     /// The listing could not be read on the last run: the snapshots kept are those of the run
     /// before, not pruned, and the figure is not whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -223,7 +283,8 @@ pub struct RepoFigure {
 pub struct Size {
     /// `SIZE_DEF` when it was worked out.
     pub def: u32,
-    /// When (the run's end, epoch ms) and by whom (`None`: a retry from Jobs).
+    /// When (the run's end, epoch ms) and by whom: the person who pressed Measure, Run now or
+    /// Retry (`None` only in a file written before 0.3.104's review).
     pub at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
@@ -263,6 +324,9 @@ pub struct ClusterFile {
     /// The figure the last run worked out (`size_of`); `None`: never measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<Size>,
+    /// The last run stopped counting at `MAX_BOOK_FIGS`: the snapshots left were not measured.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub book_full: bool,
     #[serde(default)]
     pub repos: BTreeMap<String, Repo>,
 }
@@ -347,11 +411,14 @@ pub fn parse_repos(v: &Value) -> Result<Vec<Registered>, String> {
     let o = v.as_object().ok_or("the repository list is not an object")?;
     Ok(o.iter().map(|(name, r)| {
         let settings = r.get("settings");
+        let kind = r.get("type").and_then(Value::as_str).unwrap_or("").to_string();
         Registered {
             name: name.clone(),
-            kind: r.get("type").and_then(Value::as_str).unwrap_or("").to_string(),
+            // A `url` repository is read-only whatever its settings say: Elasticsearch never
+            // writes to one.
+            readonly: kind.eq_ignore_ascii_case("url") || settings.is_some_and(repo_readonly),
+            kind,
             where_: settings.and_then(repo_where),
-            readonly: settings.is_some_and(repo_readonly),
         }
     }).collect())
 }
@@ -398,8 +465,8 @@ pub struct ShardFigs {
     /// `<index>#<shard>` → (incremental, total), finished shards only. `#` is never in an index
     /// name, so the key is the shard's.
     pub figs: Vec<(String, u64, u64)>,
-    /// Shards that did not finish (stage other than DONE) or carried no sizes: left out, never
-    /// counted as 0 bytes of something.
+    /// Shards that did not finish (stage other than DONE), carried no sizes or no shard number,
+    /// and indices that said no shards: left out, never counted as 0 bytes of something.
     pub unfinished: u32,
 }
 
@@ -412,13 +479,21 @@ pub fn parse_shards(v: &Value) -> Option<ShardFigs> {
     let mut out = ShardFigs::default();
     let mut n_shards = 0usize;
     for (name, ix) in indices {
-        let Some(shards) = ix.get("shards").and_then(Value::as_object) else { continue };
+        // An index with no shards said: what it wrote is in no figure, so it counts as one
+        // shard that did not finish — never as nothing.
+        let Some(shards) = ix.get("shards").and_then(Value::as_object) else {
+            out.unfinished = out.unfinished.saturating_add(1);
+            continue;
+        };
         n_shards = n_shards.saturating_add(shards.len());
         if n_shards > MAX_SHARDS {
             return None;
         }
         for (id, x) in shards {
-            let Ok(id) = id.parse::<u32>() else { continue };
+            let Ok(id) = id.parse::<u32>() else {
+                out.unfinished = out.unfinished.saturating_add(1);
+                continue;
+            };
             let done = x.get("stage").and_then(Value::as_str).unwrap_or("DONE").eq_ignore_ascii_case("DONE");
             let inc = x.pointer("/stats/incremental/size_in_bytes").and_then(Value::as_u64);
             let tot = x.pointer("/stats/total/size_in_bytes").and_then(Value::as_u64);
@@ -442,6 +517,13 @@ pub fn parse_status(v: &Value) -> Result<(u64, u64), String> {
         (Some(i), Some(t)) => Ok((i, t)),
         _ => Err("the answer has no incremental and total size (Elasticsearch 7.4 or later reports them)".into()),
     }
+}
+
+/// The snapshot's start in ms from a `_status` answer (`stats.start_time_in_millis`); `None`
+/// when it gives none (or 0).
+pub fn parse_start_ms(v: &Value) -> Option<i64> {
+    v.get("snapshots").and_then(Value::as_array).and_then(|a| a.first())
+        .and_then(|s| s.pointer("/stats/start_time_in_millis")).and_then(Value::as_i64).filter(|t| *t > 0)
 }
 
 /// Why a request failed, in words: the kind and the HTTP status, never the body Elasticsearch
@@ -492,26 +574,66 @@ pub fn fail_kind(res: &Value) -> FailKind {
 /// snapshot deleted and taken again under the same name (its start differs from the one kept)
 /// is a different snapshot: its entry starts unmeasured. (`_cat/snapshots` has no uuid column,
 /// so the start time is what tells them apart.) Returns how many entries were pruned.
-pub fn apply_listing(repo: &mut Repo, listed: &[Listed]) -> usize {
+///
+/// A snapshot found gone while an older kept snapshot still holds one of its shards (`book`, the
+/// repository's per-shard sizes as `name` keeps them; without them, any older kept snapshot) was
+/// deleted in the middle, not by retention from the oldest end: its files may still be held by
+/// the snapshots after it, and their statistics do not show them. It is kept in `deleted` — the
+/// figure reads "at least" — until every snapshot that started after it is gone.
+pub fn apply_listing(repo: &mut Repo, listed: &[Listed], book: &ShardBook, name: &str) -> usize {
+    let old: Vec<(String, i64)> = kept_oldest_first(repo).into_iter().map(|(n, s)| (n.clone(), s.order_key())).collect();
     let mut next: BTreeMap<String, Snap> = BTreeMap::new();
     let mut running = 0;
+    // Order keys of what the listing names now, running ones too (they start after what is kept).
+    let mut now_keys: Vec<(i64, String)> = vec![];
+    let mut stays: std::collections::HashSet<String> = Default::default();
     for l in listed {
         if l.running() {
             running += 1;
+            now_keys.push((l.start.unwrap_or(i64::MAX), l.id.clone()));
             continue;
         }
-        let mut s = repo.snapshots.remove(&l.id).unwrap_or_default();
-        if s.start.is_some() && l.start.is_some() && s.start != l.start {
-            s = Snap::default();
-        }
+        let mut s = match repo.snapshots.remove(&l.id) {
+            Some(s) if !(s.start.is_some() && l.start.is_some() && s.start != l.start) => {
+                stays.insert(l.id.clone());
+                s
+            }
+            // New, or taken again under its name: the one kept is gone.
+            _ => Snap::default(),
+        };
         s.state = l.state.clone();
         if l.start.is_some() {
             s.start = l.start;
         }
+        now_keys.push((s.order_key(), l.id.clone()));
         next.insert(l.id.clone(), s);
     }
     // What is left in the old map is what the listing no longer names.
     let pruned = repo.snapshots.len();
+    let shards = |sn: &str| book.get(name, sn).map(|f| f.iter().map(|e| e.0).collect::<std::collections::HashSet<u32>>());
+    for (i, (gone, key)) in old.iter().enumerate() {
+        if stays.contains(gone) {
+            continue;
+        }
+        // Retention takes the oldest first: gone with nothing older kept that shares a shard is that.
+        let mine = shards(gone.as_str());
+        let before = old[..i].iter().rev().filter(|(n, _)| stays.contains(n)).find(|(n, _)| match (&mine, book.get(name, n)) {
+            (Some(m), Some(f)) => f.iter().any(|e| m.contains(&e.0)),
+            _ => true,
+        });
+        let after = now_keys.iter().filter(|(k, n)| *k >= *key && n != gone).min();
+        if let (Some((b, _)), Some((_, a))) = (before, after) {
+            if !repo.deleted.iter().any(|d| d.name == *gone && d.start == *key) {
+                let until = now_keys.iter().map(|(k, _)| *k).max().unwrap_or(i64::MAX);
+                repo.deleted.push(Deleted { name: gone.clone(), start: *key, before: b.clone(), after: a.clone(), until });
+            }
+        }
+    }
+    // A deletion stops mattering once every snapshot that started after it, of those listed when
+    // it was found gone, is gone too (the same second counts as after: the listing's start is in
+    // whole seconds).
+    repo.deleted.retain(|d| now_keys.iter().any(|(k, n)| *k >= d.start.div_euclid(1000) * 1000
+        && *k <= d.until.div_euclid(1000).saturating_mul(1000).saturating_add(999) && *n != d.name));
     repo.snapshots = next;
     repo.in_progress = running;
     repo.error = None;
@@ -521,11 +643,13 @@ pub fn apply_listing(repo: &mut Repo, listed: &[Listed]) -> usize {
 /// What a run asks, in order, at most `cap`: finished snapshots never measured — newest first,
 /// so the last days' rate is known soonest — then those that failed before, then those measured
 /// whose per-shard sizes are not kept (the per-shard file was lost). A complete one is never
-/// asked again.
+/// asked again. A repository at the same place as another (`same_place`) is not asked: its
+/// snapshots are the other's.
 pub fn plan(file: &ClusterFile, cap: usize) -> Vec<(String, String)> {
     type Row<'a> = (Option<i64>, &'a String, &'a String);
     let (mut fresh, mut again, mut reshard): (Vec<Row>, Vec<Row>, Vec<Row>) = (vec![], vec![], vec![]);
-    for (rn, r) in &file.repos {
+    let twice = same_place_of(&file.repos);
+    for (rn, r) in file.repos.iter().filter(|(n, _)| !twice.contains_key(*n)) {
         for (sn, s) in &r.snapshots {
             if s.complete() {
                 continue;
@@ -564,10 +688,10 @@ fn plural(n: u64, one: &str, many: &str) -> String {
     if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
 }
 
-/// A repository's kept snapshots, oldest first (by start; one with no start last, then by name).
+/// A repository's kept snapshots, oldest first (`Snap::order_key`; then by name).
 pub fn kept_oldest_first(r: &Repo) -> Vec<(&String, &Snap)> {
     let mut kept: Vec<(&String, &Snap)> = r.snapshots.iter().collect();
-    kept.sort_by(|a, b| a.1.start.unwrap_or(i64::MAX).cmp(&b.1.start.unwrap_or(i64::MAX)).then(a.0.cmp(b.0)));
+    kept.sort_by(|a, b| a.1.order_key().cmp(&b.1.order_key()).then(a.0.cmp(b.0)));
     kept
 }
 
@@ -576,49 +700,111 @@ pub type ShardFig = (u32, u64, u64);
 /// One repository's snapshots in the book: name → its shards, by key.
 type SnapFigs = BTreeMap<String, Vec<ShardFig>>;
 
-/// The per-shard figure over a repository's measured snapshots (oldest first), and the
-/// evidence that it is short: a snapshot referencing more files that were in the repository
-/// before it (total − incremental) than the kept snapshots before it hold for that shard (L).
-/// They came from snapshots no longer kept: with an earlier kept snapshot of the shard, one
-/// deleted between them (`deleted`, the two names); without one, a shard arriving with old files
-/// (`arrived`, the snapshot's name).
+/// The per-shard figure over a repository's measured snapshots (oldest first; `tied[i]`: the
+/// i-th ties with the one before it, `tie`), and the evidence that it is short: a snapshot
+/// referencing more files that were in the repository before it (total − incremental) than the
+/// kept snapshots before it can hold for that shard. With an earlier kept snapshot of the shard,
+/// one was deleted between them (`deleted`, the two names). A shard's first kept snapshot is
+/// never evidence: its total is every file it holds, whatever snapshot uploaded them.
+///
+/// Snapshots that tie are taken, per shard, in the order that gives the smaller figure; no
+/// evidence is read from them or against a figure an order of them could raise; and where
+/// another order would give more, `unordered` names the first and last of them.
 struct Chain {
     bytes: u64,
     deleted: Vec<(String, String)>,
-    arrived: Vec<String>,
+    unordered: Vec<(String, String)>,
 }
 
-fn shard_chain(snaps: &[(&String, &[ShardFig])]) -> Chain {
-    let mut l: HashMap<u32, u64> = HashMap::new();
-    let mut holder: HashMap<u32, usize> = HashMap::new();
-    let (mut deleted, mut arrived) = (vec![], vec![]);
-    for (n, (name, figs)) in snaps.iter().enumerate() {
-        let (mut from, mut fresh) = (None::<usize>, false);
-        for &(k, inc, tot) in figs.iter() {
-            let prev = l.get(&k).copied().unwrap_or(0);
-            if n > 0 && tot.saturating_sub(inc) > prev {
-                match holder.get(&k) {
-                    Some(&h) => from = Some(from.map_or(h, |f: usize| f.max(h))),
-                    None => fresh = true,
-                }
-            }
-            l.insert(k, prev.saturating_add(inc).max(tot));
-            holder.insert(k, n);
-        }
-        if let Some(h) = from {
-            deleted.push((snaps[h].0.clone(), (*name).clone()));
-        }
-        if fresh {
-            arrived.push((*name).clone());
+/// Tied snapshots of one shard taken in every order (at most `MAX_TIED`; past it a lower bound
+/// that no order is under, and an unknown upper one): the least and the most L after them.
+const MAX_TIED: usize = 6;
+
+fn tied_orders(prev: u64, v: &[(u64, u64)]) -> (u64, Option<u64>) {
+    let run = |order: &[usize]| order.iter().fold(prev, |l, &i| l.saturating_add(v[i].0).max(v[i].1));
+    if v.len() > MAX_TIED {
+        return (v.iter().fold(prev, |l, e| l.max(e.1)), None);
+    }
+    // Every order, by Heap's algorithm.
+    let mut a: Vec<usize> = (0..v.len()).collect();
+    let mut c = vec![0usize; v.len()];
+    let first = run(&a);
+    let (mut lo, mut hi) = (first, first);
+    let mut i = 1;
+    while i < a.len() {
+        if c[i] < i {
+            if i.is_multiple_of(2) { a.swap(0, i) } else { a.swap(c[i], i) }
+            let l = run(&a);
+            lo = lo.min(l);
+            hi = hi.max(l);
+            c[i] += 1;
+            i = 1;
+        } else {
+            c[i] = 0;
+            i += 1;
         }
     }
-    Chain { bytes: l.values().fold(0u64, |a, v| a.saturating_add(*v)), deleted, arrived }
+    (lo, Some(hi))
 }
 
-/// The same over the snapshot totals, for a repository without per-shard sizes: every shard as
-/// one. Also never above what the kept snapshots use, and less tight.
-fn total_chain(snaps: &[(u64, u64)]) -> u64 {
-    snaps.iter().fold(0u64, |l, &(inc, tot)| l.saturating_add(inc).max(tot))
+fn shard_chain(snaps: &[(&String, &[ShardFig])], tied: &[bool]) -> Chain {
+    // Per shard: the figure (the least order), the most any order of tied snapshots gives
+    // (`None`: not known), and the last snapshot holding it.
+    let mut l: HashMap<u32, u64> = HashMap::new();
+    let mut hi: HashMap<u32, Option<u64>> = HashMap::new();
+    let mut holder: HashMap<u32, usize> = HashMap::new();
+    let (mut deleted, mut unordered) = (vec![], vec![]);
+    let mut i = 0;
+    while i < snaps.len() {
+        let mut j = i + 1;
+        while j < snaps.len() && tied.get(j).copied().unwrap_or(false) {
+            j += 1;
+        }
+        if j - i == 1 {
+            let (name, figs) = snaps[i];
+            let mut from = None::<usize>;
+            for &(k, inc, tot) in figs.iter() {
+                let prev = l.get(&k).copied().unwrap_or(0);
+                let top = hi.get(&k).copied().unwrap_or(Some(0));
+                if let (Some(&h), Some(top)) = (holder.get(&k), top) {
+                    if tot.saturating_sub(inc) > top {
+                        from = Some(from.map_or(h, |f: usize| f.max(h)));
+                    }
+                }
+                l.insert(k, prev.saturating_add(inc).max(tot));
+                hi.insert(k, top.map(|t| t.saturating_add(inc).max(tot)));
+                holder.insert(k, i);
+            }
+            if let Some(h) = from {
+                deleted.push((snaps[h].0.clone(), name.clone()));
+            }
+        } else {
+            let mut per: HashMap<u32, Vec<(u64, u64)>> = HashMap::new();
+            for (m, (_, figs)) in snaps.iter().enumerate().take(j).skip(i) {
+                for &(k, inc, tot) in figs.iter() {
+                    per.entry(k).or_default().push((inc, tot));
+                    holder.insert(k, m);
+                }
+            }
+            let mut differs = false;
+            for (k, v) in per {
+                let prev = l.get(&k).copied().unwrap_or(0);
+                let top = hi.get(&k).copied().unwrap_or(Some(0));
+                // This group's orders from the figure so far: do they agree?
+                let (lo, most) = tied_orders(prev, &v);
+                differs |= most != Some(lo);
+                // The most any order gives from the most the shard could be before them.
+                let most = top.and_then(|t| tied_orders(t, &v).1);
+                l.insert(k, lo);
+                hi.insert(k, most);
+            }
+            if differs {
+                unordered.push((snaps[i].0.clone(), snaps[j - 1].0.clone()));
+            }
+        }
+        i = j;
+    }
+    Chain { bytes: l.values().fold(0u64, |a, v| a.saturating_add(*v)), deleted, unordered }
 }
 
 fn names(v: &[&String]) -> String {
@@ -626,12 +812,22 @@ fn names(v: &[&String]) -> String {
     if v.len() > 2 { format!("{} and {} more", shown.join(", "), v.len() - 2) } else { shown.join(", ") }
 }
 
-/// One repository's figure: the space used by its kept snapshots as their statistics show it
-/// (the module's head), whether a snapshot was taken by hand or by SLM. "At least" — and why —
-/// only on direct evidence that the figure is short: a snapshot not measured (or not read), a
-/// snapshot without per-shard sizes, a shard that did not finish, the per-shard evidence of
-/// files from snapshots no longer kept, a listing not read, or another cluster writing to the
-/// repository (registered read-only here).
+/// Why a figure of a repository registered read-only is "at least", in the one wording the
+/// handbook uses too: the snapshots another cluster is taking or deleting are not listed here.
+pub const READONLY_WHY: &str = "it is registered read-only here, so another cluster writes to it: a snapshot that cluster is taking or deleting is not listed on this cluster, and the files it has written so far are in no figure";
+
+/// The reason a deletion between two Measures gives (`Deleted`).
+fn deleted_why(before: &str, after: &str) -> String {
+    format!("a snapshot between {before} and {after} was deleted; its files may still be held by later snapshots, and the statistics do not show them")
+}
+
+/// One repository's figure: the space used by its kept snapshots, worked out from
+/// Elasticsearch's snapshot statistics for them (the module's head), whether a snapshot was
+/// taken by hand or by SLM. "At least" — and why — only on direct evidence that the figure is
+/// short: a snapshot not measured (or not read), a snapshot without per-shard sizes, a shard that
+/// did not finish, a snapshot in the middle deleted between two Measures or shown deleted by the
+/// per-shard statistics, snapshots whose order is not known, a listing not read, or another
+/// cluster writing to the repository (registered read-only here).
 pub fn repo_figure(name: &str, r: &Repo, book: &ShardBook) -> RepoFigure {
     let kept = kept_oldest_first(r);
     let mut f = RepoFigure { of: kept.len() as u64, in_progress: r.in_progress, ..Default::default() };
@@ -645,7 +841,7 @@ pub fn repo_figure(name: &str, r: &Repo, book: &ShardBook) -> RepoFigure {
         f.again = true;
     }
     if r.readonly {
-        why.push("it is registered read-only here, so another cluster writes to it: Elasticsearch's statistics do not say which cluster an index is from, and files from that cluster's deleted snapshots can hide behind its indices of the same name".into());
+        why.push(READONLY_WHY.to_string());
     }
     if f.counted < f.of {
         let mut t = format!("{} of {} measured", f.counted, plural(f.of, "snapshot", "snapshots"));
@@ -655,31 +851,45 @@ pub fn repo_figure(name: &str, r: &Repo, book: &ShardBook) -> RepoFigure {
         why.push(t);
         f.again = true;
     }
+    // Found deleted between two Measures (`apply_listing`): said whatever the statistics show.
+    let mut said: Vec<(String, String)> = vec![];
+    for d in r.deleted.iter().take(2) {
+        why.push(deleted_why(&d.before, &d.after));
+        said.push((d.before.clone(), d.after.clone()));
+    }
+    if r.deleted.len() > 2 {
+        why.push(format!("and {} more snapshots deleted like it", r.deleted.len() - 2));
+    }
     let complete = f.counted == f.of && r.error.is_none();
+    let tied: Vec<bool> = measured.iter().enumerate().map(|(i, (_, s))| i > 0 && tie(measured[i - 1].1, s)).collect();
     let no_shards: Vec<&String> = measured.iter().filter(|(_, s)| s.no_shards).map(|(n, _)| *n).collect();
     let per: Vec<Option<&[ShardFig]>> = measured.iter()
         .map(|(n, s)| if s.per_shard { book.get(name, n) } else { None }).collect();
     let not_yet = measured.iter().zip(&per).filter(|((_, s), p)| !s.no_shards && p.is_none()).count() as u64;
+    let unordered = |c: &Chain, why: &mut Vec<String>| {
+        if let Some((a, b)) = c.unordered.first() {
+            let more = if c.unordered.len() > 1 { format!(" (and {} more like them)", c.unordered.len() - 1) } else { String::new() };
+            why.push(format!("{a} and {b} started at the same moment{more}, so which came first is not known: the smaller figure their orders give is shown"));
+        }
+    };
     let figure = if measured.is_empty() {
         None
     } else if no_shards.is_empty() && not_yet == 0 {
         f.per_shard = true;
         let snaps: Vec<(&String, &[ShardFig])> = measured.iter().zip(&per).map(|((n, _), p)| (*n, p.unwrap_or(&[]))).collect();
-        let c = shard_chain(&snaps);
+        let c = shard_chain(&snaps, &tied);
         // Evidence is read only over every kept snapshot: with one missing, a file it holds
         // would be taken for one a deleted snapshot left.
         if complete {
-            for (before, after) in c.deleted.iter().take(2) {
+            let fresh: Vec<&(String, String)> = c.deleted.iter().filter(|p| !said.contains(*p)).collect();
+            for (before, after) in fresh.iter().take(2) {
                 why.push(format!("{after} uses files that no kept snapshot before it has: a snapshot between {before} and {after} was deleted, and what it left is not in the statistics"));
             }
-            if c.deleted.len() > 2 {
-                why.push(format!("and {} more snapshots like it", c.deleted.len() - 2));
-            }
-            if let Some(a) = c.arrived.first() {
-                let more = if c.arrived.len() > 1 { format!(" (and {} more)", c.arrived.len() - 1) } else { String::new() };
-                why.push(format!("{a}{more} has indices with files from snapshots no longer kept (a second set of indices in this repository, or snapshots deleted), which the statistics do not show in full"));
+            if fresh.len() > 2 {
+                why.push(format!("and {} more snapshots like it", fresh.len() - 2));
             }
         }
+        unordered(&c, &mut why);
         Some(c.bytes)
     } else {
         if !no_shards.is_empty() {
@@ -690,8 +900,12 @@ pub fn repo_figure(name: &str, r: &Repo, book: &ShardBook) -> RepoFigure {
             why.push(format!("{} not yet measured per shard, so the figure is from the snapshot totals", plural(not_yet, "snapshot is", "snapshots are")));
             f.again = true;
         }
-        let snaps: Vec<(u64, u64)> = measured.iter().map(|(_, s)| (s.incremental.unwrap_or(0), s.total.unwrap_or(0))).collect();
-        Some(total_chain(&snaps))
+        // The totals as one shard, chained the same way.
+        let one: Vec<[ShardFig; 1]> = measured.iter().map(|(_, s)| [(0, s.incremental.unwrap_or(0), s.total.unwrap_or(0))]).collect();
+        let snaps: Vec<(&String, &[ShardFig])> = measured.iter().zip(&one).map(|((n, _), o)| (*n, o.as_slice())).collect();
+        let c = shard_chain(&snaps, &tied);
+        unordered(&c, &mut why);
+        Some(c.bytes)
     };
     let unfinished: Vec<&String> = measured.iter().filter(|(_, s)| s.unfinished > 0).map(|(n, _)| *n).collect();
     if !unfinished.is_empty() {
@@ -699,8 +913,13 @@ pub fn repo_figure(name: &str, r: &Repo, book: &ShardBook) -> RepoFigure {
                          plural(unfinished.len() as u64, "snapshot", "snapshots"), names(&unfinished)));
     }
     match figure {
-        // Listed and holding no snapshot: 0, measured.
-        None if f.of == 0 && r.error.is_none() => f.bytes = Some(0),
+        // Listed, holding no snapshot and taking none: 0, measured.
+        None if f.of == 0 && r.error.is_none() && r.in_progress == 0 => f.bytes = Some(0),
+        // Only running ones: nothing finished to measure, which is not 0.
+        None if f.of == 0 && r.error.is_none() => {
+            why.push(format!("{} running and none finished: nothing to measure until one finishes", plural(r.in_progress, "snapshot", "snapshots")));
+            f.again = true;
+        }
         None => {}
         Some(b) if why.is_empty() => f.bytes = Some(b),
         Some(b) => f.at_least = Some(b),
@@ -709,54 +928,94 @@ pub fn repo_figure(name: &str, r: &Repo, book: &ShardBook) -> RepoFigure {
     f
 }
 
-/// Repositories registered at the same place (the same type and location, or bucket and base
-/// path): the second (and later, by name) → the first. They hold the same files, so they count
-/// once. The same rule as the pages' `ui/js/core/volume.js` sameLocation.
-pub fn same_place(repos: &BTreeMap<String, Repo>) -> BTreeMap<String, String> {
-    let (mut first, mut out) = (HashMap::new(), BTreeMap::new());
-    for (name, r) in repos {
-        let Some(w) = r.where_.as_deref().filter(|w| !w.is_empty()) else { continue };
-        let key = (r.kind.to_ascii_lowercase(), w.to_string());
+/// Where a repository keeps its data, as one key: an `fs` location and a `url` repository's
+/// `file:` URL are one kind of place; a trailing `/` does not make another. The pages' rule is
+/// the same (`ui/js/core/volume.js` placeKey; tools/unit/fixtures/same-place.json holds both
+/// to it).
+pub fn place_key(kind: &str, where_: Option<&str>) -> Option<String> {
+    let w = where_?.trim();
+    let kind = kind.trim().to_ascii_lowercase();
+    let (class, w) = match kind.as_str() {
+        "url" => match w.get(..5).filter(|p| p.eq_ignore_ascii_case("file:")) {
+            Some(_) => ("fs", w[5..].trim_start_matches("//")),
+            None => ("url", w),
+        },
+        _ => (kind.as_str(), w),
+    };
+    // "file:///mnt/a" and "file:/mnt/a" are "/mnt/a".
+    let trimmed = w.trim_end_matches('/');
+    let w = if trimmed.is_empty() && w.starts_with('/') { "/" } else { trimmed };
+    if w.is_empty() {
+        return None;
+    }
+    Some(format!("{class}|{w}"))
+}
+
+/// Repositories registered at the same place (`place_key`): the second (and later) → the first,
+/// the first being one this cluster writes to before a read-only one, then by name. They hold the
+/// same files, so they count once, and only the first is listed and asked. The same rule as the
+/// pages' `ui/js/core/volume.js` sameLocation.
+pub fn same_place<'a>(repos: impl IntoIterator<Item = (&'a String, &'a str, Option<&'a str>, bool)>) -> BTreeMap<String, String> {
+    let mut all: Vec<(bool, &String, String)> = repos.into_iter()
+        .filter_map(|(n, kind, w, ro)| place_key(kind, w).map(|k| (ro, n, k))).collect();
+    all.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(b.1)));
+    let (mut first, mut out) = (HashMap::<String, String>::new(), BTreeMap::new());
+    for (_, name, key) in all {
         match first.get(&key) {
-            Some(f) => { out.insert(name.clone(), String::clone(f)); }
+            Some(f) => { out.insert(name.clone(), f.clone()); }
             None => { first.insert(key, name.clone()); }
         }
     }
     out
 }
 
+/// `same_place` over a file's repositories.
+pub fn same_place_of(repos: &BTreeMap<String, Repo>) -> BTreeMap<String, String> {
+    same_place(repos.iter().map(|(n, r)| (n, r.kind.as_str(), r.where_.as_deref(), r.readonly)))
+}
+
 /// The cluster's figure: every repository's (`repo_figure`), summed with one registered twice at
-/// one place counted once. Whole only when every repository's is; else "at least" the sum of
-/// what is known, with each repository's reasons; nothing measured anywhere is `None`.
+/// one place counted once (its figure is the first's, `same_as`). Whole only when every
+/// repository's is; else "at least" the sum of what is known, with each repository's reasons;
+/// nothing measured anywhere is `None`.
 pub fn size_of(file: &ClusterFile, book: &ShardBook, at: i64, by: Option<String>) -> Size {
-    let twice = same_place(&file.repos);
+    let twice = same_place_of(&file.repos);
     let mut s = Size { def: SIZE_DEF, at, by, unlisted: file.unlisted(), ..Default::default() };
     let counted_repos = file.repos.keys().filter(|n| !twice.contains_key(*n)).count();
     let (mut sum, mut whole, mut any) = (0u64, true, false);
-    for (name, r) in &file.repos {
-        let mut fig = repo_figure(name, r, book);
-        fig.same_as = twice.get(name).cloned();
-        if fig.same_as.is_none() {
-            s.of += fig.of;
-            s.counted += fig.counted;
-            s.failed += fig.failed;
-            s.more += fig.more;
-            s.in_progress += fig.in_progress;
-            s.again |= fig.again;
-            let prefix = if counted_repos > 1 { format!("{name}: ") } else { String::new() };
-            match (fig.bytes, fig.at_least) {
-                (Some(b), _) => { sum = sum.saturating_add(b); any = true; }
-                (None, Some(b)) => { sum = sum.saturating_add(b); any = true; whole = false; }
-                (None, None) => {
-                    whole = false;
-                    if fig.why.is_empty() {
-                        s.why.push(format!("{prefix}not measured yet"));
-                    }
+    let mut figs: BTreeMap<String, RepoFigure> = BTreeMap::new();
+    for (name, r) in file.repos.iter().filter(|(n, _)| !twice.contains_key(*n)) {
+        let fig = repo_figure(name, r, book);
+        s.of += fig.of;
+        s.counted += fig.counted;
+        s.failed += fig.failed;
+        s.more += fig.more;
+        s.in_progress += fig.in_progress;
+        s.again |= fig.again;
+        let prefix = if counted_repos > 1 { format!("{name}: ") } else { String::new() };
+        match (fig.bytes, fig.at_least) {
+            (Some(b), _) => { sum = sum.saturating_add(b); any = true; }
+            (None, Some(b)) => { sum = sum.saturating_add(b); any = true; whole = false; }
+            (None, None) => {
+                whole = false;
+                if fig.why.is_empty() {
+                    s.why.push(format!("{prefix}not measured yet"));
                 }
             }
-            s.why.extend(fig.why.iter().map(|w| format!("{prefix}{w}")));
         }
-        s.repos.insert(name.clone(), fig);
+        s.why.extend(fig.why.iter().map(|w| format!("{prefix}{w}")));
+        figs.insert(name.clone(), fig);
+    }
+    // A repository at the same place as another: that one's figure, said to be the same.
+    for (name, first) in &twice {
+        let mut fig = figs.get(first).cloned().unwrap_or_default();
+        fig.same_as = Some(first.clone());
+        figs.insert(name.clone(), fig);
+    }
+    if file.book_full {
+        whole = false;
+        s.again = false;
+        s.why.push(format!("the per-shard sizes reached ElasticPro's limit for one cluster ({MAX_BOOK_FIGS} shard figures): the last Measure stopped counting there, and the snapshots left are not in the figure"));
     }
     if whole {
         s.bytes = Some(sum);
@@ -764,6 +1023,7 @@ pub fn size_of(file: &ClusterFile, book: &ShardBook, at: i64, by: Option<String>
     } else if any {
         s.at_least = Some(sum);
     }
+    s.repos = figs;
     s
 }
 
@@ -828,6 +1088,18 @@ impl ShardBook {
         if let Some(r) = self.repos.get_mut(repo) {
             r.remove(snap);
         }
+    }
+
+    /// Shard figures it holds, every snapshot together (`MAX_BOOK_FIGS`).
+    pub fn figures(&self) -> usize {
+        self.repos.values().flat_map(BTreeMap::values).map(Vec::len).sum()
+    }
+
+    /// Whether one more snapshot of `n` shard figures (in place of the one kept for it, if any)
+    /// stays within `MAX_BOOK_FIGS`.
+    pub fn fits(&self, repo: &str, snap: &str, n: usize) -> bool {
+        let had = self.get(repo, snap).map_or(0, <[ShardFig]>::len);
+        self.figures() - had + n <= MAX_BOOK_FIGS
     }
 
     /// Snapshots it holds figures for.
@@ -910,6 +1182,8 @@ impl ShardBook {
             return Err(format!("written as version {}, read as {BOOK_VERSION}", f.version));
         }
         let n_keys = f.keys.len() as u64;
+        // Never more in memory than a run may keep (`MAX_BOOK_FIGS`): a larger file is asked anew.
+        let mut total = 0usize;
         let mut book = ShardBook { ix: f.keys.iter().enumerate().map(|(i, k)| (k.clone(), i as u32)).collect(), keys: f.keys, ..Default::default() };
         for (rn, list) in f.repos {
             let mut prev: HashMap<u32, (u64, u64)> = HashMap::new();
@@ -939,6 +1213,10 @@ impl ShardBook {
                     }
                 }
                 cur.sort_unstable_by_key(|e| e.0);
+                total += cur.len();
+                if total > MAX_BOOK_FIGS {
+                    return Err(format!("more than {MAX_BOOK_FIGS} shard figures"));
+                }
                 prev = cur.iter().map(|&(k, i, t)| (k, (i, t))).collect();
                 snaps.insert(b.n, cur);
             }
@@ -949,6 +1227,7 @@ impl ShardBook {
 
 /* ------------------------------------------ the store ------------------------------------------ */
 
+#[derive(Clone)]
 pub struct Store {
     root: PathBuf,
 }
@@ -991,7 +1270,13 @@ impl Store {
     /// error: the run then asks the snapshots again for their per-shard sizes and writes it anew
     /// (nothing is lost that a Measure cannot ask again).
     pub fn read_book(&self, cluster: &str) -> Result<ShardBook, String> {
-        match std::fs::read(self.book_path(cluster)) {
+        let p = self.book_path(cluster);
+        if let Ok(m) = std::fs::metadata(&p) {
+            if m.len() > MAX_BOOK_FILE_BYTES {
+                return Err(format!("{} bytes, more than the {MAX_BOOK_FILE_BYTES} read", m.len()));
+            }
+        }
+        match std::fs::read(p) {
             Ok(b) => ShardBook::from_bytes(&b),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ShardBook::default()),
             Err(e) => Err(e.to_string()),
@@ -1056,22 +1341,6 @@ impl RepoSize {
     /// (`begin`), and two reads either side of it would see neither — a run going said idle.
     pub fn status(&self, cluster: &str) -> (bool, bool) {
         self.runs.lock().get(cluster).map_or((false, false), |r| (r.running, r.queued))
-    }
-
-    /// Queued or measuring: a second run of the cluster is refused.
-    pub fn taken(&self, cluster: &str) -> bool {
-        self.runs.lock().get(cluster).is_some_and(|r| r.queued || r.running)
-    }
-
-    /// Take the cluster for a run, atomically: false when one is queued or measuring already.
-    pub fn reserve(&self, cluster: &str) -> bool {
-        let mut runs = self.runs.lock();
-        let r = runs.entry(cluster.to_string()).or_default();
-        if r.queued || r.running {
-            return false;
-        }
-        r.queued = true;
-        true
     }
 
     /// The queued run holds the permit and passed the gates: measuring.
@@ -1140,7 +1409,7 @@ mod tests {
         r.snapshots.insert("old".into(), measured(5, 50));
         r.snapshots.insert("kept".into(), measured(7, 70));
         r.error = Some("earlier failure".into());
-        let pruned = apply_listing(&mut r, &[listed("kept", "SUCCESS", 2), listed("new", "PARTIAL", 3), listed("run", "IN_PROGRESS", 4)]);
+        let pruned = apply_listing(&mut r, &[listed("kept", "SUCCESS", 2), listed("new", "PARTIAL", 3), listed("run", "IN_PROGRESS", 4)], &ShardBook::default(), "r");
         assert_eq!(pruned, 1, "old is no longer listed");
         assert_eq!(r.snapshots.keys().cloned().collect::<Vec<_>>(), vec!["kept".to_string(), "new".to_string()], "the running one is not kept");
         assert_eq!(r.snapshots["kept"].incremental, Some(7), "a measured snapshot keeps its size");
@@ -1180,9 +1449,12 @@ mod tests {
         assert_eq!(parse_shards(&json!({ "snapshots": [] })), None);
         let many: serde_json::Map<String, Value> = (0..=MAX_SHARDS).map(|n| (n.to_string(), json!({ "stage": "DONE", "stats": st(1, 1) }))).collect();
         assert_eq!(parse_shards(&json!({ "snapshots": [{ "indices": { "big": { "shards": many } } }] })), None, "past the limit: not kept");
-        // A shard number past u32: skipped, nothing allocated for it.
-        let odd = parse_shards(&json!({ "snapshots": [{ "indices": { "odd": { "shards": { "18446744073709551615": { "stage": "DONE", "stats": st(1, 1) } } } } }] })).unwrap();
-        assert!(odd.figs.is_empty());
+        // A shard number past u32, and an index that says no shards: unfinished, never nothing.
+        let odd = parse_shards(&json!({ "snapshots": [{ "indices": { "odd": { "shards": { "18446744073709551615": { "stage": "DONE", "stats": st(1, 1) } } },
+                                                                    "bare": { "shards_stats": {} } } }] })).unwrap();
+        assert_eq!((odd.figs.len(), odd.unfinished), (0, 2));
+        assert_eq!(parse_start_ms(&json!({ "snapshots": [{ "stats": { "start_time_in_millis": 1_700_000_000_123i64 } }] })), Some(1_700_000_000_123));
+        assert_eq!(parse_start_ms(&json!({ "snapshots": [{ "stats": {} }] })), None);
     }
 
     #[test]
@@ -1203,9 +1475,10 @@ mod tests {
 
     #[test]
     fn a_run_is_queued_then_running_then_free_and_never_seen_as_neither_in_between() {
+        let queue = |rs: &RepoSize| rs.runs.lock().entry("c".into()).or_default().queued = true;
         let rs = RepoSize::open(None);
         assert_eq!(rs.status("c"), (false, false));
-        assert!(rs.reserve("c") && !rs.reserve("c"));
+        queue(&rs);
         assert_eq!(rs.status("c"), (false, true));
         rs.begin("c");
         assert_eq!(rs.status("c"), (true, false));
@@ -1214,7 +1487,7 @@ mod tests {
         // Read while another thread begins and ends runs: always one of the three states, read
         // together — never "free" while the run is only passing from queued to running.
         let rs = std::sync::Arc::new(RepoSize::open(None));
-        assert!(rs.reserve("c"));
+        queue(&rs);
         let go = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let (r2, g2) = (rs.clone(), go.clone());
         let flip = std::thread::spawn(move || {
@@ -1266,7 +1539,7 @@ mod tests {
         let mut r = Repo::default();
         r.snapshots.insert("daily".into(), Snap { start: Some(2_000), ..measured(5, 50) });
         r.snapshots.insert("same".into(), Snap { start: Some(3_000), ..measured(6, 60) });
-        apply_listing(&mut r, &[listed("daily", "SUCCESS", 9), listed("same", "SUCCESS", 3)]);
+        apply_listing(&mut r, &[listed("daily", "SUCCESS", 9), listed("same", "SUCCESS", 3)], &ShardBook::default(), "r");
         assert!(!r.snapshots["daily"].measured(), "another start: another snapshot");
         assert_eq!(r.snapshots["daily"].start, Some(9_000));
         assert_eq!(r.snapshots["same"].incremental, Some(6), "the same start keeps its size");
@@ -1329,12 +1602,11 @@ mod tests {
         assert_eq!((f.bytes, f.at_least), (None, Some(160)));
         assert!(f.why[0].contains("a snapshot between s1 and s3 was deleted"), "{f:?}");
         assert!(!f.again, "measuring again cannot change it");
-        // A new index arriving with old files.
+        // A shard's first kept snapshot uses old files: its total is all of them, so it is exact.
         let mut book = ShardBook::default();
         let r = repo_of(&[("s1", 1, &[("a#0", 100, 100)]), ("s2", 2, &[("a#0", 0, 100), ("b#0", 10, 80)])], &mut book, "r");
         let f = repo_figure("r", &r, &book);
-        assert_eq!(f.at_least, Some(180));
-        assert!(f.why[0].starts_with("s2 has indices with files from snapshots no longer kept"), "{f:?}");
+        assert_eq!((f.bytes, f.why.clone()), (Some(180), vec![]), "{f:?}");
         // A shard that did not finish.
         let mut book = ShardBook::default();
         let mut r = repo_of(&[("s1", 1, &[("a#0", 100, 100)])], &mut book, "r");
@@ -1361,7 +1633,117 @@ mod tests {
         r.readonly = true;
         let f = repo_figure("r", &r, &book);
         assert_eq!(f.at_least, Some(100));
-        assert!(f.why[0].contains("another cluster writes to it"), "{f:?}");
+        assert_eq!(f.why, vec![READONLY_WHY.to_string()]);
+        // Only a running snapshot: nothing finished, which is not "0 B".
+        let r = Repo { in_progress: 1, ..Default::default() };
+        let f = repo_figure("r", &r, &ShardBook::default());
+        assert_eq!((f.bytes, f.at_least, f.again), (None, None, true), "{f:?}");
+        assert!(f.why[0].starts_with("1 snapshot running and none finished"), "{f:?}");
+        let s = size_of(&ClusterFile { repos: [("r".to_string(), r)].into(), ..Default::default() }, &ShardBook::default(), 1, None);
+        assert_eq!((s.bytes, s.at_least), (None, None), "{s:?}");
+    }
+
+    /// The handbook's example (review of e07b32d, HIGH): one shard; A uploads a (100 B); a merge,
+    /// B uploads b (100 B); C adds c (10 B) and keeps b. B deleted: the kept snapshots use 210 B,
+    /// and the statistics show 110 B with no sign. Seen deleted between two Measures, it reads
+    /// "at least" until every snapshot after it is gone.
+    #[test]
+    fn a_snapshot_deleted_in_the_middle_between_two_measures_reads_at_least_until_the_ones_after_it_go() {
+        let mut book = ShardBook::default();
+        let mut r = repo_of(&[("A", 1, &[("x#0", 100, 100)]), ("B", 2, &[("x#0", 100, 100)]), ("C", 3, &[("x#0", 10, 110)])], &mut book, "r");
+        assert_eq!(repo_figure("r", &r, &book).bytes, Some(210));
+        apply_listing(&mut r, &[listed("A", "SUCCESS", 1), listed("C", "SUCCESS", 3)], &book, "r");
+        book.remove("r", "B");
+        let f = repo_figure("r", &r, &book);
+        assert_eq!((f.bytes, f.at_least, f.again), (None, Some(110), false), "{f:?}");
+        assert_eq!(f.why, vec![deleted_why("A", "C")]);
+        // A snapshot taken after it was found gone holds none of its files unseen; C still may.
+        apply_listing(&mut r, &[listed("A", "SUCCESS", 1), listed("C", "SUCCESS", 3), listed("D", "SUCCESS", 4)], &book, "r");
+        assert_eq!(r.deleted.len(), 1);
+        // Retention takes A, then C: the reason goes with C.
+        apply_listing(&mut r, &[listed("C", "SUCCESS", 3), listed("D", "SUCCESS", 4)], &book, "r");
+        assert_eq!(r.deleted.len(), 1, "C started after B and is kept");
+        apply_listing(&mut r, &[listed("D", "SUCCESS", 4)], &book, "r");
+        assert!(r.deleted.is_empty(), "{:?}", r.deleted);
+        // Retention alone (oldest first) is never a deletion in the middle.
+        let mut book = ShardBook::default();
+        let mut r = repo_of(&[("A", 1, &[("x#0", 100, 100)]), ("B", 2, &[("x#0", 100, 100)]), ("C", 3, &[("x#0", 10, 110)])], &mut book, "r");
+        apply_listing(&mut r, &[listed("B", "SUCCESS", 2), listed("C", "SUCCESS", 3)], &book, "r");
+        apply_listing(&mut r, &[listed("C", "SUCCESS", 3)], &book, "r");
+        assert!(r.deleted.is_empty());
+        // The newest deleted: nothing after it holds its files.
+        let mut book = ShardBook::default();
+        let mut r = repo_of(&[("A", 1, &[("x#0", 100, 100)]), ("B", 2, &[("x#0", 100, 100)])], &mut book, "r");
+        apply_listing(&mut r, &[listed("A", "SUCCESS", 1)], &book, "r");
+        assert!(r.deleted.is_empty());
+    }
+
+    /// Review of e07b32d, item 6: an old snapshot made by hand of another index, kept for good,
+    /// and daily snapshots kept N, the oldest deleted first: whole. The first kept daily of a
+    /// shard uses files a deleted daily uploaded, which is retention, not evidence.
+    #[test]
+    fn an_old_manual_snapshot_of_another_index_and_daily_retention_is_whole() {
+        let mut book = ShardBook::default();
+        let mut r = repo_of(&[("manual", 1, &[("old#0", 500, 500)]),
+                              ("d1", 10, &[("logs#0", 100, 100)]), ("d2", 11, &[("logs#0", 20, 120)]), ("d3", 12, &[("logs#0", 30, 150)])], &mut book, "r");
+        assert_eq!(repo_figure("r", &r, &book).bytes, Some(650));
+        // d4 taken, d1 deleted (keep 3): the manual one is older, but holds no shard of d1.
+        book.put("r", "d4", &[("logs#0".to_string(), 10, 160)]);
+        apply_listing(&mut r, &[listed("manual", "SUCCESS", 1), listed("d2", "SUCCESS", 11), listed("d3", "SUCCESS", 12), listed("d4", "SUCCESS", 13)], &book, "r");
+        book.remove("r", "d1");
+        let d4 = r.snapshots.get_mut("d4").unwrap();
+        (d4.incremental, d4.total, d4.per_shard) = (Some(10), Some(160), true);
+        assert!(r.deleted.is_empty(), "{:?}", r.deleted);
+        let f = repo_figure("r", &r, &book);
+        // d2's total, 120, is every file it holds; then +30, +10.
+        assert_eq!((f.bytes, f.why.clone()), (Some(660), vec![]), "{f:?}");
+    }
+
+    /// Review of e07b32d, item 2: two snapshots with the same start. Taken in the order that
+    /// gives the smaller figure, no deletion read from the tie, "at least" when the orders differ.
+    #[test]
+    fn snapshots_that_tie_take_the_smaller_order_and_raise_no_evidence() {
+        let ms = |r: &mut Repo, n: &str, t: i64| r.snapshots.get_mut(n).unwrap().start_ms = Some(t);
+        // Two starts in one second, told apart by the milliseconds: ordered, whole.
+        let mut book = ShardBook::default();
+        let mut r = repo_of(&[("b", 5, &[("x#0", 100, 100)]), ("a", 5, &[("x#0", 10, 110)])], &mut book, "r");
+        ms(&mut r, "b", 5_100);
+        ms(&mut r, "a", 5_900);
+        let f = repo_figure("r", &r, &book);
+        assert_eq!((f.bytes, f.why.clone()), (Some(110), vec![]), "{f:?}");
+        // The same millisecond: by name "a" first would read 10 then a deletion before "b";
+        // the tie raises none, and the smaller of the two orders is shown, "at least".
+        ms(&mut r, "a", 5_100);
+        let f = repo_figure("r", &r, &book);
+        assert_eq!(f.at_least, Some(110), "{f:?}");
+        assert!(f.why.iter().all(|w| !w.contains("was deleted")), "{f:?}");
+        assert!(f.why[0].contains("started at the same moment"), "{f:?}");
+        // Tied, and every order gives the same: whole.
+        let mut book = ShardBook::default();
+        let r = repo_of(&[("p", 7, &[("x#0", 50, 50)]), ("q", 7, &[("y#0", 60, 60)])], &mut book, "r");
+        assert_eq!(repo_figure("r", &r, &book).bytes, Some(110));
+        // Every order of a few: least and most.
+        assert_eq!(tied_orders(0, &[(100, 100), (10, 110)]), (110, Some(210)));
+        assert_eq!(tied_orders(5, &[(1, 1)]), (6, Some(6)));
+        let many: Vec<(u64, u64)> = (0..10).map(|i| (i, 10 * i)).collect();
+        assert_eq!(tied_orders(3, &many), (90, None), "past the limit: a bound under every order");
+    }
+
+    /// One "same place" rule for the core and the pages: tools/unit/fixtures/same-place.json,
+    /// read here and by tools/unit (ui/js/core/volume.js sameLocation).
+    #[test]
+    fn the_same_place_rule_is_the_pages_rule() {
+        let cases: Value = serde_json::from_str(include_str!("../../../tools/unit/fixtures/same-place.json")).unwrap();
+        for c in cases.as_array().unwrap() {
+            let repos: Vec<(String, String, Option<String>, bool)> = c["repos"].as_array().unwrap().iter().map(|r| (
+                r["name"].as_str().unwrap().to_string(), r["type"].as_str().unwrap_or("").to_string(),
+                r["location"].as_str().map(String::from), r["readonly"].as_bool().unwrap_or(false) || r["type"] == "url")).collect();
+            let got = same_place(repos.iter().map(|(n, k, w, ro)| (n, k.as_str(), w.as_deref(), *ro)));
+            let want: BTreeMap<String, String> = serde_json::from_value(c["twins"].clone()).unwrap();
+            assert_eq!(got, want, "{}", c["case"]);
+        }
+        let r = parse_repos(&json!({ "u": { "type": "url", "settings": { "url": "file:///mnt/a" } } })).unwrap();
+        assert!(r[0].readonly, "a url repository is read-only");
     }
 
     #[test]
@@ -1462,29 +1844,77 @@ mod tests {
         assert!(s.bytes.is_some(), "{s:?}");
     }
 
+    /// The bound (review of e07b32d, item 8): a book at `MAX_BOOK_FIGS` — 400 daily snapshots of
+    /// 2,500 one-shard indices — encoded, read back and worked out; one figure more does not fit.
+    /// Its peak memory (Linux VmHWM) and file size are printed. Run alone, it is the only thing
+    /// in the process: `cargo test --lib repo_size::tests::the_bound -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "large: run alone for the peak memory"]
+    fn the_bound_book_peak_memory() {
+        let hwm = || std::fs::read_to_string("/proc/self/status").ok()
+            .and_then(|s| s.lines().find(|l| l.starts_with("VmHWM")).map(|l| l.split_whitespace().nth(1).unwrap_or("0").parse::<u64>().unwrap_or(0)));
+        let before = hwm();
+        let mut book = ShardBook::default();
+        let mut r = Repo::default();
+        for day in 0..400u64 {
+            let mut figs = Vec::with_capacity(2500);
+            for back in 0..50u64 {
+                let d = day + 50 - back;
+                for p in 0..50u64 {
+                    let t = 4_000_000_000 + p * 1_000_003 + d * 7;
+                    let (inc, tot) = match back { 0 => (t / 2, t / 2), 1 => (t - t / 2, t), _ => (0, t) };
+                    figs.push((format!("logs-pattern{p:02}-2026.{d:04}#0"), inc, tot));
+                }
+            }
+            let name = format!("nightly-{day:03}");
+            assert!(book.fits("r", &name, figs.len()), "day {day}");
+            book.put("r", &name, &figs);
+            r.snapshots.insert(name, Snap { start: Some(day as i64), per_shard: true, ..measured(1, 1) });
+        }
+        assert_eq!(book.figures(), MAX_BOOK_FIGS);
+        assert!(!book.fits("r", "one-more", 1), "past the bound");
+        let mut f = ClusterFile::default();
+        f.repos.insert("r".into(), r);
+        let t = std::time::Instant::now();
+        let b = book.to_bytes(&f).unwrap();
+        drop(book);
+        let back = ShardBook::from_bytes(&b).unwrap();
+        let s = size_of(&f, &back, 1, None);
+        eprintln!("bound: {} figures; file {} bytes ({:.1} MiB); encode+read+figure {:?}; peak memory (VmHWM) {:?} KiB before, {:?} KiB after",
+                  back.figures(), b.len(), b.len() as f64 / 1048576.0, t.elapsed(), before, hwm());
+        assert!(s.bytes.is_some(), "{s:?}");
+        assert!((b.len() as u64) < MAX_BOOK_FILE_BYTES);
+    }
+
     /* ----------------------------------------- the model ----------------------------------------- */
 
     /// A repository simulated file by file, as Elasticsearch keeps it: each shard's live files;
     /// a snapshot references them all, its incremental the files the repository did not hold
     /// (held = referenced by a snapshot kept at the time); deleting a snapshot drops the files no
     /// kept snapshot references. The kept-snapshot usage is the bytes of the files the kept
-    /// snapshots reference.
+    /// snapshots reference. A Measure (`measure`) reads the listing into a file and book kept
+    /// between Measures, as a run does.
     struct Model {
         rng: rand::rngs::StdRng,
         next_file: u64,
         sizes: HashMap<u64, u64>,
         /// shard key → live files.
         live: BTreeMap<String, Vec<u64>>,
-        /// kept snapshots, oldest first: name, start, shard → files.
+        /// kept snapshots, oldest first: name, start (s), shard → files.
         kept: Vec<(String, i64, BTreeMap<String, Vec<u64>>)>,
         figs: HashMap<String, Vec<(String, u64, u64)>>,
         taken: i64,
+        /// The start of the last snapshot taken (a tie takes it again).
+        last_start: i64,
+        repo: Repo,
+        book: ShardBook,
     }
 
     impl Model {
         fn new(seed: u64) -> Model {
             use rand::SeedableRng;
-            let mut m = Model { rng: rand::rngs::StdRng::seed_from_u64(seed), next_file: 0, sizes: HashMap::new(), live: BTreeMap::new(), kept: vec![], figs: HashMap::new(), taken: 0 };
+            let mut m = Model { rng: rand::rngs::StdRng::seed_from_u64(seed), next_file: 0, sizes: HashMap::new(), live: BTreeMap::new(), kept: vec![],
+                                figs: HashMap::new(), taken: 0, last_start: 0, repo: Repo { kind: "fs".into(), ..Default::default() }, book: ShardBook::default() };
             for i in 0..4 {
                 let f = (0..3).map(|_| m.file()).collect();
                 m.live.insert(format!("ix{i}#0"), f);
@@ -1528,9 +1958,12 @@ mod tests {
             self.kept.iter().filter_map(|(_, _, s)| s.get(key)).flatten().copied().collect()
         }
 
-        fn take(&mut self) {
+        /// A snapshot; with `tie`, at the same start as the one before it.
+        fn take(&mut self, tie: bool) {
             self.taken += 1;
             let name = format!("s{:04}", self.taken);
+            let start = if tie && self.taken > 1 { self.last_start } else { self.taken * 10 };
+            self.last_start = start;
             let mut figs = vec![];
             for (k, files) in &self.live {
                 let held = self.held(k);
@@ -1539,7 +1972,7 @@ mod tests {
                 figs.push((k.clone(), inc, tot));
             }
             self.figs.insert(name.clone(), figs);
-            self.kept.push((name, self.taken, self.live.clone()));
+            self.kept.push((name, start, self.live.clone()));
         }
 
         fn used(&self) -> u64 {
@@ -1552,54 +1985,90 @@ mod tests {
             all.iter().map(|f| self.sizes[f]).sum()
         }
 
-        fn figure(&self) -> RepoFigure {
-            let mut book = ShardBook::default();
-            let mut r = Repo { kind: "fs".into(), ..Default::default() };
+        /// A Measure: the listing applied, the snapshots not measured asked, as a run does.
+        fn measure(&mut self) {
+            let rows: Vec<Listed> = self.kept.iter().map(|(n, t, _)| Listed { id: n.clone(), state: "SUCCESS".into(), start: Some(t * 1000) }).collect();
+            apply_listing(&mut self.repo, &rows, &self.book, "r");
             for (name, start, _) in &self.kept {
+                let s = self.repo.snapshots.get_mut(name).unwrap();
+                if s.measured() {
+                    continue;
+                }
                 let figs = &self.figs[name];
                 let (inc, tot) = figs.iter().fold((0, 0), |(a, b), (_, i, t)| (a + i, b + t));
-                book.put("r", name, figs);
-                r.snapshots.insert(name.clone(), Snap { start: Some(*start), per_shard: true, ..measured(inc, tot) });
+                (s.incremental, s.total, s.per_shard, s.start_ms, s.measured_at) = (Some(inc), Some(tot), true, Some(start * 1000), Some(1));
+                self.book.put("r", name, figs);
             }
-            // Through the file on disk and back, as a run reads it.
-            let mut f = ClusterFile::default();
-            f.repos.insert("r".into(), r);
-            let book = ShardBook::from_bytes(&book.to_bytes(&f).unwrap()).unwrap();
+            let f = ClusterFile { repos: [("r".to_string(), self.repo.clone())].into(), ..Default::default() };
+            self.book.retain_listed(&f);
+        }
+
+        /// The figure, through the book's file and back, as a run reads it.
+        fn figure(&self) -> RepoFigure {
+            let f = ClusterFile { repos: [("r".to_string(), self.repo.clone())].into(), ..Default::default() };
+            let book = ShardBook::from_bytes(&self.book.to_bytes(&f).unwrap()).unwrap();
             repo_figure("r", &f.repos["r"], &book)
         }
     }
 
-    /// Random histories: never above the kept snapshots' usage; equal to it when every deletion
-    /// is of the oldest kept snapshot (retention), whoever took the snapshots; when one in the
-    /// middle goes, never above it still, and "at least" whenever the statistics show the gap.
+    /// Random histories, four ways: retention only (the oldest deleted first) or deletions
+    /// anywhere; measured once at the end or after every snapshot; some with snapshots that
+    /// start at the same moment. Always: never above the kept snapshots' usage, and whole only
+    /// when it is the usage, exactly, wherever deletions were seen between two Measures.
     #[test]
     fn the_figure_is_never_above_the_kept_snapshots_usage_and_is_it_under_retention() {
         use rand::Rng;
-        let (mut exact, mut caught, mut short_unseen) = (0, 0, 0);
-        for seed in 0..300u64 {
+        let (mut exact, mut caught, mut short_unseen, mut seen_between, mut tied) = (0, 0, 0, 0, 0);
+        for seed in 0..600u64 {
             let mut m = Model::new(seed);
-            let middle = seed % 2 == 1;
+            let (middle, every) = (seed % 4 == 1 || seed % 4 == 2, seed % 4 >= 2);
+            let ties = (seed / 4) % 2 == 1;
             for _ in 0..m.rng.gen_range(3..14) {
                 m.churn();
-                m.take();
+                let tie = ties && m.rng.gen_bool(0.3);
+                m.take(tie);
                 if m.kept.len() > 4 && m.rng.gen_bool(0.5) {
                     let at = if middle { m.rng.gen_range(0..m.kept.len() - 1) } else { 0 };
                     m.kept.remove(at);
                 }
+                if every {
+                    m.measure();
+                }
             }
+            m.measure();
             let (f, used) = (m.figure(), m.used());
             let fig = f.bytes.or(f.at_least).unwrap();
             assert!(fig <= used, "seed {seed}: {fig} above the {used} the kept snapshots use: {f:?}");
+            let has_tie = f.why.iter().any(|w| w.contains("same moment"));
+            tied += has_tie as u32;
             if !middle {
-                assert_eq!((f.bytes, f.why.clone()), (Some(used), vec![]), "seed {seed}: retention only, the figure is the usage");
-                exact += 1;
+                if ties {
+                    // Retention with ties: whole is the usage; else the smaller order, said.
+                    assert!(f.bytes.is_none_or(|b| b == used), "seed {seed}: {f:?} vs {used}");
+                    assert!(f.why.iter().all(|w| !w.contains("deleted")), "seed {seed}: retention read as a deletion: {f:?}");
+                } else {
+                    assert_eq!((f.bytes, f.why.clone()), (Some(used), vec![]), "seed {seed}: retention only, the figure is the usage");
+                    exact += 1;
+                }
+            } else if every {
+                // Seen between two Measures: never a short figure read as whole.
+                assert!(f.bytes.is_none_or(|b| b == used), "seed {seed}: a deletion between two Measures not caught: {f:?} vs {used}");
+                seen_between += 1;
             } else if f.at_least.is_some() {
                 caught += 1;
             } else if fig < used {
                 short_unseen += 1;
             }
         }
-        eprintln!("model: {exact} exact under retention; middle deletions: {caught} read \"at least\", {short_unseen} short with no evidence in the statistics");
-        assert_eq!(exact, 150);
+        eprintln!("model: {exact} exact under retention; middle deletions before the first Measure: {caught} read \"at least\", {short_unseen} short with no sign; {seen_between} seen between Measures, never short unseen; {tied} with a tie said");
+        assert_eq!((exact, seen_between), (150, 150));
+        // Deleted before ElasticPro first measured (the stated limit): mostly read "at least" from
+        // the statistics, some short with no sign — bounds from these seeds, so a change that
+        // reads fewer, or misses more, fails here.
+        assert!(caught >= CAUGHT_AT_LEAST, "{caught}");
+        assert!(short_unseen <= SHORT_UNSEEN_AT_MOST, "{short_unseen}");
+        assert!(tied > 0, "the ties were never exercised");
     }
+    const CAUGHT_AT_LEAST: u32 = 1;
+    const SHORT_UNSEEN_AT_MOST: u32 = 150;
 }
