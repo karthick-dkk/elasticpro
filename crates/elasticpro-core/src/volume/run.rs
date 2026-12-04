@@ -138,6 +138,20 @@ impl Collected {
     }
 }
 
+/// Why no cluster has a next daily run, from each cluster's own note (review round 3,
+/// 2026-12-04): one note "(every cluster)" only when every cluster says the same; otherwise each
+/// cluster's, by name ("prod: …; edge: …") — only the clusters the caller sees (`.2`). A cluster
+/// with no note is left out; none at all: `None`.
+pub(crate) fn no_run_note(each: Vec<(String, Option<String>, bool)>) -> Option<String> {
+    let first = each.first().and_then(|(_, n, _)| n.clone());
+    if first.is_some() && each.iter().all(|(_, n, _)| *n == first) {
+        return first.map(|n| if each.len() > 1 { format!("{n} (every cluster)") } else { n });
+    }
+    let named: Vec<String> = each.into_iter().filter(|(_, _, seen)| *seen)
+        .filter_map(|(name, n, _)| n.map(|n| format!("{name}: {n}"))).collect();
+    (!named.is_empty()).then(|| named.join("; "))
+}
+
 /// The run log's words for the quiet-hour backfill's run.
 pub(crate) const QUIET_RUN_NOTE: &str = "the backfill's run at this cluster's quietest hour, the rest of the window's budget";
 
@@ -391,17 +405,21 @@ impl Core {
 
     /// The earliest next scheduled run of any cluster; `Ok(None)` when there is none (no data
     /// directory, no cluster, off hosted). `Err` when the config file cannot be read.
-    pub(crate) async fn volume_next_run_any(&self) -> Result<(Option<i64>, Option<String>), String> {
+    /// `sees`: whether the caller may read about a cluster — only those are named in the note.
+    pub(crate) async fn volume_next_run_any(&self, sees: impl Fn(&str) -> bool) -> Result<(Option<i64>, Option<String>), String> {
         let Some(store) = &self.volume.store else { return Ok((None, None)) };
         // A config file that cannot be read runs nothing: no time, and why.
         self.volume_config().await?;
         let members = self.spread_members();
-        let each: Vec<(Option<i64>, Option<String>)> = self.all_specs().iter()
-            .map(|spec| self.volume_next_run(&spec.id, &store.read_state(&spec.id), &members)).collect();
-        // The earliest time any cluster runs; with none, why (the first cluster's word).
-        match each.iter().filter_map(|(t, _)| *t).min() {
+        let each: Vec<(String, Option<i64>, Option<String>, bool)> = self.all_specs().iter()
+            .map(|spec| {
+                let (t, n) = self.volume_next_run(&spec.id, &store.read_state(&spec.id), &members);
+                (self.cluster_name(&spec.id), t, n, sees(&spec.id))
+            }).collect();
+        // The earliest time any cluster runs; with none, why (`no_run_note`).
+        match each.iter().filter_map(|(_, t, _, _)| *t).min() {
             Some(t) => Ok((Some(t), None)),
-            None => Ok((None, each.into_iter().find_map(|(_, n)| n.map(|n| format!("{n} (every cluster)"))))),
+            None => Ok((None, no_run_note(each.into_iter().map(|(name, _, n, seen)| (name, n, seen)).collect()))),
         }
     }
 
@@ -1966,6 +1984,20 @@ impl Core {
 mod tests {
     use super::*;
     use chrono::Datelike;
+
+    #[test]
+    fn no_run_note_says_every_cluster_only_when_they_all_say_it() {
+        let n = |v: &[(&str, Option<&str>, bool)]| no_run_note(v.iter().map(|(a, b, c)| (a.to_string(), b.map(String::from), *c)).collect());
+        assert_eq!(n(&[("prod", Some("off"), true), ("edge", Some("off"), true)]).as_deref(), Some("off (every cluster)"));
+        assert_eq!(n(&[("prod", Some("off"), true)]).as_deref(), Some("off"), "one cluster: no suffix");
+        assert_eq!(n(&[("prod", Some("off"), true), ("edge", Some("skipped: unreachable since 03:10"), true)]).as_deref(),
+                   Some("prod: off; edge: skipped: unreachable since 03:10"), "one cluster's reason is never every cluster's");
+        assert_eq!(n(&[("prod", None, true), ("edge", Some("off"), true)]).as_deref(), Some("edge: off"));
+        assert_eq!(n(&[("prod", Some("off"), true), ("hidden", Some("skipped: unreachable since 03:10"), false)]).as_deref(),
+                   Some("prod: off"), "a cluster the caller does not see is never named");
+        assert_eq!(n(&[("prod", None, true)]), None);
+        assert_eq!(n(&[]), None);
+    }
     use crate::volume::schedule::months_between;
     use crate::volume::{DAILY_COLUMNS, DAILY_HIDDEN};
 

@@ -375,7 +375,10 @@ A running job's `state` also has `allocation` (`null` while it does not run):
   report queue runs several). `state.lastRun`: the newest finished run.
 - `state.nextRunAt` (unix ms) is null whenever the job does not know a time, and `nextRunNote`
   then says why, naming the setting: not armed, off, not configured, "runs when a person asks",
-  "within a minute whenever something is queued". Never a guessed time.
+  "within a minute whenever something is queued". Never a guessed time. For `volume.daily` with no cluster due,
+  the note is "… (every cluster)" only when every cluster gives the same reason; otherwise each
+  cluster's own, by name ("prod: …; edge: …"), naming only the clusters the caller sees
+  (`volume::run::no_run_note`).
 - `process`: what is already sampled (docs/HEALTH.md), never sampled for this answer. A figure
   not read yet is null. `worker` in role `all` is `{state: "not_deployed"}`; in role core it is
   the worker's last heartbeat (`state` `up`, `late`, `down`, `missing`, `version`, `unreadable`).

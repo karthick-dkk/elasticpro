@@ -58,7 +58,7 @@ impl Core {
                 mark_stale(c, stale);
             }
             let (next, why) = match d {
-                Some(d) => self.job_next_run(d).await,
+                Some(d) => self.job_next_run(d, &view).await,
                 None => self.created_next_send(&id),
             };
             if let Some(job) = jobs::windows::Job::of(&id) {
@@ -158,7 +158,7 @@ impl Core {
 
     /// When a job runs next (epoch ms), or `None` with why. Each is the job's own rule, read
     /// where that job keeps it (`jobs::NextRun`).
-    async fn job_next_run(&self, d: &jobs::Descriptor) -> (Option<i64>, Option<String>) {
+    async fn job_next_run(&self, d: &jobs::Descriptor, view: &crate::delay_sink::SinkView) -> (Option<i64>, Option<String>) {
         let none = |why: &str| (None, Some(why.to_string()));
         let at = |t: Option<u64>| t.map(|t| t as i64);
         if d.kind == jobs::JobKind::Automatic && !self.edition().schedules() {
@@ -194,7 +194,7 @@ impl Core {
                     None => none("the backup schedule is off (Config-Management › Backup)"),
                 }
             }
-            NextRun::VolumeDaily => match self.volume_next_run_any().await {
+            NextRun::VolumeDaily => match self.volume_next_run_any(|id| view.sees(id)).await {
                 Ok((Some(t), _)) => (Some(t), None),
                 Ok((None, Some(why))) => (None, Some(why)),
                 Ok((None, None)) => none("no cluster to collect, or no data directory"),
