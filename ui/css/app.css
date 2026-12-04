@@ -3924,8 +3924,12 @@ td.la-bad { color: var(--critical-ink); font-weight: 600; }
 .ldr .ldr-table { width: 100%; table-layout: fixed; }
 .ldr .ldr-table th, .ldr .ldr-table td { overflow-wrap: anywhere; word-break: break-word; white-space: normal; }
 .ldr .ldr-table td.ldr-min { font-variant-numeric: tabular-nums; }
-.ldr .ldr-table tr[data-level="critical"] td.ldr-min { color: #2f7fd6; font-weight: 600; }
-.ldr .ldr-table tr[data-level="delay"] td.ldr-min { color: #1f7a3a; font-weight: 600; }
+/* delay_min as a pill: yellow at Delay, red at Critical — the colours the .xlsx and every page use. */
+.ldr .ldr-minpill { display: inline-block; padding: 0 6px; border-radius: 999px; font-weight: 600; }
+.ldr .ldr-minpill[data-level="delay"] { background: var(--warning-bg); color: var(--warning-ink); }
+.ldr .ldr-minpill[data-level="critical"] { background: var(--critical-bg); color: var(--critical-ink); }
+.ldr .ldr-pill-sofar { background: var(--warning-bg); color: var(--warning-ink); white-space: normal; }
+.ldr .ldr-pill-partly { background: var(--warning-bg); color: var(--warning-ink); margin-left: 6px; }
 .ldr .ldr-click { cursor: pointer; }
 .ldr .ldr-click[data-on="1"] { background: var(--surface-2); }
 .ldr .ldr-foot { font-size: 12px; margin: 8px 0; }

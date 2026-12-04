@@ -18,7 +18,7 @@ import { pageSlice, pagerBar } from '../lib/pager.js';
 import { downloadBytes } from '../lib/fmt.js';
 import { toast } from '../ui/menu.js';
 import { modal } from '../ui/modal.js';
-import { bus, clusters } from '../core/state.js';
+import { bus, clusters, state } from '../core/state.js';
 import { navigateTo, canOpenPage } from '../core/intent.js';
 import { todoTarget } from '../core/job-detail.js';
 import { base64ToBytes, reportJobs } from '../core/reports.js';
@@ -27,7 +27,8 @@ import { ldHash } from '../core/logdelay-report.js';
 import {
   istDay, dmy, addDays, weekOf, weekText, monthTitle, monthStep, calendarGrid, canPick, pctText, ofText, minutesText, trendText,
   COLUMNS, cellText, findRows, findClusters, niceMax, lineRuns, tickIndexes, lineStyle, DELAY_COLOUR, CRITICAL_COLOUR,
-  STEPS, RANGES, MAX_LINES, ldrDay, ldrWeek, ldrTrend, ldrList, ldrFile, ldrGenerate, ldrXlsx,
+  STEPS, RANGES, MAX_LINES, ldrDay, ldrWeek, ldrTrend, ldrList, ldrFile, ldrGenerate, ldrXlsx, ldrReindex,
+  mayGenerate, mayReindex, mailText, noneMeasured, clustersText, soFarText,
 } from '../core/logdelay-late.js';
 import { pickId } from './boards.js';
 
@@ -77,7 +78,9 @@ function failNote(res) {
   return h('div.banner.warn.ldr-fail', { style: { margin: '6px 0' } }, res.message || res.kind || 'The core refused');
 }
 
-function pill(built) {
+function pill(built, until) {
+  // A day or week not over: no Built pill — every figure on the page is so far.
+  if (until) return h('span.ldr-pill.ldr-pill-sofar', { dataset: { built: '0', sofar: '1' }, title: 'The period is not over (or a run is still writing it): its figures will change' }, soFarText(until));
   if (!built) return h('span.ldr-pill.ldr-pill-none.muted', { dataset: { built: '0' } }, 'not built yet');
   return h('span.ldr-pill.ldr-pill-built', { dataset: { built: '1' }, title: built.scheduled ? 'Built by the schedule' : `Built by ${built.by}` },
     `✓ Built ${fmtDate(built.at)} IST`);
@@ -95,7 +98,27 @@ function lateTable(rows) {
   return h('table.tbl.ldr-table',
     h('thead', h('tr', ...COLUMNS.map(([label]) => h('th', label)))),
     h('tbody', ...rows.map((r) => h('tr', { dataset: { level: r.level || '', cluster: r.cluster || '' }, title: `Cluster: ${r.clusterName || r.cluster}` },
-      ...COLUMNS.map(([label, key]) => h(`td${key === 'delayMin' ? '.num.ldr-min' : ''}`, { dataset: { label } }, cellText(r, key)))))));
+      ...COLUMNS.map(([label, key]) => (key === 'delayMin' ? minCell(r.delayMin, r.level, label, r.otherTz) : h('td', { dataset: { label } }, cellText(r, key))))))));
+}
+
+/** delay_min as a pill: yellow at the delay level, red at critical (the .xlsx's colours). */
+function minCell(n, level, label, otherTz) {
+  return h('td.num.ldr-min', { dataset: { label } },
+    h('span.ldr-minpill', { dataset: { level: level || '' }, title: otherTz ? 'raw minutes: the device is in another time zone' : '' }, minutesText(n)));
+}
+
+/** The clusters with readings but too many failed tries: listed, not counted as fully measured. */
+function partlyCard(list, when) {
+  if (!list || !list.length) return null;
+  return h('section.card.ldr-nm', { dataset: { ldr: 'partly' } },
+    h('div.card-h', h('h3', `Clusters partly measured ${when}`), h('span.muted', `${list.length} · their late devices are listed; their count may be short`)),
+    h('table.tbl.ldr-table.ldr-nm-table',
+      h('thead', h('tr', h('th', 'Cluster'), h('th', 'Runs'), h('th', 'Tries failed'), h('th', 'Why the rest failed'))),
+      h('tbody', ...list.map((n) => h('tr',
+        h('td', { dataset: { label: 'Cluster' } }, n.name || n.cluster),
+        h('td', { dataset: { label: 'Runs' } }, n.when || ''),
+        h('td', { dataset: { label: 'Tries failed' } }, n.tries === null || n.tries === undefined ? 'no try recorded' : `${n.failed} of ${n.tries}`),
+        h('td', { dataset: { label: 'Why' } }, n.reason || ''))))));
 }
 
 /** The clusters with no reading at all, at the end of the page — never as zero late. */
@@ -119,11 +142,12 @@ function notMeasuredCard(list, when) {
         h('td', { dataset: { label: 'Fix' } }, link(n)))))));
 }
 
-function footnote(before) {
+function footnote(before, levels) {
   return h('p.muted.ldr-foot', { dataset: { ldr: 'footnote' } },
-    'delay_min is the average of the day’s late readings (30 min or more, by each cluster’s levels) of a device and log type, in raw minutes. ',
-    'A device in another time zone is listed with its raw minutes — 330.059 is about 5 h 30 min — never corrected. ',
-    'Days are IST (00:00–24:00); event_created is the event time of the day’s newest late reading, IST. ',
+    'delay_min is the average of the day’s late readings of a device and log type, in minutes corrected for the device’s time zone (as the Live tab shows them). ',
+    'A device whose logs carry another zone’s time that could not be corrected is a row of its own with its raw minutes — 330.059 is about 5 h 30 min. ',
+    `Levels: ${levels || 'each cluster’s own (Settings › Log delay)'}. `,
+    'Days are IST (00:00–24:00); event_created is the event time of the day’s newest late reading, IST — — when that time came from a fallback field (when the log was stored). ',
     'A field not in the logs shows —.',
     before ? ` ${before.toLocaleString()} readings were stored before ElasticPro 0.3.106 read company, branch, device_ip, device and device_status: their rows show — for those fields.` : '');
 }
@@ -152,7 +176,8 @@ export function exportDialog(o) {
   const drawList = () => {
     const shown = findClusters(per, q);
     mount(list, ...shown.map((c) => h('label.ldr-tick', h('input', { type: 'checkbox', checked: picked.has(c.cluster), onchange: (e) => { if (e.target.checked) picked.add(c.cluster); else picked.delete(c.cluster); mode = 'some'; sync(); } }),
-      h('span', c.name), h('span.muted', c.measured === false ? 'no reading' : `${c.lateRows} late`))));
+      h('span', c.name), h('span.muted', c.measured === false ? 'no reading' : `${c.lateRows} late${c.coverage === 'partly' ? ' · partly measured' : ''}`),
+      c.runs ? h('span.muted', ` · ${c.runs}`) : null)));
   };
   const rows = () => per.filter((c) => picked.has(c.cluster)).reduce((n, c) => n + (c.lateRows || 0), 0);
   const whole = h('input', { type: 'radio', name: 'ldr-x', checked: true, onchange: () => { mode = 'whole'; sync(); } });
@@ -222,15 +247,17 @@ function datewise() {
     h('div.ldr-daypick',
       h('button.btn.sm', { type: 'button', dataset: { ldr: 'day' }, 'aria-expanded': String(S.calOpen), onclick: () => { S.calOpen = !S.calOpen; S.calMonth = null; S.repaint(); } }, `▦ ${dmy(day)} ▾`),
       S.calOpen ? calendar(builtSet) : null),
-    pill(r && r.built),
-    h('button.btn.sm', { type: 'button', dataset: { ldr: 'generate' }, title: 'Build this day’s report and keep it (All reports); not mailed', onclick: (e) => { e.currentTarget.disabled = true; generate('datewise', day); } }, '+ Generate new report'),
+    pill(r && r.built, r && r.until),
+    mayGenerate(state.caller) ? h('button.btn.sm', { type: 'button', dataset: { ldr: 'generate' }, title: r && r.until ? `Build this day’s report ${soFarText(r.until)} and keep it (All reports); not mailed` : 'Build this day’s report and keep it (All reports); not mailed', onclick: (e) => { e.currentTarget.disabled = true; generate('datewise', day); } }, '+ Generate new report') : null,
     h('button.btn.sm', { type: 'button', dataset: { ldr: 'xlsx' }, disabled: !r, onclick: () => exportDialog({
       title: `Date-wise · ${dmy(day)}`, perCluster: r.perCluster, scopeText: sc.length ? 'the cluster chosen' : `all ${r.tiles.clusters} clusters`,
       msg: { report: 'datewise', period: day, scope: sc } }) }, '⤓ .xlsx'));
   if (!r) return [controls, failNote(res), res ? null : h('p.muted', 'Loading…')];
   const t = r.tiles;
+  const none = noneMeasured(t);
   const tiles = h('div.ldr-tiles',
-    tile(`Devices late on ${dmy(day)}`, t.devicesLate, `of ${t.devicesMeasured.toLocaleString()} measured that day · ${t.clustersMeasured} of ${t.clusters} clusters`),
+    tile(`Devices late on ${dmy(day)}${r.until ? ` · ${soFarText(r.until)}` : ''}`, none ? null : t.devicesLate,
+      none ? `no cluster measured · not known, never 0 · ${clustersText(t)}` : `of ${t.devicesMeasured.toLocaleString()} measured that day · ${clustersText(t)}`),
     tile('Delay', t.delay, 'from the delay level to critical · average of the day’s late readings', '.ldr-tile-delay'),
     tile('Critical', t.critical, t.criticalOtherTz ? `incl. ${t.criticalOtherTz} in another time zone (raw minutes)` : 'over the critical level', '.ldr-tile-crit'));
   const rows = findRows(r.rows, S.find);
@@ -239,9 +266,10 @@ function datewise() {
   const table = h('section.card.ldr-rows', { dataset: { ldr: 'rows' } },
     h('div.card-h', h('h3', `Late devices · ${dmy(day)}`), h('span.muted', 'one row per device and log type · longest delay first'),
       h('input.ldr-find#ldr-find-day', { type: 'search', placeholder: 'Find', 'aria-label': 'Find in the rows', value: S.find, oninput: (e) => { S.find = e.target.value; S.page = 0; S.repaint(); } })),
-    rows.length ? lateTable(slice.rows) : h('p.muted.ldr-empty', r.rows.length ? 'No row has that text.' : t.clustersMeasured ? 'No device was late that day.' : 'Nothing was measured that day.'),
+    rows.length ? lateTable(slice.rows) : h('p.muted.ldr-empty', r.rows.length ? 'No row has that text.' : none ? 'Nothing was measured that day.' : 'No device was late that day.'),
     slice.pages > 1 ? pagerBar(slice, (p) => { S.page = p; S.repaint(); }, { label: 'rows', dense: true }) : null, capped);
-  return [controls, tiles, table, notMeasuredCard(r.notMeasured, `on ${dmy(day)}`), footnote(r.linesBeforeFields)];
+  return [controls, h('div', { dataset: { ldr: 'index-error' } }, r.indexError ? failNote({ ok: false, message: r.indexError }) : null), tiles, table,
+    partlyCard(r.partly, `on ${dmy(day)}`), notMeasuredCard(r.notMeasured, `on ${dmy(day)}`), footnote(r.linesBeforeFields, r.levelsText)];
 }
 
 /* ------------------------------------ the graphs ------------------------------------ */
@@ -351,7 +379,7 @@ function bigWeek(r) {
 
 function weekGraph(r, height) {
   const labels = r.days.map((d) => d.label);
-  const known = (d, k) => (d.clustersMeasured ? d[k] : null);
+  const known = (d, k) => (d.clustersMeasured + (d.clustersPartly || 0) ? d[k] : null);
   return lineGraph([
     { name: 'Delay', colour: DELAY_COLOUR, values: r.days.map((d) => known(d, 'delay')), legend: `Delay ${r.tiles.delay}` },
     { name: 'Critical', colour: CRITICAL_COLOUR, values: r.days.map((d) => known(d, 'critical')), legend: `Critical ${r.tiles.critical}` },
@@ -374,16 +402,18 @@ function weekly() {
     h('button.btn.sm', { type: 'button', 'aria-label': 'The week before', disabled: !canPick(addDays(week, -7), t), onclick: () => step(-1) }, '‹'),
     h('b.ldr-week', { dataset: { ldr: 'week' } }, `${weekText(week)} · Thu 00:00 → Thu 00:00 IST`),
     h('button.btn.sm', { type: 'button', 'aria-label': 'The week after', disabled: addDays(week, 7) > t, onclick: () => step(1) }, '›'),
-    pill(r && r.built),
-    h('button.btn.sm', { type: 'button', dataset: { ldr: 'generate' }, onclick: (e) => { e.currentTarget.disabled = true; generate('weekly', week); } }, '+ Generate new report'),
+    pill(r && r.built, r && r.until),
+    mayGenerate(state.caller) ? h('button.btn.sm', { type: 'button', dataset: { ldr: 'generate' }, onclick: (e) => { e.currentTarget.disabled = true; generate('weekly', week); } }, '+ Generate new report') : null,
     h('button.btn.sm', { type: 'button', dataset: { ldr: 'xlsx' }, disabled: !r, onclick: () => exportDialog({
       title: `Weekly · ${weekText(week)}`, perCluster: r.perCluster, scopeText: sc.length ? 'the cluster chosen' : 'all clusters', msg: { report: 'weekly', period: week, scope: sc } }) }, '⤓ .xlsx'));
   if (!r) return [controls, failNote(res), res ? null : h('p.muted', 'Loading…')];
   const tl = r.tiles;
+  const none = noneMeasured(tl);
   const tiles = h('div.ldr-tiles',
-    tile('Devices late in the week', tl.devicesLate, `of ${tl.devicesMeasured.toLocaleString()} measured`),
-    tile('Delay', tl.delay, 'device-days at the delay level', '.ldr-tile-delay'),
-    tile('Critical', tl.critical, tl.criticalOtherTz ? `incl. ${tl.criticalOtherTz} in another time zone (raw minutes)` : 'device-days over the critical level', '.ldr-tile-crit'));
+    tile(`Devices late in the week${r.until ? ` · ${soFarText(r.until)}` : ''}`, none ? null : tl.devicesLate,
+      none ? `no cluster measured · not known, never 0 · ${clustersText(tl)}` : `of ${tl.devicesMeasured.toLocaleString()} measured · ${clustersText(tl)}`),
+    tile('Delay', tl.delay, 'devices whose highest level in the week was Delay', '.ldr-tile-delay'),
+    tile('Critical', tl.critical, tl.criticalOtherTz ? `devices critical at least once · incl. ${tl.criticalOtherTz} in another time zone (raw minutes)` : 'devices critical at least once in the week', '.ldr-tile-crit'));
   const graph = h('section.card.ldr-graph-card', h('div.card-h', h('h3', 'Day by day'), h('span.muted', 'devices late each IST day'), bigButton(() => bigWeek(r))), weekGraph(r, 180));
   const rows = findRows(r.byDay, S.weekFind);
   const slice = pageSlice(rows, S.weekPage, PER_PAGE);
@@ -399,12 +429,12 @@ function weekly() {
       h('thead', h('tr', ...['company', 'branch', 'log_type', 'zone', 'device_ip', 'src_hostname', 'device', 'device_status', 'Days late', 'Average delay_min (week)', 'Highest day delay_min', 'Highest on'].map((x) => h('th', x)))),
       h('tbody', ...ds.rows.map((d) => h('tr', { dataset: { level: d.level || '' }, title: `Cluster: ${d.clusterName || d.cluster}` },
         ...['company', 'branch', 'logType', 'zone', 'deviceIp', 'srcHostname', 'device', 'deviceStatus'].map((k) => h('td', { dataset: { label: k } }, cellText(d, k))),
-        h('td.num', { dataset: { label: 'Days late' } }, `${d.daysLate} of 7`),
+        h('td.num', { dataset: { label: 'Days late' } }, `${d.daysLate} of ${r.days.length}`),
         h('td.num', { dataset: { label: 'Average (week)' } }, minutesText(d.weekAvg)),
-        h('td.num.ldr-min', { dataset: { label: 'Highest day' } }, minutesText(d.highest)),
+        minCell(d.highest, d.level, 'Highest day', d.otherTz),
         h('td', { dataset: { label: 'Highest on' } }, d.highestOn))))) : h('p.muted.ldr-empty', 'No device was late that week.'),
     ds.pages > 1 ? pagerBar(ds, (p) => { S.devPage = p; S.repaint(); }, { label: 'devices', dense: true }) : null);
-  return [controls, tiles, graph, byDay, byDevice, notMeasuredCard(r.notMeasured, 'that week'), footnote(r.linesBeforeFields)];
+  return [controls, tiles, graph, byDay, byDevice, partlyCard(r.partly, 'that week'), notMeasuredCard(r.notMeasured, 'that week'), footnote(r.linesBeforeFields, r.levelsText)];
 }
 
 /* ------------------------------------ Trend ------------------------------------ */
@@ -414,7 +444,7 @@ function trend() {
   ask('trend', `${S.step}|${S.days}|${S.detail || ''}|${sc.join(',')}`, () => ldrTrend({ step: S.step, days: S.days, detail: S.detail, clusterIds: sc }));
   const res = S.res.trend;
   const controls = h('div.ldr-controls',
-    h('span.muted.ldr-def', 'delay % = devices late (30 min or more) ÷ devices measured, in that window'),
+    h('span.muted.ldr-def', { title: (res && res.levelsText) || '' }, 'delay % = devices late (by each cluster’s levels) ÷ devices measured, in that window'),
     h('span.ldr-ctl-label', 'Graph by'),
     h('div.ldr-steps', ...STEPS.map(([id, label]) => h('button.btn.sm', { type: 'button', dataset: { step: id }, 'aria-pressed': String(S.step === id), onclick: () => { S.step = id; S.repaint(); } }, label))),
     h('button.btn.sm', { type: 'button', dataset: { ldr: 'xlsx' }, disabled: !res || !res.ok, onclick: () => saveXlsx({ report: 'trend', step: S.step, days: S.days, scope: sc,
@@ -423,13 +453,13 @@ function trend() {
   const slice = pageSlice(res.table, S.trendPage, 10);
   const open = (id) => { S.detail = S.detail === id ? null : id; S.repaint(); };
   const table = h('section.card.ldr-trend', { dataset: { ldr: 'trend-table' } },
-    h('div.card-h', h('h3', 'Delay % by cluster'), h('span.muted', `now, as of ${fmtDate(res.at)} IST · highest today first · click a cluster for its details`),
+    h('div.card-h', h('h3', 'Delay % by cluster'), h('span.muted', `now, as of ${fmtDate(res.at)} IST · highest on the last day with data first · click a cluster for its details`),
       bigButton(() => bigView({ step: S.step, days: S.days, series: (res.series.clusters || []).map((c) => c.id), scope: sc }))),
     h('table.tbl.ldr-table',
       h('thead', h('tr', ...['Cluster', 'Devices', 'Last 2 h', 'Last 6 h', 'Last 12 h', 'Today', 'This week', '8 days'].map((x) => h('th', x)))),
       h('tbody', ...slice.rows.map((c) => h('tr.ldr-click', { dataset: { cluster: c.id, on: S.detail === c.id ? '1' : '0' }, tabindex: 0, onclick: () => open(c.id), onkeydown: (e) => { if (e.key === 'Enter') open(c.id); } },
-        h('td', { dataset: { label: 'Cluster' } }, c.name),
-        h('td.num', { dataset: { label: 'Devices' } }, c.devices === null || c.devices === undefined ? '—' : String(c.devices)),
+        h('td', { dataset: { label: 'Cluster' } }, c.name, c.coverage === 'partly' ? h('span.ldr-pill.ldr-pill-partly', { dataset: { ldr: 'partly' }, title: `Partly measured today: ${c.runs || 'some tries failed'}` }, ' partly') : null),
+        h('td.num', { dataset: { label: 'Devices' }, title: c.devices === null || c.devices === undefined ? 'not read yet: open again shortly' : '' }, c.devices === null || c.devices === undefined ? 'pending' : String(c.devices)),
         ...['h2', 'h6', 'h12', 'today', 'week'].map((k, i) => h('td.num', { dataset: { label: ['Last 2 h', 'Last 6 h', 'Last 12 h', 'Today', 'This week'][i] }, title: ofText(c[k]) }, pctText(c[k]))),
         h('td', { dataset: { label: '8 days', trend: c.trend || '' } }, trendText(c.trend)))))),
     slice.pages > 1 ? pagerBar(slice, (p) => { S.trendPage = p; S.repaint(); }, { label: 'clusters', dense: true }) : null);
@@ -461,7 +491,7 @@ function detail(res) {
       h('thead', h('tr', ...['src_hostname', 'log_type', 'zone', 'Average delay_min', 'Readings late', 'Late % of the day'].map((x) => h('th', x)))),
       h('tbody', ...top.slice(0, 10).map((r) => h('tr', { dataset: { level: r.level } },
         h('td', { dataset: { label: 'src_hostname' } }, r.srcHostname), h('td', { dataset: { label: 'log_type' } }, cellText(r, 'logType')),
-        h('td', { dataset: { label: 'zone' } }, cellText(r, 'zone')), h('td.num.ldr-min', { dataset: { label: 'Average' } }, minutesText(r.delayMin)),
+        h('td', { dataset: { label: 'zone' } }, cellText(r, 'zone')), minCell(r.delayMin, r.level, 'Average', r.otherTz),
         h('td.num', { dataset: { label: 'Readings late' } }, `${r.readingsLate} of ${r.readings}`),
         h('td.num', { dataset: { label: 'Late %' } }, r.readings ? `${Math.round((100 * r.readingsLate) / r.readings)} %` : '—'))))) : h('p.muted', 'No device of this cluster is late today.'),
     h('p', h('a', { href: ldHash('reports', null, null, { seg: 'datewise' }), onclick: () => { S.day = istDay(res.at); bus.emit('select-cluster', d.id); } }, 'Date-wise report for this cluster ›')));
@@ -473,8 +503,18 @@ function all() {
   ask('all', 'list', () => Promise.all([ldrList(), reportJobs().catch(() => null)]).then(([list, jobs]) => ({ ...list, jobs })));
   const res = S.res.all;
   if (!res) return [h('p.muted', 'Loading…')];
+  if (!res.ok && res.kind === 'index_unreadable') {
+    return [failNote(res), mayReindex(state.caller) ? h('button.btn.sm', { type: 'button', dataset: { ldr: 'reindex' }, onclick: async (e) => {
+      e.currentTarget.disabled = true;
+      const r = await ldrReindex();
+      if (!r.ok) { toast(`Not rebuilt: ${r.message || r.kind || 'refused'}`, 'err', 7000); return; }
+      toast(`The list was rebuilt from ${r.found} kept files; the unreadable one was set aside.`, 'ok', 6000);
+      forget('all'); S.repaint();
+    } }, 'Rebuild the list from the kept files') : h('p.muted', 'An admin can rebuild the list from the kept files.')];
+  }
   if (!res.ok) return [failNote(res)];
   const sch = res.schedules || {};
+  const failing = (s) => (s && s.failing ? ` · the build of ${dmy(s.failing.period)} failed (try ${s.failing.attempts}): ${s.failing.error} — tried again ${fmtDate(s.failing.nextAt)} IST` : '');
   const state = (s) => (!s.hosted ? 'off: scheduled reports run only on the hosted server' : s.paused ? 'Paused (Jobs)' : 'On');
   const schedules = h('section.card.ldr-sched', { dataset: { ldr: 'schedules' } },
     h('div.card-h', h('h3', 'Schedules')),
@@ -482,15 +522,16 @@ function all() {
       h('thead', h('tr', ...['Report', 'Covers', 'Built', 'Sent', 'State'].map((x) => h('th', x)))),
       h('tbody',
         h('tr', h('td', { dataset: { label: 'Report' } }, 'Weekly late devices'), h('td', { dataset: { label: 'Covers' } }, 'Thu 00:00 → Thu 00:00 IST'),
-          h('td', { dataset: { label: 'Built' } }, `every Friday 01:00 IST${sch.weekly && sch.weekly.nextAt ? ` · next ${fmtDate(sch.weekly.nextAt)}` : ''}`),
+          h('td', { dataset: { label: 'Built' } }, `every Friday 01:00 IST, once the week is final${sch.weekly && sch.weekly.nextAt ? ` · next ${fmtDate(sch.weekly.nextAt)}` : ''}${failing(sch.weekly)}`),
           h('td', { dataset: { label: 'Sent' } }, (sch.weekly || {}).mail || '—'), h('td', { dataset: { label: 'State' } }, state(sch.weekly || {}))),
         h('tr', h('td', { dataset: { label: 'Report' } }, 'Date-wise late devices'), h('td', { dataset: { label: 'Covers' } }, 'one IST day, 00:00 – 24:00'),
-          h('td', { dataset: { label: 'Built' } }, `every day 01:00 IST, for the day before; any day by hand${sch.datewise && sch.datewise.nextAt ? ` · next ${fmtDate(sch.datewise.nextAt)}` : ''}`),
+          h('td', { dataset: { label: 'Built' } }, `every day 01:00 IST, for the day before once it is final; any day by hand${sch.datewise && sch.datewise.nextAt ? ` · next ${fmtDate(sch.datewise.nextAt)}` : ''}${failing(sch.datewise)}`),
           h('td', { dataset: { label: 'Sent' } }, (sch.datewise || {}).mail || '—'), h('td', { dataset: { label: 'State' } }, state(sch.datewise || {}))),
         h('tr', h('td', { dataset: { label: 'Report' } }, 'Log delay report'), h('td', { dataset: { label: 'Covers' } }, 'its mailed schedule’s period'),
           h('td', { dataset: { label: 'Built' } }, 'its mailed schedule'), h('td', { dataset: { label: 'Sent' } }, 'the log delay report’s recipients'),
           h('td', { dataset: { label: 'State' } }, canOpenPage('reports') ? h('a', { href: '#', onclick: (e) => { e.preventDefault(); navigateTo('reports'); } }, 'Reports › Exports ›') : 'Reports › Exports')))));
-  const kept = (res.reports || []).map((k) => ({ kind: k.kind, label: k.kind === 'weekly' ? 'Weekly late devices' : 'Date-wise late devices', covers: k.kind === 'weekly' ? `${weekText(k.period)}` : dmy(k.period),
+  const kept = (res.reports || []).map((k) => ({ kind: k.kind, label: k.kind === 'weekly' ? 'Weekly late devices' : 'Date-wise late devices',
+    covers: `${k.kind === 'weekly' ? weekText(k.period) : dmy(k.period)}${k.partial ? ` · ${soFarText(k.untilText || '?')}` : ''}${k.late ? ' · built late' : ''}`,
     at: k.builtAt, by: k.scheduled ? 'schedule' : k.by, rows: k.rows, kept: k.fileKept && k.mayDownload, gone: !k.fileKept, id: k.id, mail: k.mail, src: 'ldr' }));
   const jobs = ((res.jobs && res.jobs.jobs) || []).filter((j) => j.report === 'log_delay' && j.status === 'done')
     .map((j) => ({ kind: 'log_delay', label: 'Log delay report', covers: (j.period && j.period.label) || '', at: j.endedAt || j.createdAt, by: j.by === '(schedule)' ? 'schedule' : j.by,
@@ -516,7 +557,7 @@ function all() {
         h('td', { dataset: { label: 'Files' } },
           x.kept ? h('button.btn.sm', { type: 'button', dataset: { ldr: 'file' }, onclick: (e) => save(x, e.currentTarget) }, '.xlsx')
             : h('span.muted', { dataset: { ldr: 'gone' } }, x.gone ? 'file no longer kept' : 'covers clusters you do not see'),
-          x.mail ? h('span.muted', { title: x.mail.error || '' }, x.mail.ok ? ` · mailed to ${x.mail.to}` : ` · ${x.mail.error || 'not mailed'}`) : null))))) : h('p.muted', 'Nothing built yet.'));
+          x.mail ? h('span.muted', { dataset: { mail: x.mail.status || '' }, title: x.mail.error || '' }, ` · ${mailText(x.mail)}`) : null))))) : h('p.muted', 'Nothing built yet.'));
   return [schedules, built];
 }
 

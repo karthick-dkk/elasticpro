@@ -86,3 +86,24 @@ test('the Reports tab has its own route, its segment kept', () => {
   assert.equal(R.ldRoute('#/log-delay/reports/nonsense').seg, 'datewise');
   assert.equal(R.ldTab('reports'), 'reports');
 });
+
+test('+ Generate is an operator’s or admin’s who sees every cluster; never a play screen', () => {
+  assert.equal(L.mayGenerate(null), true, 'no accounts (portable)');
+  assert.equal(L.mayGenerate({ role: 'user' }), false);
+  assert.equal(L.mayGenerate({ role: 'operator' }), true);
+  assert.equal(L.mayGenerate({ role: 'admin', scoped: true }), false, 'limited to some clusters: the core refuses it too');
+  assert.equal(L.mayGenerate({ role: 'admin', playOnly: true }), false);
+  assert.equal(L.mayReindex({ role: 'operator' }), false);
+  assert.equal(L.mayReindex({ role: 'admin' }), true);
+});
+
+test('a mail is said as it stands; no cluster measured is not known, never 0', () => {
+  assert.equal(L.mailText({ status: 'sent', to: 3 }), 'mailed to 3');
+  assert.match(L.mailText({ status: 'failed', attempts: 1, error: 'refused', nextAt: Date.parse('2026-12-04T19:35:00Z') }), /try 1\): refused — tried again at 01:05 IST/);
+  assert.equal(L.mailText({ status: 'failed', attempts: 4, error: 'refused', nextAt: null }), 'mail failed: refused');
+  assert.match(L.mailText({ status: 'off', error: 'no recipients' }), /^not mailed: no recipients/);
+  assert.equal(L.noneMeasured({ clustersMeasured: 0, clustersPartly: 0, clusters: 2 }), true);
+  assert.equal(L.noneMeasured({ clustersMeasured: 0, clustersPartly: 1, clusters: 2 }), false, 'partly measured: its late devices are known');
+  assert.equal(L.clustersText({ clustersMeasured: 3, clustersPartly: 1, clusters: 5 }), '3 of 5 clusters measured, 1 partly');
+  assert.equal(L.soFarText('14:05'), 'so far, until 14:05 IST — not final');
+});

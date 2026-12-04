@@ -3540,6 +3540,8 @@ await go('log-delay');
     ok(heads.join('|') === 'Date (IST)|company|branch|log_type|zone|device_ip|src_hostname|device|device_status|delay_min|event_created (IST)', `reports: the columns read ${heads.join(' · ')}`);
     const first = q('.ldr [data-ldr="rows"] tbody tr');
     ok(/330\.059/.test(first.textContent) && /—/.test(first.textContent), `reports: the raw minutes or the "—" for a field not in the logs is missing (${first.textContent})`);
+    ok(first.querySelector('.ldr-minpill[data-level="critical"]') && q('.ldr [data-ldr="rows"] tbody tr:nth-child(2) .ldr-minpill[data-level="delay"]'),
+      'reports: delay_min is not a pill by its level (yellow Delay, red Critical)');
     const sections = [...pane.querySelectorAll('.ldr > section, .ldr > p.ldr-foot')];
     const nmAt = sections.findIndex((s) => s.dataset.ldr === 'not-measured');
     ok(nmAt === sections.length - 2 && /3 of 3/.test(sections[nmAt].textContent) && /connection refused/.test(sections[nmAt].textContent),

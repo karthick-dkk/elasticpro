@@ -11,6 +11,7 @@
  *   LOGDELAY_REPORT_LIST  {}                    schedules and the kept files (fileKept)
  *   LOGDELAY_REPORT_FILE  {id}                  a kept file, base64
  *   LOGDELAY_REPORT_GENERATE {report, day|week} build and keep (operator; never mailed)
+ *   LOGDELAY_REPORT_REINDEX {force?}          rebuild the list from the kept files (admin; only when unreadable)
  */
 
 import { bridge } from './transport.js';
@@ -184,6 +185,7 @@ export const ldrWeek = (week, clusterIds) => send({ type: 'LOGDELAY_REPORT_WEEK'
 export const ldrTrend = (o = {}) => send({ type: 'LOGDELAY_TREND', step: o.step || 'day', days: o.days || 8, ...(o.series && o.series.length ? { series: o.series } : {}),
   ...(o.detail ? { detail: o.detail } : {}), ...ids(o.clusterIds) });
 export const ldrList = () => send({ type: 'LOGDELAY_REPORT_LIST' });
+export const ldrReindex = () => send({ type: 'LOGDELAY_REPORT_REINDEX' });
 export const ldrFile = (id) => send({ type: 'LOGDELAY_REPORT_FILE', id });
 export const ldrGenerate = (report, period) => send({ type: 'LOGDELAY_REPORT_GENERATE', report, ...(report === 'weekly' ? { week: period } : { day: period }) });
 
@@ -201,3 +203,49 @@ export function exportMessage(o) {
   return msg;
 }
 export const ldrXlsx = (o) => send(exportMessage(o));
+
+/* ----------------------------------- who may, and words ----------------------------------- */
+
+/**
+ * "+ Generate new report" is an operator's or admin's who sees every cluster (the core refuses
+ * the rest: auth.rs, late_job.rs); a play-only screen never. `null`: no accounts (portable).
+ */
+export function mayGenerate(caller) {
+  if (caller == null) return true;
+  if (caller.playOnly || caller.scope === 'play_only' || caller.scoped) return false;
+  return caller.role === 'operator' || caller.role === 'admin';
+}
+
+/** Rebuilding the reports list from its files: an admin's who sees every cluster. */
+export function mayReindex(caller) {
+  if (caller == null) return true;
+  return caller.role === 'admin' && !caller.scoped && !caller.playOnly;
+}
+
+/** `14:05` IST of an epoch ms. */
+export const istTime = (ms) => new Date(ms + IST_OFFSET_MS).toISOString().slice(11, 16);
+
+/** A kept report's mail, in words (late_job.rs `MailState`). */
+export function mailText(m) {
+  if (!m) return '';
+  switch (m.status) {
+    case 'sent': return `mailed to ${m.to}`;
+    case 'off': return `not mailed: ${m.error || 'its mailed schedule is off'}`;
+    case 'pending': case 'sending': return 'mail pending';
+    case 'failed': return m.nextAt ? `mail failed (try ${m.attempts}): ${m.error || ''} — tried again at ${istTime(m.nextAt)} IST` : `mail failed: ${m.error || ''}`;
+    default: return '';
+  }
+}
+
+/** No cluster had a reading: how many devices were late is not known — never 0. */
+export const noneMeasured = (t) => !t || (t.clustersMeasured || 0) + (t.clustersPartly || 0) === 0;
+
+/** "3 of 5 clusters measured, 1 partly" (late.rs `coverage`: one definition everywhere). */
+export function clustersText(t) {
+  if (!t) return '';
+  return `${t.clustersMeasured} of ${t.clusters} clusters measured${t.clustersPartly ? `, ${t.clustersPartly} partly` : ''}`;
+}
+
+/** The title words of a day or week not over: every figure is so far. */
+export const soFarText = (until) => `so far, until ${until} IST — not final`;
+
