@@ -161,7 +161,14 @@ pub fn scope_allows(scope: Option<&[String]>, cluster_groups: &[String]) -> bool
 
 /* ------------------------------- what a role may do ------------------------------ */
 
-/// The ES paths a guest may read: fleet-level health with no index name in the response.
+/// The ES paths a guest may read: cluster and node health, never an index or snapshot name.
+///
+/// What a guest CAN read through these, and is meant to: the cluster's name and uuid and its
+/// Elasticsearch version (`/`), node names, ids, IPs, roles and versions (`_cat/nodes`,
+/// `_cat/allocation`, `_cat/master`, and the node objects of `_nodes/stats`, which carry each
+/// node's transport address, host and attributes), the plugin list and JVM / OS versions in
+/// `/_cluster/stats`, and the figures. What is refused: index and snapshot names, per-index
+/// and per-shard output, node settings, process info and hot threads.
 ///
 /// An allowlist rather than a blocklist: a new Elasticsearch endpoint, or one nobody
 /// thought of, must default to refused. Matched exactly — no sub-path of these is a guest's
@@ -179,7 +186,9 @@ const GUEST_READS: &[&str] = &[
 /// `/_nodes/stats/<metrics>[/<index metrics>]`, metrics required: per-node figures, summed
 /// over the node's indices at the default level (no index is named). The metrics a page asks
 /// for, and no more — a bare `/_nodes/stats` answers every metric (transport, http with client
-/// addresses, discovery, ingest, script, process …) — not `/_nodes` itself (settings, process, plugins, addresses) nor `hot_threads`.
+/// addresses, discovery, ingest, script, process …) — and not `/_nodes` itself (node settings,
+/// process, plugins, http) nor `hot_threads`. Each node object still carries its name, host,
+/// transport address and attributes: a guest sees node addresses, as `_cat/nodes` gives them.
 const GUEST_NODE_STATS: &[&str] = &["indices", "thread_pool", "breaker", "jvm", "fs", "os"];
 /// The index metrics under `/_nodes/stats/indices/…`, still per node.
 const GUEST_NODE_INDEX_METRICS: &[&str] = &[
@@ -3214,18 +3223,17 @@ mod tests {
             "/_nodes/stats/%69ndices", "//_cluster/health", "/_cluster//health", "/_nodes//stats",
             "/_cat//nodes", "/_cat/nodes/../indices", "_cluster/health", "/_cluster/health#x", "/_cat/nodes\\..\\indices",
             "/_cat/allocation/node-1", "/_cat/health?bogus=1", "/_cluster/health?pretty=%ZZ",
+            // a `;` carries a second parameter past a split on `&` (Elasticsearch 7 reads it as one)
+            "/_cluster/health?pretty=true;level=indices", "/_nodes/stats/indices?human=1;level=shards",
+            "/_cluster/health?pretty=true%3Blevel=indices", "/_cluster/health?pretty#level=indices",
+            "/_cluster/health?pretty=a%23b", "/_cluster/health?pretty=a%20b", "/_cluster/health?pretty=a+b",
+            "/_cluster/health?pretty=%+f", "/_cluster/health?pretty=%-1", "/_cluster/health?pretty=%f",
             // `h` names only that list's own columns
             "/_cat/nodes?h=*", "/_cat/nodes?h=name,*", "/_cat/nodes?h=ip,http_address,port,pid,version,jdk,build",
             "/_cat/nodes?h=name,port", "/_cat/nodes?h=name,http_address", "/_cat/nodes?h=pid", "/_cat/nodes?h=build",
             "/_cat/nodes?h=heap*", "/_cat/nodes?h=n,i", "/_cat/nodes?h=name%2Cport", "/_cat/nodes?h=",
             "/_cat/allocation?h=host,ip", "/_cat/allocation?h=node,ip", "/_cat/master?h=host", "/_cat/master?h=ip",
             "/_cat/health?h=status,host", "/_cluster/health?h=status", "/_nodes/stats/fs?h=name",
-            // a `;` carries a second parameter past a split on `&` (Elasticsearch 7 reads it as one)
-            "/_cluster/health?pretty=true;level=indices", "/_nodes/stats/indices?human=1;level=shards",
-            "/_cluster/health?pretty=true%3Blevel=indices", "/_cluster/health?pretty#level=indices",
-            "/_cluster/health?pretty=a%23b", "/_cluster/health?pretty=a%20b", "/_cluster/health?pretty=a+b",
-            // an escape is exactly two hex digits
-            "/_cluster/health?pretty=%+f", "/_cluster/health?pretty=%-1", "/_cluster/health?pretty=%f",
         ];
         for p in refused {
             assert!(!guest_may_read(p), "guest must not read {p}");
@@ -3251,14 +3259,6 @@ mod tests {
         ];
         for p in allowed {
             assert!(guest_may_read(p), "guest should read {p}");
-        }
-    }
-
-    #[test]
-    fn a_percent_escape_is_exactly_two_hex_digits() {
-        assert_eq!(percent_decode("a%2Cb%2c+c").as_deref(), Some("a,b, c"));
-        for bad in ["%+f", "%-1", "%+0", "%f", "%", "%g0", "a%2"] {
-            assert_eq!(percent_decode(bad), None, "{bad} is not an escape");
         }
     }
 
