@@ -1604,8 +1604,9 @@ mod tests {
 
     /* ------------------------------------------ the figure ------------------------------------------ */
 
-    /// A repository of snapshots `(name, start, per-shard figures)`, every one measured per shard;
-    /// the snapshot sizes are the sums of its shards'.
+    /// A repository of snapshots `(name, start in seconds, per-shard figures)`, every one measured
+    /// per shard, its start as the listing gives it (to the second); the snapshot sizes are the
+    /// sums of its shards'.
     type TestSnap<'a> = (&'a str, i64, &'a [(&'a str, u64, u64)]);
     fn repo_of(snaps: &[TestSnap], book: &mut ShardBook, repo: &str) -> Repo {
         let mut r = Repo { kind: "fs".into(), where_: Some(format!("/mnt/{repo}")), ..Default::default() };
@@ -1613,7 +1614,7 @@ mod tests {
             let figs: Vec<(String, u64, u64)> = figs.iter().map(|(k, i, t)| (k.to_string(), *i, *t)).collect();
             let (inc, tot) = figs.iter().fold((0, 0), |(a, b), (_, i, t)| (a + i, b + t));
             book.put(repo, name, &figs);
-            r.snapshots.insert(name.to_string(), Snap { start: Some(*start), per_shard: true, ..measured(inc, tot) });
+            r.snapshots.insert(name.to_string(), Snap { start: Some(*start * 1000), per_shard: true, ..measured(inc, tot) });
         }
         r
     }
@@ -1803,7 +1804,7 @@ mod tests {
         f.repos.insert("b".into(), twin);
         f.repos.insert("c".into(), repo_of(&[("t1", 1, &[("y#0", 7, 7)])], &mut book, "c"));
         let s = size_of(&f, &book, 5, Some("ann".into()));
-        assert_eq!((s.bytes, s.at_least, s.def, s.at, s.by.as_deref()), (Some(107), None, 3, 5, Some("ann")));
+        assert_eq!((s.bytes, s.at_least, s.def, s.at, s.by.as_deref()), (Some(107), None, SIZE_DEF, 5, Some("ann")));
         assert_eq!(s.repos["b"].same_as.as_deref(), Some("a"));
         assert_eq!((s.of, s.counted), (2, 2), "the twin's snapshots are the same ones");
         // One repository not measured: the cluster "at least" what is known, and why.
@@ -1873,7 +1874,7 @@ mod tests {
             }
             let name = format!("nightly-{day:03}");
             book.put("r", &name, &figs);
-            r.snapshots.insert(name, Snap { start: Some(day as i64), per_shard: true, ..measured(1, 1) });
+            r.snapshots.insert(name, Snap { start: Some(day as i64 * 86_400_000), per_shard: true, ..measured(1, 1) });
         }
         let mut f = ClusterFile::default();
         f.repos.insert("r".into(), r);
@@ -1916,7 +1917,7 @@ mod tests {
             let name = format!("nightly-{day:03}");
             assert!(book.fits("r", &name, figs.len()), "day {day}");
             book.put("r", &name, &figs);
-            r.snapshots.insert(name, Snap { start: Some(day as i64), per_shard: true, ..measured(1, 1) });
+            r.snapshots.insert(name, Snap { start: Some(day as i64 * 86_400_000), per_shard: true, ..measured(1, 1) });
         }
         assert_eq!(book.figures(), MAX_BOOK_FIGS);
         assert!(!book.fits("r", "one-more", 1), "past the bound");
@@ -2116,6 +2117,7 @@ mod tests {
         assert!(short_unseen <= SHORT_UNSEEN_AT_MOST, "{short_unseen}");
         assert!(tied > 0, "the ties were never exercised");
     }
-    const CAUGHT_AT_LEAST: u32 = 1;
-    const SHORT_UNSEEN_AT_MOST: u32 = 150;
+    // From these 600 seeds (deterministic): 110 caught, 10 short with no sign.
+    const CAUGHT_AT_LEAST: u32 = 110;
+    const SHORT_UNSEEN_AT_MOST: u32 = 10;
 }
