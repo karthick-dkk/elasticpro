@@ -56,10 +56,12 @@ disagree, this file wins and the difference is a bug in one of them: fix it.
   coloured by the cluster (a hash of its id over the series colours), never by its rank, so a
   cluster keeps its colour from one day to the next. The eight largest are named on leader lines;
   every slice names itself on hover or focus (size, share, rank, days measured, days not final). A
-  cluster with no daily record in the period is named under the ring as "no daily record", never
-  drawn as a zero slice. The period's figure is `periodVolume` (`core/volume-daily.js`): the 7 d
-  figure is `eventWindow`'s total and the Month figure is `eventMonthSoFar` — the definitions the By
-  cluster table uses. On a phone the ring is followed by a short list (the eight largest, *Find a
+  cluster with no daily record in the period is named under the ring as "no daily record", and one
+  whose record could not be read is named apart with the error; neither is drawn as a zero slice.
+  The period's figure is `periodVolume` (`core/volume-daily.js`), a sum: the Month slice is the By
+  cluster table's *Month so far* (`eventMonthSoFar`); the 7 d slice is the total of the 7 days whose
+  mean is the table's *7-day avg* (`eventWindow`), so it is not the same figure as that column; the
+  30 d slice has no column in the table. On a phone the ring is followed by a short list (the eight largest, *Find a
   cluster*, *Show all N clusters*). **Top 10 changes in the 7-day average** (`avgChange` /
   `topChanges`): the newest 7 complete days (measured and final) against the 7 complete days
   before them, found in the last 28 finished days; a day not measured or not final (often

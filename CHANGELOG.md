@@ -10,17 +10,18 @@
   - The Nodes tab has no Node ID column; the node id is in the name's tooltip.
 - **Nodes & shards: one refresh for the page, in the top bar.** An icon-only ↻, the interval (10s / 30s / 1m / 5m, 30s by default, remembered per browser) and "read 12 s ago". The shard table's own ↻ is gone.
 - **Clusters: a hover view replaces the expanded row.**
-  - Opening: a row opens after the pointer rests on it for half a second; nothing is read for the row before then. The view opens under the row (above it when there is no room below), never covers its row, and the list does not move.
-  - Pinning: a click, a tap or Enter on the row's ▸ pins the view (Pin / ✕). Esc, ✕ or a click elsewhere closes it, and the keyboard goes back to the ▸. One view is open at a time.
+  - Opening: a row opens after the pointer rests on it for half a second; nothing is read for the row before then. The view opens under the row (above it when there is no room below), never covers its row, and the list does not move. It stays inside the window below the top bar and the column heads; when it is taller than the room there, it scrolls inside. A row scrolled under the heads hides it until the row is back.
+  - Pinning: a click, a tap or Enter on the row's ▸ pins the view (Pin / ✕). Esc, ✕ or a click elsewhere closes it, and the keyboard goes back to the ▸. Esc with a dialog, menu or popover open over the view closes only that. One view is open at a time.
+  - A pinned view is redrawn only when what it shows changes ("read 2 min ago" updates in place), and the keyboard stays on the control it was on. If its row is filtered out, or its cluster stops answering, it closes and a line in the list says so (✕ removes the line).
   - Contents: four boxes (health with the indices list, address, jump host, log bucket); Shard allocation, Cluster disk, Query pressure, ILM and Backups; the repositories; and the five busiest nodes, without RAM, CPU or uptime. *All N nodes ›* and *Nodes & shards ›* open the full page.
 - **Reports › Overview: Daily volume is a ring.**
   - Every cluster is its own slice, with no "N others". A slice's colour follows its cluster, never its rank.
   - The eight largest slices are named on leader lines; every slice names itself on hover.
-  - A cluster with no daily record is named under the ring, never drawn as a zero slice.
-  - The slices use the same figures as the By cluster table. The phone keeps a short list.
+  - A cluster with no daily record is named under the ring, never drawn as a zero slice; a cluster whose record could not be read is named apart, with the error.
+  - Each slice is the period's total. The Month slice is the By cluster table's *Month so far*. The 7 d slice is the total of the days the table's *7-day avg* averages, so it is not that column's figure. The 30 d slice has no column in the table. The phone keeps a short list.
 - **Reports › Overview: "Top 10 changes in the 7-day average" replaces "How long the free disk lasts".**
-  - It compares the last 7 complete days with the 7 before them. For each cluster it shows the bar, the 7-day average, the change per day in GB (▲/▼) and in %, ranked by the size of the change; ⤢ shows them all.
-  - A cluster without 14 complete days is not ranked, and is named under the list with how many days it has.
+  - It compares the newest 7 complete days (measured and final) with the 7 complete days before them, within the last 28 days. A day not complete yet, often yesterday, is left out and named, never counted as 0. A line over the list says which days are compared. For each cluster it shows the bar, the 7-day average, the change per day in GB (▲/▼) and in %, ranked by the size of the change; ⤢ shows them all.
+  - A cluster with fewer than 14 complete days is not ranked. It is named under the list with its count ("9 of 14"); past eight names the line says "and N more", and the tooltip lists them all with the reason. A cluster whose record could not be read is named apart, with the error in the tooltip.
   - Disk lasts stays as a By cluster column and on Capacity.
 - **One definition each.**
   - Shard split: assigned, moving (relocating or initialising) and unassigned, from cluster health, the same figures and words on Nodes & shards, the Clusters hover view, the Clusters list's Shards and Unassigned sorts, and Play. The total is active + initialising + unassigned, so a relocating shard is counted once. Before health is read, the card says "not read yet", never 0. The shard listing gives the unassigned reasons, and says how many shards it lists when that differs from the cluster's count.
