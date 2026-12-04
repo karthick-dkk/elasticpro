@@ -44,7 +44,8 @@
  *                     time a person pressed Measure (REPO_SIZE_GET) and sends the values made
  *                     from it (REPO_SIZE_PLAN_KEYS) with that Measure's time as their Zabbix
  *                     clock, once per Measure: the Measure's time last sent is kept in the
- *                     --memory file (clusters.<id>.repoSentAt, epoch ms); without --memory they
+ *                     --memory file (clusters.<id>.repoSentAt, epoch ms), and only when Zabbix
+ *                     took every value of the send (else they go again); without --memory they
  *                     are sent every run, still with the Measure's clock. A size not measured
  *                     yet, or only "at least", is not sent and is not a problem: nobody has
  *                     measured it whole, which is a fact, not a failure.
@@ -491,15 +492,18 @@ if (sendTo) {
   if (values.length) {
     try {
       const { send } = await import(path.join(ROOT, 'tools', 'zabbix-sender.mjs'));
+      const { sizesDelivered } = await import(path.join(ROOT, 'tools', 'lib', 'scrape-size.mjs'));
       const r = await send(sendTo, values);
       console.error(`elasticpro-scrape: sent to Zabbix ${sendTo} — processed ${r.processed ?? '?'}, `
         + `failed ${r.failed ?? '?'} of ${r.total ?? values.length}`
         + (r.failed ? ' (a failed value is an item the host does not have: link the "ElasticPro client plan" template)' : ''));
-      // Delivered: the removed clusters' clears are done, and they are forgotten; the size
-      // values sent are those of the Measure kept as sent.
-      if ((sentHosts.clear.length || sizeSent.length) && nextMemory) {
+      // Delivered: the removed clusters' clears are done, and they are forgotten. A Measure's
+      // size values are kept as sent only when Zabbix rejected none of the batch
+      // (tools/lib/scrape-size.mjs): else they go again next run, with the same clock.
+      const delivered = sizesDelivered(r, sizeSent);
+      if ((sentHosts.clear.length || delivered.length) && nextMemory) {
         for (const x of sentHosts.clear) delete nextMemory.zabbixSent[x.id];
-        for (const [id, sizeAt] of sizeSent) if (nextMemory.clusters[id]) nextMemory.clusters[id].repoSentAt = sizeAt;
+        for (const [id, sizeAt] of delivered) if (nextMemory.clusters[id]) nextMemory.clusters[id].repoSentAt = sizeAt;
         saveMemory();
       }
     } catch (e) {
