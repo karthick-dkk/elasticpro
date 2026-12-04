@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.3.107
+
+- **Nodes & shards: Clusters › Overview is merged in.** One cluster on one screen: the cluster (name, type, tags, `v 8.15.3`, address, alerts badge, health), the Nodes and Indices facts; Shard allocation, Query pressure, Disk watermark and Disk & dangling indices; four small cards of one pattern (Search, Log delay devices, SLM, ILM); and one panel with Nodes / Shards / Indices / Tasks tabs that scrolls inside itself.
+  - The Clusters page is the list only, and always shows every cluster. The *└ Overview* menu item, the List · Overview tabs and *Overview →* on a row are gone. Old Overview addresses and links (`#/clusters/overview[/<id>]`, `#/overview/overview[/<id>]`) open Nodes & shards on the same cluster.
+  - Nodes & shards shows one cluster: the chooser offers no "All clusters" there, and the address names the cluster (`#/shards/<id>`).
+  - The Disk watermark card shows only the cluster's own flood stage: its value, the setting's name and its scope. When the setting was not read, it says "not known" and names the request that reads it.
+  - The header no longer shows the uuid or the "N of M shards placed" line.
+  - The Nodes tab has no Node ID column; the node id is in the name's tooltip.
+- **Nodes & shards: one refresh for the page, in the top bar.** An icon-only ↻, the interval (10s / 30s / 1m / 5m, 30s by default, remembered per browser) and "read 12 s ago". The shard table's own ↻ is gone.
+- **Clusters: a hover view replaces the expanded row.**
+  - Opening: a row opens after the pointer rests on it for half a second; nothing is read for the row before then. The view opens under the row (above it when there is no room below), never covers its row, and the list does not move.
+  - Pinning: a click, a tap or Enter on the row's ▸ pins the view (Pin / ✕). Esc, ✕ or a click elsewhere closes it, and the keyboard goes back to the ▸. One view is open at a time.
+  - Contents: four boxes (health with the indices list, address, jump host, log bucket); Shard allocation, Cluster disk, Query pressure, ILM and Backups; the repositories; and the five busiest nodes, without RAM, CPU or uptime. *All N nodes ›* and *Nodes & shards ›* open the full page.
+- **Reports › Overview: Daily volume is a ring.**
+  - Every cluster is its own slice, with no "N others". A slice's colour follows its cluster, never its rank.
+  - The eight largest slices are named on leader lines; every slice names itself on hover.
+  - A cluster with no daily record is named under the ring, never drawn as a zero slice.
+  - The slices use the same figures as the By cluster table. The phone keeps a short list.
+- **Reports › Overview: "Top 10 changes in the 7-day average" replaces "How long the free disk lasts".**
+  - It compares the last 7 complete days with the 7 before them. For each cluster it shows the bar, the 7-day average, the change per day in GB (▲/▼) and in %, ranked by the size of the change; ⤢ shows them all.
+  - A cluster without 14 complete days is not ranked, and is named under the list with how many days it has.
+  - Disk lasts stays as a By cluster column and on Capacity.
+- **One definition each.**
+  - Shard split: assigned, moving (relocating or initialising) and unassigned, the same words everywhere. The total counts a relocating shard once.
+  - Node heap level: amber from 75 %, red from 85 %, the same line as the High alert.
+  - Disk: the cluster's disk and the fullest node are named apart.
+
 ## 0.3.103
 
 - **Indices › Log availability (new tab).** Shows, per day, where a cluster's logs are: dark green "Live + backup" (every live index of the day is in a successful snapshot), light green "Live only" (the day says "N of M backed up"), blue (only in successful snapshots), grey "Missing" (nothing holds the day) and hatched "Not known" (not every snapshot could be read; never counted as missing). Future days are blank.

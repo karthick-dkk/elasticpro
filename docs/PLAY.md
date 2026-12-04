@@ -322,7 +322,7 @@ at}, now}` — one small call per minute.
   `CLUSTER_META_GET` (User) / `CLUSTER_META_SET` (Admin). Seed for a Zabbix cluster with no
   entry: host tag `elasticpro:type`. Desktop: the clusters file keys `type`, `ulm`, `slm`.
 - Effect: with ULM on and SLM none, the rules `slm-*` and snapshot "none / stale" do not raise
-  for that cluster (Overview, Alerts, Play); a failing SLM policy that exists still raises.
+  for that cluster (Nodes & shards, Alerts, Play); a failing SLM policy that exists still raises.
   Backups shows "ULM · s3 <bucket>". Only the bucket name is kept; the archive is checked by
   the Zabbix log archive (S3) template. Badges CI / DI / On-Prem on the Clusters page and Fleet
   tiles; filter by type.
