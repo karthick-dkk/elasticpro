@@ -1719,10 +1719,7 @@ mod tests {
 
     #[test]
     fn catch_up_says_how_far_from_the_settings() {
-        let mut v = crate::volume::settings::VolumeSettings::default();
-        v.keep_months = 13;
-        v.backfill_days = 30;
-        v.backfill_per_run = 7;
+        let mut v = crate::volume::settings::VolumeSettings { keep_months: 13, backfill_days: 30, backfill_per_run: 7, ..Default::default() };
         let on = catch_up(VOLUME_DAILY, Ok(&v));
         assert_eq!((on["yes"].clone(), on["text"].as_str()),
                    (json!(true), Some("yes: every missed day the cluster still holds (13 months kept); the last 30 days' at most 7 a run")));
