@@ -200,6 +200,10 @@ async fn a_prefix_change_does_not_strand_the_queue_and_a_refusal_does_not_stop_t
 /// (review, 2026-12-04): the volume window's failed, so the retry window's sends it — once.
 #[tokio::test]
 async fn the_retry_window_sends_the_capacity_the_volume_window_did_not() {
+    // The IST run (`…_in_ist`): the zone must really be +05:30, or it would pass as UTC (review round 4).
+    if std::env::var("EP_TZ_CHILD").is_ok() {
+        assert_eq!(chrono::Local::now().offset().local_minus_utc(), 19_800, "TZ=Asia/Kolkata did not take (no zoneinfo?): this would run as UTC");
+    }
     let dir = TempDir::new("hist-capacity-retry");
     let store = h::store(h::fake()).await;
     let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
