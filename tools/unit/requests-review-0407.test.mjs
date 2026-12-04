@@ -142,8 +142,9 @@ test('Nodes & shards: health not read yet says "not read yet", never "all assign
 });
 
 // The "Unassigned" sort and Play's count read shardAllocation too, but for every health the app can
-// hold they equal the raw unassigned_shards, so no assertion here could fail before: they are tested
-// where they did differ, a health without active_shards (below).
+// hold they equal the raw unassigned_shards they read before, so no assertion of them could fail on
+// that code. The ones kept below (a health without active_shards) guard a later regression instead:
+// a split that returned null for such a health made both null (fixed in db71ece).
 test('the Clusters list sorts "Shards" by the same whole as every card', () => {
   const a = CD.shardAllocation(HEALTH);
   const r = { c: { id: 'x', name: 'x' }, d: { health: HEALTH }, cl: null };
