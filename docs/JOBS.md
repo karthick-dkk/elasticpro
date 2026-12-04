@@ -111,6 +111,7 @@ if any was, else `cancelled`, else `completed`; its `note` counts each.
 | `scope` | what a person narrowed the run to (the log delay measurement's *Fetch now*: `{clusterIds: [one], devices: "late"\|"all", device}`); absent otherwise. `JOB_RETRY` runs the same scope again |
 | `stale` | role core: a worker run still open while the worker's heartbeat is late or never came — it may have ended with the worker. Never ended by the core, only marked |
 | `unreachable` | 0.3.104: the clusters a timer run skipped because they did not answer, `[{cluster, unreachableSince}]` (unix ms: when the poller last saw it go down); absent when none ("Unreachable clusters" below) |
+| `clusterErrors` | 0.3.105: each cluster's own error as its part ended, `[{cluster, text, at}]` (a report job: its clusters not read, with why). `error` stays the first of them, or the run's own error about no cluster. The Jobs page builds a job's error line from these, never by splitting `error`; empty for a run about no cluster |
 | `parts` | 0.3.81: how its clusters' parts ended, when the run reported parts — `{succeeded, partial, failed, deferred, skipped}`, which always add up to the clusters it worked on; absent otherwise. The parts themselves and the run's lines are its detail ("Run details" below) |
 
 **Kept:** the last 50 finished runs per job, 2000 per file; an open run is never dropped. A run
@@ -1072,10 +1073,12 @@ by default) before its `JOB_*` message.
     reason, and *Check address or jump host ›* (Config › Clusters). ▸ opens the jobs that skipped
     it: the newest such run's time, "skipped: no request sent" and whether the job's next good run
     makes the work up (`J.catchUpOf`: daily volume and hosts collection yes, the log delay
-    measurement no — that slot stays *not measured*, never 0). Such a cluster has no red line
-    under each job in *All jobs*: a run's error is shown without the words about clusters held
-    unreachable now (`D.troubleOf` with `J.downClusters`), and a run about them only has none; a
-    real error on a cluster that answers stays. Its result carries "N unreachable ↑", which
+    measurement no — that slot stays *not measured*, never 0). Such a cluster's error is not said
+    again under each job in *All jobs* — but only what is truly its outage: a cluster the run
+    itself recorded as unreachable (`run.unreachable`), or one held down now whose error came from
+    a run that started at or after it went down (`D.saidOnItsOwnLine`). The line is built from the
+    run's `clusterErrors` (`D.errorShown`), never by splitting `error`; a run's error about no
+    cluster (a mail server's refusal) and every error from before the outage stay. Its result carries "N unreachable ↑", which
     scrolls to the card. Nothing here is kept by the page: a cluster that answers again leaves at
     the next read.
   - *Slow searches now* (0.3.81, under Now; "Slow searches" above): three tiles — how many

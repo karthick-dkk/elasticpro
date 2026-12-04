@@ -9467,7 +9467,8 @@ await settleFor(300);
   // Board 5 (0.3.105): a person's report run that failed only on the cluster held unreachable —
   // its error is said on that cluster's line, not again under the job.
   const downReport = { id: 'run-rep', jobId: 'report.run', owner: 'worker', trigger: 'manual:ann', status: 'failed', createdAt: now - 900e3, startedAt: now - 900e3,
-    endedAt: now - 899e3, progress: null, done: null, total: null, records: null, error: 'edge-x: connection refused', clusters: ['edge-x'] };
+    endedAt: now - 899e3, progress: null, done: null, total: null, records: null, error: 'connection refused', clusters: ['edge-x'],
+    clusterErrors: [{ cluster: 'edge-x', text: 'connection refused', at: now - 899e3 }] };
   const deferredRun = { id: 'run-def', jobId: 'hosts.collect', owner: 'worker', trigger: 'timer', status: 'deferred', createdAt: now - 600e3, startedAt: null, endedAt: now - 600e3,
     progress: null, done: null, total: null, records: null, error: `${cid(1)} is busy: response time 15.7 s exceeded the 8 s threshold; tried again when it eases`, clusters: [cid(1)],
     deferred: { cluster: cid(1), signal: 'slow', reason: 'response time 15.7 s exceeded the 8 s threshold', since: now - 600e3 }, parts: { succeeded: 0, partial: 0, failed: 0, deferred: 1, skipped: 0 } };

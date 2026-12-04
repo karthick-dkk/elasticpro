@@ -72,32 +72,53 @@ export function resultOf(run) {
 }
 
 /**
- * A run's error without what it says about clusters held unreachable now (`down`, a Set of ids:
- * JOBS_LIST.unreachable): those have their one line in *Clusters not answering* (board 5), so a
- * job's row does not say it again. The core joins per-cluster words with "; ", each starting
- * with the cluster's id. Null when nothing else is left.
+ * Whether a run's error about `cluster` is said on that cluster's own line in *Clusters not
+ * answering* (board 5) instead of under the job: only when the run itself recorded the cluster as
+ * unreachable (`run.unreachable`), or the cluster is held unreachable now (`down`: id → since, from
+ * JOBS_LIST.unreachable) and the run started at or after it went down. A run from before that, and
+ * any error of a cluster that answers, keeps its words — an outage at 10:00 never hides what went
+ * wrong at 03:10.
  */
-export function errorBesidesDown(err, down) {
-  if (err === null || err === undefined || err === '') return null;
-  const s = String(err);
-  if (!down || !down.size) return s;
-  const about = (piece) => [...down].some((id) => piece === id || piece.startsWith(`${id}:`) || piece.startsWith(`${id} `));
-  const left = s.split('; ').filter((piece) => !about(piece.trim()));
-  return left.length ? left.join('; ') : null;
+export function saidOnItsOwnLine(run, cluster, down) {
+  if (!run || !cluster) return false;
+  if (Array.isArray(run.unreachable) && run.unreachable.some((u) => u && u.cluster === cluster)) return true;
+  const since = down && typeof down.get === 'function' ? down.get(cluster) : undefined;
+  if (typeof since !== 'number') return false;
+  const began = num(run.startedAt) ?? num(run.createdAt);
+  return began !== null && began >= since;
+}
+
+/**
+ * A run's error as its row shows it, without what is said on an unreachable cluster's own line
+ * (`saidOnItsOwnLine`). Built from the core's per-cluster errors (`clusterErrors`: cluster, text) —
+ * never by splitting `error`, whose words can hold "; ". `error` itself is kept when it is about no
+ * cluster (a mail server's refusal, a full disk). Null when nothing is left to say.
+ */
+export function errorShown(run, nameOf = (id) => id, down = null) {
+  if (!run || !run.error) return null;
+  const ce = Array.isArray(run.clusterErrors) ? run.clusterErrors.filter((e) => e && e.cluster) : [];
+  if (!ce.length) {
+    // An older record: only what the run itself recorded can hide it.
+    const ids = Array.isArray(run.clusters) ? run.clusters : [];
+    if (ids.length && ids.every((c) => saidOnItsOwnLine({ unreachable: run.unreachable }, c, null))) return null;
+    return String(run.error);
+  }
+  const kept = ce.filter((e) => !saidOnItsOwnLine(run, e.cluster, down));
+  if (kept.length === ce.length) return String(run.error);
+  const own = ce.some((e) => e.text === run.error) ? null : String(run.error);
+  const parts = [own, ...kept.map((e) => `${nameOf(e.cluster)}: ${e.text}`)].filter(Boolean);
+  return parts.length ? parts.join(' · ') : null;
 }
 
 /**
  * The line under a job row about its last run's trouble: a deferral (a busy cluster) is a
  * warning in amber — "ussc deferred — …; retried automatically when it eases" — and never an
- * "Error:". Null when the run has nothing to say. What it says about a cluster held unreachable
- * now (`down`) is left out: that cluster has its own line (board 5); a real error on a cluster
- * that answers stays.
+ * "Error:". Null when the run has nothing to say. What is said on an unreachable cluster's own
+ * line is left out (`errorShown`); every other error stays.
  */
 export function troubleOf(run, nameOf = (id) => id, down = null) {
   if (!run || !run.error) return null;
-  // A run about unreachable clusters only: its error is theirs, said on their own lines.
-  if (down && down.size && Array.isArray(run.clusters) && run.clusters.length && run.clusters.every((c) => down.has(c))) return null;
-  const err = errorBesidesDown(run.error, down);
+  const err = errorShown(run, nameOf, down);
   if (err === null) return null;
   const one = Array.isArray(run.clusters) && run.clusters.length === 1 ? run.clusters[0] : null;
   // The core's words start with the cluster's id; shown, they start with its name.

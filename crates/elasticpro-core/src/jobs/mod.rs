@@ -432,6 +432,22 @@ pub struct RunRecord {
     /// `UNREACHABLE`. Empty otherwise (and for a run from before 0.3.104).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unreachable: Vec<Unreachable>,
+    /// Each cluster's own error, as its part ended (review 2026-12-04): which cluster, its words,
+    /// and when. The page builds a job's error line from these — leaving out a cluster it shows on
+    /// a line of its own (board 5) — rather than splitting `error`, whose words may hold "; ".
+    /// `error` stays the first of them (or the run's own, about no cluster). Empty for a run about
+    /// no cluster, and for one from before 0.3.105.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cluster_errors: Vec<ClusterError>,
+}
+
+/// One cluster's error in a run: the cluster, the words, when (epoch ms).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterError {
+    pub cluster: String,
+    pub text: String,
+    pub at: u64,
 }
 
 /// A cluster a run skipped as unreachable, and since when (epoch ms).
@@ -612,6 +628,8 @@ struct Open {
     tally: BTreeMap<&'static str, u64>,
     records: Option<u64>,
     first_error: Option<String>,
+    /// Each part's error with its cluster (`RunRecord::cluster_errors`).
+    cluster_errors: Vec<ClusterError>,
     note: Option<String>,
     /// `Outcome::counts`, summed over the parts ended so far.
     counts: BTreeMap<&'static str, u64>,
@@ -846,7 +864,7 @@ impl Jobs {
     pub fn release(&self, job: &str, id: &str, why: &str) {
         let reserved = self.inner.lock().open.get(job).is_some_and(|o| o.run_id == id && o.reserved);
         if reserved {
-            self.end_part(job, id, Outcome::skipped(why), crate::fleet::now_ms());
+            self.end_part(job, id, None, Outcome::skipped(why), crate::fleet::now_ms());
         }
     }
 
@@ -907,7 +925,7 @@ impl Jobs {
             ended_at: Some(now), done: None, total: None, records: None,
             error: Some(error.clone().unwrap_or_else(|| format!("{} is busy: {}; tried again when it eases", b.cluster, b.reason))),
             clusters: vec![b.cluster.clone()], note: None, cancel_asked: None, retry_of: None, attempt: 0, deferred: Some(b.clone()), scope: None,
-            parts: Some(detail::PartCounts { deferred: 1, ..Default::default() }), unreachable: vec![],
+            parts: Some(detail::PartCounts { deferred: 1, ..Default::default() }), unreachable: vec![], cluster_errors: vec![],
         };
         let said = rec.error.clone().unwrap_or_default();
         // Its detail first — the one cluster, deferred (a warning, not a failure), and why.
@@ -945,7 +963,7 @@ impl Jobs {
             id: id.clone(), job_id: job.to_string(), trigger, status: RunStatus::Skipped, created_at: now, started_at: None,
             ended_at: Some(now), done: None, total: None, records: None, error: Some(format!("{cluster}: {why}")),
             clusters: vec![cluster.to_string()], note: None, cancel_asked: None, retry_of: None, attempt: 0, deferred: None, scope: None,
-            parts: Some(detail::PartCounts { skipped: 1, ..Default::default() }), unreachable: vec![],
+            parts: Some(detail::PartCounts { skipped: 1, ..Default::default() }), unreachable: vec![], cluster_errors: vec![],
         };
         let mut c = detail::Collecting::default();
         c.part(detail::Part::not_ok(job, cluster, detail::PartStatus::Skipped, why, None, None));
@@ -1109,7 +1127,7 @@ impl Jobs {
             let rec = RunRecord {
                 id: id.clone(), job_id: job.to_string(), trigger, status: RunStatus::Running, created_at: now, started_at: Some(now),
                 ended_at: None, done: counted.then_some(0), total: counted.then_some(1), records: None, error: None, clusters, note: None,
-                cancel_asked: None, retry_of: meta.retry_of, attempt: meta.attempt, deferred: None, scope: None, parts: None, unreachable: vec![],
+                cancel_asked: None, retry_of: meta.retry_of, attempt: meta.attempt, deferred: None, scope: None, parts: None, unreachable: vec![], cluster_errors: vec![],
             };
             if let Some(f) = inner.logs.get_mut(&owner) {
                 f.push(rec);
@@ -1137,7 +1155,7 @@ impl Jobs {
     /// One part ended; the run ends with its last part. The run's status: any part failed is
     /// `failed`, else any deferred `deferred`, else any cancelled `cancelled`, else any
     /// completed `completed`, else `skipped`.
-    fn end_part(&self, job: &str, id: &str, out: Outcome, now: u64) {
+    fn end_part(&self, job: &str, id: &str, cluster: Option<&str>, out: Outcome, now: u64) {
         let mut guard = self.inner.lock();
         let inner = &mut *guard;
         let Some(o) = inner.open.get_mut(job).filter(|o| o.run_id == id) else { return };
@@ -1155,6 +1173,9 @@ impl Jobs {
         }
         if o.first_error.is_none() {
             o.first_error = out.error.clone();
+        }
+        if let (Some(c), Some(e)) = (cluster, &out.error) {
+            o.cluster_errors.push(ClusterError { cluster: c.to_string(), text: e.clone(), at: now });
         }
         if out.note.is_some() {
             o.note = out.note.clone();
@@ -1193,6 +1214,7 @@ impl Jobs {
                 r.ended_at = Some(now);
                 r.records = o.records;
                 r.error = o.first_error.clone();
+                r.cluster_errors = o.cluster_errors.clone();
                 r.note = if o.counted && o.parts > 1 {
                     let parts: Vec<String> = ["completed", "failed", "deferred", "cancelled", "skipped"].iter()
                         .filter(|k| n(k) > 0).map(|k| format!("{} {k}", n(k))).collect();
@@ -1391,7 +1413,7 @@ impl Run {
         self.ended = true;
         let now = crate::fleet::now_ms();
         self.own_part(&out, now);
-        self.jobs.end_part(&self.job, &self.id, out, now);
+        self.jobs.end_part(&self.job, &self.id, self.cluster.as_deref(), out, now);
     }
 }
 
@@ -1401,7 +1423,7 @@ impl Drop for Run {
             let now = crate::fleet::now_ms();
             let out = Outcome::failed(NO_RESULT, None);
             self.own_part(&out, now);
-            self.jobs.end_part(&self.job, &self.id, out, now);
+            self.jobs.end_part(&self.job, &self.id, self.cluster.as_deref(), out, now);
         }
     }
 }
@@ -1469,6 +1491,10 @@ pub fn from_report_job(j: &Job) -> RunRecord {
         clusters: j.covered().unwrap_or_else(|| vec![crate::report::jobs::ALL_CLUSTERS.to_string()]), note,
         cancel_asked: j.stop_asked.clone(), retry_of: j.retry_of.as_ref().map(|r| format!("report-{r}")), attempt: j.attempt,
         deferred: None, scope: None, parts: None, unreachable: vec![],
+        // A report's clusters that were not read, each with why (its warning says them in words).
+        cluster_errors: j.failed_clusters.iter().map(|f| ClusterError {
+            cluster: f.cluster_id.clone(), text: f.reason.clone(), at: j.ended_at.map(ms).unwrap_or(0),
+        }).collect(),
     }
 }
 
@@ -1514,6 +1540,8 @@ pub fn run_view(owner: Owner, r: &RunRecord, who: Reader<'_>) -> Option<Value> {
         // The clusters it skipped as unreachable, since when — only those the caller sees (a run
         // about no cluster, the log delay measurement's, is everybody's).
         "unreachable": r.unreachable.iter().filter(|u| who.view.sees(&u.cluster)).collect::<Vec<_>>(),
+        // Each cluster's own error (an admin-only job's to administrators only).
+        "clusterErrors": if hidden { vec![] } else { r.cluster_errors.iter().filter(|e| who.view.sees(&e.cluster)).collect::<Vec<_>>() },
     }))
 }
 
@@ -1672,7 +1700,7 @@ mod tests {
             id: id.into(), job_id: job.into(), trigger: Trigger::Timer, status, created_at: at, started_at: Some(at),
             ended_at: status.finished().then_some(at + 1), done: None, total: None, records: Some(7),
             error: Some("prod-b: search failed".into()), clusters: clusters.iter().map(|s| s.to_string()).collect(), note: Some("n".into()),
-            cancel_asked: None, retry_of: None, attempt: 0, deferred: None, scope: None, parts: None, unreachable: vec![],
+            cancel_asked: None, retry_of: None, attempt: 0, deferred: None, scope: None, parts: None, unreachable: vec![], cluster_errors: vec![],
         }
     }
 
@@ -1776,6 +1804,29 @@ mod tests {
         assert_eq!(done.clusters, vec!["a", "b", "c"]);
         assert_eq!(done.error.as_deref(), Some("the emergency stop came on"));
         assert_eq!(done.note.as_deref(), Some("3 clusters: 2 completed, 1 deferred"));
+    }
+
+    /// Each cluster's error is kept apart, whole, with its cluster and when (review 2026-12-04):
+    /// words holding "; " are never split, and a run's own error about no cluster stays `error`.
+    #[test]
+    fn each_clusters_error_is_kept_whole_with_its_cluster() {
+        let jobs = Jobs::open(None, Role::All, 1);
+        let a = jobs.join(VOLUME_DAILY, Trigger::Timer, "a", 1);
+        let b = jobs.join(VOLUME_DAILY, Trigger::Timer, "b", 2);
+        a.end(Outcome::failed("2026-12-03: the search failed: timed out; asked again on the next run", None));
+        b.end(Outcome::completed(Some(1)));
+        let r = jobs.all_runs().0.into_iter().find(|(_, r)| r.job_id == VOLUME_DAILY).unwrap().1;
+        assert_eq!(r.cluster_errors.len(), 1, "{r:?}");
+        assert_eq!((r.cluster_errors[0].cluster.as_str(), r.cluster_errors[0].text.as_str()),
+                   ("a", "2026-12-03: the search failed: timed out; asked again on the next run"));
+        assert!(r.cluster_errors[0].at > 0);
+        let view = run_view(Owner::Worker, &r, Reader { view: &SinkView::default(), admin: true }).unwrap();
+        assert_eq!(view["clusterErrors"][0]["cluster"], json!("a"), "{view}");
+        // A plain run's error is about no cluster: none kept apart.
+        let p = jobs.begin(HOUSEKEEPING, Trigger::Timer, vec![], 3).unwrap();
+        p.end(Outcome::failed("the data directory is full", None));
+        let h = jobs.all_runs().0.into_iter().find(|(_, r)| r.job_id == HOUSEKEEPING).unwrap().1;
+        assert!(h.cluster_errors.is_empty());
     }
 
     #[test]

@@ -321,7 +321,8 @@ test('an unreachable cluster is one line: since, its last failed check, the reas
   // Fields the core did not send stay null, never a time made up.
   assert.equal(lines[0].checkedAt, null);
   assert.equal(lines[0].reason, null);
-  assert.deepEqual([...J.downClusters(list)].sort(), ['acme', 'edge']);
+  assert.deepEqual([...J.downClusters(list).keys()].sort(), ['acme', 'edge']);
+  assert.equal(J.downClusters(list).get('edge'), NOW - 3_600_000, 'with since when');
   assert.deepEqual(J.unreachableLines({ jobs: [] }), [], 'none down: no lines');
   assert.equal(J.downClusters(null).size, 0);
   assert.equal(J.unreachableCount({ unreachable: [{ cluster: 'a' }, { cluster: 'a' }, { cluster: 'b' }] }), 2);

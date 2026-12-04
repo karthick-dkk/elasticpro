@@ -183,16 +183,31 @@ test('the Log Delay page\'s not-measured line is the run details\' own parts, in
     { id: 'm', jobId: 'logdelay.measure', status: 'failed' }] }).id, 'm', 'a skipped or paused run measured nothing: the last one that did');
 });
 
-test('a cluster held unreachable has its own line: a job row does not repeat its error, a real error stays', () => {
-  const down = new Set(['edge']);
-  // Only the down cluster's words: no red line.
-  assert.equal(D.troubleOf({ status: 'failed', error: 'edge: connection refused', clusters: ['edge', 'prod'] }, (id) => id, down), null);
-  assert.equal(D.troubleOf({ status: 'failed', error: 'timed out', clusters: ['edge'] }, (id) => id, down), null, 'a run about the down cluster only');
-  // A real error on a cluster that answers stays visible, without the down one's words.
-  const t = D.troubleOf({ status: 'failed', error: 'edge: connection refused; prod: search failed', clusters: ['edge', 'prod'] }, (id) => id, down);
-  assert.deepEqual([t.level, t.text], ['err', 'Error: prod: search failed']);
-  // Not down (or nothing known): the error as it was.
-  assert.equal(D.troubleOf({ status: 'failed', error: 'edge: connection refused', clusters: ['edge'] }, (id) => id, new Set()).text, 'Error: edge: connection refused');
-  assert.equal(D.troubleOf({ status: 'failed', error: 'edgeway: boom', clusters: ['edgeway'] }, (id) => id, down).text, 'Error: edgeway: boom', 'another cluster whose id begins the same');
-  assert.equal(D.errorBesidesDown('mail server answered 451', down), 'mail server answered 451');
+test('a cluster held unreachable has its own line: only what the run itself says about it, or what happened after it went down, is left out', () => {
+  const NOW = 1_793_944_800_000;
+  const down = new Map([['edge', NOW - 3_600_000]]);       // down since 09:00 (say)
+  const ce = (cluster, text) => ({ cluster, text, at: NOW });
+  // A run at 03:10 (before the outage) that failed on edge for its own reason: the error stays.
+  const early = { status: 'failed', startedAt: NOW - 7 * 3_600_000, error: 'mail server answered 451', clusters: ['edge'] };
+  assert.equal(D.troubleOf(early, (id) => id, down).text, 'Error: mail server answered 451', 'an outage later never hides an earlier error');
+  const earlyCe = { ...early, error: 'the search failed: timed out', clusterErrors: [ce('edge', 'the search failed: timed out')] };
+  assert.equal(D.troubleOf(earlyCe, (id) => id, down).text, 'Error: the search failed: timed out');
+  // The run recorded edge as unreachable (its timer skipped it): said on edge's line only.
+  const skipped = { status: 'skipped', startedAt: NOW - 600_000, error: 'unreachable since 09:00', clusters: ['edge'],
+    unreachable: [{ cluster: 'edge', unreachableSince: NOW - 3_600_000 }], clusterErrors: [ce('edge', 'unreachable since 09:00')] };
+  assert.equal(D.troubleOf(skipped, (id) => id, down), null);
+  assert.equal(D.troubleOf(skipped, (id) => id, new Map()), null, 'recorded by the run itself: whatever the list says now');
+  // A person's run after the outage began, failing on edge and on prod: prod's error stays, whole —
+  // its own "; " is not a separator.
+  const both = { status: 'failed', startedAt: NOW - 60_000, error: 'connection refused', clusters: ['edge', 'prod'],
+    clusterErrors: [ce('edge', 'connection refused'), ce('prod', '2026-12-03: the search failed: timed out; asked again on the next run')] };
+  assert.equal(D.troubleOf(both, (id) => id, down).text, 'Error: prod: 2026-12-03: the search failed: timed out; asked again on the next run');
+  // Its error about no cluster (a mail server) stays beside them.
+  const mail = { ...both, error: 'mail server answered 451', clusterErrors: [ce('edge', 'connection refused')] };
+  assert.equal(D.troubleOf(mail, (id) => id, down).text, 'Error: mail server answered 451');
+  // Only the down cluster's, after it went down: nothing under the job.
+  assert.equal(D.troubleOf({ ...both, clusterErrors: [ce('edge', 'connection refused')] }, (id) => id, down), null);
+  // Not down: as it was.
+  assert.equal(D.troubleOf(both, (id) => id, new Map()).text, 'Error: connection refused');
+  assert.equal(D.saidOnItsOwnLine({ startedAt: NOW }, 'edgeway', down), false, 'another cluster whose id begins the same');
 });

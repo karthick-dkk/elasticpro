@@ -372,10 +372,10 @@ export function catchUpOf(jobId) {
   return CATCH_UP[jobId] || { yes: null, text: 'it is tried again on its next run' };
 }
 
-/** The clusters JOBS_LIST holds unreachable now (`unreachable`), as a Set of ids; empty when none. */
+/** The clusters JOBS_LIST holds unreachable now (`unreachable`): a Map of id → since when (ms); empty when none. */
 export function downClusters(list) {
   const u = list && Array.isArray(list.unreachable) ? list.unreachable : [];
-  return new Set(u.map((x) => x && x.cluster).filter(Boolean));
+  return new Map(u.filter((x) => x && x.cluster).map((x) => [x.cluster, num(x.unreachableSince)]));
 }
 
 /**
