@@ -113,10 +113,21 @@ test("the worker's refusals are said as the core says them, and are amber", () =
 
 test('a Volume by host day not final says why when its read fell short (the daily record\'s rule), not only when it was read', () => {
   const why = '1 of its 2 indices closed: their documents are in no figure';
-  const r = T.hostsOf({ ok: true, rows: [{ day: '2026-11-01', index: 'a', final: false, notFinalWhy: why, readAt: 1 }],
-    days: [{ day: '2026-11-01', held: true, final: false, notFinalWhy: why, readAt: 1 },
-      { day: '2026-11-02', held: true, final: false, notFinalWhy: 'read 2026-11-02 23:00:00 UTC', readAt: 2 },
-      { day: '2026-11-03', held: true, final: true, readAt: 3 }] });
+  const gone = 'not final: indices deleted before the final read: 1 of its 2 indices';
+  const r = T.hostsOf({ ok: true, rows: [{ day: '2026-11-01', index: 'a', final: false, notFinalWhy: why, notFinalCause: 'closed', readAt: 1 }],
+    days: [{ day: '2026-11-01', held: true, final: false, notFinalWhy: why, notFinalCause: 'closed', readAt: 1 },
+      { day: '2026-11-02', held: true, final: false, notFinalWhy: null, notFinalCause: 'early', readAt: 2 },
+      { day: '2026-11-03', held: true, final: true, readAt: 3 },
+      { day: '2026-11-04', held: true, final: false, notFinalWhy: gone, notFinalCause: 'gone', readAt: 4 }] });
   assert.equal(r.rows[0].notFinalWhy, why);
-  assert.deepEqual(r.notFinalDays.map((d) => [d.day, d.notFinalWhy]), [['2026-11-01', why], ['2026-11-02', null]], 'read too early: said by the time, as before');
+  assert.equal(r.rows[0].notFinalCause, 'closed');
+  assert.deepEqual(r.notFinalDays.map((d) => [d.day, d.notFinalWhy, d.notFinalCause]),
+    [['2026-11-01', why, 'closed'], ['2026-11-02', null, 'early'], ['2026-11-04', gone, 'gone']], 'read too early: said by the time, as before');
+  // The banner words each cause for what it is: never "read once more" for a day that cannot be final.
+  const text = T.notFinalBannerText(r.notFinalDays);
+  assert.match(text, /2026-11-02: read less than 24 hours after the day ended; read once more when it can be final\./);
+  assert.match(text, /2026-11-04 \(not final: indices deleted before the final read: 1 of its 2 indices\): indices deleted before the final read; never final/);
+  assert.match(text, /2026-11-01 \(1 of its 2 indices closed[^)]*\): an index closed or red; read once more when every index of the day can be read\./);
+  assert.doesNotMatch(text.split('2026-11-04')[1].split('.')[0], /read once more/);
+  assert.equal(T.notFinalBannerText([]), '');
 });

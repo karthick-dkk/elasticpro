@@ -638,7 +638,7 @@ export function missingFieldText(d) {
  */
 export function dayStatus(d, { today = utcDay() } = {}) {
   const s = statusOf(d, today);
-  const del = d && d.live !== false && !(count(d.goneBeforeFinal) > 0) ? deletedText(d, { today: d.day === today }) : '';
+  const del = d && d.live !== false && !(count(d.goneBeforeFinal) > 0) ? deletedText(d) : '';
   return del ? { ...s, text: `${s.text} · ${del}` } : s;
 }
 
@@ -646,15 +646,12 @@ export function dayStatus(d, { today = utcDay() } = {}) {
 export const READ_BY_OLDER_TEXT = 'final (read by an older version; whether every index was read is not recorded)';
 
 /**
- * "2 indices of this day were deleted (14:05)": indices of a day deleted while it was not yet over
- * by 24 hours (the core's `deletedIndices`, `deletedAt`); the time alone on today, with its date
- * on another day. '' when none.
+ * "2 indices of this day were deleted (04 Dec 14:05 server time)": indices of a day deleted while
+ * it was not yet over by 24 hours, in the core's words (`deletedNote`, the one wording the notes
+ * use too, in the server's zone). '' when none.
  */
-export function deletedText(d, { today = false } = {}) {
-  const n = count(d && d.deletedIndices);
-  if (n <= 0) return '';
-  const at = today ? hhmm(d.deletedAt) : readAtText(d.deletedAt);
-  return `${n} ${n === 1 ? 'index' : 'indices'} of this day ${n === 1 ? 'was' : 'were'} deleted${at ? ` (${at})` : ''}`;
+export function deletedText(d) {
+  return count(d && d.deletedIndices) > 0 && typeof d.deletedNote === 'string' ? d.deletedNote : '';
 }
 
 function statusOf(d, today) {
@@ -682,8 +679,8 @@ function statusOf(d, today) {
     return { text: 'not aggregated yet', kind: 'warn' };
   }
   if (eventBytesOf(d) === null) return { text: 'not measured', kind: 'na', title: notes.join('\n') || 'No event_logsize for this day: the field is not in the mapping.' };
-  if (d.readByOlder === true) return { text: READ_BY_OLDER_TEXT, kind: 'ok', title };
   const missing = missingFieldText(d);
+  if (d.readByOlder === true) return { text: `${READ_BY_OLDER_TEXT}${missing ? ` · ${missing}` : ''}`, kind: 'ok', title };
   if (missing) return { text: `final · ${missing}`, kind: 'ok', title };
   return notes.length ? { text: 'final · note', kind: 'ok', title } : { text: 'final', kind: 'ok' };
 }

@@ -382,6 +382,73 @@ async fn the_watchdog_stops_between_pages_keeps_the_checkpoint_and_the_next_run_
     assert_eq!(v["total"], 2500);
 }
 
+/// A checkpoint resumes only on the reach it began with (`DayHeader::reach`). One begun by
+/// 0.3.103, which kept no reach, or before an index of the day closed or was deleted, is not the
+/// same read: the day begins again, and its file says what this read reached.
+#[tokio::test]
+async fn a_checkpoint_begun_on_another_reach_begins_the_day_again() {
+    let d1 = today() - Duration::days(3);
+    let fx: Fixture = Arc::new(Mutex::new(vec![(format!("logstash-linux-{}", dot(d1)), rows(2500, Some("C1"), None))]));
+    // The second page fails on every try, the cluster's try at the end of the job too: the job
+    // ends with the day's checkpoint kept after page one.
+    let plan = Arc::new(Mutex::new(Plan { fail_after_pages: 8, no_undated: true, ..Plan::default() }));
+    let es = cluster(fx, plan.clone()).await;
+    let dir = TempDir::new("report-hosts-reach");
+    let c = Core::new_with_rounds(Some(dir.0.clone()), Edition::Portable, 1);
+    c.set_report_backoff_for_tests([0, 0, 0]);
+    let p = c.handle(json!({ "type": "PRIME", "readOnly": true, "clusters": [{ "id": "prod", "url": es.url() }] })).await;
+    assert_eq!(p["ok"], true, "{p}");
+    run(&c, json!({ "type": "REPORT_RUN", "kind": "hosts", "clusterIds": ["prod"], "period": period(d1, d1) })).await;
+    let hosts_dir = dir.join("volume").join("prod").join("hosts");
+    let at = hosts_dir.join(format!("{}.partial.json", key(d1)));
+    let mut cp: Value = serde_json::from_slice(&std::fs::read(&at).expect("the checkpoint is kept")).unwrap();
+    assert_eq!(cp["header"]["reach"]["dated"], json!(1), "{cp}");
+    // As 0.3.103 wrote it: no reach.
+    cp["header"].as_object_mut().unwrap().remove("reach");
+    std::fs::write(&at, cp.to_string()).unwrap();
+    let first = |es: &GaugedServer| composites(es).iter().filter(|h| h.body.contains("logstash-linux") && !h.body.contains("\"after\"")).count();
+    let before = first(&es);
+
+    plan.lock().unwrap().fail_after_pages = 0;
+    let again = run(&c, json!({ "type": "REPORT_RUN", "kind": "hosts", "clusterIds": ["prod"], "period": period(d1, d1) })).await;
+    assert_eq!(again["status"], "done", "{again}");
+    assert_eq!(first(&es), before + 1, "begun again, not resumed");
+    let v = c.handle(json!({ "type": "HOSTS_QUERY", "clusterId": "prod", "period": period(d1, d1), "limit": 1 })).await;
+    assert_eq!(v["total"], 2500, "no row kept twice: {v}");
+    let day = v["days"].as_array().unwrap().iter().find(|x| x["day"] == json!(key(d1))).cloned().unwrap();
+    assert_eq!(day["final"], json!(true), "{day}");
+}
+
+/// A day the daily record has as not final with none of its indices left (they all went before
+/// its final read) is no empty final day: the hosts file says it is not final and why, never
+/// "no index counts on this day" as if it were measured as nothing.
+#[tokio::test]
+async fn a_day_whose_indices_all_went_before_its_final_read_is_not_an_empty_final_day() {
+    let d1 = today() - Duration::days(3);
+    let gone = today() - Duration::days(4);
+    let fx: Fixture = Arc::new(Mutex::new(vec![(format!("logstash-linux-{}", dot(d1)), rows(3, Some("C1"), None))]));
+    let es = cluster(fx, Arc::new(Mutex::new(Plan { no_undated: true, ..Plan::default() }))).await;
+    let dir = TempDir::new("report-hosts-allgone");
+    // The daily record: the day measured once, then its indices all deleted before a final read.
+    let store = elasticpro_core::volume::store::Store::new(dir.join("volume"));
+    let mut f = elasticpro_core::volume::store::MonthFile::default();
+    f.days.insert(key(gone), elasticpro_core::volume::Day { day: key(gone), live: false, is_final: false, indices: 1, docs: Some(40),
+        totals_at: 1, aggregated_at: Some(1), error: Some(elasticpro_core::volume::deleted_before_final_note(None)), ..Default::default() });
+    store.write_month("prod", &gone.format("%Y-%m").to_string(), &f).unwrap();
+    let c = Core::new_with_rounds(Some(dir.0.clone()), Edition::Portable, 1);
+    let p = c.handle(json!({ "type": "PRIME", "readOnly": true, "clusters": [{ "id": "prod", "url": es.url() }] })).await;
+    assert_eq!(p["ok"], true, "{p}");
+    let job = run(&c, json!({ "type": "REPORT_RUN", "kind": "hosts", "clusterIds": ["prod"], "period": period(gone, d1) })).await;
+    assert_eq!(job["status"], "done", "{job}");
+    let v = c.handle(json!({ "type": "HOSTS_QUERY", "clusterId": "prod", "period": period(gone, d1), "limit": 10 })).await;
+    let days = v["days"].as_array().unwrap();
+    let g = days.iter().find(|x| x["day"] == json!(key(gone))).cloned().unwrap_or_else(|| panic!("{v}"));
+    assert_eq!((g["held"].clone(), g["final"].clone(), g["notFinalCause"].clone()), (json!(true), json!(false), json!("gone")), "{g}");
+    assert!(g["notFinalWhy"].as_str().unwrap().starts_with("not final: indices deleted before the final read: all of them"), "{g}");
+    let d = days.iter().find(|x| x["day"] == json!(key(d1))).cloned().unwrap();
+    assert_eq!(d["final"], json!(true), "a day read whole stays final: {d}");
+}
+
 #[tokio::test]
 async fn day_counts_agree_and_leftovers_beside_held_days_are_removed() {
     // Three days, one with an index: the other two are written empty at once. A collect-again

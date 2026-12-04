@@ -39,7 +39,7 @@ pub mod store;
 pub(crate) mod run;
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub use settings::{SizeBasis, VolumeSettings};
 
@@ -187,11 +187,21 @@ pub struct Day {
     /// (`collect::apply_search`); until then it stays final with the figures of its final read.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub appeared_after_final: u64,
-    /// The sizes are of every index dated on the day. A record of before 0.3.89 does not say so:
-    /// a closed index was 0 bytes in its sum. On a final day it is as its final read left it:
-    /// a final day without it was read by an older version (`Day::read_by_older`).
+    /// The sizes are of every index dated on the day, as the last listing gave them. A record of
+    /// before 0.3.89 does not say so: a closed index was 0 bytes in its sum. It says nothing
+    /// about the final read: that is `read_whole`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sized_whole: bool,
+    /// Written by the read that made the day final (0.3.104): it reached every index of the day
+    /// (`collect::apply_search`). A final day without it was made final by an older version,
+    /// which did not record that (`Day::read_by_older`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_whole: bool,
+    /// The indices dated on the day by name, as the last listing taken into the day had them
+    /// (0.3.104): what is gone and what appeared is told by name, not by count
+    /// (`collect::Diff`). Empty in a record of before 0.3.104.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub index_names: BTreeSet<String>,
     /// Documents that carry no event size / sub size: in no sum. `None`: not counted (before
     /// 0.3.89, or the field did not resolve).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -220,6 +230,7 @@ impl Day {
             closed: self.closed_indices,
             unreadable: self.unreadable_indices,
             gone_before_final: self.gone_before_final,
+            all_gone: !self.live && !self.is_final,
             split_red: 0,
         }
     }
@@ -243,20 +254,23 @@ impl Day {
         })
     }
 
-    /// A final day read by a version before 0.3.89, which did not record whether its read had
-    /// every index of the day (`sized_whole` absent). It stays final with its figures — they are
+    /// A final day made final by a version before 0.3.104, which did not record whether that read
+    /// had every index of the day (`read_whole` absent). `sized_whole` cannot stand in for it: it
+    /// is the last listing's, and 0.3.103 made a day final over a red index `_cat` still sized,
+    /// and re-listed a red index that healed as whole. It stays final with its figures — they are
     /// never overwritten nor taken for complete — and says so (`derive::day_notes`).
     pub fn read_by_older(&self) -> bool {
-        self.is_final && !self.sized_whole && self.indices.saturating_sub(self.unmeasured_size_indices) > 0
+        self.is_final && !self.read_whole && self.indices > 0
     }
 
-    /// Read a kept day by the rule in force: a day an older version marked final although its own
-    /// record says its read left indices out (`final_blocked`) is **not final**, says why, and —
-    /// while its indices are on the cluster — is read again by the next run. A record that does
-    /// not say whether its read was whole (`read_by_older`) stays final. Applied wherever a day is
-    /// read (`store::Store::read_month`) and after the collector's listing is applied, so no view,
-    /// file or sum counts such a day as final. A day whose indices all went before it was final
-    /// gets the words of 0.3.104. `true` when it changed.
+    /// Read a kept day by the rule in force. A day whose indices all went before it was final
+    /// (an older version's words, "its indices went before…") gets the words of 0.3.104. A final
+    /// day an older version made final (`read_by_older`) stays final and says so. A final day
+    /// whose record says its final read was whole (`read_whole`) and also that it left indices out
+    /// (`final_blocked`) is **not final** and says why: no version writes that, so this only keeps
+    /// a record changed by hand, or a store document, from being counted as final. Applied wherever
+    /// a day is read (`store::Store::read_month`) and after the collector's listing is applied.
+    /// `true` when it changed.
     pub fn settle(&mut self) -> bool {
         self.settle_as(None)
     }
@@ -305,6 +319,9 @@ pub struct Reach {
     pub unreadable: u64,
     /// Indices of the day deleted after it was over by 24 hours and before its final read.
     pub gone_before_final: u64,
+    /// The daily record has the day as not final with none of its indices left (`live: false`):
+    /// they all went before a final read. Nothing read now is the day.
+    pub all_gone: bool,
     /// Indices split by time that the read covered and that are red: they may lack documents of
     /// any day they hold. Known only to the read that saw it (`collect::DayGroup::split_red`).
     pub split_red: u64,
@@ -328,6 +345,10 @@ impl Reach {
         if self.gone_before_final > 0 {
             return Some((Short::GoneBeforeFinal, deleted_before_final_note(Some((self.gone_before_final, self.dated)))));
         }
+        if self.all_gone {
+            return Some((Short::GoneBeforeFinal, format!("{DELETED_BEFORE_FINAL}: all of them; the daily record keeps the last \
+                                                          figures measured")));
+        }
         if self.closed > 0 {
             return Some((Short::Closed, format!("{} of its {} indices closed: their documents are in no figure", self.closed, self.dated)));
         }
@@ -349,11 +370,20 @@ const CLOSED_THEN: &str = "open the index to have the day measured (asked again 
 /// The note on a final day an older version read (`Day::read_by_older`).
 pub const READ_BY_OLDER: &str = "read by an older version; whether every index was read is not recorded";
 
-/// "N indices of this day were deleted (when)": a day that lost indices before it was over by 24
-/// hours (`Day::deleted_indices`).
-pub fn deleted_early_note(n: u64, at: &str) -> String {
+/// "N indices of this day were deleted (04 Dec 14:05 server time)": a day that lost indices before
+/// it was over by 24 hours (`Day::deleted_indices`, `Day::deleted_at`). The one wording: the notes
+/// and the status line (`derive::daily_row`'s `deletedNote`) both read it.
+pub fn deleted_early_note(n: u64, at: Option<i64>) -> String {
     let (what, were) = if n == 1 { ("index", "was") } else { ("indices", "were") };
+    let at = at.map(server_short).unwrap_or_else(|| "when not recorded".into());
     format!("{n} {what} of this day {were} deleted ({at})")
+}
+
+/// "04 Dec 14:05 server time": an instant on the server's clock (`TZ`), as the pages show one.
+pub fn server_short(ms: i64) -> String {
+    use chrono::TimeZone;
+    chrono::Local.timestamp_millis_opt(ms).earliest()
+        .map(|t| format!("{} server time", t.format("%d %b %H:%M"))).unwrap_or_else(|| "when not recorded".into())
 }
 
 /// Why a day whose indices were deleted before a final read is not final: `Some((gone, of))`

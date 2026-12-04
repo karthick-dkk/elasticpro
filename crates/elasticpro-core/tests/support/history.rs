@@ -137,7 +137,19 @@ pub fn respond(f: &Shared, hit: &Hit) -> (u16, String) {
                 })).collect();
                 return (200, json!({ "hits": { "total": { "value": total }, "hits": hits } }).to_string());
             }
-            let hits: Vec<Value> = f.docs.iter().map(|s| json!({ "_source": s, "sort": [s["day"], s["clusterId"]] })).collect();
+            // `_source.excludes`, as the store applies it: a light read gets no sources.
+            let body: Value = serde_json::from_str(&hit.body).unwrap_or(Value::Null);
+            let excluded: Vec<String> = body.pointer("/_source/excludes").and_then(Value::as_array).into_iter().flatten()
+                .filter_map(Value::as_str).map(String::from).collect();
+            let hits: Vec<Value> = f.docs.iter().map(|s| {
+                let mut src = s.clone();
+                if let Some(o) = src.as_object_mut() {
+                    for k in &excluded {
+                        o.remove(k);
+                    }
+                }
+                json!({ "_source": src, "sort": [s["day"], s["clusterId"]] })
+            }).collect();
             let shards = if f.partial {
                 json!({ "total": 4, "successful": 3, "failed": 1, "failures": [{ "reason": { "reason": "node left" } }] })
             } else {

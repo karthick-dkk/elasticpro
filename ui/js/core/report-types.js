@@ -198,7 +198,33 @@ const fillField = (fields, given, re) => (given && fields.includes(given) ? give
 const eventOf = (r) => (num(r.eventBytes) === 0 && num(r.eventMissingDocs) > 0 && num(r.eventMissingDocs) >= (num(r.docs) ?? Infinity) ? null : num(r.eventBytes));
 
 /** Why the core says a Volume by host day is not final, when its read fell short (closed, red or deleted indices); null when it was only read too early, or an older core does not say. */
-const notFinalWhyOf = (x) => (x && x.final === false && typeof x.notFinalWhy === 'string' && !/^read /.test(x.notFinalWhy) ? x.notFinalWhy : null);
+const notFinalWhyOf = (x) => (x && x.final === false && typeof x.notFinalWhy === 'string' && x.notFinalCause !== 'early' ? x.notFinalWhy : null);
+/** What kind of not final, as the core says it: early (read too soon), gone (never final: indices deleted before the final read), closed, unreadable (read once more when they can be read); null when final or not said. */
+const NOT_FINAL_CAUSES = ['early', 'gone', 'closed', 'unreadable'];
+const notFinalCauseOf = (x) => (x && x.final === false && NOT_FINAL_CAUSES.includes(x.notFinalCause) ? x.notFinalCause : null);
+
+/**
+ * The Volume by host banner over the days that are not final, worded per cause: read too soon
+ * (read once more when it can be final), indices deleted before the final read (never final),
+ * an index closed or red (read once more when every index can be read). A day an older core
+ * sends without a cause keeps the old sentence. '' when none.
+ */
+export function notFinalBannerText(days) {
+  const list = Array.isArray(days) ? days : [];
+  if (!list.length) return '';
+  const said = (xs) => xs.map((x) => (x.notFinalWhy ? `${x.day} (${x.notFinalWhy})` : x.day)).join(', ');
+  const of = (c) => list.filter((x) => x.notFinalCause === c);
+  const parts = [];
+  const early = of('early');
+  if (early.length) parts.push(`${said(early)}: read less than 24 hours after the day ended; read once more when it can be final.`);
+  const gone = of('gone');
+  if (gone.length) parts.push(`${said(gone)}: indices deleted before the final read; never final, the rows are what was read.`);
+  const waits = list.filter((x) => x.notFinalCause === 'closed' || x.notFinalCause === 'unreadable');
+  if (waits.length) parts.push(`${said(waits)}: an index closed or red; read once more when every index of the day can be read.`);
+  const old = list.filter((x) => !x.notFinalCause);
+  if (old.length) parts.push(`${said(old)}: read less than 24 hours after the day ended, or the read did not reach every index of the day.`);
+  return `Not final: ${parts.join(' ')}`;
+}
 
 /** A HOSTS_QUERY reply as the view reads it; every missing figure stays null. */
 export function hostsOf(res) {
@@ -208,7 +234,7 @@ export function hostsOf(res) {
     day: d.day, held: !!d.held, incomplete: !!d.incomplete, rows: num(d.rows),
     notes: asList(d.notes), failed: d.failed ? String(d.failed) : null, collecting: !!d.collecting,
     // False only when the core says so: an older one says nothing about it.
-    notFinal: !!d.held && d.final === false, readAt: num(d.readAt), notFinalWhy: notFinalWhyOf(d),
+    notFinal: !!d.held && d.final === false, readAt: num(d.readAt), notFinalWhy: notFinalWhyOf(d), notFinalCause: notFinalCauseOf(d),
   }));
   const fill = (res && res.fill) || {};
   return {
@@ -218,7 +244,7 @@ export function hostsOf(res) {
       eventMissingDocs: num(r.eventMissingDocs),
       clientId: r.clientId ?? null, branch: r.branch ?? null,
       // Set by the core on a value it filled in: not in the logs.
-      clientIdFilled: r.clientIdFilled === true, branchFilled: r.branchFilled === true, incomplete: !!r.incomplete, notFinal: r.final === false, readAt: num(r.readAt), notFinalWhy: notFinalWhyOf(r),
+      clientIdFilled: r.clientIdFilled === true, branchFilled: r.branchFilled === true, incomplete: !!r.incomplete, notFinal: r.final === false, readAt: num(r.readAt), notFinalWhy: notFinalWhyOf(r), notFinalCause: notFinalCauseOf(r),
       subMissingDocs: num(r.subMissingDocs),
       meta: r.meta && typeof r.meta === 'object' ? r.meta : {},
     })),

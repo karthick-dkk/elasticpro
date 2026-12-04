@@ -56,7 +56,9 @@ each one counts in one of two ways:
     size; the search counts the missing shards as failed (`no_shard_available_action_exception`)
     — asked again on every run. A red index is the day's, not the run's: the run succeeds, the
     prune goes on, and it is the next scheduled run that reads the day again. Indices split by time
-    are read for `health` too: a red one keeps every day its search covers from being final;
+    are read for `health` too: a red one keeps every day its search covers from being final — for
+    as long as it stays red: an index split by time that is never repaired (and never deleted)
+    keeps those days not final for good, each saying so;
   - an index of the day is **closed**: its documents are in no figure, and the search with
     `ignore_unavailable` skips it with no failed shard (8.15.3), so only the listing tells; the
     status says how many,
@@ -67,33 +69,46 @@ each one counts in one of two ways:
     would count only what is left — and is never final. An index deleted before that (today,
     yesterday) does not freeze the day: the ones left are the day, read on as any day's, and it
     says how many went and when (`deletedIndices`, `deletedAt`: "1 index of this day was deleted
-    (09:05)", on today's status too).
+    (03 Dec 09:05 server time)", on today's status too; one wording, `deleted_early_note`, sent as
+    `deletedNote` for the status line).
+  Which indices went and which appeared is told **by name** (`indexNames`, the dated indices of
+  the day as the last listing taken into it had them, 0.3.104; `collect::Diff`), never by the
+  day's count, where one deleted and one created cancel out. A record of before 0.3.104 has no
+  names: it is compared source by source, never less than by count.
   A **final** day keeps the figures of its final read: an index of it closed, red or deleted since
   is counted (`goneIndices`) and never read in place of what was measured; it stays final. An
   index that appears on it later (created or restored) is counted (`appearedAfterFinal`, "in no
-  figure") and, once every index the listing has for the day can be read, read again into a copy
-  that replaces the day only when that read is whole and final; a read that is not leaves the day
-  as it was. A final day read by a version before 0.3.89 (no `sizedWhole`: whether its read had
-  every index is not recorded, `Day::read_by_older`) stays final with its figures, never read
-  again in their place, and says "final (read by an older version; whether every index was read
-  is not recorded)".
+  figure") and, once every index the listing has for the day can be read and no index split by
+  time is red or uncounted, read again into a copy that replaces the day only when that read is
+  whole and final; a read that is not leaves the day as it was (a failed search too: the run says
+  it, the day keeps its words). Never while an index its final read had is gone or unreadable: that
+  read would lack it, whoever asks (the backfill too). The read that makes a day final writes
+  `readWhole` (0.3.104). A final day without it was made final by an older version, which did not
+  record whether that read had every index — `sizedWhole` is the last listing's, not the read's,
+  and 0.3.103 made days final over a red index `_cat` still sized — so it stays final with its
+  figures, never read again in their place, and says "final (read by an older version; whether
+  every index was read is not recorded)" (`Day::read_by_older`).
   Documents that carry **no event_logsize** (or sub size) are not a shortfall of the read: that is
   what the data holds, and the sum over the documents that carry it is exact. Such a day is final
   and says so plainly: "final · 3 documents have no event_logsize" (`eventMissingDocs`), with the
   same words in the notes and every file; nothing is estimated for the rest.
-  A record an older version (0.3.89–0.3.103) kept as final although it records closed or
-  unreadable indices at its read is read the new way wherever it is read (`Day::settle`: the month
-  files, the history store's read-back): not final, with its reason, and read again by the next
-  run while its indices are on the cluster; a month summary made before (`rule` 0) is worked out
-  again from its file until the next run writes it. A day the history store's read-back settles is
-  older than the local record, so nothing reads it again: its note ends "not read again: its
-  indices are gone" (or "…: the day is older than the days this server keeps"), and the store's
-  copy is written back once, as it now reads.
+  Every record is read by the rule in force wherever it is read (`Day::settle`: the month files,
+  the history store's read-back): a day 0.3.103 left not final in its words ("its indices went
+  before…") gets the words of now; a final day whose record says its final read was whole and also
+  that it left indices out — which no version writes — is not final. A month summary made before
+  (`rule` 0) is worked out again from its file until the next run writes it. The history store's
+  copy of a day the read-back settles is written back once, as it now reads — only from a full
+  read (Daily): the Monthly views read without the per-source figures (`light`), and a document
+  written from that would replace the stored one with none.
   **Volume by host** day files are judged by the same rule (`Reach::short_of`, one definition with
   `Day::final_blocked`): the file's header keeps what its read reached (`reach`: closed, red and
   time-split red indices of the listing it was read from, and the daily record's
-  `goneBeforeFinal`); read late but short, the day is not final in the view, the workbook, the CSV
-  and the mail, and says why.
+  `goneBeforeFinal`, or that it has the day not final with none of its indices left, `allGone`);
+  read late but short, the day is not final in the view, the workbook, the CSV and the mail, and
+  says why (`notFinalWhy`, with `notFinalCause`: `early`, `gone`, `closed`, `unreadable`). A day
+  with no index left that the daily record has as not final is no empty final day. A checkpoint
+  resumes only on the reach it began with. A held day not final for a closed or red index is read
+  once more after 6 hours (`REFRESH_WAIT_MS`), one whose indices were deleted never.
 - **When the final read comes, against retention**: the final read of day D is the first run at
   or after D+2 00:00 UTC — with `collectAt` 06:00 IST that is the daily run at 00:30 UTC on D+2,
   24 h 30 min after the day ended (with the clusters' spread, up to the end of the job's window).

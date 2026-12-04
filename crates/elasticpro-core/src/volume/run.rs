@@ -1425,7 +1425,11 @@ impl Core {
                     } else {
                         let e = format!("the search failed: {}; asked again on the next run", why(&res));
                         out.error.get_or_insert_with(|| format!("{}: {e}", day_key(date)));
-                        day.error = Some(e);
+                        // A final day read again (an index appeared) keeps its final read's
+                        // figures and words: the failure is the run's, said in its result.
+                        if !day.is_final {
+                            day.error = Some(e);
+                        }
                     }
                     if is_back {
                         bf_searched += 1;
@@ -1881,19 +1885,24 @@ mod tests {
         assert_eq!(Core::layout_whole("daily", None)["hidden"], json!(DAILY_HIDDEN));
     }
 
-    /// A month summary made before 0.3.104 counts as final a day an older version kept final with
-    /// indices left out; the Monthly views work that month out again from its file, by the rule
-    /// in force, until the next run writes the summary again.
+    /// A month summary made under an older rule of "final" is not read as kept: the Monthly views
+    /// work that month out again from its file, by the rule in force, until the next run writes
+    /// the summary again. The days are as collectors wrote them — one final by a whole read
+    /// (0.3.104), one 0.3.103 left not final in its words when its indices all went — and the old
+    /// summary's count is set apart from the file's, to show which of the two is read.
     #[test]
     fn a_month_summed_under_the_old_rule_of_final_is_worked_out_again() {
         let d = |s: &str| parse_day(s).unwrap();
         let root = std::env::temp_dir().join(format!("ep-volume-rule-{}-{}", std::process::id(), now_ms()));
         let store = Store::new(root.clone());
         let mut f = super::super::store::MonthFile::default();
-        for (k, unreadable) in [("2026-10-20", 0u64), ("2026-10-21", 1)] {
-            f.days.insert(k.into(), super::super::Day { day: k.into(), is_final: true, live: true, indices: 2, pri_bytes: Some(10),
-                total_bytes: Some(20), docs: Some(5), unreadable_indices: unreadable, totals_at: 1, aggregated_at: Some(1), sized_whole: true, ..Default::default() });
-        }
+        f.days.insert("2026-10-20".into(), super::super::Day { day: "2026-10-20".into(), is_final: true, live: true, indices: 2,
+            pri_bytes: Some(10), total_bytes: Some(20), docs: Some(5), totals_at: 1, aggregated_at: Some(1), sized_whole: true,
+            read_whole: true, ..Default::default() });
+        f.days.insert("2026-10-21".into(), super::super::Day { day: "2026-10-21".into(), is_final: false, live: false, indices: 2,
+            pri_bytes: Some(10), total_bytes: Some(20), docs: Some(5), totals_at: 1, aggregated_at: Some(1), sized_whole: true,
+            error: Some("its indices went before the day was aggregated as final: the figures are the last ones measured".into()),
+            ..Default::default() });
         store.write_month("prod", "2026-10", &f).unwrap();
         let mut old = derive::month_summary("2026-10", &f.days);
         (old.rule, old.final_days) = (0, Some(2));

@@ -13,7 +13,7 @@ import { markupSig, objId } from '../lib/keyed.js';
 import { bytes, num, plural } from '../lib/fmt.js';
 import { empty } from '../pages/common.js';
 import { utcDay, monthName } from '../core/volume-daily.js';
-import { HOSTS_PAGE, hostsQuery, hostsOf, monthRange, sortKey } from '../core/report-types.js';
+import { HOSTS_PAGE, hostsQuery, hostsOf, monthRange, sortKey, notFinalBannerText } from '../core/report-types.js';
 import { amber } from './cells.js';
 import { isOff, offText } from '../core/collection.js';
 import { tableSort, sortTh } from '../lib/table-sort.js';
@@ -141,8 +141,7 @@ function paintTable() {
   mount(table,
     d.incompleteDays.length ? h('div.banner.warn.hv-incomplete', { style: { margin: '0 0 6px', fontSize: '12px' } },
       `Incomplete: ${d.incompleteDays.join(', ')}. The collection hit its page bound on ${d.incompleteDays.length === 1 ? 'that day' : 'those days'}, so its rows are a lower bound.`) : null,
-    d.notFinalDays.length ? h('div.muted.hv-days.hv-notfinal', { style: { margin: '0 0 6px', fontSize: '12px' } },
-      `Not final: ${d.notFinalDays.map((x) => (x.notFinalWhy ? `${x.day} (${x.notFinalWhy})` : x.day)).join(', ')}. Read less than 24 hours after the day ended, or the read did not reach every index of the day; read once more when it can be final.`) : null,
+    d.notFinalDays.length ? h('div.muted.hv-days.hv-notfinal', { style: { margin: '0 0 6px', fontSize: '12px' } }, notFinalBannerText(d.notFinalDays)) : null,
     d.failedDays.length ? h('div.banner.warn.hv-days.hv-failed',
       `Not held: ${d.failedDays.map((x) => `${x.day} (${x.failed})`).join(', ')}. The collection is tried again on the next ticks; Run now with Collect again asks at once.`) : null,
     d.collectingDays.length ? h('div.muted.hv-days.hv-collecting',

@@ -62,8 +62,9 @@ pub fn classify(day: Option<&Day>, group: Option<&DayGroup>, in_split: bool) -> 
     match day {
         None => Kind::NoIndex,
         Some(d) if !wanted(d) => Kind::Done,
-        // All its indices went, or some of them before the final read: nothing whole is left to read.
-        Some(d) if !d.live || d.gone_before_final > 0 => Kind::Gone,
+        // All its indices went, or some of them before the final read, or some its final read had:
+        // nothing whole is left to read.
+        Some(d) if !d.live || d.gone_before_final > 0 || (d.is_final && d.gone_indices > 0) => Kind::Gone,
         Some(d) if super::collect::waits_for_closed(d, group) => Kind::Waiting,
         Some(_) if in_split || group.is_some_and(|g| g.open > 0) => Kind::Fillable,
         Some(_) => Kind::Waiting,

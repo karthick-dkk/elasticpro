@@ -80,19 +80,21 @@ test('a final day an older version read: final, and says whether every index was
   assert.deepEqual([s.text, s.kind], ['final (read by an older version; whether every index was read is not recorded)', 'ok']);
   assert.equal(s.text, V.READ_BY_OLDER_TEXT);
   assert.equal(status({ final: true }).text, 'final', 'a day this version read whole');
+  // Documents without event_logsize are said beside it, as on any final day.
+  assert.equal(status({ final: true, readByOlder: true, docs: 10, eventMissingDocs: 3 }).text, `${V.READ_BY_OLDER_TEXT} · 3 documents have no event_logsize`);
 });
 
-test('indices deleted before the day is over by 24 hours: said on any day, today too, never "deleted before the final read"', () => {
+test('indices deleted before the day is over by 24 hours: said on any day, today too, in the core\'s one wording, never "deleted before the final read"', () => {
   const at = Date.parse('2026-12-03T09:05:00Z');
-  const today = V.dayStatus({ day: TODAY, docs: 3, totalsAt: at, deletedIndices: 1, deletedAt: at, final: false }, { today: TODAY });
-  assert.match(today.text, /^today so far.* · 1 index of this day was deleted \(\d\d:\d\d\)$/);
-  const two = V.dayStatus({ day: TODAY, docs: 3, totalsAt: at, deletedIndices: 2, deletedAt: at, final: false }, { today: TODAY });
-  assert.match(two.text, / · 2 indices of this day were deleted \(\d\d:\d\d\)$/);
-  const yday = status({ final: false, deletedIndices: 1, deletedAt: at });
-  assert.match(yday.text, /^not final · 1 index of this day was deleted \(\d\d \w{3} \d\d:\d\d\)$/);
+  const one = '1 index of this day was deleted (03 Dec 14:35 server time)';
+  const today = V.dayStatus({ day: TODAY, docs: 3, totalsAt: at, deletedIndices: 1, deletedAt: at, deletedNote: one, final: false }, { today: TODAY });
+  assert.match(today.text, /^today so far.* · 1 index of this day was deleted \(03 Dec 14:35 server time\)$/);
+  const yday = status({ final: false, deletedIndices: 1, deletedAt: at, deletedNote: one });
+  assert.equal(yday.text, `not final · ${one}`);
   assert.doesNotMatch(yday.text, /before the final read/);
-  assert.match(status({ final: true, deletedIndices: 1, deletedAt: at }).text, /^final · 1 index of this day was deleted/);
-  assert.equal(V.deletedText({ deletedIndices: 0 }), '');
+  assert.equal(status({ final: true, deletedIndices: 1, deletedAt: at, deletedNote: one }).text, `final · ${one}`);
+  assert.equal(V.deletedText({ deletedIndices: 0, deletedNote: one }), '');
+  assert.equal(V.deletedText({ deletedIndices: 1 }), '', 'an older core sends no wording: not made up here');
 });
 
 test('Capacity\'s per-day rate says when days of its window are not final, as the Overview does', async () => {

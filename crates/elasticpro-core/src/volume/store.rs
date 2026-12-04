@@ -293,11 +293,14 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// Records an older version kept as final although their figures leave indices out are read
-    /// as not final, say why, and are written again by the next run; a whole final day, a day
-    /// whose indices went after its final read, and one with documents that carry no size stay final.
+    /// Records as collectors wrote them, read by the rule in force. A day 0.3.103 made final did not
+    /// record whether that read had every index (its `sizedWhole` is the last listing's): final with
+    /// its figures, said so, never taken for whole nor dropped — whatever its listing said, whole,
+    /// red, never sized, gone since. A day 0.3.103 left not final when its indices all went gets
+    /// the words of now and is written again. A day 0.3.104 made final by a whole read is plain
+    /// final; one it left not final stays as it is.
     #[test]
-    fn a_final_day_an_older_version_kept_short_is_read_as_not_final() {
+    fn records_of_an_older_version_are_read_by_the_rule_in_force() {
         let root = tmp("settle");
         let s = Store::new(root.join("volume"));
         let day = |k: &str, f: &dyn Fn(&mut Day)| {
@@ -308,41 +311,31 @@ mod tests {
         };
         let mut f = MonthFile::default();
         f.days.extend([
-            day("2026-10-01", &|d| d.unreadable_indices = 1),
-            day("2026-10-02", &|d| d.closed_indices = 1),
+            // 0.3.103, final.
+            day("2026-10-01", &|_| {}),
+            day("2026-10-02", &|d| { d.unreadable_indices = 1; d.sized_whole = false; }),
             day("2026-10-03", &|d| { d.pri_bytes = Some(0); d.total_bytes = Some(0); d.sized_whole = false; }),
-            day("2026-10-04", &|d| { d.unreadable_indices = 1; d.live = false; }),
-            day("2026-10-05", &|d| { d.is_final = false; d.live = false; d.error = Some("its indices went before the day was aggregated as final: the figures are the last ones measured".into()); }),
-            day("2026-10-06", &|_| {}),
-            day("2026-10-07", &|d| d.live = false),
+            day("2026-10-04", &|d| d.live = false),
+            day("2026-10-06", &|d| d.gone_indices = 1),
             day("2026-10-08", &|d| d.event_missing_docs = Some(3)),
-            day("2026-10-09", &|d| d.gone_indices = 1),
-            day("2026-10-10", &|d| { d.unreadable_indices = 1; d.sized_whole = false; }),
+            // 0.3.103, its indices all went before its final read.
+            day("2026-10-05", &|d| { d.is_final = false; d.live = false; d.error = Some("its indices went before the day was aggregated as final: the figures are the last ones measured".into()); }),
+            // 0.3.104.
+            day("2026-10-09", &|d| d.read_whole = true),
+            day("2026-10-10", &|d| { d.is_final = false; d.gone_before_final = 1; d.error = Some(super::super::deleted_before_final_note(Some((1, 2)))); }),
         ]);
         s.write_month("c", "2026-10", &f).unwrap();
         let got = s.read_month("c", "2026-10");
         let fin = |k: &str| got.days[k].is_final;
-        for k in ["2026-10-01", "2026-10-02", "2026-10-04"] {
-            assert!(!fin(k), "{k} leaves indices out: not final");
-            assert!(got.days[k].error.is_some(), "{k} says why");
-        }
-        assert!(got.days["2026-10-02"].error.as_deref().unwrap().contains("open the index"));
-        assert!(got.days["2026-10-04"].error.as_deref().unwrap().starts_with(super::super::DELETED_BEFORE_FINAL), "gone, and never read whole");
-        assert!(got.days["2026-10-05"].error.as_deref().unwrap().starts_with(super::super::DELETED_BEFORE_FINAL), "the words of now");
-        for k in ["2026-10-06", "2026-10-07", "2026-10-08", "2026-10-09"] {
-            assert!(fin(k) && got.days[k].error.is_none(), "{k} is final and whole");
-        }
-        // Read by a version before 0.3.89, which did not record whether every index was read:
-        // final with its figures, never taken for whole nor dropped (`Day::read_by_older`).
-        for k in ["2026-10-03", "2026-10-10"] {
+        for k in ["2026-10-01", "2026-10-02", "2026-10-03", "2026-10-04", "2026-10-06", "2026-10-08"] {
             assert!(fin(k) && got.days[k].read_by_older() && got.days[k].docs == Some(5), "{k} stays as it was: {:?}", got.days[k]);
             assert!(super::super::derive::day_notes(&got.days[k]).contains(&super::super::READ_BY_OLDER.to_string()), "{k} says so");
         }
-        assert_eq!(got.settled, vec!["2026-10-01", "2026-10-02", "2026-10-04", "2026-10-05"]);
-        // A not-final day that is still on the cluster is asked again.
-        let g = super::super::collect::DayGroup { indices: 2, open: 2, ..Default::default() };
-        assert!(super::super::collect::needs_search(&got.days["2026-10-01"], Some(&g), false));
-        assert_eq!(super::super::backfill::classify(Some(&got.days["2026-10-01"]), Some(&g), false), super::super::backfill::Kind::Fillable);
+        assert!(got.days["2026-10-05"].error.as_deref().unwrap().starts_with(super::super::DELETED_BEFORE_FINAL), "the words of now");
+        assert!(fin("2026-10-09") && !got.days["2026-10-09"].read_by_older());
+        assert!(!super::super::derive::day_notes(&got.days["2026-10-09"]).contains(&super::super::READ_BY_OLDER.to_string()));
+        assert_eq!(got.days["2026-10-10"], f.days["2026-10-10"]);
+        assert_eq!(got.settled, vec!["2026-10-05"]);
         // Written again, the record says it; a second read changes nothing.
         s.write_month("c", "2026-10", &got).unwrap();
         assert!(s.read_month("c", "2026-10").settled.is_empty());

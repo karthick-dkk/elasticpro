@@ -444,6 +444,47 @@ async fn copy_existing_history_sends_the_local_record_once_armed() {
     assert!(bulk.body.contains(&format!(r#""_id":"prod|{}""#, h::dash(h::yesterday()))), "{}", bulk.body);
 }
 
+/// A day 0.3.103 sent as not final in its old words ("its indices went before…") is settled on
+/// read-back and written back once — only from a full read. The Monthly views read without the
+/// sources (`light`); a document written back from that read would replace the stored one with
+/// no sources at all.
+#[tokio::test]
+async fn a_settled_day_is_written_back_only_from_a_full_read_and_keeps_its_sources() {
+    let dir = TempDir::new("hist-settle");
+    let old = h::today() - chrono::Duration::days(40);
+    let mut doc = h::volume_doc("prod", old, 7);
+    doc["final"] = json!(false);
+    doc["error"] = json!("its indices went before the day was aggregated as final: the figures are the last ones measured");
+    doc["sources"] = json!({ "linux": { "indices": 2, "priBytes": 70, "totalBytes": 140, "docs": 7, "eventBytes": 21, "subBytes": null } });
+    let store = h::store(h::fake_with(vec![doc])).await;
+    let prod = h::cluster().await;
+    let c = core(&dir);
+    let s = h::admin(&c).await;
+    h::prime(&c, &s, &prod.url(), true).await;
+    h::configure(&c, &s, &store.url()).await;
+    h::arm(&c, &s).await;
+
+    // The month views: a light read settles the day in what it shows, and writes nothing.
+    let monthly = c.handle(json!({ "type": "VOLUME_MONTHLY", "session": &s, "clusterId": "prod", "months": 3 })).await;
+    assert_eq!(monthly["history"]["reachable"], json!(true), "{monthly}");
+    let all = c.handle(json!({ "type": "VOLUME_MONTHLY_ALL", "session": &s, "months": 3 })).await;
+    assert_eq!(all["history"]["reachable"], json!(true), "{all}");
+    assert!(store.hits().iter().any(|x| x.path.contains("/_search") && x.body.contains("excludes")), "the month views read light");
+    assert_eq!(get(&c, &s).await["status"]["queue"], json!(0), "nothing written back from a read without the sources");
+
+    // Daily reads it whole: written back once, sources and all, in the words of 0.3.104.
+    let daily = c.handle(json!({ "type": "VOLUME_DAILY", "session": &s, "clusterId": "prod", "days": 60, "avgDays": 3 })).await;
+    let row = daily["days"].as_array().unwrap().iter().find(|r| r["day"] == json!(h::dash(old))).cloned().unwrap_or_else(|| panic!("{daily}"));
+    assert!(row["error"].as_str().unwrap().starts_with("not final: indices deleted before the final read"), "{row}");
+    assert_eq!(get(&c, &s).await["status"]["queue"], json!(1));
+    let tick = c.history_tick().await;
+    assert_eq!(tick["written"], json!(1), "{tick}");
+    let bulk = store.hits().into_iter().find(|x| x.path == "/_bulk").expect("a bulk");
+    let line: Value = bulk.body.lines().nth(1).map(|l| serde_json::from_str(l).unwrap()).unwrap();
+    assert_eq!(line["sources"]["linux"]["docs"], json!(7), "the stored sources stay: {line}");
+    assert_eq!(line["final"], json!(false));
+}
+
 #[tokio::test]
 async fn the_delay_sink_can_write_to_the_history_store_instead_of_a_cluster() {
     let dir = TempDir::new("hist-delay");

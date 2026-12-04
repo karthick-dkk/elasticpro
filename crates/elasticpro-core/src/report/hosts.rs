@@ -27,7 +27,7 @@ use super::xlsx::{Cell, StreamBook};
 use crate::http::EsRequest;
 use crate::volume::collect::{self, Indices};
 use crate::volume::schedule::{day_key, final_from, parse_day};
-use crate::volume::{Reach, VolumeSettings};
+use crate::volume::{Reach, Short, VolumeSettings};
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -844,7 +844,7 @@ pub struct Shown {
     /// When the row's day was read, and whether it is final (`header_final`): when not, why.
     pub read_at: i64,
     pub is_final: bool,
-    pub not_final: Option<String>,
+    pub not_final: Option<NotFinal>,
 }
 
 impl Shown {
@@ -855,7 +855,7 @@ impl Shown {
             n.push("incomplete".into());
         }
         if !self.is_final {
-            n.push(format!("not final: {}", self.not_final.clone().unwrap_or_else(|| format!("read {}", about::utc(self.read_at)))));
+            n.push(format!("not final: {}", self.not_final.as_ref().map_or_else(|| format!("read {}", about::utc(self.read_at)), NotFinal::words)));
         }
         let r = &self.row;
         if r.event_bytes.is_some() && r.event_missing > 0 {
@@ -882,12 +882,56 @@ pub fn header_final(h: &DayHeader) -> bool {
     header_not_final(h).is_none()
 }
 
-/// Why a day file is not final, in words — `None` when it is (`header_final`).
-pub fn header_not_final(h: &DayHeader) -> Option<String> {
-    if !parse_day(&h.day).is_some_and(|d| h.started_at >= final_from(d)) {
-        return Some(format!("read {}", about::utc(h.started_at)));
+/// Why a day file is not final (`header_not_final`): read too soon after the day ended, or its
+/// read fell short by the daily record's rule — said apart, so each is worded for what it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotFinal {
+    /// Its collection began less than 24 hours after the day ended (when): read once more later.
+    Early(i64),
+    /// Its read did not reach every index of the day (`Reach::short_of`): why.
+    Short(Short, String),
+}
+
+impl NotFinal {
+    /// In words: when it was read, or why its read fell short.
+    pub fn words(&self) -> String {
+        match self {
+            NotFinal::Early(at) => format!("read {}", about::utc(*at)),
+            NotFinal::Short(_, why) => why.clone(),
+        }
     }
-    h.reach.short_of().map(|(_, why)| why)
+
+    /// Why its read fell short; `None` when it was only read too soon.
+    pub fn why(&self) -> Option<&str> {
+        match self {
+            NotFinal::Early(_) => None,
+            NotFinal::Short(_, why) => Some(why),
+        }
+    }
+
+    /// `notFinalCause` in the replies: `early`, `gone` (never final: indices deleted before the
+    /// final read), `closed`, `unreadable` (read once more when they can be read).
+    pub fn cause(&self) -> &'static str {
+        match self {
+            NotFinal::Early(_) => "early",
+            NotFinal::Short(Short::GoneBeforeFinal, _) => "gone",
+            NotFinal::Short(Short::Closed, _) => "closed",
+            NotFinal::Short(Short::Unreadable, _) => "unreadable",
+        }
+    }
+
+    /// Nothing read later can make the day final: what it lacks was deleted.
+    pub fn never_clears(&self) -> bool {
+        matches!(self, NotFinal::Short(Short::GoneBeforeFinal, _))
+    }
+}
+
+/// Why a day file is not final — `None` when it is (`header_final`).
+pub fn header_not_final(h: &DayHeader) -> Option<NotFinal> {
+    if !parse_day(&h.day).is_some_and(|d| h.started_at >= final_from(d)) {
+        return Some(NotFinal::Early(h.started_at));
+    }
+    h.reach.short_of().map(|(s, why)| NotFinal::Short(s, why))
 }
 
 /// One day of a period as a cluster holds it.
@@ -898,7 +942,7 @@ pub struct DayFlag {
     pub cp: Option<Checkpoint>,
     pub is_final: bool,
     /// Why a held day is not final (`header_not_final`).
-    pub not_final: Option<String>,
+    pub not_final: Option<NotFinal>,
     /// The fields its mapping did not have, as the file's header says it.
     pub unresolved: Vec<String>,
 }
@@ -1075,9 +1119,9 @@ fn day_note(f: &DayFlag) -> String {
 
 /// Why a held day is not final, in words: its read's reason, else when it was read.
 fn not_final_words(f: &DayFlag, e: &DayEnd) -> String {
-    match &f.not_final {
-        Some(w) if !w.starts_with("read ") => w.clone(),
-        _ => format!("read {}", about::utc(e.collected_at)),
+    match f.not_final.as_ref().and_then(NotFinal::why) {
+        Some(why) => why.to_string(),
+        None => format!("read {}", about::utc(e.collected_at)),
     }
 }
 
@@ -1478,7 +1522,9 @@ pub fn query(c: &ClusterHosts, cfg: &HostsConfig, p: &Period, q: &str, sort: Opt
                 "subMissingDocs": s.row.sub_missing, "clientId": s.client, "branch": s.branch,
                 // The ClientID / branch shown is the report's fill, not the documents' own.
                 "clientIdFilled": s.client_filled, "branchFilled": s.branch_filled,
-                "meta": meta, "incomplete": s.incomplete, "final": s.is_final, "notFinalWhy": s.not_final, "readAt": s.read_at })
+                "meta": meta, "incomplete": s.incomplete, "final": s.is_final,
+                "notFinalWhy": s.not_final.as_ref().and_then(NotFinal::why), "notFinalCause": s.not_final.as_ref().map(NotFinal::cause),
+                "readAt": s.read_at })
     }).collect();
     let (mut incomplete_days, mut not_in_mapping): (Vec<String>, Vec<String>) = (vec![], vec![]);
     let days: Vec<Value> = day_flags(c, p).into_iter().map(|f| match f.end {
@@ -1487,7 +1533,8 @@ pub fn query(c: &ClusterHosts, cfg: &HostsConfig, p: &Period, q: &str, sort: Opt
                 incomplete_days.push(f.day.clone());
             }
             json!({ "day": f.day, "held": true, "incomplete": e.incomplete, "rows": e.rows, "notes": e.notes, "failed": null,
-                    "final": f.is_final, "notFinalWhy": f.not_final, "readAt": e.collected_at })
+                    "final": f.is_final, "notFinalWhy": f.not_final.as_ref().and_then(NotFinal::why),
+                    "notFinalCause": f.not_final.as_ref().map(NotFinal::cause), "readAt": e.collected_at })
         }
         None => json!({ "day": f.day, "held": false, "incomplete": false, "rows": null, "notes": [], "final": false, "readAt": null,
                         "failed": f.cp.as_ref().and_then(|c| c.failed.clone()), "collecting": f.cp.is_some_and(|c| c.failed.is_none()) }),
@@ -1744,9 +1791,9 @@ mod tests {
         ] {
             let h = short(reach);
             assert!(!header_final(&h), "{reach:?}");
-            assert!(header_not_final(&h).unwrap().starts_with(why), "{:?}", header_not_final(&h));
+            assert!(header_not_final(&h).unwrap().words().starts_with(why), "{:?}", header_not_final(&h));
             // The same words as the daily record's for the same reach.
-            assert_eq!(header_not_final(&h).map(|w| w.split(';').next().unwrap().to_string()),
+            assert_eq!(header_not_final(&h).map(|w| w.words().split(';').next().unwrap().to_string()),
                        reach.short_of().map(|(_, w)| w.split(';').next().unwrap().to_string()));
         }
         let root = std::env::temp_dir().join(format!("ep-hosts-short-{}-{}", std::process::id(), rand::random::<u32>()));
@@ -1758,7 +1805,8 @@ mod tests {
         let p = Period { from: "2026-11-01".into(), to: "2026-11-01".into(), label: "x".into(), hour: None };
         let flags = day_flags(&c, &p);
         let f = &flags[0];
-        assert!(!f.is_final && f.not_final.as_deref().unwrap().starts_with("1 of its 2 indices closed"));
+        assert!(!f.is_final && f.not_final.as_ref().unwrap().words().starts_with("1 of its 2 indices closed"));
+        assert_eq!(f.not_final.as_ref().map(NotFinal::cause), Some("closed"));
         assert!(day_note(f).starts_with("not final: 1 of its 2 indices closed"), "{}", day_note(f));
         std::fs::remove_dir_all(root).ok();
     }

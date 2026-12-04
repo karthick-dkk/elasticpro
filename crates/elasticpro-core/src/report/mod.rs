@@ -89,6 +89,9 @@ pub struct Reports {
     /// Held day files that are final, or cannot be read again without losing what they hold
     /// (cluster, day): not looked into again. In memory.
     pub(crate) hosts_settled: parking_lot::Mutex<std::collections::HashSet<(String, String)>>,
+    /// Held day files not final for a cause that can clear (an index closed or red now): not read
+    /// once more before this time (epoch ms), so the older days get their turn. In memory.
+    pub(crate) hosts_waiting: parking_lot::Mutex<std::collections::HashMap<(String, String), i64>>,
     /// The waits before a failed page is asked again (2 s, 10 s, 30 s); the tests shorten them.
     pub(crate) backoff_ms: parking_lot::Mutex<[u64; 3]>,
     /// The hosts job watchdog in ms instead of `UI_REPORT_HOSTS_MAX_MINUTES` (the tests).
@@ -201,6 +204,7 @@ impl Reports {
                           // (only the process that runs it reads them back).
                           hosts_attempts: parking_lot::Mutex::new(tries),
                           hosts_deferrals: Default::default(), hosts_quiet: Default::default(), hosts_settled: Default::default(),
+                          hosts_waiting: Default::default(),
                           backoff_ms: parking_lot::Mutex::new([2_000, 10_000, 30_000]), watchdog_ms: Default::default() };
         if !failed.is_empty() {
             tracing::warn!(jobs = failed.len(), "volume report: jobs running when the core stopped were marked failed");
