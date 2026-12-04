@@ -20,7 +20,7 @@ import { tableSort } from '../lib/table-sort.js';
 import { readPrefs, writePrefs, resolveColumns, visibleColumns, setColumnShown, moveColumn, moveColumnBy,
          renameColumn, resetColumns, MAX_NAME, detailItems, detailShown, setDetailShown } from '../core/cluster-view.js';
 import { nodeRoles, roleKind, taskSummary, slmForRepo,
-         repoSizeFromCache, healthCounts } from '../core/cluster-detail.js';
+         repoSizeFromCache, healthCounts, shardAllocation } from '../core/cluster-detail.js';
 import { privilegeHint } from '../core/es-tasks.js';
 import { restoreSnapshotDialog } from '../ui/snapshot-dialogs.js';
 import { rowMenu, popover, ICON, toast } from '../ui/menu.js';
@@ -65,8 +65,9 @@ export const SORTS = {
   disk:     { label: 'Disk used %',   get: (r) => (r.d.disk && isFinite(r.d.disk.percent) ? r.d.disk.percent : null) },
   diskFree: { label: 'Disk free',     get: (r) => (r.d.disk && isFinite(r.d.disk.total) ? (r.d.disk.total || 0) - (r.d.disk.used || 0) : null) },
   nodes:    { label: 'Nodes',         get: (r) => (r.d.health && isFinite(r.d.health.number_of_nodes) ? r.d.health.number_of_nodes : null) },
-  shards:   { label: 'Shards',        get: (r) => (r.d.health && isFinite(r.d.health.active_shards) ? r.d.health.active_shards : null) },
-  unassign: { label: 'Unassigned',    get: (r) => (r.d.health && isFinite(r.d.health.unassigned_shards) ? r.d.health.unassigned_shards : null) },
+  // The one shard split (core/cluster-detail.js shardAllocation): every shard, as the cards count them.
+  shards:   { label: 'Shards',        get: (r) => { const a = shardAllocation(r.d.health); return a ? a.total : null; } },
+  unassign: { label: 'Unassigned',    get: (r) => { const a = shardAllocation(r.d.health); return a ? a.unassigned : null; } },
   version:  { label: 'Version',       get: (r) => versionKey(r) },
   jdk:      { label: 'JDK',           get: (r) => { const j = jvmSummary(r.d.nodes).text; return j === 'unknown' ? null : j; } },
   snapshot: { label: 'Last snapshot', get: (r) => { const s = lastSnapshotOf(r.d); return s ? s.start : null; } },
@@ -578,8 +579,9 @@ function healthFlag(r) {
     const err = (r.cl && r.cl.lastError && r.cl.lastError.message) || '';
     title = `${err ? `${why}: ${err}` : why} \u2014 see Alerts`;
   } else if (st === 'yellow' || st === 'red') {
-    const un = d.health ? d.health.unassigned_shards : null;
-    title = isFinite(un) && un > 0 ? `${un} unassigned shard${un === 1 ? '' : 's'}` : '';
+    const a = shardAllocation(d.health);
+    const un = a ? a.unassigned : null;
+    title = un > 0 ? `${un} unassigned shard${un === 1 ? '' : 's'}` : '';
   }
   const word = st === 'loading' ? 'loading' : st === 'unreachable' ? 'Unreachable' : st[0].toUpperCase() + st.slice(1);
   return h(`span.pill.${HEALTH_PILL[st]}.cl-health`, { title: title || null, 'aria-label': title ? `${word}: ${title}` : null },

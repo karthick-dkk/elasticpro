@@ -17,6 +17,8 @@ for (const k of ['window', 'document', 'Node', 'Element', 'HTMLElement', 'Event'
 const at = (p) => import(pathToFileURL(path.join(ROOT, p)).href);
 const NS = await at('ui/js/pages/shards.js');
 const RO = await at('ui/js/reports/overview.js');
+const CO = await at('ui/js/pages/overview.js');
+const PS = await at('ui/js/play/status.js');
 
 /* ---- 1. an address that names a cluster is obeyed on arrival, and an unknown one is said ---- */
 
@@ -100,4 +102,42 @@ test('Top 10: the card says which days it compares', () => {
   const line = RO.daysUsedLine(items);
   assert.match(line, /16–22 Nov against 9–15 Nov/);
   assert.match(line, /23 Nov left out/);
+});
+
+/* ---- 3. one shard split: cluster health's (core/cluster-detail.js shardAllocation) everywhere ---- */
+
+const CD = await at('ui/js/core/cluster-detail.js');
+const HEALTH = { status: 'yellow', active_shards: 100, relocating_shards: 1, initializing_shards: 2, unassigned_shards: 3, active_shards_percent_as_number: 95.2 };
+
+test("Nodes & shards' allocation card reads cluster health's split, not the shard listing's", () => {
+  const a = CD.shardAllocation(HEALTH);
+  // Listing not read yet (no rows): the card still has health's figures, initialising counted.
+  const m = NS.shardMix([], { health: HEALTH });
+  assert.equal(m.total, a.total, 'the whole is active + initialising + unassigned (105), not active + unassigned');
+  assert.deepEqual([m.assigned, m.moving, m.unassigned], [a.assigned, a.moving, a.unassigned]);
+  // A listing of 4 rows does not replace the cluster's own count.
+  const rows = [{ state: 'STARTED' }, { state: 'STARTED' }, { state: 'STARTED' }, { state: 'UNASSIGNED' }];
+  assert.equal(NS.shardMix(rows, { health: HEALTH }).total, a.total);
+});
+
+test('Nodes & shards: health not read yet says "not read yet", never "all assigned" beside zero tiles', () => {
+  const m = NS.shardMix([], {});
+  assert.equal(m.known, false);
+  assert.match(m.sub, /not read yet/);
+  assert.ok(!/all assigned/.test(m.sub));
+  const calm = NS.shardMix([], { health: { status: 'green', active_shards: 102, relocating_shards: 0, initializing_shards: 0, unassigned_shards: 0 } });
+  assert.equal(calm.sub, 'all assigned');
+  assert.equal(calm.assigned, 102);
+});
+
+test('the Clusters list sorts "Shards" by the same whole as every card, and Play counts the same unassigned', () => {
+  const a = CD.shardAllocation(HEALTH);
+  const r = { c: { id: 'x', name: 'x' }, d: { health: HEALTH }, cl: null };
+  assert.equal(CO.SORTS.shards.get(r), a.total, 'all shards, initialising and unassigned too: not active_shards alone');
+  assert.equal(CO.SORTS.unassign.get(r), a.unassigned);
+  assert.equal(CO.SORTS.shards.get({ c: { id: 'y' }, d: {}, cl: null }), null, 'not read is unknown, not 0');
+  const red = { ...HEALTH, status: 'red' };
+  const st = PS.clusterStatus({ id: 'x', name: 'x' }, { health: red, nodes: [] }, {});
+  const p = st.problems.find((q) => q.family === 'health');
+  assert.ok(p && p.why.startsWith(`${a.unassigned} shards have no node`), JSON.stringify(p));
 });

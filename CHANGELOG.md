@@ -23,7 +23,7 @@
   - A cluster without 14 complete days is not ranked, and is named under the list with how many days it has.
   - Disk lasts stays as a By cluster column and on Capacity.
 - **One definition each.**
-  - Shard split: assigned, moving (relocating or initialising) and unassigned, the same words everywhere. The total counts a relocating shard once.
+  - Shard split: assigned, moving (relocating or initialising) and unassigned, from cluster health, the same figures and words on Nodes & shards, the Clusters hover view, the Clusters list's Shards and Unassigned sorts, and Play. The total is active + initialising + unassigned, so a relocating shard is counted once. Before health is read, the card says "not read yet", never 0. The shard listing gives the unassigned reasons, and says how many shards it lists when that differs from the cluster's count.
   - Node heap level: amber from 75 %, red from 85 %, the same line as the High alert.
   - Disk: the cluster's disk and the fullest node are named apart.
 

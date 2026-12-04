@@ -44,14 +44,14 @@ import { trackTask, shardMovePoll, allocationPoll } from '../ui/tasks.js';
 import { ensureWrites, writesAllowed, roleMayWrite, onWritesChange } from '../core/writes.js';
 import { splitGauge, ringGauge, STATUS } from '../lib/charts.js';
 import { takeFocus, revealFocus } from '../core/focus.js';
-import { shardSplit, visibleShards, loadPercent, coresByNode, queueSizes,
+import { visibleShards, loadPercent, coresByNode, queueSizes,
          unassignedByReason, allocationSetting, ALLOCATION_VALUES, ALLOCATION_MEANING,
          diskUse, danglingAnswer, danglingProblem } from '../core/nodes-shards.js';
 import { nodeRates, pressureState, recordReading, readingCount, PERPETUAL } from '../core/node-rates.js';
 import { explainInWords, explainBody } from '../core/shard-fixes.js';
 import { withFreshReads } from '../core/es.js';
 import { nodeFreeBytes, isDataNode } from '../core/cluster-boxes.js';
-import { nodeRoles } from '../core/cluster-detail.js';
+import { nodeRoles, shardAllocation } from '../core/cluster-detail.js';
 import { floodStage } from '../core/disk-balance.js';
 import { clusterKind } from '../core/cluster-kind.js';
 import { openClusterAlerts } from '../core/alert-goto.js';
@@ -789,12 +789,13 @@ function panel(c, d, all, raw, idx) {
   const tasksBody = loadBody(c);
   const counts = {
     nodes: num(nodes.length),
-    shards: mix.total ? `${num(mix.total)}${mix.split.unassigned ? ` · ${num(mix.split.unassigned)} unassigned` : ''}` : '–',
+    // The tab counts the rows its table lists; the unassigned figure is the one split's.
+    shards: Array.isArray(raw) ? `${num(all.length)}${mix.unassigned ? ` · ${num(mix.unassigned)} unassigned` : ''}` : '–',
     indices: idx ? num(idx.length) : '–',
     tasks: tasksBody ? num(tasksBody.count) : '–',
   };
   const strip = keptBox(`tabs:${c.id}`, 'div.ns-tabs', { role: 'tablist', 'aria-label': 'Tables' }, TABS.map((t) =>
-    built.get(`tab:${t.id}`, `${tab === t.id}|${counts[t.id]}|${t.id === 'shards' && mix.split.unassigned ? 1 : 0}`, () => h('button.ns-tab', {
+    built.get(`tab:${t.id}`, `${tab === t.id}|${counts[t.id]}|${t.id === 'shards' && mix.unassigned ? 1 : 0}`, () => h('button.ns-tab', {
       type: 'button', role: 'tab', id: `ns-tab-${t.id}`, 'aria-selected': String(tab === t.id), 'aria-controls': 'ns-panel-body',
       tabIndex: tab === t.id ? 0 : -1, dataset: { tab: t.id },
       onclick: () => setTab(t.id),
@@ -803,7 +804,7 @@ function panel(c, d, all, raw, idx) {
         const to = e.key === 'ArrowRight' ? TABS[(i + 1) % TABS.length] : e.key === 'ArrowLeft' ? TABS[(i + TABS.length - 1) % TABS.length] : null;
         if (to) { e.preventDefault(); setTab(to.id); }
       },
-    }, t.label, h(`span.ns-tab-n${t.id === 'shards' && mix.split.unassigned ? '.bad' : ''}`, counts[t.id])))));
+    }, t.label, h(`span.ns-tab-n${t.id === 'shards' && mix.unassigned ? '.bad' : ''}`, counts[t.id])))));
   // The Nodes tab's body is the place a link to the nodes lands (data-focus="nodes"), drawn or not yet.
   const body = tab === 'nodes' ? (nodes.length ? nodesBody(c, d) : focusable(h('div.ns-nodes', empty(d.nodes ? 'The cluster did not return a node list.' : 'The node list has not been read yet')), 'nodes'))
     : tab === 'shards' ? shardsCard(c, d, all, raw)
@@ -1074,20 +1075,20 @@ function roleTitle(letters) {
 /* ------------------------------- shard allocation ------------------------------- */
 
 /**
- * Where the shards stand: one population divided (core/nodes-shards.js shardSplit).
- * `_cat/shards` is the detail; `_cluster/health` is the cluster's own count. The rows we
- * have come first, the health count when the listing was refused. Hidden indices count:
- * this is the cluster's truth, not the table's filter.
+ * Where the shards stand: THE split, cluster health's (core/cluster-detail.js shardAllocation) —
+ * the one the Clusters hover view, the Clusters list and Play read. `_cat/shards` (`all`) is the
+ * detail only: the unassigned reasons and the Shards tab. Health not read yet: `known: false` and
+ * "not read yet", never 0 and never "all assigned".
+ *   { known, assigned, moving, unassigned, total, sub }
  */
-function shardMix(all, d) {
-  const h2 = d.health || {};
-  const split = shardSplit(all);
-  const total = split.total || (Number(h2.active_shards) || 0) + (Number(h2.unassigned_shards) || 0);
+export function shardMix(all, d) {
+  const a = shardAllocation(d && d.health);
+  if (!a) return { known: false, assigned: null, moving: null, unassigned: null, total: null, sub: 'not read yet' };
   // The one wording (core/cluster-boxes.js shardCard says the same): assigned, moving, unassigned.
-  const sub = !total ? 'nothing reported'
-    : split.unassigned ? `${num(split.unassigned)} unassigned`
-    : split.moving ? `all assigned · ${num(split.moving)} moving` : 'all assigned';
-  return { split, total, sub };
+  const sub = !a.total ? 'no shards'
+    : a.unassigned ? `${num(a.unassigned)} unassigned`
+    : a.moving ? `all assigned · ${num(a.moving)} moving` : 'all assigned';
+  return { known: true, assigned: a.assigned, moving: a.moving, unassigned: a.unassigned, total: a.total, sub };
 }
 
 /** The Shard allocation and Query pressure cards are the compact kind (app.css .ns-compact): tighter, smaller figures. */
@@ -1105,35 +1106,40 @@ const ALLOC_LABEL = { all: 'on', primaries: 'primaries only', new_primaries: 'ne
  */
 function allocationCard(c, all, d) {
   const mix = shardMix(all, d);
-  const split = mix.split;
   const segments = [
-    { key: 'started', label: 'assigned', value: split.started, color: STATUS.good },
-    { key: 'moving', label: 'moving', value: split.moving, color: 'var(--chart-info)' },
-    { key: 'unassigned', label: 'unassigned', value: split.unassigned, color: STATUS.critical },
+    { key: 'started', label: 'assigned', value: mix.assigned, color: STATUS.good },
+    { key: 'moving', label: 'moving', value: mix.moving, color: 'var(--chart-info)' },
+    { key: 'unassigned', label: 'unassigned', value: mix.unassigned, color: STATUS.critical },
   ];
   const reasons = unassignedByReason(all);
-  const reasonWords = reasons.map((r) => `${r.reason.replace(/_/g, ' ').toLowerCase()} ${num(r.count)}`).join(' · ');
+  // The reasons come from the shard listing; when it is not read, lists none, or lists fewer
+  // unassigned shards than the cluster counts, say so rather than let the two counts look like one.
+  const listed = reasons.reduce((n, r) => n + r.count, 0);
+  const reasonWords = !reasons.length ? 'reasons not listed yet (the shard listing)'
+    : `${listed !== mix.unassigned ? `${num(listed)} listed: ` : ''}${reasons.map((r) => `${r.reason.replace(/_/g, ' ').toLowerCase()} ${num(r.count)}`).join(' · ')}`;
   // The shards each node holds are the node table's Shards column (one place).
 
-  const body = !mix.total
-    ? h('div.muted', { style: { fontSize: '11.5px' } }, 'No shard listing and no health count — unknown, not zero.')
-    : h('div',
+  const body = !mix.known
+    ? h('div.muted.ns-alloc-unread', { style: { fontSize: '11.5px' } }, 'Cluster health not read yet: assigned, moving and unassigned are not known, not zero.')
+    : !mix.total
+      ? h('div.muted', { style: { fontSize: '11.5px' } }, 'The cluster reports no shards.')
+      : h('div',
         h('div.ns-alloc',
           // Compact (0.3.71): 120 wide (60 % of the 200 it was), stroke 12, a 20 px figure; the
           // "N of M shards assigned" line under the gauge, which is too narrow to hold it.
           splitGauge(segments, { total: mix.total, format: (v) => num(v), half: true, width: 120, stroke: 12, legend: false,
-            centreLabel: 'shards', centre: { big: sharePct(split.started, mix.total), bigPx: 20, smallBelow: true,
-              small: `${num(split.started)} of ${num(mix.total)} shards assigned` } }),
+            centreLabel: 'shards', centre: { big: sharePct(mix.assigned, mix.total), bigPx: 20, smallBelow: true,
+              small: `${num(mix.assigned)} of ${num(mix.total)} shards assigned` } }),
           h('div.ns-alloc-tiles',
-            edgeTile(num(split.started), 'assigned', { edge: STATUS.good, title: `${num(split.started)} shards started` }),
-            edgeTile(num(split.moving), 'moving', { edge: 'var(--chart-info)', title: split.moving ? `${num(split.moving)} relocating or initialising` : 'no shard is relocating or initialising',
-              extra: split.moving ? null : h('span', 'none') }),
-            edgeTile(num(split.unassigned), 'unassigned', { edge: STATUS.critical, alert: split.unassigned > 0,
-              title: split.unassigned ? `unassigned, by reason: ${reasonWords}` : 'every shard is placed',
-              extra: split.unassigned ? [h('span', reasonWords),
+            edgeTile(num(mix.assigned), 'assigned', { edge: STATUS.good, title: `${num(mix.assigned)} shards assigned and settled (cluster health)` }),
+            edgeTile(num(mix.moving), 'moving', { edge: 'var(--chart-info)', title: mix.moving ? `${num(mix.moving)} relocating or initialising` : 'no shard is relocating or initialising',
+              extra: mix.moving ? null : h('span', 'none') }),
+            edgeTile(num(mix.unassigned), 'unassigned', { edge: STATUS.critical, alert: mix.unassigned > 0,
+              title: mix.unassigned ? `unassigned, by reason: ${reasonWords}` : 'every shard is placed',
+              extra: mix.unassigned ? [h('span', reasonWords),
                 h('button.btn.sm.ghost', { title: 'Show only the unassigned shards, in the Shards tab below', onclick: () => { showUnassigned(); draw(); } }, 'show')] : null }))));
 
-  return snug(card('Shard allocation', mix.total ? `${num(mix.total)} shards · ${mix.sub}` : mix.sub, body, [allocationControl(c)]));
+  return snug(card('Shard allocation', mix.known && mix.total ? `${num(mix.total)} shards · ${mix.sub}` : mix.sub, body, [allocationControl(c)]));
 }
 
 /**

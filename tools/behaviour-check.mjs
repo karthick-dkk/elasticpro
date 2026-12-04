@@ -456,16 +456,17 @@ await go('shards');
         `allocation: the chart is not the 120 px half-circle gauge (${gauge && gauge.getAttribute('style')})`);
       ok(!!gauge && [...gauge.querySelectorAll('path')].every((p) => p.getAttribute('stroke-width') === '12'), 'allocation: the gauge stroke is not 12');
       ok(ac.classList.contains('ns-compact') && !!ac.querySelector('.split-gauge-small'), 'allocation: the card is not the compact kind, or the assigned line is not under the gauge');
-      ok(!!gauge && [...gauge.querySelectorAll('path title')].map((t) => t.textContent).join('|') === 'assigned: 3|unassigned: 1',
+      // The one split, cluster health's (core/cluster-detail.js shardAllocation): the mock reports 40 active, 2 unassigned.
+      ok(!!gauge && [...gauge.querySelectorAll('path title')].map((t) => t.textContent).join('|') === 'assigned: 40|unassigned: 2',
         `allocation: the gauge's segments are ${gauge ? [...gauge.querySelectorAll('path title')].map((t) => t.textContent).join('|') : 'absent'}`);
-      ok(/75%/.test(ac.querySelector('.split-gauge.half').textContent) && /3 of 4 shards assigned/.test(ac.querySelector('.split-gauge.half').textContent),
+      ok(/95%/.test(ac.querySelector('.split-gauge.half').textContent) && /40 of 42 shards assigned/.test(ac.querySelector('.split-gauge.half').textContent),
         `allocation: the centre text is not the assigned share (${ac.querySelector('.split-gauge.half').textContent.trim()})`);
       ok(!ac.querySelector('.split-donut'), 'allocation: the donut is still drawn beside the gauge');
       const tiles = [...ac.querySelectorAll('.ns-alloc-tiles .edge-tile')];
       const tileText = tiles.map((t) => `${t.querySelector('.v').textContent}:${t.querySelector('.k span').textContent}`);
-      ok(JSON.stringify(tileText) === JSON.stringify(['3:assigned', '0:moving', '1:unassigned']), `allocation: the tiles read ${tileText.join(' | ')}`);
+      ok(JSON.stringify(tileText) === JSON.stringify(['40:assigned', '0:moving', '2:unassigned']), `allocation: the tiles read ${tileText.join(' | ')}`);
       ok(tiles.length === 3 && tiles.every((t) => /border-left-color/.test(t.getAttribute('style') || '')), 'allocation: a tile has no colour edge');
-      ok(tiles[2] && /node left 1/.test(tiles[2].textContent), `allocation: the unassigned tile does not name the reason (${tiles[2] && tiles[2].textContent})`);
+      ok(tiles[2] && /1 listed: node left 1/.test(tiles[2].textContent), `allocation: the unassigned tile does not name the reason (${tiles[2] && tiles[2].textContent})`);
       ok(!ac.querySelector('.split-legend'), 'allocation: the small legend is drawn as well as the tiles — two pictures of one fact');
       // The donut and the three tiles, nothing else (the per-node bars were cut by the owner).
       ok(!ac.querySelector('.ns-pernode') && !ac.querySelector('.body .bar-mini'), 'allocation: the per-node bars are still drawn');

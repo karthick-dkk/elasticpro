@@ -9,7 +9,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(import.meta.dirname, '../..');
-const { shardSplit, isHiddenIndex, wantsHidden, visibleShards, USAGE_THRESHOLDS, usageLevel, loadPercent, coresByNode,
+const { isHiddenIndex, wantsHidden, visibleShards, USAGE_THRESHOLDS, usageLevel, loadPercent, coresByNode,
   diskUse, danglingAnswer, danglingProblem } =
   await import(pathToFileURL(path.join(ROOT, 'ui/js/core/nodes-shards.js')).href);
 
@@ -22,17 +22,6 @@ const rows = [
   { index: '.kibana_1', state: 'STARTED' },
   { index: '.security-7', state: 'STARTED' },
 ];
-
-test('shardSplit counts the three parts and the total, whatever the case of the state', () => {
-  assert.deepEqual(shardSplit(rows), { started: 4, moving: 2, unassigned: 1, total: 7 });
-  assert.deepEqual(shardSplit([]), { started: 0, moving: 0, unassigned: 0, total: 0 });
-  assert.deepEqual(shardSplit(null), { started: 0, moving: 0, unassigned: 0, total: 0 });
-});
-
-test('a state outside the three is in the total and in no part', () => {
-  const s = shardSplit([{ state: 'STARTED' }, { state: 'CLOSED' }]);
-  assert.deepEqual(s, { started: 1, moving: 0, unassigned: 0, total: 2 });
-});
 
 test('hidden indices are the ones whose name starts with "."', () => {
   assert.equal(isHiddenIndex('.kibana_1'), true);

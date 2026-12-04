@@ -14,25 +14,8 @@ import { HEAP_HIGH_PERCENT } from './alert-rules.js';
 
 /* --------------------------------- shards --------------------------------- */
 
-/** The states in which a shard is assigned but not settled. */
-const MOVING = new Set(['RELOCATING', 'INITIALIZING']);
-
-/**
- * One population divided. `rows` are normalised shards (state upper-case); the counts add up
- * to `total` only when every state is one of the three — a shard in some other state is in
- * the total and in none of the parts, which is what the bar then shows as a gap.
- */
-export function shardSplit(rows) {
-  const out = { started: 0, moving: 0, unassigned: 0, total: 0 };
-  for (const x of rows || []) {
-    const st = String(x.state || '').toUpperCase();
-    out.total++;
-    if (st === 'STARTED') out.started++;
-    else if (MOVING.has(st)) out.moving++;
-    else if (st === 'UNASSIGNED') out.unassigned++;
-  }
-  return out;
-}
+// The shard split (assigned / moving / unassigned) is core/cluster-detail.js shardAllocation, from
+// cluster health: one definition for every card. The listing below gives only the detail.
 
 /**
  * The unassigned shards by the reason Elasticsearch recorded (`unassigned.reason`), most
