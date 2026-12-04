@@ -398,11 +398,12 @@ export function unreachableLines(list) {
     const since = num(x.unreachableSince);
     const skipped = (Array.isArray(x.skipped) ? x.skipped : []).map((jobId) => {
       const job = ((list && list.jobs) || []).find((j) => j.id === jobId) || null;
-      // The newest run of the job that left this cluster out since it went down.
+      // The newest run of the job that left this cluster out in this outage: the core's one rule
+      // (`run.saidOnCard`, jobs::said_on_card), the same that hides its error under the job.
       let at = null;
       for (const r of runs) {
-        if (!r || r.jobId !== jobId || !Array.isArray(r.unreachable)) continue;
-        if (!r.unreachable.some((v) => v && v.cluster === x.cluster && (since === null || num(v.unreachableSince) === null || num(v.unreachableSince) >= since))) continue;
+        if (!r || r.jobId !== jobId || !Array.isArray(r.unreachable) || !Array.isArray(r.saidOnCard)) continue;
+        if (!r.saidOnCard.includes(x.cluster) || !r.unreachable.some((v) => v && v.cluster === x.cluster)) continue;
         const t = num(r.startedAt) ?? num(r.endedAt) ?? num(r.createdAt);
         if (t !== null && (at === null || t > at)) at = t;
       }

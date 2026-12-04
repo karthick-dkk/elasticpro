@@ -293,7 +293,9 @@ test('history filter and truncation', () => {
 /* ---- Clusters not answering (board 5, 0.3.105): one line per unreachable cluster ---- */
 
 test('an unreachable cluster is one line: since, its last failed check, the reason, the jobs that skipped it', () => {
-  const skippedRun = (id, jobId, at, cluster, since) => run({ id, jobId, status: 'completed', startedAt: at, endedAt: at + 1000, unreachable: [{ cluster, unreachableSince: since }] });
+  // `saidOnCard`: the core's one rule (jobs::said_on_card) — the skips this outage's card holds.
+  const skippedRun = (id, jobId, at, cluster, since, card = true) => run({ id, jobId, status: 'completed', startedAt: at, endedAt: at + 1000,
+    unreachable: [{ cluster, unreachableSince: since }], saidOnCard: card ? [cluster] : [] });
   const list = {
     jobs: [
       { id: 'volume.daily', name: 'Daily volume collection', state: { lastRun: skippedRun('v2', 'volume.daily', NOW - 60_000, 'edge', NOW - 3_600_000) } },
@@ -302,7 +304,7 @@ test('an unreachable cluster is one line: since, its last failed check, the reas
     runs: [skippedRun('v1', 'volume.daily', NOW - 600_000, 'edge', NOW - 3_600_000),
       skippedRun('l0', 'logdelay.measure', NOW - 1_200_000, 'edge', NOW - 3_600_000),
       // Before this outage began: not counted as a skip of it.
-      skippedRun('old', 'logdelay.measure', NOW - 9_000_000, 'edge', NOW - 9_500_000)],
+      skippedRun('old', 'logdelay.measure', NOW - 9_000_000, 'edge', NOW - 9_500_000, false)],
     unreachable: [
       { cluster: 'edge', unreachableSince: NOW - 3_600_000, checkedAt: NOW - 120_000, reason: 'connection refused', skipped: ['logdelay.measure', 'volume.daily'],
         catchUp: { 'volume.daily': { yes: true, text: 'yes: every missed day the cluster still holds (13 months kept)' },

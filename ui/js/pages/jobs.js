@@ -501,9 +501,10 @@ function nowTiles(c, gov, g) {
  * holds unreachable now (JOBS_LIST.unreachable — confirmed: two failed health checks in a row,
  * the last within 10 minutes; the core drops it the moment that stops being true), with since
  * when, how long ago it last failed its check, the reason and how many jobs skipped it. ▸ opens
- * the jobs: when each last skipped it and whether its next good run makes the work up. Those
- * clusters then have no red line of their own under each job (D.troubleOf with the same set); a
- * real error on a cluster that answers still has its. Nothing at all while none is down.
+ * the jobs: when each last skipped it and whether the next window (or the retry window, for the
+ * cluster's own days) makes the work up. The skips the card holds have no red line of their own
+ * under each job — the core's one rule, `run.saidOnCard` (D.troubleOf); a cluster that answers
+ * again, and a real error from before its outage, keep theirs. Nothing at all while none is down.
  */
 function unreachableCard(now) {
   const lines = J.unreachableLines(list);
@@ -535,7 +536,7 @@ function unreachableCard(now) {
   const box = built.get('down:box', 'div', () => h('div.jb-ux-list'));
   reconcile(box, kids);
   return keptCard(built, 'down', 'Clusters not answering',
-    `${lines.length} · their timed jobs skip them, not fail · each catches up on its next good run where the job can`, box);
+    `${lines.length} · their timed jobs skip them, not fail · each catches up in its next window, or the retry window for its own days, where the job can`, box);
 }
 
 /** "Just ran": the newest finished runs (J.justRan) as chips — ✓ / ⚠ / ✗, the job, when, a short note. */
@@ -623,8 +624,8 @@ const ALL_HEADERS = [
  * that answers again.
  */
 function downMark(run) {
-  const down = J.downClusters(list);
-  const ids = run && Array.isArray(run.unreachable) ? [...new Set(run.unreachable.map((u) => u && u.cluster).filter((c) => c && down.has(c)))] : [];
+  // The core's one rule (`saidOnCard`): the skips the card holds, never a cluster that answers again.
+  const ids = run && Array.isArray(run.unreachable) ? [...new Set(run.unreachable.map((u) => u && u.cluster).filter((c) => c && D.saidOnItsOwnLine(run, c)))] : [];
   if (!ids.length) return null;
   return h('button.jb-ux-up', { type: 'button', title: `${ids.map(nameOfCluster).join(', ')}: skipped, not failed — see Clusters not answering`,
     onclick: () => { const el = host && host.querySelector('.jb-ux-list'); if (el && el.scrollIntoView) el.scrollIntoView({ block: 'nearest' }); } },
@@ -634,7 +635,7 @@ function downMark(run) {
 /** The line under a row of All jobs: what the run processed, and the last run's trouble (a deferral amber, an error red). Null when neither. */
 function subLineOf(run, last) {
   const rec = run && run.records !== null && run.records !== undefined ? `${fmtNum(run.records)} record${run.records === 1 ? '' : 's'}` : '';
-  const trouble = D.troubleOf(last, nameOfCluster, J.downClusters(list));
+  const trouble = D.troubleOf(last, nameOfCluster);
   if (!rec && !trouble) return null;
   return { rec, trouble };
 }

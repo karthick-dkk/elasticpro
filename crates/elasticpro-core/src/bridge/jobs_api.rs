@@ -83,6 +83,15 @@ impl Core {
         // since then (docs/JOBS.md "Unreachable clusters") — from the run records, nothing new kept.
         let down: Vec<(String, u64)> = self.all_specs().iter().filter(|s| view.sees(&s.id))
             .filter_map(|s| self.cluster_unreachable_since(&s.id).map(|since| (s.id.clone(), since))).collect();
+        let down_now: std::collections::HashMap<String, u64> = down.iter().cloned().collect();
+        let now = crate::fleet::now_ms();
+        for v in &mut list {
+            for k in ["current", "lastRun"] {
+                if let Some(r) = v["state"].get_mut(k).filter(|r| r.is_object()) {
+                    jobs::mark_said_on_card(r, &down_now, now);
+                }
+            }
+        }
         // What each skip costs (`jobs::catch_up`), from the cluster's own volume settings.
         // Settings that cannot be read leave it not known (never a guess); why is the config page's.
         let volume_raw = if down.is_empty() { Ok(None) } else {
@@ -91,7 +100,8 @@ impl Core {
         let unreachable: Vec<Value> = down.into_iter()
             .map(|(cluster, since)| {
                 let mut skipped: Vec<&str> = runs.iter()
-                    .filter(|(_, r)| r.unreachable.iter().any(|u| u.cluster == cluster && u.unreachable_since >= since))
+                    .filter(|(_, r)| r.unreachable.iter().any(|u| u.cluster == cluster
+                        && jobs::said_on_card(r.started_at.unwrap_or(r.created_at), Some(u.unreachable_since), Some(since))))
                     .map(|(_, r)| r.job_id.as_str()).collect();
                 skipped.sort();
                 skipped.dedup();
@@ -105,6 +115,7 @@ impl Core {
         let (mut page, next) = jobs::page(runs, &p, who);
         for r in &mut page {
             mark_stale(r, stale);
+            jobs::mark_said_on_card(r, &down_now, now);
         }
         // Busy clusters (docs/JOBS.md "Busy clusters"): the caller's only.
         let busy: Vec<Value> = self.busy_now().into_values().filter(|b| view.sees(&b.cluster))

@@ -1100,14 +1100,20 @@ by default) before its `JOB_*` message.
     one line per cluster in `JOBS_LIST.unreachable` — oldest outage first, "Unreachable", its
     name, "unreachable since HH:MM · last check failed HH:MM (N min ago) · K jobs skipped", the
     reason, and *Check address or jump host ›* (Config › Clusters). ▸ opens the jobs that skipped
-    it: the newest such run's time, "skipped: no request sent" and whether the job's next good run
-    makes the work up, in the core's words (`JOBS_LIST.unreachable[].catchUp`, `J.catchUpOf`;
-    "not known" when the core sent none — the page never says it on its own). Such a cluster's error is not said
-    again under each job in *All jobs* — but only what is truly its outage: a cluster the run
-    itself recorded as unreachable (`run.unreachable`), or one held down now whose error came from
-    a run that started at or after it went down (`D.saidOnItsOwnLine`). The line is built from the
-    run's `clusterErrors` (`D.errorShown`), never by splitting `error`; a run's error about no
-    cluster (a mail server's refusal) and every error from before the outage stay. Its result carries "N unreachable ↑", which
+    it: the newest such run's time, "skipped: no request sent" and whether the next window (or the
+    retry window, for the cluster's own days) makes the work up, in the core's words
+    (`JOBS_LIST.unreachable[].catchUp`, `J.catchUpOf`; "not known" when the core sent none — the
+    page never says it on its own; "no" and "partly" in amber). Such a cluster's error is not said
+    again under each job in *All jobs* — but only while the card holds it, by one rule the core
+    computes for both the card's skips and the rows (`jobs::said_on_card`, review round 4): the
+    cluster is down now and its outage began at or before the run met it (the run recorded it
+    unreachable in this outage, or began after it went down). Each run carries the result,
+    `saidOnCard` (`D.saidOnItsOwnLine` reads only that). A skip the card no longer holds stays on
+    its row with what became of it — `unreachable[].after`: "unreachable since 03:12; answering
+    now", or "…; unreachable since 11:00 again" for a later outage (no recovery time is kept, so
+    none is said). The line is built from the run's `clusterErrors` (`D.errorShown`), never by
+    splitting `error`; a run's error about no cluster (a mail server's refusal) and every error
+    from before the outage stay. Its result carries "N unreachable ↑", which
     scrolls to the card. Nothing here is kept by the page: a cluster that answers again leaves at
     the next read.
   - *Slow searches now* (0.3.81, under Now; "Slow searches" above): three tiles — how many

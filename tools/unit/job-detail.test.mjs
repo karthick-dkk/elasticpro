@@ -183,31 +183,39 @@ test('the Log Delay page\'s not-measured line is the run details\' own parts, in
     { id: 'm', jobId: 'logdelay.measure', status: 'failed' }] }).id, 'm', 'a skipped or paused run measured nothing: the last one that did');
 });
 
-test('a cluster held unreachable has its own line: only what the run itself says about it, or what happened after it went down, is left out', () => {
+test('a cluster held unreachable has its own line: only what the core says the card holds (saidOnCard) is left out', () => {
   const NOW = 1_793_944_800_000;
-  const down = new Map([['edge', NOW - 3_600_000]]);       // down since 09:00 (say)
   const ce = (cluster, text) => ({ cluster, text, at: NOW });
-  // A run at 03:10 (before the outage) that failed on edge for its own reason: the error stays.
-  const early = { status: 'failed', startedAt: NOW - 7 * 3_600_000, error: 'mail server answered 451', clusters: ['edge'] };
-  assert.equal(D.troubleOf(early, (id) => id, down).text, 'Error: mail server answered 451', 'an outage later never hides an earlier error');
+  // A run at 03:10 (before the outage) that failed on edge for its own reason: the core holds it
+  // on no card, and the error stays.
+  const early = { status: 'failed', startedAt: NOW - 7 * 3_600_000, error: 'mail server answered 451', clusters: ['edge'], saidOnCard: [] };
+  assert.equal(D.troubleOf(early, (id) => id).text, 'Error: mail server answered 451', 'an outage later never hides an earlier error');
   const earlyCe = { ...early, error: 'the search failed: timed out', clusterErrors: [ce('edge', 'the search failed: timed out')] };
-  assert.equal(D.troubleOf(earlyCe, (id) => id, down).text, 'Error: the search failed: timed out');
-  // The run recorded edge as unreachable (its timer skipped it): said on edge's line only.
-  const skipped = { status: 'skipped', startedAt: NOW - 600_000, error: 'unreachable since 09:00', clusters: ['edge'],
+  assert.equal(D.troubleOf(earlyCe, (id) => id).text, 'Error: the search failed: timed out');
+  // The run recorded edge as unreachable and edge is still down in that outage: said on edge's line only.
+  const skipped = { status: 'skipped', startedAt: NOW - 600_000, error: 'unreachable since 09:00', clusters: ['edge'], saidOnCard: ['edge'],
     unreachable: [{ cluster: 'edge', unreachableSince: NOW - 3_600_000 }], clusterErrors: [ce('edge', 'unreachable since 09:00')] };
-  assert.equal(D.troubleOf(skipped, (id) => id, down), null);
-  assert.equal(D.troubleOf(skipped, (id) => id, new Map()), null, 'recorded by the run itself: whatever the list says now');
+  assert.equal(D.troubleOf(skipped, (id) => id), null);
+  // Review round 4: edge answers again — the card no longer holds it, so the row says the skip and
+  // what became of it (the core's `after`), never nothing.
+  const back = { ...skipped, saidOnCard: [], unreachable: [{ cluster: 'edge', unreachableSince: NOW - 3_600_000, after: 'answering now' }] };
+  assert.equal(D.troubleOf(back, (id) => id).text, 'Error: edge: unreachable since 09:00; answering now');
+  const again = { ...back, unreachable: [{ cluster: 'edge', unreachableSince: NOW - 3_600_000, after: 'unreachable since 11:00 again' }] };
+  assert.equal(D.troubleOf(again, (id) => id).text, 'Error: edge: unreachable since 09:00; unreachable since 11:00 again', 'a later outage is not the one it met');
+  const older = { status: 'skipped', error: 'unreachable since 09:00', clusters: ['edge'], saidOnCard: [], unreachable: back.unreachable };
+  assert.equal(D.troubleOf(older, (id) => id).text, 'Error: unreachable since 09:00 · edge: answering now', 'an older record without clusterErrors too');
   // A person's run after the outage began, failing on edge and on prod: prod's error stays, whole —
   // its own "; " is not a separator.
-  const both = { status: 'failed', startedAt: NOW - 60_000, error: 'connection refused', clusters: ['edge', 'prod'],
+  const both = { status: 'failed', startedAt: NOW - 60_000, error: 'connection refused', clusters: ['edge', 'prod'], saidOnCard: ['edge'],
     clusterErrors: [ce('edge', 'connection refused'), ce('prod', '2026-12-03: the search failed: timed out; asked again on the next run')] };
-  assert.equal(D.troubleOf(both, (id) => id, down).text, 'Error: prod: 2026-12-03: the search failed: timed out; asked again on the next run');
+  assert.equal(D.troubleOf(both, (id) => id).text, 'Error: prod: 2026-12-03: the search failed: timed out; asked again on the next run');
   // Its error about no cluster (a mail server) stays beside them.
   const mail = { ...both, error: 'mail server answered 451', clusterErrors: [ce('edge', 'connection refused')] };
-  assert.equal(D.troubleOf(mail, (id) => id, down).text, 'Error: mail server answered 451');
-  // Only the down cluster's, after it went down: nothing under the job.
-  assert.equal(D.troubleOf({ ...both, clusterErrors: [ce('edge', 'connection refused')] }, (id) => id, down), null);
-  // Not down: as it was.
-  assert.equal(D.troubleOf(both, (id) => id, new Map()).text, 'Error: connection refused');
-  assert.equal(D.saidOnItsOwnLine({ startedAt: NOW }, 'edgeway', down), false, 'another cluster whose id begins the same');
+  assert.equal(D.troubleOf(mail, (id) => id).text, 'Error: mail server answered 451');
+  // Only the card's cluster's: nothing under the job.
+  assert.equal(D.troubleOf({ ...both, clusterErrors: [ce('edge', 'connection refused')] }, (id) => id), null);
+  // The core holds nothing on a card: as it was.
+  assert.equal(D.troubleOf({ ...both, saidOnCard: [] }, (id) => id).text, 'Error: connection refused');
+  assert.equal(D.troubleOf({ ...both, saidOnCard: undefined }, (id) => id).text, 'Error: connection refused', 'no word from the core: nothing hidden');
+  assert.equal(D.saidOnItsOwnLine({ saidOnCard: ['edge'] }, 'edgeway'), false, 'another cluster whose id begins the same');
 });

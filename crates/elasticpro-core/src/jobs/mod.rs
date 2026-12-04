@@ -202,8 +202,8 @@ pub const SETTINGS_BACKUP: &str = "settings.backup";
 pub const ZABBIX_SYNC: &str = "zabbix.sync";
 pub const ZABBIX_PUSH: &str = "zabbix.push";
 
-/// What a timer job's skip of an unreachable cluster costs — whether its next good run makes the
-/// missed work up (`yes`: true, false, "partly", or null when not known), and how far — for `JOBS_LIST.unreachable[].catchUp` (Jobs, "Clusters not
+/// What a timer job's skip of an unreachable cluster costs — whether the next window (or the retry
+/// window, for the cluster's own days) makes the missed work up (`yes`: true, false, "partly", or null when not known), and how far — for `JOBS_LIST.unreachable[].catchUp` (Jobs, "Clusters not
 /// answering"; docs/JOBS.md "Unreachable clusters"). One definition, from what the runs really do:
 ///
 ///   * `volume.daily` reads every day it holds as not final whose indices the cluster still lists,
@@ -217,13 +217,18 @@ pub const ZABBIX_PUSH: &str = "zabbix.push";
 ///   * `logdelay.measure`: a slot not measured stays not measured.
 pub fn catch_up(job_id: &str, volume: Result<&crate::volume::settings::VolumeSettings, &str>) -> Value {
     let (yes, text): (Value, String) = match job_id {
+        // When (review round 4, choice A): a cluster back inside the retry window gets only its own
+        // days there; the rest waits for the next main window.
         VOLUME_DAILY => match volume {
-            Ok(s) if s.backfill_days == 0 => (json!(true), format!("yes: every missed day the cluster still holds ({} months kept)", s.keep_months)),
-            Ok(s) => (json!(true), format!("yes: every missed day the cluster still holds ({} months kept); the last {} days' at most {} a run",
+            Ok(s) if s.backfill_days == 0 => (json!(true), format!("yes: every missed day the cluster still holds ({} months kept), in the next \
+                                                                   volume window, or the retry window for its own three days", s.keep_months)),
+            Ok(s) => (json!(true), format!("yes: every missed day the cluster still holds ({} months kept); the last {} days' at most {} a run; \
+                                           in the next volume window, or the retry window for its own three days",
                                          s.keep_months, s.backfill_days, s.backfill_per_run)),
             Err(e) => (Value::Null, format!("not known: {e}")),
         },
-        HOSTS_COLLECT => (json!("partly"), "this month only: a missed day of an earlier month is not collected again".into()),
+        HOSTS_COLLECT => (json!("partly"), "this month only, in the next hosts window, or the retry window for the month so far: \
+                                            a missed day of an earlier month is not collected again".into()),
         LOGDELAY_MEASURE => (json!(false), "no: that slot stays \"not measured\", never 0".into()),
         _ => (Value::Null, "not known: it runs again on its next run".into()),
     };
@@ -496,6 +501,48 @@ pub fn unreachable_text(since: u64, now: u64) -> String {
         (Some(s), _) => format!("unreachable since {}", s.format("%d %b %H:%M")),
         _ => "unreachable".into(),
     }
+}
+
+/// Whether a run's trouble with `cluster` is said on the cluster's own line in *Clusters not
+/// answering* (`JOBS_LIST.unreachable`) instead of under the job — the one rule for both (review
+/// round 4): only while the cluster is down now (`down_since`, the outage it is in) and that outage
+/// began at or before the run met it: the run recorded it unreachable in this outage
+/// (`entry_since` at or after its start), or the run began after it went down. A cluster that
+/// answers again, or a run from before the outage, keeps its words on its row.
+pub fn said_on_card(run_began: u64, entry_since: Option<u64>, down_since: Option<u64>) -> bool {
+    down_since.is_some_and(|s| entry_since.is_some_and(|e| e >= s) || run_began >= s)
+}
+
+/// A run as `JOBS_LIST` sends it, told which clusters are down now (id → since, epoch ms):
+/// `saidOnCard` lists the clusters whose trouble the page leaves to their own line
+/// (`said_on_card`), and each skip it recorded that is not on a card gets `after` — what became of
+/// that outage ("answering now", or "unreachable again since 10:05"), so a skip is said somewhere.
+pub fn mark_said_on_card(run: &mut Value, down: &HashMap<String, u64>, now: u64) {
+    let began = run["startedAt"].as_u64().or_else(|| run["createdAt"].as_u64()).unwrap_or(0);
+    let mut said: Vec<String> = vec![];
+    if let Some(list) = run.get_mut("unreachable").and_then(Value::as_array_mut) {
+        for u in list {
+            let Some(c) = u["cluster"].as_str().map(String::from) else { continue };
+            let d = down.get(&c).copied();
+            if said_on_card(began, u["unreachableSince"].as_u64(), d) {
+                said.push(c);
+            } else {
+                u["after"] = json!(match d {
+                    None => "answering now".to_string(),
+                    Some(s) => format!("{} again", unreachable_text(s, now)),
+                });
+            }
+        }
+    }
+    let errs: Vec<String> = run["clusterErrors"].as_array().map(|a| a.iter().filter_map(|e| e["cluster"].as_str().map(String::from)).collect()).unwrap_or_default();
+    for c in errs {
+        if !said.contains(&c) && said_on_card(began, None, down.get(&c).copied()) {
+            said.push(c);
+        }
+    }
+    said.sort();
+    said.dedup();
+    run["saidOnCard"] = json!(said);
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -1717,22 +1764,70 @@ pub fn save_hosts_tries(data_dir: &Path, tries: &HostsTries, today: &str) -> Res
 mod tests {
     use super::*;
 
+    /// Review round 4: a recovered cluster's skip was hidden from its row while the card no longer
+    /// listed it — said nowhere. One rule now decides both.
+    #[test]
+    fn a_skip_is_said_on_the_card_only_while_that_outage_lasts() {
+        let h = 3_600_000u64;
+        let t0 = 1_793_944_800_000u64;
+        let skip = |began: u64, since: u64| json!({ "startedAt": began, "error": "unreachable since 09:00", "clusters": ["edge"],
+            "unreachable": [{ "cluster": "edge", "unreachableSince": since }],
+            "clusterErrors": [{ "cluster": "edge", "text": "unreachable since 09:00", "at": began }] });
+        // Down now, the run met this outage: on the card, nothing more on the row.
+        let mut r = skip(t0 + h, t0);
+        mark_said_on_card(&mut r, &HashMap::from([("edge".to_string(), t0)]), t0 + 2 * h);
+        assert_eq!(r["saidOnCard"], json!(["edge"]), "{r}");
+        assert!(r["unreachable"][0]["after"].is_null(), "{r}");
+        // Answering again: not on the card, so the row says it, and what became of it.
+        let mut r = skip(t0 + h, t0);
+        mark_said_on_card(&mut r, &HashMap::new(), t0 + 2 * h);
+        assert_eq!(r["saidOnCard"], json!([]), "{r}");
+        assert_eq!(r["unreachable"][0]["after"], json!("answering now"), "{r}");
+        // Down again in a later outage: that is not the one the run met.
+        let mut r = skip(t0 + h, t0);
+        mark_said_on_card(&mut r, &HashMap::from([("edge".to_string(), t0 + 5 * h)]), t0 + 6 * h);
+        assert_eq!(r["saidOnCard"], json!([]), "{r}");
+        assert!(r["unreachable"][0]["after"].as_str().unwrap().ends_with(" again"), "{r}");
+        // An error of a run from before the outage stays; one after it began is the card's.
+        let err = |began: u64| json!({ "startedAt": began, "error": "timed out", "clusters": ["edge"], "unreachable": [],
+            "clusterErrors": [{ "cluster": "edge", "text": "timed out", "at": began }] });
+        let down = HashMap::from([("edge".to_string(), t0)]);
+        let (mut before, mut after) = (err(t0 - h), err(t0 + h));
+        mark_said_on_card(&mut before, &down, t0 + 2 * h);
+        mark_said_on_card(&mut after, &down, t0 + 2 * h);
+        assert_eq!((&before["saidOnCard"], &after["saidOnCard"]), (&json!([]), &json!(["edge"])));
+        // The card's skip list uses the same rule.
+        assert!(said_on_card(t0 + h, Some(t0), Some(t0)) && !said_on_card(t0 + h, Some(t0), None) && !said_on_card(t0 + h, Some(t0), Some(t0 + 5 * h)));
+    }
+
     #[test]
     fn catch_up_says_how_far_from_the_settings() {
-        let mut v = crate::volume::settings::VolumeSettings { keep_months: 13, backfill_days: 30, backfill_per_run: 7, ..Default::default() };
+        // From real settings (review round 4): a config layer and config.txt, through the resolver.
+        let resolved = |layer: Value, txt: &str| {
+            let layers = crate::volume::settings::layers_from_config(&json!({ "defaults": { "volume": layer } }), None);
+            crate::volume::settings::resolve(&layers, &crate::settings::Settings::parse(txt)).0
+        };
+        let v = resolved(json!({ "keepMonths": 13, "backfillDays": 30, "backfillPerRun": 7 }), "");
+        // yes: true — every missed day, how far from the settings, and when.
         let on = catch_up(VOLUME_DAILY, Ok(&v));
         assert_eq!((on["yes"].clone(), on["text"].as_str()),
-                   (json!(true), Some("yes: every missed day the cluster still holds (13 months kept); the last 30 days' at most 7 a run")));
-        v.backfill_days = 0;
-        let off = catch_up(VOLUME_DAILY, Ok(&v));
-        assert_eq!(off["text"].as_str(), Some("yes: every missed day the cluster still holds (13 months kept)"));
+                   (json!(true), Some("yes: every missed day the cluster still holds (13 months kept); the last 30 days' at most 7 a run; \
+                                       in the next volume window, or the retry window for its own three days")));
+        let off = catch_up(VOLUME_DAILY, Ok(&resolved(json!({ "keepMonths": 13 }), "UI_VOLUME_BACKFILL_DAYS=0\n")));
+        assert_eq!((off["yes"].clone(), off["text"].as_str()), (json!(true), Some("yes: every missed day the cluster still holds (13 months kept), \
+                                                                in the next volume window, or the retry window for its own three days")));
+        // null — settings that cannot be read: not known, never a guess.
         let unknown = catch_up(VOLUME_DAILY, Err("the volume settings could not be read"));
         assert_eq!((unknown["yes"].clone(), unknown["text"].as_str()), (Value::Null, Some("not known: the volume settings could not be read")));
+        assert_eq!(catch_up("zabbix.push", Ok(&v))["yes"], Value::Null);
+        // "partly" — hosts: this month only, whatever the volume settings say.
         let hosts = catch_up(HOSTS_COLLECT, Ok(&v));
         assert_eq!((hosts["yes"].clone(), hosts["text"].as_str()),
-                   (json!("partly"), Some("this month only: a missed day of an earlier month is not collected again")));
-        assert_eq!(catch_up(LOGDELAY_MEASURE, Ok(&v))["yes"], json!(false));
-        assert_eq!(catch_up("zabbix.push", Ok(&v))["yes"], Value::Null);
+                   (json!("partly"), Some("this month only, in the next hosts window, or the retry window for the month so far: \
+                                           a missed day of an earlier month is not collected again")));
+        // false — a log delay slot not measured stays so.
+        let ld = catch_up(LOGDELAY_MEASURE, Ok(&v));
+        assert_eq!((ld["yes"].clone(), ld["text"].as_str()), (json!(false), Some("no: that slot stays \"not measured\", never 0")));
     }
 
     fn tmp(tag: &str) -> PathBuf {

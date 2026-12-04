@@ -9463,12 +9463,12 @@ await settleFor(300);
   // hosts collection run deferred for a busy cluster — a warning, never an "Error:".
   const ldRun = { id: 'be9229a1', jobId: 'logdelay.measure', owner: 'core', trigger: 'timer', status: 'completed', createdAt: now - 3 * 3600e3, startedAt: now - 3 * 3600e3,
     endedAt: now - 3 * 3600e3 + 91_000, progress: null, done: 71, total: 71, records: 16238, error: null, clusters: [cid(0)],
-    parts: { succeeded: 67, partial: 1, failed: 3, deferred: 0, skipped: 0 }, unreachable: [{ cluster: 'edge-x', unreachableSince: now - 4 * 3600e3 }] };
+    parts: { succeeded: 67, partial: 1, failed: 3, deferred: 0, skipped: 0 }, unreachable: [{ cluster: 'edge-x', unreachableSince: now - 4 * 3600e3 }], saidOnCard: ['edge-x'] };
   // Board 5 (0.3.105): a person's report run that failed only on the cluster held unreachable —
   // its error is said on that cluster's line, not again under the job.
   const downReport = { id: 'run-rep', jobId: 'report.run', owner: 'worker', trigger: 'manual:ann', status: 'failed', createdAt: now - 900e3, startedAt: now - 900e3,
     endedAt: now - 899e3, progress: null, done: null, total: null, records: null, error: 'connection refused', clusters: ['edge-x'],
-    clusterErrors: [{ cluster: 'edge-x', text: 'connection refused', at: now - 899e3 }] };
+    clusterErrors: [{ cluster: 'edge-x', text: 'connection refused', at: now - 899e3 }], saidOnCard: ['edge-x'] };
   const deferredRun = { id: 'run-def', jobId: 'hosts.collect', owner: 'worker', trigger: 'timer', status: 'deferred', createdAt: now - 600e3, startedAt: null, endedAt: now - 600e3,
     progress: null, done: null, total: null, records: null, error: `${cid(1)} is busy: response time 15.7 s exceeded the 8 s threshold; tried again when it eases`, clusters: [cid(1)],
     deferred: { cluster: cid(1), signal: 'slow', reason: 'response time 15.7 s exceeded the 8 s threshold', since: now - 600e3 }, parts: { succeeded: 0, partial: 0, failed: 0, deferred: 1, skipped: 0 } };
@@ -9504,8 +9504,9 @@ await settleFor(300);
     const runs = body.before === 'p2' ? Array.from({ length: 5 }, (_, i) => hrun(60 + i)) : [running(), counting, stale, failed, ...Array.from({ length: 10 }, (_, i) => hrun(i + 1))];
     return { ok: true, role: 'core', jobs: jobs(), runs: body.jobId ? runs.filter((r) => r.jobId === body.jobId) : runs, next: body.before === 'p2' ? null : 'p2',
       busy: [{ cluster: cid(0), signal: '429', reason: 'the cluster answered 429 Too Many Requests', since: now - 300e3 }],
-      unreachable: [{ cluster: 'edge-x', unreachableSince: now - 4 * 3600e3, checkedAt: now - 120e3, reason: 'connection refused via jump host jh-dc2', skipped: ['logdelay.measure'],
-        catchUp: { 'logdelay.measure': { yes: false, text: 'no: that slot stays "not measured", never 0' } } }],
+      unreachable: [{ cluster: 'edge-x', unreachableSince: now - 4 * 3600e3, checkedAt: now - 120e3, reason: 'connection refused via jump host jh-dc2', skipped: ['hosts.collect', 'logdelay.measure'],
+        catchUp: { 'logdelay.measure': { yes: false, text: 'no: that slot stays "not measured", never 0' },
+          'hosts.collect': { yes: 'partly', text: 'this month only, in the next hosts window, or the retry window for the month so far: a missed day of an earlier month is not collected again' } } }],
       governor: withGov ? { auto: true, inUse: 3, total: 8, mostAtOnce: 4, jobsRunning: 2, lastChange: { at: now - 20e3, from: 16, to: 8, reason: 'people_waiting' },
         signals: { cpuPct: 41.2, memoryPct: null, peopleWaiting: 2, queue: 0, avgPageMs: 840 } } : null,
       process: { core: { role: 'core', cpuPct: 3.1, memoryPct: 19.7, gate: { running: 2, queued: 0 } }, worker: { state: 'up', cpuPct: 41, memoryPct: 23.8 } }, problems: [] };
@@ -9567,11 +9568,17 @@ await settleFor(300);
     const downLine = () => doc.querySelector('.jb-ux-c[data-cluster="edge-x"]');
     ok(doc.querySelectorAll('.jb-ux-c').length === 1 && downLine(), 'jobs: no single line for the unreachable cluster');
     ok(downLine() && /Unreachable/.test(downLine().textContent) && /unreachable since/.test(downLine().textContent) && /last check failed .* \(2 min ago\)/.test(downLine().textContent)
-      && /connection refused via jump host jh-dc2/.test(downLine().textContent) && /1 job skipped/.test(downLine().textContent), `jobs: the unreachable line reads "${downLine() && downLine().textContent}"`);
+      && /connection refused via jump host jh-dc2/.test(downLine().textContent) && /2 jobs skipped/.test(downLine().textContent), `jobs: the unreachable line reads "${downLine() && downLine().textContent}"`);
     ok(downLine() && !downLine().querySelector('.jb-ux-job'), 'jobs: the unreachable line opens by itself');
     downLine().querySelector('.jb-x').click(); await settleFor(100);
     const skip = downLine() && downLine().querySelector('.jb-ux-job[data-skip="logdelay.measure"]');
     ok(skip && /Log delay measurement/.test(skip.textContent) && /skipped: no request sent/.test(skip.textContent) && /not measured/.test(skip.textContent), `jobs: the skipped job reads "${skip && skip.textContent}"`);
+    // Review round 4: "partly" (hosts: this month only) is amber like "no", never the muted "yes".
+    const part = downLine() && downLine().querySelector('.jb-ux-job[data-skip="hosts.collect"]');
+    const cu = part && [...part.querySelectorAll('span')].find((x) => /^catches up:/.test(x.textContent));
+    ok(cu && cu.classList.contains('jb-warn') && !cu.classList.contains('muted') && /this month only/.test(cu.textContent),
+      `jobs: a "partly" catch-up is not amber: "${part && part.innerHTML}"`);
+    ok(skip && skip.querySelector('.jb-warn'), 'jobs: a "no" catch-up is not amber');
     ok(tv('slots') === '—' && /not reporting/.test(tileOf('slots').textContent), `jobs: a governor figure is drawn though the core reports none: "${tileOf('slots') && tileOf('slots').textContent}"`);
     // The 24-hour tile: from the runs read (here 10 history runs, 3 failed, and the failed backup 2 h ago).
     ok(/%/.test(tv('day') || '') && /failed of \d+/.test(tileOf('day').textContent), `jobs: Last 24 hours reads "${tileOf('day') && tileOf('day').textContent}"`);

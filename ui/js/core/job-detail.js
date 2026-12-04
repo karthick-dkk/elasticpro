@@ -73,40 +73,45 @@ export function resultOf(run) {
 
 /**
  * Whether a run's error about `cluster` is said on that cluster's own line in *Clusters not
- * answering* (board 5) instead of under the job: only when the run itself recorded the cluster as
- * unreachable (`run.unreachable`), or the cluster is held unreachable now (`down`: id → since, from
- * JOBS_LIST.unreachable) and the run started at or after it went down. A run from before that, and
- * any error of a cluster that answers, keeps its words — an outage at 10:00 never hides what went
- * wrong at 03:10.
+ * answering* (board 5) instead of under the job. The core decides it, by one rule for this and for
+ * the card's list of skips (`jobs::said_on_card`, review round 4): only while the cluster is down
+ * now and its outage began at or before the run met it — sent as `run.saidOnCard`. A cluster that
+ * answers again, or a run from before the outage, keeps its words on its row; a run without
+ * `saidOnCard` hides nothing.
  */
-export function saidOnItsOwnLine(run, cluster, down) {
+export function saidOnItsOwnLine(run, cluster) {
   if (!run || !cluster) return false;
-  if (Array.isArray(run.unreachable) && run.unreachable.some((u) => u && u.cluster === cluster)) return true;
-  const since = down && typeof down.get === 'function' ? down.get(cluster) : undefined;
-  if (typeof since !== 'number') return false;
-  const began = num(run.startedAt) ?? num(run.createdAt);
-  return began !== null && began >= since;
+  return Array.isArray(run.saidOnCard) && run.saidOnCard.includes(cluster);
+}
+
+/** What became of an outage the run recorded and the card no longer holds (`unreachable[].after`), or null. */
+function afterOf(run, cluster) {
+  const u = Array.isArray(run.unreachable) ? run.unreachable.find((x) => x && x.cluster === cluster && typeof x.after === 'string' && x.after) : null;
+  return u ? u.after : null;
 }
 
 /**
  * A run's error as its row shows it, without what is said on an unreachable cluster's own line
  * (`saidOnItsOwnLine`). Built from the core's per-cluster errors (`clusterErrors`: cluster, text) —
  * never by splitting `error`, whose words can hold "; ". `error` itself is kept when it is about no
- * cluster (a mail server's refusal, a full disk). Null when nothing is left to say.
+ * cluster (a mail server's refusal, a full disk). A skip whose outage is over says so after its
+ * words ("unreachable since 03:12; answering now"). Null when nothing is left to say.
  */
-export function errorShown(run, nameOf = (id) => id, down = null) {
+export function errorShown(run, nameOf = (id) => id) {
   if (!run || !run.error) return null;
   const ce = Array.isArray(run.clusterErrors) ? run.clusterErrors.filter((e) => e && e.cluster) : [];
   if (!ce.length) {
-    // An older record: only what the run itself recorded can hide it.
+    // An older record: only what the core holds on the card can hide it.
     const ids = Array.isArray(run.clusters) ? run.clusters : [];
-    if (ids.length && ids.every((c) => saidOnItsOwnLine({ unreachable: run.unreachable }, c, null))) return null;
-    return String(run.error);
+    if (ids.length && ids.every((c) => saidOnItsOwnLine(run, c))) return null;
+    const afters = ids.map((c) => [c, afterOf(run, c)]).filter(([, a]) => a);
+    return [String(run.error), ...afters.map(([c, a]) => `${nameOf(c)}: ${a}`)].join(' · ');
   }
-  const kept = ce.filter((e) => !saidOnItsOwnLine(run, e.cluster, down));
-  if (kept.length === ce.length) return String(run.error);
+  const kept = ce.filter((e) => !saidOnItsOwnLine(run, e.cluster));
+  const told = (e) => { const a = afterOf(run, e.cluster); return a ? `${e.text}; ${a}` : e.text; };
+  if (kept.length === ce.length && kept.every((e) => told(e) === e.text)) return String(run.error);
   const own = ce.some((e) => e.text === run.error) ? null : String(run.error);
-  const parts = [own, ...kept.map((e) => `${nameOf(e.cluster)}: ${e.text}`)].filter(Boolean);
+  const parts = [own, ...kept.map((e) => `${nameOf(e.cluster)}: ${told(e)}`)].filter(Boolean);
   return parts.length ? parts.join(' · ') : null;
 }
 
@@ -116,9 +121,9 @@ export function errorShown(run, nameOf = (id) => id, down = null) {
  * "Error:". Null when the run has nothing to say. What is said on an unreachable cluster's own
  * line is left out (`errorShown`); every other error stays.
  */
-export function troubleOf(run, nameOf = (id) => id, down = null) {
+export function troubleOf(run, nameOf = (id) => id) {
   if (!run || !run.error) return null;
-  const err = errorShown(run, nameOf, down);
+  const err = errorShown(run, nameOf);
   if (err === null) return null;
   const one = Array.isArray(run.clusters) && run.clusters.length === 1 ? run.clusters[0] : null;
   // The core's words start with the cluster's id; shown, they start with its name.
