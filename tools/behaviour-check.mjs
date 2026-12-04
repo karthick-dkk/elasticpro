@@ -10268,14 +10268,28 @@ for (const id of ['snapshots', 'indices', 'shards', 'jobs', 'console']) {
     if (row) { row.querySelector('td:nth-child(4)').click(); await settleFor(250); }
   };
   {
-    await pinFirst();
-    for (const cls of ['modal', 'menu-pop', 'pop', 'popover']) {
-      const layer = doc.createElement('div'); layer.className = cls; doc.body.append(layer);
-      doc.body.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await settleFor(120);
-      ok(!!panel(), `keyboard: Esc with a .${cls} open closed the pinned hover view under it`);
-      layer.remove();
+    // Real layers, opened the way a person opens them: a ui/modal.js dialog, the row's name menu, the
+    // Columns panel; and a native <dialog open>, which stops nothing, so the page itself must leave Esc to it.
+    const M = await load('ui/modal.js');
+    const esc = () => (doc.activeElement && doc.activeElement !== doc.body ? doc.activeElement : doc.body)
+      .dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    const layers = [
+      ['a dialog', '.modal-overlay', async () => { M.modal('Esc check', '', [doc.createTextNode('over the view')], () => []); }],
+      ['the name menu', '.menu-pop', async () => { const b = first() && first().querySelector('button.cl-name'); if (b) b.click(); }],
+      ['the Columns panel', '.pop.cl-cols', async () => { const b = doc.getElementById('cl-columns'); if (b) b.click(); }],
+      ['a native dialog', 'dialog[open]', async () => { const d = doc.createElement('dialog'); d.setAttribute('open', ''); d.className = 'esc-check'; doc.body.append(d); }],
+    ];
+    for (const [what, sel, open] of layers) {
       await pinFirst();
+      await open(); await settleFor(150);
+      const layer = doc.querySelector(sel);
+      ok(!!layer && !!panel(), `keyboard: ${what} did not open over the pinned view (layer ${!!layer}, view ${!!panel()})`);
+      esc(); await settleFor(120);
+      ok(!!panel(), `keyboard: Esc with ${what} open closed the pinned hover view under it`);
+      if (sel !== 'dialog[open]') ok(!doc.querySelector(sel), `keyboard: Esc did not close ${what}`);
+      doc.querySelectorAll('dialog.esc-check').forEach((d) => d.remove());
     }
+    await pinFirst();
     const handled = new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
     handled.preventDefault();
     doc.body.dispatchEvent(handled); await settleFor(120);

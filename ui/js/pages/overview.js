@@ -1120,7 +1120,7 @@ function onDocDown(e) {
  * What may be open over the view and owns Esc: a dialog, a menu, a popover. Those built on ui/modal.js
  * and ui/menu.js stop Esc before it reaches the page; this is for any that does not.
  */
-const OVER_VIEW = '.modal, .modal-overlay, .menu-pop, .pop, .popover, dialog[open], .ld-fixpop:not([hidden])';
+const OVER_VIEW = '.modal, .modal-overlay, .menu-pop, .pop, dialog[open], .ld-fixpop:not([hidden])';
 /**
  * Esc closes the panel and gives the keyboard back to its row (app.js asks the page first) — unless
  * something open over it takes Esc, or another handler already did.

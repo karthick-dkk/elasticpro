@@ -141,16 +141,14 @@ test('Nodes & shards: health not read yet says "not read yet", never "all assign
   assert.equal(calm.assigned, 102);
 });
 
-test('the Clusters list sorts "Shards" by the same whole as every card, and Play counts the same unassigned', () => {
+// The "Unassigned" sort and Play's count read shardAllocation too, but for every health the app can
+// hold they equal the raw unassigned_shards, so no assertion here could fail before: they are tested
+// where they did differ, a health without active_shards (below).
+test('the Clusters list sorts "Shards" by the same whole as every card', () => {
   const a = CD.shardAllocation(HEALTH);
   const r = { c: { id: 'x', name: 'x' }, d: { health: HEALTH }, cl: null };
   assert.equal(CO.SORTS.shards.get(r), a.total, 'all shards, initialising and unassigned too: not active_shards alone');
-  assert.equal(CO.SORTS.unassign.get(r), a.unassigned);
   assert.equal(CO.SORTS.shards.get({ c: { id: 'y' }, d: {}, cl: null }), null, 'not read is unknown, not 0');
-  const red = { ...HEALTH, status: 'red' };
-  const st = PS.clusterStatus({ id: 'x', name: 'x' }, { health: red, nodes: [] }, {});
-  const p = st.problems.find((q) => q.family === 'health');
-  assert.ok(p && p.why.startsWith(`${a.unassigned} shards have no node`), JSON.stringify(p));
 });
 
 /* ---- 6. the hover view's place: in the window always, never under the sticky heads ---- */
