@@ -1892,7 +1892,7 @@ mod tests {
         let mut f = super::super::store::MonthFile::default();
         for (k, unreadable) in [("2026-10-20", 0u64), ("2026-10-21", 1)] {
             f.days.insert(k.into(), super::super::Day { day: k.into(), is_final: true, live: true, indices: 2, pri_bytes: Some(10),
-                total_bytes: Some(20), docs: Some(5), unreadable_indices: unreadable, totals_at: 1, aggregated_at: Some(1), ..Default::default() });
+                total_bytes: Some(20), docs: Some(5), unreadable_indices: unreadable, totals_at: 1, aggregated_at: Some(1), sized_whole: true, ..Default::default() });
         }
         store.write_month("prod", "2026-10", &f).unwrap();
         let mut old = derive::month_summary("2026-10", &f.days);

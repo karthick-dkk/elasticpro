@@ -110,3 +110,13 @@ test("the worker's refusals are said as the core says them, and are amber", () =
   assert.deepEqual(T.workerOf({ state: 'down', heartbeatAt: 5, text: 'not running' }), { state: 'down', heartbeatAt: 5, text: 'not running', ok: false });
   assert.equal(T.scheduleOf('hosts', { ok: true, worker: { state: 'up', heartbeatAt: 1 } }).worker.ok, true);
 });
+
+test('a Volume by host day not final says why when its read fell short (the daily record\'s rule), not only when it was read', () => {
+  const why = '1 of its 2 indices closed: their documents are in no figure';
+  const r = T.hostsOf({ ok: true, rows: [{ day: '2026-11-01', index: 'a', final: false, notFinalWhy: why, readAt: 1 }],
+    days: [{ day: '2026-11-01', held: true, final: false, notFinalWhy: why, readAt: 1 },
+      { day: '2026-11-02', held: true, final: false, notFinalWhy: 'read 2026-11-02 23:00:00 UTC', readAt: 2 },
+      { day: '2026-11-03', held: true, final: true, readAt: 3 }] });
+  assert.equal(r.rows[0].notFinalWhy, why);
+  assert.deepEqual(r.notFinalDays.map((d) => [d.day, d.notFinalWhy]), [['2026-11-01', why], ['2026-11-02', null]], 'read too early: said by the time, as before');
+});

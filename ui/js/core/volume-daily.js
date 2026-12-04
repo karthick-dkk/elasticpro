@@ -631,10 +631,33 @@ export function missingFieldText(d) {
  * the day open and readable (the core's rule, `Day::final_blocked`). Otherwise it says why it is
  * not final: indices deleted before the final read (never final again), closed indices (open
  * them to have it measured), failed shards or red indices (asked again), read too early.
- * Documents without event_logsize are said beside "final": the sum over the others is exact.
+ * Documents without event_logsize are said beside "final": the sum over the others is exact. A
+ * final day an older version read says that whether every index was read is not recorded.
+ * Indices deleted while the day was not yet over by 24 hours are said on any day, today too.
  * The server's notes are the hover. `kind`: ok | today | warn | na.
  */
 export function dayStatus(d, { today = utcDay() } = {}) {
+  const s = statusOf(d, today);
+  const del = d && d.live !== false && !(count(d.goneBeforeFinal) > 0) ? deletedText(d, { today: d.day === today }) : '';
+  return del ? { ...s, text: `${s.text} · ${del}` } : s;
+}
+
+/** The final status of a day an older version read (core `READ_BY_OLDER`). */
+export const READ_BY_OLDER_TEXT = 'final (read by an older version; whether every index was read is not recorded)';
+
+/**
+ * "2 indices of this day were deleted (14:05)": indices of a day deleted while it was not yet over
+ * by 24 hours (the core's `deletedIndices`, `deletedAt`); the time alone on today, with its date
+ * on another day. '' when none.
+ */
+export function deletedText(d, { today = false } = {}) {
+  const n = count(d && d.deletedIndices);
+  if (n <= 0) return '';
+  const at = today ? hhmm(d.deletedAt) : readAtText(d.deletedAt);
+  return `${n} ${n === 1 ? 'index' : 'indices'} of this day ${n === 1 ? 'was' : 'were'} deleted${at ? ` (${at})` : ''}`;
+}
+
+function statusOf(d, today) {
   if (!d) return { text: 'not measured', kind: 'na' };
   if (d.day === today) return { text: todayText(d), kind: 'today' };
   const err = d.error ? String(d.error) : '';
@@ -659,6 +682,7 @@ export function dayStatus(d, { today = utcDay() } = {}) {
     return { text: 'not aggregated yet', kind: 'warn' };
   }
   if (eventBytesOf(d) === null) return { text: 'not measured', kind: 'na', title: notes.join('\n') || 'No event_logsize for this day: the field is not in the mapping.' };
+  if (d.readByOlder === true) return { text: READ_BY_OLDER_TEXT, kind: 'ok', title };
   const missing = missingFieldText(d);
   if (missing) return { text: `final · ${missing}`, kind: 'ok', title };
   return notes.length ? { text: 'final · note', kind: 'ok', title } : { text: 'final', kind: 'ok' };

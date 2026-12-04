@@ -197,6 +197,9 @@ const fillField = (fields, given, re) => (given && fields.includes(given) ? give
 /** A row's event size: null when no document of it had one (the sum of none is not a measured 0). */
 const eventOf = (r) => (num(r.eventBytes) === 0 && num(r.eventMissingDocs) > 0 && num(r.eventMissingDocs) >= (num(r.docs) ?? Infinity) ? null : num(r.eventBytes));
 
+/** Why the core says a Volume by host day is not final, when its read fell short (closed, red or deleted indices); null when it was only read too early, or an older core does not say. */
+const notFinalWhyOf = (x) => (x && x.final === false && typeof x.notFinalWhy === 'string' && !/^read /.test(x.notFinalWhy) ? x.notFinalWhy : null);
+
 /** A HOSTS_QUERY reply as the view reads it; every missing figure stays null. */
 export function hostsOf(res) {
   const t = (res && res.totals) || {};
@@ -205,7 +208,7 @@ export function hostsOf(res) {
     day: d.day, held: !!d.held, incomplete: !!d.incomplete, rows: num(d.rows),
     notes: asList(d.notes), failed: d.failed ? String(d.failed) : null, collecting: !!d.collecting,
     // False only when the core says so: an older one says nothing about it.
-    notFinal: !!d.held && d.final === false, readAt: num(d.readAt),
+    notFinal: !!d.held && d.final === false, readAt: num(d.readAt), notFinalWhy: notFinalWhyOf(d),
   }));
   const fill = (res && res.fill) || {};
   return {
@@ -215,7 +218,7 @@ export function hostsOf(res) {
       eventMissingDocs: num(r.eventMissingDocs),
       clientId: r.clientId ?? null, branch: r.branch ?? null,
       // Set by the core on a value it filled in: not in the logs.
-      clientIdFilled: r.clientIdFilled === true, branchFilled: r.branchFilled === true, incomplete: !!r.incomplete, notFinal: r.final === false, readAt: num(r.readAt),
+      clientIdFilled: r.clientIdFilled === true, branchFilled: r.branchFilled === true, incomplete: !!r.incomplete, notFinal: r.final === false, readAt: num(r.readAt), notFinalWhy: notFinalWhyOf(r),
       subMissingDocs: num(r.subMissingDocs),
       meta: r.meta && typeof r.meta === 'object' ? r.meta : {},
     })),

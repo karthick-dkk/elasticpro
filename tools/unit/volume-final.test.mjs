@@ -74,3 +74,35 @@ test('the Reports daily CSV says the same as the table', () => {
     assert.doesNotMatch(String(r.status), /incomplete/);
   }
 });
+
+test('a final day an older version read: final, and says whether every index was read is not recorded', () => {
+  const s = status({ final: true, readByOlder: true, notes: ['read by an older version; whether every index was read is not recorded'] });
+  assert.deepEqual([s.text, s.kind], ['final (read by an older version; whether every index was read is not recorded)', 'ok']);
+  assert.equal(s.text, V.READ_BY_OLDER_TEXT);
+  assert.equal(status({ final: true }).text, 'final', 'a day this version read whole');
+});
+
+test('indices deleted before the day is over by 24 hours: said on any day, today too, never "deleted before the final read"', () => {
+  const at = Date.parse('2026-12-03T09:05:00Z');
+  const today = V.dayStatus({ day: TODAY, docs: 3, totalsAt: at, deletedIndices: 1, deletedAt: at, final: false }, { today: TODAY });
+  assert.match(today.text, /^today so far.* · 1 index of this day was deleted \(\d\d:\d\d\)$/);
+  const two = V.dayStatus({ day: TODAY, docs: 3, totalsAt: at, deletedIndices: 2, deletedAt: at, final: false }, { today: TODAY });
+  assert.match(two.text, / · 2 indices of this day were deleted \(\d\d:\d\d\)$/);
+  const yday = status({ final: false, deletedIndices: 1, deletedAt: at });
+  assert.match(yday.text, /^not final · 1 index of this day was deleted \(\d\d \w{3} \d\d:\d\d\)$/);
+  assert.doesNotMatch(yday.text, /before the final read/);
+  assert.match(status({ final: true, deletedIndices: 1, deletedAt: at }).text, /^final · 1 index of this day was deleted/);
+  assert.equal(V.deletedText({ deletedIndices: 0 }), '');
+});
+
+test('Capacity\'s per-day rate says when days of its window are not final, as the Overview does', async () => {
+  const CAP = await import(pathToFileURL(path.join(ROOT, 'ui/js/reports/capacity.js')).href);
+  const def = CAP.capacityDefs().find((d) => d.key === 'perDay');
+  const row = (perDayNotFinal) => ({ record: {}, perDayNotFinal, plan: { perDay: 1024 ** 3 } });
+  const shown = def.cell(row(2));
+  const text = typeof shown === 'string' ? shown : shown.textContent;
+  assert.match(text, /not final/);
+  assert.match(shown.title || '', /2 days not final in the last 7 days/);
+  const whole = def.cell(row(0));
+  assert.doesNotMatch(typeof whole === 'string' ? whole : whole.textContent, /not final/);
+});

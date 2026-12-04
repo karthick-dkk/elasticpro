@@ -16,7 +16,7 @@ import { state, client, fetchIndices, ensureFullSnapshots, demandDataset, fleetM
 import { runBounded } from '../core/fleet.js';
 import { card, snapshotStatusByKey } from '../pages/common.js';
 import { volumeReport, reportRows, SHEET_COLUMNS, CLIENT_COLUMNS, sheetCell, measureRepoBytes, repoMeasureText, liveHeldDays, parseRetention, leftOutText, leftOutShort } from '../core/volume.js';
-import { utcDay } from '../core/volume-daily.js';
+import { utcDay, notFinalText } from '../core/volume-daily.js';
 import { popover } from '../ui/menu.js';
 import { repoSizeCache } from '../lib/idb.js';
 import { sharePut } from '../play/api.js';
@@ -126,7 +126,9 @@ export function capacityDefs(rows = []) {
     // is more than 7 days old, the gap at the new end that Live retention does not count.
     { key: 'cluster', label: 'Cluster', locked: true, cell: (r) => h('span.rp-cl', h('b', r.cluster.name), ' ', logMapButton(r.cluster)), csv: (r) => r.cluster.name },
     { key: 'perDay', label: 'Per day', num: true, title: `event_logsize per day, ${RATE_DAYS}-day average`,
-      cell: (r) => (r.plan.perDay === null ? waitingSize(r) : bytes(r.plan.perDay)), csv: (r) => gbCell(r.plan.perDay), csvLabel: gb },
+      cell: (r) => (r.plan.perDay === null ? waitingSize(r) : r.perDayNotFinal > 0
+        ? h('span', { title: `${notFinalText(r.perDayNotFinal)} in the last ${RATE_DAYS} days` }, bytes(r.plan.perDay), ' ', muted('not final'))
+        : bytes(r.plan.perDay)), csv: (r) => gbCell(r.plan.perDay), csvLabel: gb },
     { key: 'buffered', label: bufferLabel(rows), num: true, title: 'Per day × (1 + volumeHeadroomPercent ÷ 100)',
       cell: (r) => (r.plan.buffered === null ? waitingSize(r) : h('span', { title: `+${r.plan.headroomPercent}%` }, bytes(r.plan.buffered))),
       csv: (r) => gbCell(r.plan.buffered), csvLabel: gb },

@@ -931,14 +931,17 @@ async fn cluster_health(listing: Arc<Mutex<Vec<Index>>>) -> TestServer {
 }
 
 /// "Final" means the figures are complete (0.3.104): a read that could not reach every index of
-/// the day — one red, one closed, one deleted before the final read — is never final, says why,
-/// and is read again when it can be whole; one deleted before the final read is never final.
+/// the day — one red, one closed — is never final, says why, and is read again by the next run;
+/// a red index is the day's, not a failed run. Indices deleted once the day is over by 24 hours,
+/// before its final read, keep it not final for good; deleted before that (today, yesterday), the
+/// rest is read on and the day says how many went.
 #[tokio::test]
 async fn a_day_is_final_only_when_its_read_reaches_every_index() {
     let t = today();
     let (d1, d2, d3) = (t - Duration::days(1), t - Duration::days(2), t - Duration::days(3));
     let ix = |src: &str, d: NaiveDate, docs: u64, status: &'static str, health: &'static str| (format!("logstash-{src}-{}", dot(d)), docs, status, health);
     let listing = Arc::new(Mutex::new(vec![
+        ix("a", t, 1, "open", "green"), ix("b", t, 2, "open", "green"),
         ix("a", d1, 10, "open", "green"), ix("b", d1, 20, "open", "green"),
         ix("a", d2, 30, "open", "green"), ix("red", d2, 40, "open", "red"),
         ix("a", d3, 50, "open", "green"), ix("shut", d3, 60, "close", "green"),
@@ -948,6 +951,8 @@ async fn a_day_is_final_only_when_its_read_reaches_every_index() {
     let c = portable(&dir, &srv.url()).await;
     c.handle(json!({ "type": "VOLUME_RUN" })).await;
     let daily = settle(&c, "prod").await;
+    // A red index is the day's: the run did not fail (no retry of its own, the prune goes on).
+    assert_eq!(daily["status"]["lastError"], Value::Null, "{}", daily["status"]);
     // d2 is over by 24 hours, its answer has no failed shard — and one of its indices is red.
     let r2 = row(&daily, d2);
     assert_eq!((r2["final"].as_bool(), r2["unreadableIndices"].as_u64()), (Some(false), Some(1)), "{r2}");
@@ -957,29 +962,40 @@ async fn a_day_is_final_only_when_its_read_reaches_every_index() {
     assert_eq!((r3["final"].as_bool(), r3["closedIndices"].as_u64(), r3["docs"].as_u64()), (Some(false), Some(1), Some(50)), "{r3}");
     assert!(r3["error"].as_str().unwrap().contains("open the index"), "{r3}");
 
-    // The red index recovers, the closed one is opened, and before d1 is final one of its
-    // indices is deleted (retention).
+    // The closed index is opened; d2's red index is deleted (retention) instead of recovering,
+    // after d2 was over by 24 hours; one index each of yesterday and today is deleted too.
     {
         let mut l = listing.lock().unwrap();
         for i in l.iter_mut() {
-            (i.2, i.3) = ("open", "green");
+            i.2 = "open";
         }
-        l.retain(|i| i.0 != format!("logstash-b-{}", dot(d1)));
+        let gone = [format!("logstash-red-{}", dot(d2)), format!("logstash-b-{}", dot(d1)), format!("logstash-b-{}", dot(t))];
+        l.retain(|i| !gone.contains(&i.0));
     }
     assert_eq!(c.volume_tick_at(local(t, "06:00")).await, vec!["prod".to_string()]);
     let daily = settle(&c, "prod").await;
-    assert_eq!((searches_for(&srv, d2), searches_for(&srv, d3)), (2, 2), "asked again, whole this time");
-    let (r2, r3) = (row(&daily, d2), row(&daily, d3));
-    assert_eq!((r2["final"].as_bool(), r2["docs"].as_u64(), r2["error"].is_null()), (Some(true), Some(70), true), "{r2}");
-    assert_eq!((r3["final"].as_bool(), r3["docs"].as_u64(), r3["closedIndices"].as_u64()), (Some(true), Some(110), Some(0)), "{r3}");
-    // d1 lost an index before its final read: what was measured with both stays, it is not
-    // searched again (that would count only what is left), and it is never final.
-    assert_eq!(searches_for(&srv, d1), 1, "not read again once an index went before the final read");
-    let r1 = row(&daily, d1);
-    assert_eq!((r1["final"].as_bool(), r1["goneBeforeFinal"].as_u64(), r1["docs"].as_u64()), (Some(false), Some(1), Some(30)), "{r1}");
-    assert!(r1["error"].as_str().unwrap().starts_with("not final: indices deleted before the final read"), "{r1}");
-    // The month counts it as not final, never as final.
+    assert_eq!(daily["status"]["lastError"], Value::Null, "{}", daily["status"]);
+    let r3 = row(&daily, d3);
+    assert_eq!((searches_for(&srv, d3), r3["final"].as_bool(), r3["docs"].as_u64(), r3["closedIndices"].as_u64()), (2, Some(true), Some(110), Some(0)),
+               "asked again, whole this time: {r3}");
+    // d2 lost an index after it was over by 24 hours, before a whole read: what was measured
+    // with both stays, it is not searched again (that would count only what is left), never final.
+    assert_eq!(searches_for(&srv, d2), 1, "not read again once an index went before the final read");
+    let r2 = row(&daily, d2);
+    assert_eq!((r2["final"].as_bool(), r2["goneBeforeFinal"].as_u64(), r2["docs"].as_u64()), (Some(false), Some(1), Some(70)), "{r2}");
+    assert!(r2["error"].as_str().unwrap().starts_with("not final: indices deleted before the final read"), "{r2}");
+    // Yesterday and today lost one each before they were over by 24 hours: the rest is read on,
+    // the deletion is said, and neither is frozen.
+    for (d, docs) in [(d1, 10), (t, 1)] {
+        let r = row(&daily, d);
+        assert_eq!((r["goneBeforeFinal"].as_u64(), r["deletedIndices"].as_u64(), r["docs"].as_u64(), r["indices"].as_u64()),
+                   (Some(0), Some(1), Some(docs), Some(1)), "{r}");
+        assert!(r["deletedAt"].as_i64().is_some(), "{r}");
+        assert!(r["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().starts_with("1 index of this day was deleted (")), "{r}");
+    }
+    assert_eq!(searches_for(&srv, d1), 2, "yesterday read on");
+    // The month counts d3 as final, never d2.
     let m = c.handle(json!({ "type": "VOLUME_MONTHLY", "clusterId": "prod" })).await;
     let finals: u64 = m["months"].as_array().unwrap().iter().filter_map(|r| r["finalDays"].as_u64()).sum();
-    assert_eq!(finals, 2, "d2 and d3 only: {m}");
+    assert_eq!(finals, 1, "d3 only: {m}");
 }

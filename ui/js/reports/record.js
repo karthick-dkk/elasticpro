@@ -11,7 +11,7 @@
 
 import { state } from '../core/state.js';
 import { runBounded } from '../core/fleet.js';
-import { volumeDaily, perDayEventBytes } from '../core/volume-daily.js';
+import { volumeDaily, perDayEventBytes, eventWindow } from '../core/volume-daily.js';
 import { collectNow, collecting, reportStatus, FOLLOW_LIMIT_MS } from './collect.js';
 import { dataNodeDisk, storagePlanRow, parseRetention, parseSize, volumeSettings, diskLastsDays } from '../core/volume.js';
 import { clusterKind } from '../core/cluster-kind.js';
@@ -139,6 +139,8 @@ export function clusterFigures(c) {
   const record = recordOf(c.id);
   const data = state.data.get(c.id) || {};
   const perDay = record ? perDayEventBytes(record, RATE_DAYS) : null;
+  // Days of that rate's window that are not final: said beside it, as on the Overview.
+  const perDayNotFinal = record ? eventWindow(record, RATE_DAYS).notFinal : 0;
   const disk = dataNodeDisk(data);
   const kind = clusterKind(c);
   const plan = storagePlanRow({
@@ -151,5 +153,5 @@ export function clusterFigures(c) {
     backupCapacity: parseSize(c.backupCapacity),
     repoBytes: repoBytes.has(c.id) ? repoBytes.get(c.id) : null,
   });
-  return { cluster: c, record, data, perDay, disk, kind, plan, lasts: diskLastsDays(disk, perDay) };
+  return { cluster: c, record, data, perDay, perDayNotFinal, disk, kind, plan, lasts: diskLastsDays(disk, perDay) };
 }

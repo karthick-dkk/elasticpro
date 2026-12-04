@@ -130,6 +130,16 @@ pub fn day_notes(d: &Day) -> Vec<String> {
     if d.gone_indices > 0 {
         out.push(format!("{} of {} indices deleted or closed since: the recorded figures of {}", d.gone_indices, d.indices, at(d.totals_at)));
     }
+    if d.read_by_older() {
+        out.push(super::READ_BY_OLDER.to_string());
+    }
+    if d.deleted_indices > 0 {
+        out.push(super::deleted_early_note(d.deleted_indices, &d.deleted_at.map(at).unwrap_or_else(|| "when not recorded".into())));
+    }
+    if d.appeared_after_final > 0 {
+        out.push(format!("{} {} dated on the day appeared after its final read: in no figure; read again when every index of the \
+                          day can be read", d.appeared_after_final, if d.appeared_after_final == 1 { "index" } else { "indices" }));
+    }
     if !d.live {
         out.push("kept from the record: its indices are no longer on the cluster".to_string());
     }
@@ -192,7 +202,8 @@ pub fn daily_row(d: &Day, t: &Totals, history: &BTreeMap<NaiveDate, Totals>, avg
         // Days the average was really taken over, of the days in its window that have a record.
         "avgDays": avg_n, "earlierDays": earlier,
         "unreadableIndices": d.unreadable_indices, "closedIndices": d.closed_indices, "goneIndices": d.gone_indices,
-        "goneBeforeFinal": d.gone_before_final,
+        "goneBeforeFinal": d.gone_before_final, "deletedIndices": d.deleted_indices, "deletedAt": d.deleted_at,
+        "appearedAfterFinal": d.appeared_after_final, "readByOlder": d.read_by_older(),
         "eventMissingDocs": d.event_missing_docs, "subMissingDocs": d.sub_missing_docs,
         "readAt": read_at(d), "notes": day_notes(d),
         "top": top,

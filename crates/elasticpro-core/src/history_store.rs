@@ -642,6 +642,7 @@ pub fn volume_doc(cluster: &str, name: &str, d: &Day, now_ms: u64) -> Value {
         "indices": d.indices, "docs": d.docs, "eventBytes": d.event_bytes, "subBytes": d.sub_bytes,
         "priBytes": pri, "totalBytes": total, "unmeasuredSizeIndices": d.unmeasured_size_indices,
         "unreadableIndices": d.unreadable_indices, "closedIndices": d.closed_indices, "goneIndices": d.gone_indices, "goneBeforeFinal": d.gone_before_final, "sizedWhole": d.sized_whole,
+        "deletedIndices": d.deleted_indices, "deletedAt": d.deleted_at, "appearedAfterFinal": d.appeared_after_final,
         "eventMissingDocs": d.event_missing_docs, "subMissingDocs": d.sub_missing_docs,
         "sources": sources, "error": d.error, "aggregatedAt": d.aggregated_at, "totalsAt": d.totals_at,
         "writtenAt": now_ms,
@@ -649,13 +650,27 @@ pub fn volume_doc(cluster: &str, name: &str, d: &Day, now_ms: u64) -> Value {
 }
 
 /// A volume document read back as a day of the record (no top values: the stream does not
-/// keep them), by the rule in force (`Day::settle`: one an older version sent as final with
-/// indices left out of its figures is not final). `None` for a document that is not one.
+/// keep them), by the rule in force (`Day::settle_kept_away`: one an older version sent as final
+/// although its own record says its read left indices out is not final). `None` for a document
+/// that is not one.
 pub fn day_from_doc(v: &Value) -> Option<(String, Day)> {
-    let (cluster, mut day) = day_from_doc_as_sent(v)?;
-    day.settle();
-    Some((cluster, day))
+    read_back_day(v).map(|(c, d, _)| (c, d))
 }
+
+/// `day_from_doc`, and whether the rule in force changed the day: then the document is written
+/// back once, as settled (`Core::history_read_volume`), and reads back unchanged after that.
+/// The store's days are the ones before the local record (`missing_range`): nothing here reads
+/// them again, and the note says so rather than "asked again".
+pub fn read_back_day(v: &Value) -> Option<(String, Day, bool)> {
+    let (cluster, mut day) = day_from_doc_as_sent(v)?;
+    let never = if day.live { NOT_READ_AGAIN_KEPT } else { NOT_READ_AGAIN_GONE };
+    let changed = day.settle_kept_away(never);
+    Some((cluster, day, changed))
+}
+
+/// What a settled read-back day says it will not be: read again.
+pub const NOT_READ_AGAIN_GONE: &str = "not read again: its indices are gone";
+pub const NOT_READ_AGAIN_KEPT: &str = "not read again: the day is older than the days this server keeps";
 
 fn day_from_doc_as_sent(v: &Value) -> Option<(String, Day)> {
     let cluster = v.get("clusterId")?.as_str()?.to_string();
@@ -682,6 +697,9 @@ fn day_from_doc_as_sent(v: &Value) -> Option<(String, Day)> {
         closed_indices: u("closedIndices").unwrap_or(0),
         gone_indices: u("goneIndices").unwrap_or(0),
         gone_before_final: u("goneBeforeFinal").unwrap_or(0),
+        deleted_indices: u("deletedIndices").unwrap_or(0),
+        deleted_at: v.get("deletedAt").and_then(Value::as_i64),
+        appeared_after_final: u("appearedAfterFinal").unwrap_or(0),
         sized_whole: v.get("sizedWhole").and_then(Value::as_bool).unwrap_or(false),
         event_missing_docs: u("eventMissingDocs"),
         sub_missing_docs: u("subMissingDocs"),
@@ -1819,6 +1837,20 @@ impl Core {
         self.history_store.enqueue(items);
     }
 
+    /// Days the store kept as final that the rule in force does not (`read_back_day`): written
+    /// back once, as they now read, under the same conditions as any volume document.
+    fn history_write_back(&self, settled: Vec<(String, Day)>) {
+        if settled.is_empty() || !self.history_stream_on("volume") || !self.routing_admits(crate::data_routing::Kind::History) {
+            return;
+        }
+        let at = now();
+        let items = settled.into_iter().map(|(c, d)| {
+            let name = self.cluster_name(&c);
+            (("volume".into(), c.clone(), day_id(&c, &d.day)), Queued { day: d.day.clone(), doc: volume_doc(&c, &name, &d, at), tries: 0 })
+        }).collect();
+        self.history_store.enqueue(items);
+    }
+
     /// After a cluster's scheduled daily run: its capacity document for today, once a day.
     pub(crate) async fn history_capacity_after_run(&self, cluster: &str) {
         if !self.history_stream_on("capacity") || !self.routing_admits(crate::data_routing::Kind::History) {
@@ -2064,13 +2096,18 @@ impl Core {
             }
             let hits = res.pointer("/json/hits/hits").and_then(Value::as_array).cloned().unwrap_or_default();
             let total = res.pointer("/json/hits/total/value").and_then(Value::as_u64).unwrap_or(hits.len() as u64);
+            let mut settled = vec![];
             for h in &hits {
-                if let Some((c, d)) = h.get("_source").and_then(day_from_doc) {
+                if let Some((c, d, changed)) = h.get("_source").and_then(read_back_day) {
                     if clusters.contains(&c) {
+                        if changed {
+                            settled.push((c.clone(), d.clone()));
+                        }
                         rb.days.entry(c).or_default().push(d);
                     }
                 }
             }
+            self.history_write_back(settled);
             read += hits.len() as u64;
             if hits.len() < READ_BACK_PAGE || read >= total {
                 break;
@@ -2210,7 +2247,7 @@ mod tests {
     fn a_volume_document_kept_final_but_short_reads_back_as_not_final() {
         let mut v = volume_doc("prod", "Prod", &day("2026-11-03"), 1);
         assert_eq!(v["final"], true);
-        v["unreadableIndices"] = json!(1);
+        (v["unreadableIndices"], v["sizedWhole"]) = (json!(1), json!(true));
         let (_, back) = day_from_doc(&v).unwrap();
         assert!(!back.is_final && back.error.is_some(), "{back:?}");
         let mut d = day("2026-11-04");
@@ -2218,6 +2255,30 @@ mod tests {
         let (_, back) = day_from_doc(&volume_doc("prod", "Prod", &d, 1)).unwrap();
         assert_eq!((back.is_final, back.gone_before_final), (false, 1));
         assert!(day_from_doc(&volume_doc("prod", "Prod", &day("2026-11-02"), 1)).unwrap().1.is_final, "a whole final day stays final");
+    }
+
+    /// A read-back day settled as not final is one nothing here reads again (it is older than the
+    /// local record): its note says so, not "asked again", and it is written back once — what it
+    /// reads as after that write is unchanged, so it is never written again.
+    #[test]
+    fn a_settled_read_back_day_says_it_is_not_read_again_and_is_written_back_once() {
+        let mut v = volume_doc("prod", "Prod", &day("2026-11-03"), 1);
+        (v["unreadableIndices"], v["sizedWhole"]) = (json!(1), json!(true));
+        let (_, back, changed) = read_back_day(&v).unwrap();
+        assert!(changed && !back.is_final, "{back:?}");
+        let e = back.error.clone().unwrap();
+        assert!(e.ends_with(NOT_READ_AGAIN_KEPT) && !e.contains("asked again"), "{e}");
+        let (_, again, changed) = read_back_day(&volume_doc("prod", "Prod", &back, 2)).unwrap();
+        assert!(!changed && again.error.as_deref() == Some(e.as_str()), "written back once, read back as written");
+        // Its indices gone when it was sent: said so.
+        v["live"] = json!(false);
+        let e = read_back_day(&v).unwrap().1.error.unwrap();
+        assert!(e.ends_with(NOT_READ_AGAIN_GONE) && !e.contains("asked again"), "{e}");
+        // Read by a version before 0.3.89 (no sizedWhole): final as it was, nothing to write.
+        let mut old = volume_doc("prod", "Prod", &day("2026-11-05"), 1);
+        old["unreadableIndices"] = json!(1);
+        let (_, kept, changed) = read_back_day(&old).unwrap();
+        assert!(kept.is_final && !changed && kept.read_by_older(), "{kept:?}");
     }
 
     #[test]

@@ -302,7 +302,7 @@ mod tests {
         let s = Store::new(root.join("volume"));
         let day = |k: &str, f: &dyn Fn(&mut Day)| {
             let mut d = Day { day: k.into(), is_final: true, live: true, indices: 2, pri_bytes: Some(10), total_bytes: Some(20),
-                              docs: Some(5), event_bytes: Some(50), aggregated_at: Some(1), totals_at: 1, ..Day::default() };
+                              docs: Some(5), event_bytes: Some(50), aggregated_at: Some(1), totals_at: 1, sized_whole: true, ..Day::default() };
             f(&mut d);
             (k.to_string(), d)
         };
@@ -310,18 +310,19 @@ mod tests {
         f.days.extend([
             day("2026-10-01", &|d| d.unreadable_indices = 1),
             day("2026-10-02", &|d| d.closed_indices = 1),
-            day("2026-10-03", &|d| { d.pri_bytes = Some(0); d.total_bytes = Some(0); }),
+            day("2026-10-03", &|d| { d.pri_bytes = Some(0); d.total_bytes = Some(0); d.sized_whole = false; }),
             day("2026-10-04", &|d| { d.unreadable_indices = 1; d.live = false; }),
             day("2026-10-05", &|d| { d.is_final = false; d.live = false; d.error = Some("its indices went before the day was aggregated as final: the figures are the last ones measured".into()); }),
             day("2026-10-06", &|_| {}),
             day("2026-10-07", &|d| d.live = false),
             day("2026-10-08", &|d| d.event_missing_docs = Some(3)),
-            day("2026-10-09", &|d| { d.gone_indices = 1; d.sized_whole = true; }),
+            day("2026-10-09", &|d| d.gone_indices = 1),
+            day("2026-10-10", &|d| { d.unreadable_indices = 1; d.sized_whole = false; }),
         ]);
         s.write_month("c", "2026-10", &f).unwrap();
         let got = s.read_month("c", "2026-10");
         let fin = |k: &str| got.days[k].is_final;
-        for k in ["2026-10-01", "2026-10-02", "2026-10-03", "2026-10-04"] {
+        for k in ["2026-10-01", "2026-10-02", "2026-10-04"] {
             assert!(!fin(k), "{k} leaves indices out: not final");
             assert!(got.days[k].error.is_some(), "{k} says why");
         }
@@ -331,7 +332,13 @@ mod tests {
         for k in ["2026-10-06", "2026-10-07", "2026-10-08", "2026-10-09"] {
             assert!(fin(k) && got.days[k].error.is_none(), "{k} is final and whole");
         }
-        assert_eq!(got.settled, vec!["2026-10-01", "2026-10-02", "2026-10-03", "2026-10-04", "2026-10-05"]);
+        // Read by a version before 0.3.89, which did not record whether every index was read:
+        // final with its figures, never taken for whole nor dropped (`Day::read_by_older`).
+        for k in ["2026-10-03", "2026-10-10"] {
+            assert!(fin(k) && got.days[k].read_by_older() && got.days[k].docs == Some(5), "{k} stays as it was: {:?}", got.days[k]);
+            assert!(super::super::derive::day_notes(&got.days[k]).contains(&super::super::READ_BY_OLDER.to_string()), "{k} says so");
+        }
+        assert_eq!(got.settled, vec!["2026-10-01", "2026-10-02", "2026-10-04", "2026-10-05"]);
         // A not-final day that is still on the cluster is asked again.
         let g = super::super::collect::DayGroup { indices: 2, open: 2, ..Default::default() };
         assert!(super::super::collect::needs_search(&got.days["2026-10-01"], Some(&g), false));

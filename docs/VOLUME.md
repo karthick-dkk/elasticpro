@@ -48,30 +48,52 @@ each one counts in one of two ways:
   enough. A day is final only when that read reached **every index of the day** and answered
   whole. It is **not final**, says why, and is never counted as final in a total, a month or a
   file while any of these holds:
-  - the answer had failed shards or timed out — asked again on every run (and the retry);
+  - the answer had failed shards or timed out — asked again on every run (and the retry); this
+    alone is a failed run;
   - an index of the day is **red** (a primary shard with no copy): `_cat` gives a partly red
     index the size and count of only the shards it still has (Elasticsearch 8.15.3: 5 of 10
     documents, the missing shard simply left out), so the listing's `health` decides, not the
     size; the search counts the missing shards as failed (`no_shard_available_action_exception`)
-    — asked again on every run;
+    — asked again on every run. A red index is the day's, not the run's: the run succeeds, the
+    prune goes on, and it is the next scheduled run that reads the day again. Indices split by time
+    are read for `health` too: a red one keeps every day its search covers from being final;
   - an index of the day is **closed**: its documents are in no figure, and the search with
     `ignore_unavailable` skips it with no failed shard (8.15.3), so only the listing tells; the
     status says how many,
     and to open it (`POST /<index>/_open`) — read again on the first run that finds it open;
-  - indices of the day were **deleted before the final read** (retention): the day keeps what was
-    measured while they were all there (`goneBeforeFinal`, or `live: false` when all went), is
-    not searched again — a read now would count only what is left — and is never final;
-  - a final day lists an index its final read did not have (created or restored later): it is
-    read again.
+  - indices of the day were **deleted before the final read** (retention) — seen once the day is
+    over by 24 hours (`schedule::final_from`): the day keeps what was measured while they were all
+    there (`goneBeforeFinal`, or `live: false` when all went), is not searched again — a read now
+    would count only what is left — and is never final. An index deleted before that (today,
+    yesterday) does not freeze the day: the ones left are the day, read on as any day's, and it
+    says how many went and when (`deletedIndices`, `deletedAt`: "1 index of this day was deleted
+    (09:05)", on today's status too).
+  A **final** day keeps the figures of its final read: an index of it closed, red or deleted since
+  is counted (`goneIndices`) and never read in place of what was measured; it stays final. An
+  index that appears on it later (created or restored) is counted (`appearedAfterFinal`, "in no
+  figure") and, once every index the listing has for the day can be read, read again into a copy
+  that replaces the day only when that read is whole and final; a read that is not leaves the day
+  as it was. A final day read by a version before 0.3.89 (no `sizedWhole`: whether its read had
+  every index is not recorded, `Day::read_by_older`) stays final with its figures, never read
+  again in their place, and says "final (read by an older version; whether every index was read
+  is not recorded)".
   Documents that carry **no event_logsize** (or sub size) are not a shortfall of the read: that is
   what the data holds, and the sum over the documents that carry it is exact. Such a day is final
   and says so plainly: "final · 3 documents have no event_logsize" (`eventMissingDocs`), with the
   same words in the notes and every file; nothing is estimated for the rest.
-  A record an older version kept as final with one of these (closed or unreadable indices, a size
-  of 0 bytes kept before 0.3.89) is read the new way wherever it is read (`Day::settle`: the month
+  A record an older version (0.3.89–0.3.103) kept as final although it records closed or
+  unreadable indices at its read is read the new way wherever it is read (`Day::settle`: the month
   files, the history store's read-back): not final, with its reason, and read again by the next
   run while its indices are on the cluster; a month summary made before (`rule` 0) is worked out
-  again from its file until the next run writes it.
+  again from its file until the next run writes it. A day the history store's read-back settles is
+  older than the local record, so nothing reads it again: its note ends "not read again: its
+  indices are gone" (or "…: the day is older than the days this server keeps"), and the store's
+  copy is written back once, as it now reads.
+  **Volume by host** day files are judged by the same rule (`Reach::short_of`, one definition with
+  `Day::final_blocked`): the file's header keeps what its read reached (`reach`: closed, red and
+  time-split red indices of the listing it was read from, and the daily record's
+  `goneBeforeFinal`); read late but short, the day is not final in the view, the workbook, the CSV
+  and the mail, and says why.
 - **When the final read comes, against retention**: the final read of day D is the first run at
   or after D+2 00:00 UTC — with `collectAt` 06:00 IST that is the daily run at 00:30 UTC on D+2,
   24 h 30 min after the day ended (with the clusters' spread, up to the end of the job's window).
@@ -293,16 +315,19 @@ defaults:
     shard with no copy): their documents may be in no figure; asked again on the next run"
     (`unreadableIndices`), never final, asked again on every run;
   - some of a final day's indices were deleted or cannot be read any more → the recorded figures
-    are kept and the day says "N of M indices deleted since" (`goneIndices`);
-  - some of its indices went before it was final → `goneBeforeFinal` for good, "not final:
+    are kept, the day stays final and says "N of M indices deleted or closed since" (`goneIndices`);
+  - some of a day's indices went before it was over by 24 hours → the rest is read on, "N
+    index(es) of this day were deleted (time)" (`deletedIndices`);
+  - some of its indices went after that, before it was final → `goneBeforeFinal` for good, "not final:
     indices deleted before the final read: N of its M indices; the figures are the last ones
     measured, and a read now would count only what is left", not searched again;
   - all its indices went before it was final → `live: false` for good, "not final: indices
     deleted before the final read: the figures are the last ones measured" (or "…: it was never
     searched; only its sizes were measured"); a record of before 0.3.104 in the old words ("its
     indices went before …") is read in these;
-  - a final day lists more indices than its final read had → "N index(es) dated on the day
-    appeared after its final read: read again", searched again;
+  - a final day lists more indices than its final read had → it stays final, "N index(es) dated
+    on the day appeared after its final read: in no figure; read again when every index of the
+    day can be read" (`appearedAfterFinal`); searched again into a copy kept only when whole;
   - the time split is unknown this run (above) and the day was searched for its dated
     indices → figures kept, "the indices split by time were not counted: …; asked again on
     the next run" (never final; the last count of time-split indices stands);
@@ -407,7 +432,8 @@ the all-cluster Monthly view reads one small file per cluster. Written tmp + ren
 ```text
 Day = { day, final, live, aggregatedAt|null, totalsAt,
         indices, priBytes|null, totalBytes|null, docs|null, eventBytes|null, subBytes|null,
-        unmeasuredSizeIndices, unreadableIndices, closedIndices, goneIndices, goneBeforeFinal, eventMissingDocs|null, subMissingDocs|null,
+        unmeasuredSizeIndices, unreadableIndices, closedIndices, goneIndices, goneBeforeFinal,
+        deletedIndices, deletedAt|null, appearedAfterFinal, sizedWhole, eventMissingDocs|null, subMissingDocs|null,
         sources: { "<source>": { indices, priBytes|null, totalBytes|null, docs|null, eventBytes|null, subBytes|null,
                                  unmeasuredSizeIndices, unreadableIndices } },
         fields:  { tag|forwarder|sourceHost|sourceIp|extra:
@@ -429,8 +455,16 @@ Day = { day, final, live, aggregatedAt|null, totalsAt,
 - `unreadableIndices` (0.3.89; absent, read as 0, on older records): dated indices whose size
   `_cat` did not give (closed, red), and since 0.3.104 every red one whatever size it gave. They
   leave the day's size not measured, as above, and the day not final.
-- `goneBeforeFinal` (0.3.104; absent, read as 0): dated indices deleted before the day's final
-  read. Above 0 the day is never final and not searched again; its figures are the last measured.
+- `goneBeforeFinal` (0.3.104; absent, read as 0): dated indices deleted after the day was over by
+  24 hours and before its final read. Above 0 the day is never final and not searched again; its
+  figures are the last measured.
+- `deletedIndices`, `deletedAt` (0.3.104; absent, read as 0 / none): dated indices deleted before
+  the day was over by 24 hours, and when that was seen. The rest is read on; said on the status.
+- `appearedAfterFinal` (0.3.104; absent, read as 0): indices dated on a final day that its final
+  read did not have; in no figure until a whole read takes them in.
+- `sizedWhole` (0.3.89; absent on older records): the sizes are of every index dated on the day.
+  On a final day it stays as its final read left it; a final day without it was read by a version
+  before 0.3.89 (`readByOlder` in the daily rows).
 - `indices`: dated indices + `unmeasuredSizeIndices`.
 
 ### History store: write and read-back (0.3.53, docs/HISTORY.md)

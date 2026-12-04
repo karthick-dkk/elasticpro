@@ -27,7 +27,7 @@ use super::xlsx::{Cell, StreamBook};
 use crate::http::EsRequest;
 use crate::volume::collect::{self, Indices};
 use crate::volume::schedule::{day_key, final_from, parse_day};
-use crate::volume::VolumeSettings;
+use crate::volume::{Reach, VolumeSettings};
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -388,6 +388,10 @@ pub struct DayHeader {
     pub fields: Vec<String>,
     pub resolved: Resolved,
     pub started_at: i64,
+    /// What the collection's read could reach of the day (0.3.104): judged by the daily
+    /// record's rule (`header_final`). A file of before 0.3.104 has none, read as whole.
+    #[serde(default)]
+    pub reach: Reach,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -837,9 +841,10 @@ pub struct Shown {
     pub client_filled: bool,
     pub branch_filled: bool,
     pub incomplete: bool,
-    /// When the row's day was read, and whether that was late enough to be final.
+    /// When the row's day was read, and whether it is final (`header_final`): when not, why.
     pub read_at: i64,
     pub is_final: bool,
+    pub not_final: Option<String>,
 }
 
 impl Shown {
@@ -850,7 +855,7 @@ impl Shown {
             n.push("incomplete".into());
         }
         if !self.is_final {
-            n.push(format!("not final: read {}", about::utc(self.read_at)));
+            n.push(format!("not final: {}", self.not_final.clone().unwrap_or_else(|| format!("read {}", about::utc(self.read_at)))));
         }
         let r = &self.row;
         if r.event_bytes.is_some() && r.event_missing > 0 {
@@ -870,9 +875,19 @@ impl Shown {
 }
 
 /// A day file is final when its collection began late enough after the day ended
-/// (`FINAL_AFTER_MS`): its first page then already read a settled day.
+/// (`FINAL_AFTER_MS`) — its first page then already read a settled day — and its read reached
+/// every index of the day by the daily record's rule (`Reach::short_of`, the one definition):
+/// none closed, red or deleted before the final read.
 pub fn header_final(h: &DayHeader) -> bool {
-    parse_day(&h.day).is_some_and(|d| h.started_at >= final_from(d))
+    header_not_final(h).is_none()
+}
+
+/// Why a day file is not final, in words — `None` when it is (`header_final`).
+pub fn header_not_final(h: &DayHeader) -> Option<String> {
+    if !parse_day(&h.day).is_some_and(|d| h.started_at >= final_from(d)) {
+        return Some(format!("read {}", about::utc(h.started_at)));
+    }
+    h.reach.short_of().map(|(_, why)| why)
 }
 
 /// One day of a period as a cluster holds it.
@@ -882,6 +897,8 @@ pub struct DayFlag {
     /// Being collected, interrupted or failed (a day not held).
     pub cp: Option<Checkpoint>,
     pub is_final: bool,
+    /// Why a held day is not final (`header_not_final`).
+    pub not_final: Option<String>,
     /// The fields its mapping did not have, as the file's header says it.
     pub unresolved: Vec<String>,
 }
@@ -891,10 +908,11 @@ pub fn day_flags(c: &ClusterHosts, p: &Period) -> Vec<DayFlag> {
     p.days().into_iter().map(|d| {
         let k = day_key(d);
         let r = c.dir.read(&k);
-        let (is_final, unresolved) = r.as_ref().map(|r| (header_final(&r.header), r.header.resolved.notes.clone())).unwrap_or_default();
+        let (not_final, unresolved) = r.as_ref().map(|r| (header_not_final(&r.header), r.header.resolved.notes.clone())).unwrap_or_default();
         let end = r.and_then(DayReader::finish);
         let cp = if end.is_none() { c.dir.checkpoint(&k) } else { None };
-        DayFlag { day: k, is_final: is_final && end.is_some(), end, cp, unresolved }
+        let held = end.is_some();
+        DayFlag { day: k, is_final: held && not_final.is_none(), not_final: not_final.filter(|_| held), end, cp, unresolved }
     }).collect()
 }
 
@@ -930,7 +948,8 @@ impl ClusterHosts {
             // No end line: the file is cut short, whatever it holds.
             let incomplete = end.as_ref().is_none_or(|e| e.incomplete);
             let read_at = end.map_or(r.header.started_at, |e| e.collected_at);
-            let is_final = header_final(&r.header);
+            let not_final = header_not_final(&r.header);
+            let is_final = not_final.is_none();
             for row in r.by_ref() {
                 let meta: Vec<Option<String>> = pos.iter().map(|p| p.and_then(|i| row.meta.get(i).cloned().flatten())).collect();
                 let get = |i: Option<usize>| i.and_then(|i| meta.get(i).cloned().flatten());
@@ -938,7 +957,8 @@ impl ClusterHosts {
                 let source = self.ind.as_ref().map(|ind| ind.source_of(&row.index)).unwrap_or_else(|| row.index.clone());
                 let client_filled = client.is_some() && is_missing(get(ci).as_deref());
                 let branch_filled = is_missing(get(bi).as_deref());
-                f(Shown { day: k.clone(), source, row, meta, client, branch, client_filled, branch_filled, incomplete, read_at, is_final })?;
+                f(Shown { day: k.clone(), source, row, meta, client, branch, client_filled, branch_filled, incomplete, read_at, is_final,
+                         not_final: not_final.clone() })?;
             }
         }
         Ok(())
@@ -1042,7 +1062,7 @@ fn day_note(f: &DayFlag) -> String {
                 n.push("incomplete (the page bound was reached)".to_string());
             }
             if !f.is_final {
-                n.push(format!("not final: read {}", about::utc(e.collected_at)));
+                n.push(format!("not final: {}", not_final_words(f, e)));
             }
             n.join("; ")
         }
@@ -1050,6 +1070,14 @@ fn day_note(f: &DayFlag) -> String {
             Some(why) => format!("not collected, failed: {why}"),
             None => "not collected".into(),
         },
+    }
+}
+
+/// Why a held day is not final, in words: its read's reason, else when it was read.
+fn not_final_words(f: &DayFlag, e: &DayEnd) -> String {
+    match &f.not_final {
+        Some(w) if !w.starts_with("read ") => w.clone(),
+        _ => format!("read {}", about::utc(e.collected_at)),
     }
 }
 
@@ -1090,7 +1118,7 @@ fn cluster_notes(c: &ClusterHosts, flags: &[DayFlag]) -> Vec<String> {
                     incomplete.push(format!("{} ({} rows)", f.day, e.rows));
                 }
                 if !f.is_final {
-                    open.push(format!("{} (read {})", f.day, about::utc(e.collected_at)));
+                    open.push(format!("{} ({})", f.day, not_final_words(f, e)));
                 }
                 // A note is one day's: said with the days it is of.
                 for n in e.notes.iter().chain(&f.unresolved) {
@@ -1109,7 +1137,8 @@ fn cluster_notes(c: &ClusterHosts, flags: &[DayFlag]) -> Vec<String> {
     let held = flags.iter().filter(|f| f.end.is_some()).count();
     notes.extend(unresolved.into_iter().map(|(n, days)| if days.len() == held { n } else { format!("{n} (on {})", days.join(", ")) }));
     if !open.is_empty() {
-        notes.push(format!("not final (read less than 24 hours after the day ended, read again later): {}", open.join(", ")));
+        notes.push(format!("not final (read less than 24 hours after the day ended, or its read did not reach every index of \
+                            the day): {}", open.join(", ")));
     }
     if !incomplete.is_empty() {
         notes.push(format!("incomplete (the page bound, UI_REPORT_HOSTS_MAX_PAGES, was reached): {}", incomplete.join(", ")));
@@ -1449,7 +1478,7 @@ pub fn query(c: &ClusterHosts, cfg: &HostsConfig, p: &Period, q: &str, sort: Opt
                 "subMissingDocs": s.row.sub_missing, "clientId": s.client, "branch": s.branch,
                 // The ClientID / branch shown is the report's fill, not the documents' own.
                 "clientIdFilled": s.client_filled, "branchFilled": s.branch_filled,
-                "meta": meta, "incomplete": s.incomplete, "final": s.is_final, "readAt": s.read_at })
+                "meta": meta, "incomplete": s.incomplete, "final": s.is_final, "notFinalWhy": s.not_final, "readAt": s.read_at })
     }).collect();
     let (mut incomplete_days, mut not_in_mapping): (Vec<String>, Vec<String>) = (vec![], vec![]);
     let days: Vec<Value> = day_flags(c, p).into_iter().map(|f| match f.end {
@@ -1458,7 +1487,7 @@ pub fn query(c: &ClusterHosts, cfg: &HostsConfig, p: &Period, q: &str, sort: Opt
                 incomplete_days.push(f.day.clone());
             }
             json!({ "day": f.day, "held": true, "incomplete": e.incomplete, "rows": e.rows, "notes": e.notes, "failed": null,
-                    "final": f.is_final, "readAt": e.collected_at })
+                    "final": f.is_final, "notFinalWhy": f.not_final, "readAt": e.collected_at })
         }
         None => json!({ "day": f.day, "held": false, "incomplete": false, "rows": null, "notes": [], "final": false, "readAt": null,
                         "failed": f.cp.as_ref().and_then(|c| c.failed.clone()), "collecting": f.cp.is_some_and(|c| c.failed.is_none()) }),
@@ -1602,7 +1631,7 @@ mod tests {
     }
 
     fn header(day: &str) -> DayHeader {
-        DayHeader { v: 1, day: day.into(), fields: vec!["ClientID".into(), "zone".into(), "branch".into()], resolved: resolved(), started_at: 1 }
+        DayHeader { v: 1, day: day.into(), fields: vec!["ClientID".into(), "zone".into(), "branch".into()], resolved: resolved(), started_at: 1, reach: Reach::default() }
     }
 
     #[test]
@@ -1695,6 +1724,42 @@ mod tests {
         let cp = d.begin(late, vec![], 1000, 3).unwrap();
         d.complete(&cp, &DayEnd { rows: 0, pages: 0, incomplete: false, notes: vec![], collected_at: 3 }).unwrap();
         assert!(d.held_final("2026-11-01"));
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    /// A day file is final by the daily record's rule too (`Reach::short_of`, one definition): read
+    /// late, but with an index closed or red, or with indices the daily record saw deleted before
+    /// the final read, it is not final — and the workbook, the CSV and the mail say why.
+    #[test]
+    fn a_day_file_read_late_but_short_is_not_final_and_says_why() {
+        let day = parse_day("2026-11-01").unwrap();
+        let late = DayHeader { started_at: final_from(day), ..header("2026-11-01") };
+        assert!(header_final(&late));
+        let short = |reach: Reach| DayHeader { reach, ..late.clone() };
+        for (reach, why) in [
+            (Reach { dated: 2, closed: 1, unreadable: 1, ..Reach::default() }, "1 of its 2 indices closed"),
+            (Reach { dated: 2, unreadable: 1, ..Reach::default() }, "1 of its 2 indices could not be read (closed or red)"),
+            (Reach { dated: 2, gone_before_final: 1, ..Reach::default() }, "not final: indices deleted before the final read"),
+            (Reach { dated: 2, split_red: 1, ..Reach::default() }, "1 of the indices split by time red"),
+        ] {
+            let h = short(reach);
+            assert!(!header_final(&h), "{reach:?}");
+            assert!(header_not_final(&h).unwrap().starts_with(why), "{:?}", header_not_final(&h));
+            // The same words as the daily record's for the same reach.
+            assert_eq!(header_not_final(&h).map(|w| w.split(';').next().unwrap().to_string()),
+                       reach.short_of().map(|(_, w)| w.split(';').next().unwrap().to_string()));
+        }
+        let root = std::env::temp_dir().join(format!("ep-hosts-short-{}-{}", std::process::id(), rand::random::<u32>()));
+        let d = HostsDir::new(&root, "c");
+        let cp = d.begin(short(Reach { dated: 2, closed: 1, unreadable: 1, ..Reach::default() }), vec![], 1000, 3).unwrap();
+        d.complete(&cp, &DayEnd { rows: 0, pages: 0, incomplete: false, notes: vec![], collected_at: 3 }).unwrap();
+        assert!(!d.held_final("2026-11-01"), "held, not final");
+        let c = ClusterHosts { id: "c".into(), name: "c".into(), dir: d, ind: None, failure: None };
+        let p = Period { from: "2026-11-01".into(), to: "2026-11-01".into(), label: "x".into(), hour: None };
+        let flags = day_flags(&c, &p);
+        let f = &flags[0];
+        assert!(!f.is_final && f.not_final.as_deref().unwrap().starts_with("1 of its 2 indices closed"));
+        assert!(day_note(f).starts_with("not final: 1 of its 2 indices closed"), "{}", day_note(f));
         std::fs::remove_dir_all(root).ok();
     }
 
