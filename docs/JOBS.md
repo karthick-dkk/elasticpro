@@ -377,8 +377,11 @@ A running job's `state` also has `allocation` (`null` while it does not run):
   then says why, naming the setting: not armed, off, not configured, "runs when a person asks",
   "within a minute whenever something is queued". Never a guessed time. For `volume.daily` with no cluster due,
   the note is "… (every cluster)" only when every cluster gives the same reason; otherwise each
-  cluster's own, by name ("prod: …; edge: …"), naming only the clusters the caller sees
-  (`volume::run::no_run_note`).
+  cluster's own, by name ("prod: …; edge: …") (`volume::run::next_run_summary`). Both jobs'
+  time and note come from the clusters the caller sees only (security review 2026-12-04): a
+  caller who sees some clusters is told "… (all N clusters you see)", never about the others; one
+  who sees none, "no cluster you can see is collected". `JOBS_LIST.unreachable` and each run's
+  `unreachable` and `clusterErrors` are filtered the same way.
 - `process`: what is already sampled (docs/HEALTH.md), never sampled for this answer. A figure
   not read yet is null. `worker` in role `all` is `{state: "not_deployed"}`; in role core it is
   the worker's last heartbeat (`state` `up`, `late`, `down`, `missing`, `version`, `unreadable`).

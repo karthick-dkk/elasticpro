@@ -873,17 +873,24 @@ impl Core {
     /// When the daily hosts collection next starts, epoch ms: the next cluster's place in the hosts
     /// window still to come, else the retry window when a cluster still lacks days, else the next
     /// hosts window (`jobs::windows`). Never a time outside them. `None` off hosted.
-    pub(crate) fn hosts_next_at(&self) -> Option<i64> {
+    /// Only the clusters the caller sees (`sees`) count (security review 2026-12-04).
+    pub(crate) fn hosts_next_at(&self, sees: impl Fn(&str) -> bool) -> Option<i64> {
         if !self.edition().schedules() {
             return None;
         }
-        self.hosts_next_local(vsched::local_now()).and_then(vsched::local_to_ms)
+        self.hosts_next_local(vsched::local_now(), &sees).and_then(vsched::local_to_ms)
     }
 
     /// `hosts_next_at` at local time `local`, whatever the edition. Tests.
     #[doc(hidden)]
     pub fn hosts_next_at_for_tests(&self, local: NaiveDateTime) -> Option<NaiveDateTime> {
-        self.hosts_next_local(local)
+        self.hosts_next_local(local, &|_| true)
+    }
+
+    /// As `hosts_next_at_for_tests`, for a caller who sees only `seen`. Tests.
+    #[doc(hidden)]
+    pub fn hosts_next_at_seen_for_tests(&self, local: NaiveDateTime, seen: &[&str]) -> Option<NaiveDateTime> {
+        self.hosts_next_local(local, &|id| seen.contains(&id))
     }
 
     /// Per cluster, as its own tick would judge it: a cluster switched off is never run; one that
@@ -891,7 +898,7 @@ impl Core {
     /// tried it (the tries are the worker's, `hosts_attempts`, and another role reads none); one
     /// tried this session is done too. The earliest of them; with nothing anywhere to fetch, the
     /// next hosts window's opening — never "now" for a run that will not happen.
-    fn hosts_next_local(&self, local: NaiveDateTime) -> Option<NaiveDateTime> {
+    fn hosts_next_local(&self, local: NaiveDateTime, sees: &dyn Fn(&str) -> bool) -> Option<NaiveDateTime> {
         let win = self.job_windows();
         let members = self.spread_members();
         let today = vsched::utc_day(now_ms());
@@ -899,7 +906,7 @@ impl Core {
         let now = now_ms();
         let attempts = self.reports.hosts_attempts.lock().clone();
         let key_now = win.phase(windows::Job::Hosts, local).key();
-        let next = members.iter().filter(|m| self.collection_for(&m.id).on(crate::collection::Switch::Hosts)).map(|m| {
+        let next = members.iter().filter(|m| sees(&m.id) && self.collection_for(&m.id).on(crate::collection::Switch::Hosts)).map(|m| {
             let att = attempts.get(&m.id).cloned();
             // The window's tries, as the tick counts them: three a window, 15 min apart.
             let tries = |key: &str| att.as_ref().filter(|(k, _, _)| k == key).map_or(0, |(_, n, _)| *n);

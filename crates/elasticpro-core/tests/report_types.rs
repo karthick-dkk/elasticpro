@@ -683,6 +683,26 @@ async fn a_cluster_the_hosts_window_never_started_gets_its_month_so_far_in_the_r
     assert!(!asked.iter().any(|b| b.contains(&dot(t))), "never today, which is not over");
 }
 
+/// The hosts collection's next run for a caller who sees one cluster of three (security review
+/// 2026-12-04): only that cluster counts. Here it is switched off and the two it does not see
+/// lack days and are due now: the caller is told the next hosts window, never their time.
+#[tokio::test]
+async fn the_hosts_next_run_counts_only_the_clusters_the_caller_sees() {
+    let fx: Fixture = Arc::new(Mutex::new(vec![(format!("logstash-linux-{}", dot(today() - Duration::days(1))), rows(2, Some("C1"), None))]));
+    let es = cluster(fx, Arc::new(Mutex::new(Plan::default()))).await;
+    let dir = TempDir::new("report-hosts-next-seen");
+    let c = Core::new_with_rounds(Some(dir.0.clone()), Edition::Portable, 1);
+    let p = c.handle(json!({ "type": "PRIME", "readOnly": true, "clusters": [
+        { "id": "a", "url": es.url(), "collection": { "hosts": false } },
+        { "id": "b", "url": es.url() }, { "id": "c", "url": es.url() }] })).await;
+    assert_eq!(p["ok"], true, "{p}");
+    let at = local_at("06:55");
+    let all = c.hosts_next_at_for_tests(at).unwrap();
+    let seen = c.hosts_next_at_seen_for_tests(at, &["a"]).unwrap();
+    assert!(all < seen, "b and c run before tomorrow's window: {all}");
+    assert_eq!(seen, local_at("05:00") + chrono::Duration::days(1), "a alone: nothing to run, the next hosts window — not b's or c's time");
+}
+
 /// One cluster answering 429 among two: its own controller halves, the other's does not, and the
 /// governor's tick does not take one cluster for the fleet. Both answering 429: it does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

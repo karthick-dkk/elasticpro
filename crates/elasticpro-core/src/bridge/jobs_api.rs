@@ -194,13 +194,14 @@ impl Core {
                     None => none("the backup schedule is off (Config-Management › Backup)"),
                 }
             }
-            NextRun::VolumeDaily => match self.volume_next_run_any(|id| view.sees(id)).await {
+            NextRun::VolumeDaily => match self.volume_next_run_any(|id| view.sees(id), view.visible.is_some()).await {
                 Ok((Some(t), _)) => (Some(t), None),
                 Ok((None, Some(why))) => (None, Some(why)),
                 Ok((None, None)) => none("no cluster to collect, or no data directory"),
                 Err(e) => (None, Some(format!("not known: {e}"))),
             },
-            NextRun::HostsDaily => match self.hosts_next_at() {
+            NextRun::HostsDaily if view.visible.as_ref().is_some_and(|v| v.is_empty()) => none("no cluster you can see is collected"),
+            NextRun::HostsDaily => match self.hosts_next_at(|id| view.sees(id)) {
                 Some(t) => (Some(t), None),
                 None => none("not known: the hosts schedule's time does not exist today (a clock change)"),
             },

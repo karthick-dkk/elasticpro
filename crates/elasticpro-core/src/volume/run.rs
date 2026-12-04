@@ -138,18 +138,30 @@ impl Collected {
     }
 }
 
-/// Why no cluster has a next daily run, from each cluster's own note (review round 3,
-/// 2026-12-04): one note "(every cluster)" only when every cluster says the same; otherwise each
-/// cluster's, by name ("prod: …; edge: …") — only the clusters the caller sees (`.2`). A cluster
-/// with no note is left out; none at all: `None`.
-pub(crate) fn no_run_note(each: Vec<(String, Option<String>, bool)>) -> Option<String> {
-    let first = each.first().and_then(|(_, n, _)| n.clone());
-    if first.is_some() && each.iter().all(|(_, n, _)| *n == first) {
-        return first.map(|n| if each.len() > 1 { format!("{n} (every cluster)") } else { n });
+/// The daily run's next time and, without one, why — from the clusters the caller sees only
+/// (`seen`: name, next time, note; security review 2026-12-04): the earliest of their times; with
+/// none, one note "(every cluster)" only when every one of them says the same — "(all N clusters
+/// you see)" for a caller who sees only some (`limited`), never a claim about the rest — otherwise
+/// each one's own by name ("prod: …; edge: …"). A caller who sees no cluster: no time, and a note
+/// that names none.
+pub(crate) fn next_run_summary(seen: Vec<(String, Option<i64>, Option<String>)>, limited: bool) -> (Option<i64>, Option<String>) {
+    if seen.is_empty() {
+        return (None, limited.then(|| "no cluster you can see is collected".to_string()));
     }
-    let named: Vec<String> = each.into_iter().filter(|(_, _, seen)| *seen)
-        .filter_map(|(name, n, _)| n.map(|n| format!("{name}: {n}"))).collect();
-    (!named.is_empty()).then(|| named.join("; "))
+    if let Some(t) = seen.iter().filter_map(|(_, t, _)| *t).min() {
+        return (Some(t), None);
+    }
+    let first = seen[0].2.clone();
+    if first.is_some() && seen.iter().all(|(_, _, n)| *n == first) {
+        let k = seen.len();
+        return (None, first.map(|n| match (k, limited) {
+            (1, _) => n,
+            (_, false) => format!("{n} (every cluster)"),
+            (_, true) => format!("{n} (all {k} clusters you see)"),
+        }));
+    }
+    let named: Vec<String> = seen.into_iter().filter_map(|(name, _, n)| n.map(|n| format!("{name}: {n}"))).collect();
+    (None, (!named.is_empty()).then(|| named.join("; ")))
 }
 
 /// The run log's words for the quiet-hour backfill's run.
@@ -403,24 +415,21 @@ impl Core {
         self.all_specs().iter().map(|s| crate::jobs::spread::Member::new(&s.id, s.via.as_deref())).collect()
     }
 
-    /// The earliest next scheduled run of any cluster; `Ok(None)` when there is none (no data
-    /// directory, no cluster, off hosted). `Err` when the config file cannot be read.
-    /// `sees`: whether the caller may read about a cluster — only those are named in the note.
-    pub(crate) async fn volume_next_run_any(&self, sees: impl Fn(&str) -> bool) -> Result<(Option<i64>, Option<String>), String> {
+    /// The earliest next scheduled run of the clusters the caller sees (`sees`); `Ok(None)` when
+    /// there is none (no data directory, no cluster, off hosted). `Err` when the config file
+    /// cannot be read. `limited`: the caller sees only some clusters. Nothing about a cluster the
+    /// caller does not see goes into the time or the note (`next_run_summary`).
+    pub(crate) async fn volume_next_run_any(&self, sees: impl Fn(&str) -> bool, limited: bool) -> Result<(Option<i64>, Option<String>), String> {
         let Some(store) = &self.volume.store else { return Ok((None, None)) };
         // A config file that cannot be read runs nothing: no time, and why.
         self.volume_config().await?;
         let members = self.spread_members();
-        let each: Vec<(String, Option<i64>, Option<String>, bool)> = self.all_specs().iter()
+        let seen: Vec<(String, Option<i64>, Option<String>)> = self.all_specs().iter().filter(|spec| sees(&spec.id))
             .map(|spec| {
                 let (t, n) = self.volume_next_run(&spec.id, &store.read_state(&spec.id), &members);
-                (self.cluster_name(&spec.id), t, n, sees(&spec.id))
+                (self.cluster_name(&spec.id), t, n)
             }).collect();
-        // The earliest time any cluster runs; with none, why (`no_run_note`).
-        match each.iter().filter_map(|(_, t, _, _)| *t).min() {
-            Some(t) => Ok((Some(t), None)),
-            None => Ok((None, no_run_note(each.into_iter().map(|(name, _, n, seen)| (name, n, seen)).collect()))),
-        }
+        Ok(next_run_summary(seen, limited))
     }
 
     fn volume_status(&self, id: &str, st: &ClusterState) -> Value {
@@ -1986,17 +1995,33 @@ mod tests {
     use chrono::Datelike;
 
     #[test]
-    fn no_run_note_says_every_cluster_only_when_they_all_say_it() {
-        let n = |v: &[(&str, Option<&str>, bool)]| no_run_note(v.iter().map(|(a, b, c)| (a.to_string(), b.map(String::from), *c)).collect());
-        assert_eq!(n(&[("prod", Some("off"), true), ("edge", Some("off"), true)]).as_deref(), Some("off (every cluster)"));
-        assert_eq!(n(&[("prod", Some("off"), true)]).as_deref(), Some("off"), "one cluster: no suffix");
-        assert_eq!(n(&[("prod", Some("off"), true), ("edge", Some("skipped: unreachable since 03:10"), true)]).as_deref(),
-                   Some("prod: off; edge: skipped: unreachable since 03:10"), "one cluster's reason is never every cluster's");
-        assert_eq!(n(&[("prod", None, true), ("edge", Some("off"), true)]).as_deref(), Some("edge: off"));
-        assert_eq!(n(&[("prod", Some("off"), true), ("hidden", Some("skipped: unreachable since 03:10"), false)]).as_deref(),
-                   Some("prod: off"), "a cluster the caller does not see is never named");
-        assert_eq!(n(&[("prod", None, true)]), None);
-        assert_eq!(n(&[]), None);
+    fn next_run_summary_says_every_cluster_only_when_they_all_say_it() {
+        let n = |v: &[(&str, Option<i64>, Option<&str>)], limited: bool| next_run_summary(v.iter().map(|(a, t, b)| (a.to_string(), *t, b.map(String::from))).collect(), limited);
+        assert_eq!(n(&[("prod", None, Some("off")), ("edge", None, Some("off"))], false), (None, Some("off (every cluster)".into())));
+        assert_eq!(n(&[("prod", None, Some("off"))], false), (None, Some("off".into())), "one cluster: no suffix");
+        assert_eq!(n(&[("prod", None, Some("off")), ("edge", None, Some("skipped: unreachable since 03:10"))], false),
+                   (None, Some("prod: off; edge: skipped: unreachable since 03:10".into())), "one cluster's reason is never every cluster's");
+        assert_eq!(n(&[("prod", None, None), ("edge", None, Some("off"))], false), (None, Some("edge: off".into())));
+        assert_eq!(n(&[("prod", Some(5), None), ("edge", Some(3), Some("x"))], false), (Some(3), None));
+        assert_eq!(n(&[("prod", None, None)], false), (None, None));
+        assert_eq!(n(&[], false), (None, None));
+    }
+
+    /// A caller scoped to one cluster of three (security review 2026-12-04): what is said comes
+    /// from that cluster alone — its own time or its own note, never "(every cluster)" for the
+    /// others' reasons, never their names or their times.
+    #[test]
+    fn next_run_summary_of_a_caller_who_sees_one_cluster_of_three() {
+        let three = [("a", None, Some("off")), ("b", Some(7), Some("skipped: unreachable since 03:10")), ("c", None, Some("skipped: unreachable since 03:10"))];
+        let only = |seen: &[&str], limited: bool| next_run_summary(three.iter().filter(|(id, _, _)| seen.contains(id))
+            .map(|(a, t, b)| (a.to_string(), *t, b.map(String::from))).collect(), limited);
+        assert_eq!(only(&["a"], true), (None, Some("off".into())), "a's note only: not b's time, not 'every cluster'");
+        assert_eq!(only(&["c"], true), (None, Some("skipped: unreachable since 03:10".into())));
+        assert_eq!(only(&["a", "c"], true), (None, Some("a: off; c: skipped: unreachable since 03:10".into())));
+        let same = [("a", None, Some("off")), ("c", None, Some("off"))];
+        let two = next_run_summary(same.iter().map(|(a, t, b)| (a.to_string(), *t, b.map(String::from))).collect(), true);
+        assert_eq!(two, (None, Some("off (all 2 clusters you see)".into())), "never a claim about the clusters the caller does not see");
+        assert_eq!(only(&[], true), (None, Some("no cluster you can see is collected".into())), "names none");
     }
     use crate::volume::schedule::months_between;
     use crate::volume::{DAILY_COLUMNS, DAILY_HIDDEN};
