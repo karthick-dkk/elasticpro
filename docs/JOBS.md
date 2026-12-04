@@ -601,7 +601,7 @@ Settings page and the mails' waits alike.
 |---|---|---|
 | volume | 03:00–05:00 | `volume.daily`: every cluster's previous days, with its backfill |
 | hosts | 05:00–07:00 | `hosts.collect`: each cluster's missing days of the month |
-| retry | 08:00–09:00 | both again, but only what failed: a cluster whose run failed or that holds a day past its finality and not final yet — those days, never a backfill, never another missing day |
+| retry | 08:00–09:00 | both again, but only what failed, and the days of a cluster the main window never reached: a cluster whose run failed or that holds a day past its finality and not final yet — those days; a cluster the main window never started — its own days (volume: its three; hosts: the month so far); never a backfill, never another missing day |
 
 - **Nothing else by itself.** From the retry window's close to the volume window's next opening
   (09:00–03:00 by default) neither job starts a cluster on its timer: no catch-up, no backfill, no
