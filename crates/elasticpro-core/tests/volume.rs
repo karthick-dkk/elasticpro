@@ -1312,7 +1312,17 @@ async fn jobs_list_for_a_caller_who_sees_one_cluster_of_three() {
     c.reach_set_for_tests("alpha", Some(since));
     c.reach_set_for_tests("bravo", Some(since));
     assert_eq!(c.volume_tick_at(local(t, "03:59")).await, vec!["charlie".to_string()], "the two unreachable are skipped");
-    settle(&c, "charlie").await;
+    // `settle`, as the administrator: hosted asks who is reading.
+    let mut done = false;
+    for _ in 0..400 {
+        let r = c.handle_as(json!({ "type": "VOLUME_DAILY", "clusterId": "charlie", "days": 14, "avgDays": 3 }), Some(admin.clone())).await;
+        if r["status"]["running"] == json!(false) {
+            done = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(done, "charlie's run did not finish");
     let me = Caller { name: "ops@zabbix".into(), role: Role::User, must_change: false, scope: Some(vec!["G1".into()]), play: None };
     let list = |who: Caller| { let c = c.clone(); async move { c.handle_as(json!({ "type": "JOBS_LIST", "limit": 100 }), Some(who)).await } };
     let l = list(me.clone()).await;
