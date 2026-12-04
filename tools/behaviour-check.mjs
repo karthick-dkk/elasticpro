@@ -10125,6 +10125,40 @@ for (const id of ['snapshots', 'indices', 'shards', 'jobs', 'console']) {
       ok(location.hash === `#/shards/${encodeURIComponent(other.id)}` && st.state.selected === other.id, `shards: #/overview/overview/${other.id} opened ${location.hash} on ${st.state.selected}`);
     }
   }
+  // render → onLeave → render: on A, away to Indices, B chosen there, then back by A's address
+  // (a bookmark, Back): the address is the person's, so the chooser moves to A.
+  {
+    const A = st.state.selected;
+    const B = st.clusters().find((c) => c.id !== A);
+    if (B) {
+      await go('indices');
+      const pickEl = doc.getElementById('cluster-select');
+      if (pickEl) { pickEl.value = B.id; pickEl.dispatchEvent(new window.Event('change', { bubbles: true })); await settleFor(400); }
+      ok(st.state.selected === B.id, `shards: choosing ${B.name} on Indices left the chooser on ${st.state.selected}`);
+      location.hash = `#/shards/${encodeURIComponent(A)}`; await settleFor(700);
+      ok(st.state.selected === A && location.hash === `#/shards/${encodeURIComponent(A)}` && ((card('cluster') || {}).textContent || '').includes(st.clusters().find((c) => c.id === A).name),
+        `shards: back at #/shards/${A} after leaving, the page shows ${st.state.selected} at ${location.hash}`);
+    }
+  }
+  // An address naming a switched-off cluster says so by name; when the cluster list changes and has
+  // it again, the notice goes and the page shows it — nothing sticks from the first draw.
+  {
+    const keep = st.state.config;
+    const here = st.state.selected;
+    const off = st.clusters().find((c) => c.id !== here);
+    if (off) {
+      st.state.config = { ...keep, clusters: keep.clusters.map((c) => (c.id === off.id ? { ...c, enabled: false } : c)) };
+      location.hash = `#/shards/${encodeURIComponent(off.id)}`; await settleFor(700);
+      const note = view().querySelector('.ns-unknown');
+      ok(!!note && note.textContent.includes(`“${off.name}” is switched off`) && /disabled in the configuration/.test(note.textContent),
+        `shards: an address naming switched-off ${off.name} reads "${note ? note.textContent.slice(0, 120) : 'no notice'}"`);
+      st.state.config = { ...keep, clusters: keep.clusters.map((c) => ({ ...c })) };
+      st.bus.emit('data'); await settleFor(1700);
+      ok(!view().querySelector('.ns-unknown') && st.state.selected === off.id && ((card('cluster') || {}).textContent || '').includes(off.name),
+        `shards: ${off.name} switched back on, the page still shows ${view().querySelector('.ns-unknown') ? 'the notice' : st.state.selected}`);
+      st.state.config = keep;
+    }
+  }
   await go('alerts');
   ok(!doc.documentElement.classList.contains('ov-fit') && !view().classList.contains('ns-page'), 'shards: leaving the page left html.ov-fit / .ns-page');
   await go('overview');

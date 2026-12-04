@@ -36,6 +36,17 @@ test('Nodes & shards: an address naming a cluster that is not known is said, not
   assert.deepEqual(NS.addressChoice('#/shards/gone', { lastAddr: '#/shards/A', arriving: false, selected: 'A', known: ['A'] }), { unknown: 'gone' });
 });
 
+test('Nodes & shards: a switched-off cluster in the address is named as switched off, not as unknown', () => {
+  const all = [{ id: 'A', name: 'Alpha', enabled: true }, { id: 'off1', name: 'Old East', enabled: false }];
+  const off = NS.unknownNotice('off1', all);
+  assert.match(off.title, /“Old East” is switched off/);
+  assert.match(off.detail, /disabled in the configuration/);
+  const gone = NS.unknownNotice('gone', all);
+  assert.equal(gone.title, 'No cluster “gone” here');
+  assert.match(gone.detail, /not configured, or that your account cannot see/);
+  assert.equal(NS.unknownNotice('gone', null).title, 'No cluster “gone” here');
+});
+
 /* ---- 2. a daily record that could not be read is said so, never "no daily record" ---- */
 
 const vrow = (o) => ({ record: null, recordError: null, why: null, lasts: null, waiting: false, data: {}, plan: {}, ...o });

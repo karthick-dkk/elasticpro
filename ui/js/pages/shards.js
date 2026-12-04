@@ -206,6 +206,25 @@ export function addressChoice(hash, { lastAddr = '', arriving = false, selected 
 /** The cluster the address names when it is not one of the configured clusters this person sees. */
 let unknownAddr = null;
 
+/**
+ * What the page says about an address naming `id`, which is not among the clusters shown (pure).
+ * `all` is the whole configured list, switched-off clusters included: one that is there but off
+ * gets that reason, by its name; anything else is not configured or not visible to this person.
+ */
+export function unknownNotice(id, all = []) {
+  const off = (all || []).find((c) => c && c.id === id && !c.enabled);
+  if (off) {
+    return {
+      title: `Cluster “${off.name || id}” is switched off`,
+      detail: 'It is disabled in the configuration, so nothing is read from it. Switch it on in Config, or pick a cluster in the top bar.',
+    };
+  }
+  return {
+    title: `No cluster “${id}” here`,
+    detail: 'The address names a cluster that is not configured, or that your account cannot see. Pick a cluster in the top bar.',
+  };
+}
+
 /** The one cluster: the top bar's chooser, when it names a configured cluster. */
 const pick = () => (state.selected && state.selected !== 'all' ? clusters().find((c) => c.id === state.selected) || null : null);
 /** For the page's own helpers that still take a list. */
@@ -553,14 +572,22 @@ function keptBox(key, tag, attrs, kids) {
 
 function draw() {
   if (!onScreen()) return;
+  // The cluster list changed (a config reload, a cluster switched on) and now has the one the
+  // address names: the address is the choice again, as it would have been on arrival.
+  if (unknownAddr && clusters().some((x) => x.id === unknownAddr)) {
+    const id = unknownAddr;
+    unknownAddr = null;
+    if (state.selected !== id) bus.emit('select-cluster', id);
+  }
   const c = pick();
   built.begin();
   try {
     if (unknownAddr) {
       // The address names a cluster this person does not have: say so, never show another one in its place.
       const other = c;
-      mount(host, built.get('unknown', `${unknownAddr}|${other ? other.id : ''}`, () => h('div.ns-unknown', empty(`No cluster “${unknownAddr}” here`, {
-        detail: 'The address names a cluster that is not configured, or that your account cannot see. Pick a cluster in the top bar.',
+      const say = unknownNotice(unknownAddr, state.config && state.config.clusters);
+      mount(host, built.get('unknown', `${unknownAddr}|${say.title}|${other ? other.id : ''}`, () => h('div.ns-unknown', empty(say.title, {
+        detail: say.detail,
         actions: other ? [h('button.btn.sm', { type: 'button', onclick: () => { unknownAddr = null; draw(); } }, `Show ${other.name}`)] : null }))));
     } else if (!c) {
       mount(host, built.get('none', String(clusters().length), () => empty(clusters().length ? 'Pick a cluster in the top bar' : 'No clusters configured')));
