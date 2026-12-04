@@ -15,7 +15,7 @@ import { bytes, toCsv, download, plural } from '../lib/fmt.js';
 import { state, client, fetchIndices, ensureFullSnapshots, demandDataset, fleetMode, isOnDemand, clusterRev } from '../core/state.js';
 import { runBounded } from '../core/fleet.js';
 import { card, snapshotStatusByKey } from '../pages/common.js';
-import { volumeReport, reportRows, SHEET_COLUMNS, CLIENT_COLUMNS, sheetCell, measureRepoBytes, repoMeasureText, liveHeldDays, parseRetention, leftOutText, leftOutShort, repoShareData, repoShareable } from '../core/volume.js';
+import { volumeReport, reportRows, SHEET_COLUMNS, CLIENT_COLUMNS, sheetCell, measureRepoBytes, repoMeasureText, repoMeasureLeft, liveHeldDays, parseRetention, leftOutText, leftOutShort, repoShareData, repoShareable } from '../core/volume.js';
 import { utcDay } from '../core/volume-daily.js';
 import { popover } from '../ui/menu.js';
 import { seededSizeCache } from '../core/repo-size.js';
@@ -83,7 +83,7 @@ async function measureRepos(c) {
   const cache = seededSizeCache(c.id);
   try {
     await cache.ready;
-    const m = await measureRepoBytes(cl, d, { cache: cache.map, totals: cache.totals });
+    const m = await measureRepoBytes(cl, d, { cache: cache.map, totals: cache.totals, shards: cache.shards });
     ({ counted, failed } = m);
     // Only a whole measurement is the repository's size; a short one is shown as "at least".
     keepRepoMeasure(c.id, m);
@@ -204,9 +204,11 @@ function backupDiskCell(r) {
   const measuring = ui.measuring.has(r.cluster.id);
   const part = repoMeasureText(repoPartial.get(r.cluster.id), bytes);
   return h('span.rp-measure', amber(part ? `${part} · of ${bytes(r.plan.backupCapacity)}` : `size not measured · of ${bytes(r.plan.backupCapacity)}`,
-    part ? 'Not every figure the size needs is known: Measure again asks the snapshots not measured yet (at most 60 of a repository a press). Some stay "at least" whatever is asked: an oldest kept snapshot that is not successful, a listing that was cut short' : null),
+    part ? (repoMeasureLeft(repoPartial.get(r.cluster.id))
+      ? 'Not every figure the size needs is known: Measure again asks the snapshots not measured yet (at most 60 of a repository a press). Some stay "at least" whatever is asked: see why after the figure'
+      : 'Every snapshot is measured, but the size cannot be proven exact (why after the figure): it is a lower bound') : null),
     ' ', h('button.linkish', { type: 'button', disabled: measuring || !repos.length,
-      title: repos.length ? "Ask each snapshot's size, one call per snapshot, and work out the repository size: the oldest kept successful snapshot's full size plus what each later snapshot added" : 'No repository registered on this cluster',
+      title: repos.length ? "Ask each snapshot's size, one call per snapshot, and work out the repository size: per shard, the oldest kept successful snapshot's full size plus what each later one added or still uses — exact only when proven" : 'No repository registered on this cluster',
       onclick: () => measureRepos(r.cluster) }, measuring ? 'Measuring…' : part ? 'Measure the rest' : 'Measure'));
 }
 
@@ -251,8 +253,10 @@ const VIEWS = {
 export function reportsOf(clusters) {
   return clusters.map((c) => {
     const f = clusterFigures(c);
+    const part = repoPartial.get(c.id);
     return volumeReport(c, f.data, state.indices.get(c.id) || [], repoBytes.has(c.id) ? repoBytes.get(c.id) : null,
-      { perDayBytes: f.perDay, disk: f.disk });
+      { perDayBytes: f.perDay, disk: f.disk, repoAtLeast: part && part.atLeast !== null ? part.atLeast : null,
+        repoWhy: part ? repoMeasureText(part, bytes) : '' });
   });
 }
 

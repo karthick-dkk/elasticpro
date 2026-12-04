@@ -73,7 +73,7 @@ function row(ctx, r, strip) {
   const size = repo && typeof repo.bytes === 'number'
     ? h('span', { title: when }, bytes(repo.bytes))
     : repo && typeof repo.atLeast === 'number'
-      ? h('span', { title: `At least: not every figure the size needs is known, or the oldest kept snapshot is not successful; Snapshots › Backup disk says which.${when ? ` ${when}.` : ''}` }, `≥ ${bytes(repo.atLeast)}`)
+      ? h('span', { title: `At least: ${repo.why || 'not every figure the size needs is known, or the size is not proven exact'}; Snapshots › Backup disk says why.${when ? ` ${when}.` : ''}` }, `≥ ${bytes(repo.atLeast)}`)
       : unknown('not measured', 'Measured on Snapshots › Backup disk, Reports (Measure size) or by the scraper');
   if (state === 'ulm') {
     const k = clusterKind(c);

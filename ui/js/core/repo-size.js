@@ -47,10 +47,12 @@ export async function measureNow(clusterId) {
 
 /**
  * The store's measurements as maps keyed `repo/snapshot`, the way the browser cache keys them:
- * `inc` (added), `total` (holds in all), `failed` (asked, no size), `measuredAt`.
+ * `inc` (added), `total` (holds in all), `failed` (asked, no size), `measuredAt`, `shards` (the
+ * per-shard figures, {index: [inc0, tot0, inc1, tot1, …]}, of the snapshots measured since 0.3.104;
+ * null for one whose answer had none).
  */
 export function sizesFrom(store) {
-  const inc = new Map(), total = new Map(), failed = new Map(), measuredAt = new Map();
+  const inc = new Map(), total = new Map(), failed = new Map(), measuredAt = new Map(), shards = new Map();
   const repos = (store && store.repos) || {};
   for (const [repo, r] of Object.entries(repos)) {
     for (const [snap, s] of Object.entries((r && r.snapshots) || {})) {
@@ -60,22 +62,26 @@ export function sizesFrom(store) {
       if (s && s.total !== null && s.total !== undefined && isFinite(t)) total.set(k, t);
       if (s && s.error && !inc.has(k)) failed.set(k, String(s.error));
       if (s && s.measuredAt) measuredAt.set(k, Number(s.measuredAt));
+      if (s && s.shards && typeof s.shards === 'object') shards.set(k, s.shards);
+      else if (s && s.noShards === true) shards.set(k, null);   // asked: the answer had none
     }
   }
-  return { inc, total, failed, measuredAt };
+  return { inc, total, failed, measuredAt, shards };
 }
 
 /**
  * Put the server's measurements into a browser cache: `map` (`repo/snapshot` → incremental bytes)
  * and, when given, `totals` (→ total bytes). The server's figure wins over one the browser
  * measured itself (they are the same _status numbers; the server's is the one everybody sees).
+ * `shards`, when given, takes the per-shard figures (kept in memory only).
  * Returns how many incremental entries it put.
  */
-export function seedSizes(map, store, totals = null) {
-  const { inc, total } = sizesFrom(store);
+export function seedSizes(map, store, totals = null, shards = null) {
+  const { inc, total, shards: per } = sizesFrom(store);
   let n = 0;
   for (const [k, v] of inc) { if (map.get(k) !== v) { map.set(k, v); n++; } }
   if (totals) for (const [k, v] of total) totals.set(k, v);
+  if (shards) for (const [k, v] of per) shards.set(k, v);
   return n;
 }
 
@@ -88,9 +94,12 @@ export function seededSizeCache(clusterId) {
   const cache = repoSizeCache(clusterId);
   cache.server = null;
   cache.serverWhy = '';
+  // The per-shard figures: the server's, and those this browser measures (core/volume.js
+  // measureRepoBytes); in memory only.
+  cache.shards = cache.shards || new Map();
   const own = cache.ready;
   cache.ready = Promise.all([own, getRepoSizes(clusterId)]).then(([, s]) => {
-    if (s.ok) { cache.server = s.store; seedSizes(cache.map, s.store, cache.totals); } else cache.serverWhy = s.why;
+    if (s.ok) { cache.server = s.store; seedSizes(cache.map, s.store, cache.totals, cache.shards); } else cache.serverWhy = s.why;
   }).catch(() => {});
   return cache;
 }

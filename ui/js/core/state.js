@@ -792,6 +792,9 @@ export function snapshotRowsVerbose(j, reSrc) {
       failedIndices: failedIndexNames(s.failures, failed),
       successful: (s.shards || {}).successful || 0, failed,
       total: (s.shards || {}).total || 0,
+      // The SLM policy that took it (its metadata), null for one taken by hand: the repository
+      // size's schedule check (core/repo-proof.js).
+      policy: (s.metadata && typeof s.metadata.policy === 'string' && s.metadata.policy) || null,
     };
     return { ...row, ...restorableDays(row, reSrc) };
   }).sort((a, b) => b.start - a.start);

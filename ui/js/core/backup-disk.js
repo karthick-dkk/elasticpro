@@ -6,15 +6,16 @@
  * Every figure is worked out here, once, from:
  *   - the listing the page holds (`data`, core/state.js) and the measured snapshot sizes (`sizes`,
  *     `repo/snapshot` → incremental bytes, and `totals` → total bytes; the server's,
- *     core/repo-size.js) — the size itself is core/volume.js repoBytesOf (the oldest kept
- *     successful snapshot's total plus what each later one added), the one definition the Clusters page
- *     and Reports use too; a repository registered twice at one place counts once;
+ *     core/repo-size.js) — the size itself is core/volume.js repoBytesOf (exact only when
+ *     proven, else "at least" and why), the one definition the Clusters page, Reports and Play
+ *     use too; a repository registered twice at one place counts once;
  *   - `capacity`, core/volume.js parseSize(cluster.backupCapacity), or null when it is not set;
  *   - `lines`, the node disk levels (core/alert-tuning.js diskLines: High 80 / Critical 90).
  *
- * Unknown is not zero: a part sum is "at least" and never the size; with the size or the capacity
- * unknown there is no free, no used % and no "lasts"; "lasts" is an estimate and blank when the
- * last 7 days' rate is not known or is 0.
+ * Unknown is not zero: a size not proven exact is "at least" and never the size; then the free
+ * space is "at most" and "lasts" too, and there is no used % and no bar; with the capacity unknown
+ * there is no free and no "lasts"; "lasts" is an estimate and blank when the last 7 days' rate is
+ * not known or is 0.
  */
 
 import { repoBytesOf, parseSize, keptSnapshots, sameLocation } from './volume.js';
@@ -113,25 +114,29 @@ export function lastsDays(free, perDay) {
 /**
  * The card's figures. `sizes` Map `repo/snapshot` → incremental bytes, `totals` → total bytes;
  * `failed` the keys asked and not measured. Returns `{m, size, atLeast, capacity, free, usedPct, level, added, lasts,
- * state, objectOnly, repos}` where `state` is the design's: 'unread' (repositories not read),
+ * freeAtMost, lastsAtMost, state, objectOnly, repos}` (the last two while the size is only "at least") where `state` is the design's: 'unread' (repositories not read),
  * 'none' (no repository), 'notMeasured' (A), 'part' (B), 'noCapacity' (C), 'object' (D, object
  * storage with no capacity) or 'full' (every figure).
  */
-export function backupDisk({ data, sizes, totals = null, failed = new Set(), capacity = null, lines = {}, now = Date.now() }) {
+export function backupDisk({ data, sizes, totals = null, shards = null, failed = new Set(), capacity = null, lines = {}, now = Date.now() }) {
   const repos = (data && data.repos) || [];
-  const m = repoBytesOf(data, sizes || new Map(), failed, { totals });
+  const m = repoBytesOf(data, sizes || new Map(), failed, { totals, shards });
   const size = m.total;
   const free = size !== null && capacity !== null ? capacity - size : null;
   const usedPct = size !== null && capacity !== null && capacity > 0 ? (size / capacity) * 100 : null;
   const level = usedPct === null ? null : diskLevel(usedPct, null, lines);
   const added = addedLastDays(data, sizes, now);
   const lasts = lastsDays(free, added.perDay);
+  // The size only "at least": the free space is then at most capacity − that, and lasts at most as
+  // long at the same rate (owner 2026-12-04). Never a used % or a bar from a lower bound.
+  const freeAtMost = size === null && m.atLeast !== null && capacity !== null ? capacity - m.atLeast : null;
+  const lastsAtMost = lastsDays(freeAtMost, added.perDay);
   const objectOnly = repos.length > 0 && repos.every(objectStorage);
   const read = !!(data && (data.reposRead === true || (data.reposRead === undefined && Array.isArray(data.repos))));
   const state = !read ? 'unread' : !repos.length ? 'none'
     : size === null ? (m.atLeast !== null ? 'part' : 'notMeasured')
     : capacity === null ? (objectOnly ? 'object' : 'noCapacity') : 'full';
-  return { m, size, atLeast: m.atLeast, capacity, free, usedPct, level, added, lasts, state, objectOnly, repos: repos.length };
+  return { m, size, atLeast: m.atLeast, capacity, free, usedPct, level, added, lasts, freeAtMost, lastsAtMost, state, objectOnly, repos: repos.length };
 }
 
 /** The bar's colour class (the node disk's, ui/css .disk-fill): critical red, high (and warning) amber. */

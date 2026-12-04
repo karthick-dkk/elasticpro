@@ -1371,7 +1371,7 @@ await goOne('snapshots');
   ok(!heads.includes('Location'), 'snapshots: the Repositories table shows a Location column');
   ok(heads.includes('Where'), 'snapshots: the Repositories table has no "Where" column');
   const sizeHead = [...panel('Repositories').querySelectorAll('thead th')].find((x) => /^Size/.test(x.textContent.trim()));
-  ok(!!sizeHead && sizeHead.textContent.includes('ⓘ') && /The oldest kept successful snapshot's full size plus what each later snapshot added/.test(sizeHead.title || ''),
+  ok(!!sizeHead && sizeHead.textContent.includes('ⓘ') && /Exact only when proven/.test(sizeHead.title || '') && /Never above what the repository holds/.test(sizeHead.title || ''),
     'snapshots: the Size header does not carry its meaning in its hover, with an ⓘ');
   ok(!/Snapshots share files|Where: /.test(panel('Repositories').textContent), 'snapshots: a footnote under Repositories is back');
 

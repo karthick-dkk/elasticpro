@@ -93,11 +93,26 @@ pub struct Snap {
     /// Why the last ask failed; it is asked again by a later run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The sizes per index and shard (since 0.3.104): index → [inc0, tot0, inc1, tot1, …] by
+    /// shard number, finished shards only (0, 0 for one that failed). The pages' proof of the
+    /// repository size (`ui/js/core/repo-proof.js`). Absent in a file written before: such a
+    /// snapshot is asked again, after the new ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shards: Option<BTreeMap<String, Vec<u64>>>,
+    /// Asked, and the answer had no per-index sizes to keep (or more than `MAX_SHARDS`): not
+    /// asked again for them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_shards: bool,
 }
 
 impl Snap {
     pub fn measured(&self) -> bool {
         self.incremental.is_some() && self.total.is_some()
+    }
+
+    /// Measured, and per shard as far as the answer allowed: never asked again.
+    pub fn complete(&self) -> bool {
+        self.measured() && (self.shards.is_some() || self.no_shards)
     }
 }
 
@@ -284,6 +299,44 @@ pub fn parse_listing(v: &Value) -> Result<Vec<Listed>, String> {
     }).collect())
 }
 
+/// More shards than this in one snapshot are not kept per shard (the file stays small enough to
+/// send to a page): the size of such a repository stays "at least".
+pub const MAX_SHARDS: usize = 20_000;
+
+/// The per-shard sizes of a `_status` answer: index → [inc0, tot0, inc1, tot1, …] by shard
+/// number. A shard that did not finish (stage other than DONE) is 0, 0: what it uploaded may be
+/// referenced by nothing, and counting it could pass the real size. `None` when the answer has no
+/// per-index sizes, or more than `MAX_SHARDS` shards.
+pub fn parse_shards(v: &Value) -> Option<BTreeMap<String, Vec<u64>>> {
+    let s = v.get("snapshots").and_then(Value::as_array).and_then(|a| a.first())?;
+    let indices = s.get("indices").and_then(Value::as_object)?;
+    let mut out = BTreeMap::new();
+    let mut n_shards = 0usize;
+    for (name, ix) in indices {
+        let shards = ix.get("shards").and_then(Value::as_object);
+        let ids: Vec<(usize, &Value)> = shards.into_iter().flatten().filter_map(|(k, x)| k.parse::<usize>().ok().map(|n| (n, x))).collect();
+        let n = ids.iter().map(|(n, _)| n.saturating_add(1)).max().unwrap_or(0);
+        n_shards = n_shards.saturating_add(n);
+        if n_shards > MAX_SHARDS {
+            return None;
+        }
+        let mut flat = vec![0u64; 2 * n];
+        for (id, x) in ids {
+            if !x.get("stage").and_then(Value::as_str).unwrap_or("DONE").eq_ignore_ascii_case("DONE") {
+                continue;
+            }
+            let inc = x.pointer("/stats/incremental/size_in_bytes").and_then(Value::as_u64);
+            let tot = x.pointer("/stats/total/size_in_bytes").and_then(Value::as_u64);
+            if let (Some(i), Some(t)) = (inc, tot) {
+                flat[2 * id] = i;
+                flat[2 * id + 1] = t;
+            }
+        }
+        out.insert(name.clone(), flat);
+    }
+    Some(out)
+}
+
 /// The sizes in a `_status` answer of one snapshot: (incremental, total). Elasticsearch before
 /// 7.4 reports neither field; that is "could not be measured", never 0.
 pub fn parse_status(v: &Value) -> Result<(u64, u64), String> {
@@ -372,23 +425,24 @@ pub fn apply_listing(repo: &mut Repo, listed: &[Listed]) -> usize {
 }
 
 /// What a run asks, in order, at most `cap`: finished snapshots never measured — newest first,
-/// so the last days' rate is known soonest — then those that failed before. A measured one is
-/// never asked again.
+/// so the last days' rate is known soonest — then those that failed before, then those measured
+/// before 0.3.104 without their per-shard sizes. A complete one is never asked again.
 pub fn plan(file: &ClusterFile, cap: usize) -> Vec<(String, String)> {
-    let mut fresh: Vec<(Option<i64>, &String, &String)> = vec![];
-    let mut again: Vec<(Option<i64>, &String, &String)> = vec![];
+    type Row<'a> = (Option<i64>, &'a String, &'a String);
+    let (mut fresh, mut again, mut reshard): (Vec<Row>, Vec<Row>, Vec<Row>) = (vec![], vec![], vec![]);
     for (rn, r) in &file.repos {
         for (sn, s) in &r.snapshots {
-            if s.measured() {
+            if s.complete() {
                 continue;
             }
-            if s.error.is_some() { again.push((s.start, rn, sn)) } else { fresh.push((s.start, rn, sn)) }
+            if s.measured() { reshard.push((s.start, rn, sn)) } else if s.error.is_some() { again.push((s.start, rn, sn)) } else { fresh.push((s.start, rn, sn)) }
         }
     }
-    let newest_first = |a: &(Option<i64>, &String, &String), b: &(Option<i64>, &String, &String)| b.0.cmp(&a.0).then(a.1.cmp(b.1)).then(a.2.cmp(b.2));
+    let newest_first = |a: &Row, b: &Row| b.0.cmp(&a.0).then(a.1.cmp(b.1)).then(a.2.cmp(b.2));
     fresh.sort_by(newest_first);
     again.sort_by(newest_first);
-    fresh.into_iter().chain(again).take(cap).map(|(_, r, s)| (r.clone(), s.clone())).collect()
+    reshard.sort_by(newest_first);
+    fresh.into_iter().chain(again).chain(reshard).take(cap).map(|(_, r, s)| (r.clone(), s.clone())).collect()
 }
 
 /// Whether the timer's run of a cluster is due at `local`: its place `planned` has come today
@@ -533,13 +587,10 @@ impl RepoSize {
         }
     }
 
-    /// Measuring now (not only queued).
-    pub fn running(&self, cluster: &str) -> bool {
-        self.runs.lock().get(cluster).is_some_and(|r| r.running)
-    }
-
-    pub fn queued(&self, cluster: &str) -> bool {
-        self.runs.lock().get(cluster).is_some_and(|r| r.queued)
+    /// (running, queued), read together: a run passes from queued to running in one step
+    /// (`begin`), and two reads either side of it would see neither — a run going said idle.
+    pub fn status(&self, cluster: &str) -> (bool, bool) {
+        self.runs.lock().get(cluster).map_or((false, false), |r| (r.running, r.queued))
     }
 
     /// Queued or measuring: a second run of the cluster is refused.
@@ -633,7 +684,7 @@ mod tests {
     fn the_plan_never_asks_a_measured_snapshot_and_stops_at_the_cap() {
         let mut f = ClusterFile::default();
         let mut r = Repo::default();
-        r.snapshots.insert("m".into(), measured(1, 1));
+        r.snapshots.insert("m".into(), Snap { shards: Some(BTreeMap::new()), ..measured(1, 1) });
         r.snapshots.insert("a".into(), Snap { start: Some(1000), state: "SUCCESS".into(), ..Default::default() });
         r.snapshots.insert("b".into(), Snap { start: Some(3000), state: "SUCCESS".into(), ..Default::default() });
         r.snapshots.insert("e".into(), Snap { start: Some(9000), state: "FAILED".into(), error: Some("x".into()), ..Default::default() });
@@ -645,6 +696,80 @@ mod tests {
         let c = f.counts();
         assert_eq!((c.of, c.counted, c.failed, c.more), (4, 1, 1, 2));
         assert_eq!(note(&c, 0), "1 of 4 snapshots measured · 2 left for the next run · 1 could not be measured");
+    }
+
+    #[test]
+    fn the_per_shard_sizes_are_kept_finished_shards_only_and_none_past_the_limit() {
+        let st = |i: u64, t: u64| json!({ "incremental": { "size_in_bytes": i }, "total": { "size_in_bytes": t } });
+        let v = json!({ "snapshots": [{ "stats": st(1, 2), "indices": {
+            "logs": { "shards": { "1": { "stage": "DONE", "stats": st(3, 30) }, "0": { "stage": "DONE", "stats": st(1, 10) } } },
+            "bad": { "shards": { "0": { "stage": "FAILURE", "stats": st(9, 90) }, "2": { "stage": "DONE", "stats": st(2, 20) } } } } }] });
+        let s = parse_shards(&v).unwrap();
+        assert_eq!(s["logs"], vec![1, 10, 3, 30], "by shard number");
+        assert_eq!(s["bad"], vec![0, 0, 0, 0, 2, 20], "a shard that did not finish is 0, 0; one not in the answer too");
+        assert_eq!(parse_shards(&json!({ "snapshots": [{ "stats": st(1, 2) }] })), None, "no per-index sizes");
+        assert_eq!(parse_shards(&json!({ "snapshots": [] })), None);
+        let many: serde_json::Map<String, Value> = (0..=MAX_SHARDS).map(|n| (n.to_string(), json!({ "stage": "DONE", "stats": st(1, 1) }))).collect();
+        assert_eq!(parse_shards(&json!({ "snapshots": [{ "indices": { "big": { "shards": many } } }] })), None, "past the limit: not kept");
+        for id in ["4000000000", "18446744073709551615"] {
+            assert_eq!(parse_shards(&json!({ "snapshots": [{ "indices": { "odd": { "shards": { id: { "stage": "DONE", "stats": st(1, 1) } } } } }] })), None,
+                       "a shard number past the limit allocates nothing, and does not overflow");
+        }
+    }
+
+    #[test]
+    fn a_snapshot_measured_before_the_per_shard_sizes_is_asked_again_once_after_the_new_ones() {
+        let mut f = ClusterFile::default();
+        let mut r = Repo::default();
+        r.snapshots.insert("old".into(), Snap { start: Some(5000), ..measured(1, 1) });
+        r.snapshots.insert("done".into(), Snap { start: Some(6000), shards: Some(BTreeMap::new()), ..measured(1, 1) });
+        r.snapshots.insert("none".into(), Snap { start: Some(7000), no_shards: true, ..measured(1, 1) });
+        r.snapshots.insert("new".into(), Snap { start: Some(1000), state: "SUCCESS".into(), ..Default::default() });
+        r.snapshots.insert("err".into(), Snap { start: Some(2000), error: Some("x".into()), ..Default::default() });
+        f.repos.insert("r".into(), r);
+        assert_eq!(plan(&f, 10), vec![("r".into(), "new".into()), ("r".into(), "err".into()), ("r".into(), "old".into())]);
+        assert!(!f.repos["r"].snapshots["old"].complete() && f.repos["r"].snapshots["none"].complete() && f.repos["r"].snapshots["done"].complete());
+        assert_eq!(f.counts().counted, 3, "its sizes stay counted meanwhile");
+        // A 0.3.103 entry reads as measured, not complete; the new fields round-trip, absent when empty.
+        let old: Snap = serde_json::from_value(json!({ "start": 1, "state": "SUCCESS", "incremental": 1, "total": 2 })).unwrap();
+        assert!(old.measured() && !old.complete());
+        let s = Snap { shards: Some([("i".to_string(), vec![1, 2])].into()), ..measured(1, 2) };
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!((v["shards"].clone(), v.get("noShards")), (json!({ "i": [1, 2] }), None));
+        assert_eq!(serde_json::from_value::<Snap>(v).unwrap(), s);
+        assert_eq!(serde_json::to_value(Snap { no_shards: true, ..measured(1, 2) }).unwrap()["noShards"], json!(true));
+    }
+
+    #[test]
+    fn a_run_is_queued_then_running_then_free_and_never_seen_as_neither_in_between() {
+        let rs = RepoSize::open(None);
+        assert_eq!(rs.status("c"), (false, false));
+        assert!(rs.reserve("c") && !rs.reserve("c"));
+        assert_eq!(rs.status("c"), (false, true));
+        rs.begin("c");
+        assert_eq!(rs.status("c"), (true, false));
+        rs.end("c");
+        assert_eq!(rs.status("c"), (false, false));
+        // Read while another thread begins and ends runs: always one of the three states, read
+        // together — never "free" while the run is only passing from queued to running.
+        let rs = std::sync::Arc::new(RepoSize::open(None));
+        assert!(rs.reserve("c"));
+        let go = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (r2, g2) = (rs.clone(), go.clone());
+        let flip = std::thread::spawn(move || {
+            while g2.load(std::sync::atomic::Ordering::Relaxed) {
+                r2.begin("c");
+                // Back to queued in one step, as a new run's reserve after `end` would leave it.
+                let mut runs = r2.runs.lock();
+                let r = runs.get_mut("c").unwrap();
+                (r.running, r.queued) = (false, true);
+            }
+        });
+        for _ in 0..200_000 {
+            assert_ne!(rs.status("c"), (false, false), "a run passing from queued to running was read as free");
+        }
+        go.store(false, std::sync::atomic::Ordering::Relaxed);
+        flip.join().unwrap();
     }
 
     #[test]

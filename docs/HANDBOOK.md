@@ -1151,23 +1151,48 @@ only one snapshot at a time (`/_snapshot/<repo>/<snapshot>/_status`). The core m
 (`repo.size`, docs/JOBS.md "Snapshot sizes": every 5 days per cluster in 02:00–04:00, and when a
 person presses **Measure**) and keeps them per cluster in `<data>/repo-size/<escaped id>.json`
 (0600, tmp + rename): per repository its `type`, `where` (location, or bucket/base_path) and
-per snapshot `{start, state, incremental, total, measuredAt, error}` — `incremental` is what the
-snapshot added to the repository (`stats.incremental.size_in_bytes`), `total` everything it needs
-to restore (`stats.total.size_in_bytes`). An answer without a size is an `error`, never 0.
+per snapshot `{start, state, incremental, total, measuredAt, error, shards, noShards}` —
+`incremental` is what the snapshot added to the repository (`stats.incremental.size_in_bytes`),
+`total` everything it needs to restore (`stats.total.size_in_bytes`), `shards` the same two per
+index and shard, `{<index>: [inc0, tot0, inc1, tot1, …]}` by shard number (a shard that did not
+finish is 0, 0: what it uploaded may be referenced by nothing). `noShards: true` when the answer
+had no per-index sizes, or more than 20,000 shards (not kept, so the file stays small enough to
+send). A snapshot measured before 0.3.104 has neither: it is asked once more, after the new ones.
+An answer without a size is an `error`, never 0.
 
 The file keeps **no sum**. A repository's size is worked out once, in the browser, against the
-listing the page holds (`ui/js/core/volume.js` `repoBytesOf`): the `total` of the **oldest kept
-successful** snapshot (the base) plus the `incremental` of every kept snapshot taken after it, summed over
-the repositories (two registered at the same type and location, or bucket and base path, count
-once). Exact when the snapshots cover the same indices and old ones are deleted oldest first, as
-SLM retention does; otherwise it can only be too low — a snapshot in the middle deleted, or
-snapshots of different indices in one repository (two SLM policies: the second set's oldest adds
-only its incremental) — and it leaves out files a failed delete left behind (Clean up removes
-them). Whole only when every figure it needs is measured — the base's total included — and the
-oldest kept snapshot is the base; when the oldest is PARTIAL or FAILED (its total may miss files
-only deleted snapshots wrote), or none is successful, it is "at least". Snapshots older than the
-base are not added (the base usually references what they wrote), so "at least" never passes the
-real size; with no successful snapshot, every kept one's `incremental` is added. The browser's
+listing the page holds (`ui/js/core/volume.js` `repoBytesOf`, the proof in
+`ui/js/core/repo-proof.js`), summed over the repositories (two registered at the same type and
+location, or bucket and base path, count once). From the **oldest kept successful** snapshot (the
+base) on, oldest first, per shard: `L = total(base)`, then for each later snapshot
+`L = max(L + incremental, total)`; the bound is the sum over the shards, never below the plain
+`total(base) + Σ incremental`. It never passes the bytes the repository holds: what a snapshot
+uploaded was in no earlier one, and every file it references is held.
+
+**Exact only when proven** (owner, 2026-12-04). The size is exact when every check passes, else
+it is "at least" with the reasons, and the ⓘ lists each check ✓ or ✗:
+
+- the oldest kept snapshot is the base (not PARTIAL or FAILED), and every later one is SUCCESS;
+- every snapshot from the base on is measured per shard, and no shard of a later snapshot reuses
+  more than the kept snapshots before it hold (`total − incremental > L`: a snapshot in the middle
+  was deleted), nor brings an index the earlier ones lack with files already in the repository
+  (a second set of indices whose older snapshots are gone);
+- every later snapshot is an SLM run (`metadata.policy`) of a policy the cluster still has, not
+  changed since the base (`modified_date_millis`), whose schedule (Quartz cron in UTC, or an
+  interval) has a kept snapshot for every run from the base to the newest — started from a minute
+  before the run to half way to the next (at most 30 minutes after). A deleted run that reused
+  little leaves no trace in the shard figures; the schedule shows it. A snapshot taken by hand
+  cannot be checked this way, so one kept after the base leaves the size "at least".
+
+One case no figure shows: a snapshot taken by hand **and deleted again** between two SLM runs,
+whose files a later snapshot still uses. Elasticsearch reports nothing of it, so even an "exact"
+size is short by those files; the ⓘ says so. Files a failed delete left behind are in no figure
+(Clean up removes them). Snapshots older than the base are not added (the base usually
+references what they wrote); with no successful snapshot, every kept one's `incremental` is
+added. Free space is then "at most" capacity − "at least", and lasts "at most" as long at the
+same rate; there is no used % or bar from a lower bound. Reports' CSV/XLSX leave the Backup space
+used and free columns blank and say "at least …" / "at most …" with why in the notes. Play shows
+"≥ …" with the first reason in its hover. The browser's
 own cache (IndexedDB `repoSize`, both figures) is seeded from the file, so the Clusters page,
 Reports, Play and Snapshots say the same. Not with a desktop core: without a data directory both
 messages answer `not_configured`.
@@ -1180,7 +1205,7 @@ removed.
 
 | Message | Role | Answer |
 |---|---|---|
-| `REPO_SIZE_GET {clusterId, statusOnly?}` | user | `{ok, clusterId, everyDays, capPerRun, measuredAt, lastScheduledDay, lastRun, running, queued, nextDueAt, nextWhy, counts: {of, counted, failed, more, inProgress}, unlisted, repos: {<repo>: {type, where, error, inProgress, snapshots: {<id>: {start, state, incremental, total, measuredAt, error}}}}}`. `lastRun` is `{startedAt, endedAt, trigger, asked, measured, of, counted, failed, more, inProgress, unlisted, stopped, error}` or null; `nextDueAt` null with `nextWhy` when no timer will run it (not hosted, paused, Snapshots switched off). `running`: measuring now; `queued`: started, waiting for the cluster before it (one at a time). `statusOnly: true` answers only `{ok, clusterId, running, queued, measuredAt, lastRun}` (what a Measure in progress polls, every 3 s). `unreadable` when the file cannot be read; `forbidden` for a cluster the caller cannot see (a display link sees none) |
+| `REPO_SIZE_GET {clusterId, statusOnly?}` | user | `{ok, clusterId, everyDays, capPerRun, measuredAt, lastScheduledDay, lastRun, running, queued, nextDueAt, nextWhy, counts: {of, counted, failed, more, inProgress}, unlisted, repos: {<repo>: {type, where, error, inProgress, snapshots: {<id>: {start, state, incremental, total, measuredAt, error, shards, noShards}}}}}`. `lastRun` is `{startedAt, endedAt, trigger, asked, measured, of, counted, failed, more, inProgress, unlisted, stopped, error}` or null; `nextDueAt` null with `nextWhy` when no timer will run it (not hosted, paused, Snapshots switched off). `running`: measuring now; `queued`: started, waiting for the cluster before it (one at a time). `statusOnly: true` answers only `{ok, clusterId, running, queued, measuredAt, lastRun}` (what a Measure in progress polls, every 3 s). `unreadable` when the file cannot be read; `forbidden` for a cluster the caller cannot see (a display link sees none) |
 | `REPO_SIZE_RUN {clusterId}` | user | `{ok, started: true, clusterId, runId}` — measures that cluster now, a run of `repo.size` by its person; at most once a minute per cluster (`rate_limited`, `retryAfterMs`). Refused: `already_running` (measuring or queued), `switched_off` (Snapshots off), `not_now` (outside the cluster's heavy hours), `unreachable`, `stopped` (emergency stop), `forbidden`. Audited |
 
 ## Volume reports and mail — the message contract

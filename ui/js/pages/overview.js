@@ -36,7 +36,7 @@ import { nodeFreeBytes, isDataNode, roleChips, nodesSummary, problemIndices, pro
          unassignedByIndex, unassignedText, explainLine, reasonFor, donutSegments, shardCard, ilmCard, slmCard } from '../core/cluster-boxes.js';
 import { sumKnown } from '../core/index-figures.js';
 import { repoOverview, spanTitle } from '../core/snapshot-evidence.js';
-import { leftOutShort, repoBytesOf, repoMeasureText, repoMeasureLeft, REPO_SIZE_INFO } from '../core/volume.js';
+import { leftOutShort, repoBytesOf, repoMeasureText, repoMeasureLeft, repoProofText } from '../core/volume.js';
 import { logMapButton } from '../ui/log-map.js';
 import { repoListing, cutText, spanText, reposRead, noRepository } from '../core/snapshot-restorable.js';
 // Clusters › Overview, the page's other section (#/clusters/overview): one cluster on one screen.
@@ -1564,7 +1564,7 @@ function repoSection(c, d) {
     const snaps = unlisted ? [] : l.rows;
     const newest = snaps[0];
     const policies = slmForRepo(d.slm, rp.name);
-    const sized = unlisted ? null : repoBytesOf(d, cache.map, undefined, { only: rp.name, totals: cache.totals });
+    const sized = unlisted ? null : repoBytesOf(d, cache.map, undefined, { only: rp.name, totals: cache.totals, shards: cache.shards });
     const size = sized ? sized.total : null;
     const span = repoOverview(rp, unlisted ? null : snaps, d.slm || []).span;
     const cell = {
@@ -1589,9 +1589,9 @@ function repoSection(c, d) {
       // Unknown is not a figure: the size once everything it needs is measured, else "at least"
       // with why (the Snapshots page's Size column says the same), else not measured.
       // Its finished snapshots only (repoBytesOf): one still running is not in the figure.
-      size: () => h('td.num', size !== null ? h('span.mono', { title: `${REPO_SIZE_INFO} ${sized.counted} finished snapshot(s)${sized.running ? `; ${sized.running} running, not counted` : ''}.` }, bytes(size))
+      size: () => h('td.num', size !== null ? h('span.mono', { title: `${repoProofText(sized)}\n${sized.counted} finished snapshot(s)${sized.running ? `; ${sized.running} running, not counted` : ''}.` }, bytes(size))
         : sized && sized.atLeast !== null
-          ? h('span.muted', { title: `${repoMeasureText(sized, bytes)}.${repoMeasureLeft(sized) ? ` ${MEASURE_HINT}` : ''}` }, `≥ ${bytes(sized.atLeast)}`)
+          ? h('span.muted', { title: `${repoMeasureText(sized, bytes)}.${repoMeasureLeft(sized) ? ` ${MEASURE_HINT}` : ''}${(sized.checks || []).map((x) => `\n${x.ok ? '✓' : '✗'} ${x.what}`).join('')}` }, `≥ ${bytes(sized.atLeast)}`)
           : h('span.muted', { title: `${sized && sized.counted ? `${repoMeasureText(sized, bytes)}.` : 'Not every snapshot is measured yet.'} ${MEASURE_HINT}` }, 'not measured')),
       actions: () => h('td.num', h('div.cl-acts',
         canOpenPage('snapshots')

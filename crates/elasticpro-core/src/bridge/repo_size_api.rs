@@ -111,7 +111,8 @@ impl Core {
                 Err(e) => return bad("unreadable", format!("the stored repository sizes could not be read ({e}); they are left as they are and a run measures nothing until the file is readable or removed")),
             };
             if msg.get("statusOnly").and_then(Value::as_bool) == Some(true) {
-                return json!({ "ok": true, "clusterId": id, "running": self.repo_size.running(&id), "queued": self.repo_size.queued(&id),
+                let (running, queued) = self.repo_size.status(&id);
+                return json!({ "ok": true, "clusterId": id, "running": running, "queued": queued,
                                "measuredAt": f.measured_at, "lastRun": f.last_run });
             }
             return self.repo_size_view(&id, f);
@@ -131,10 +132,11 @@ impl Core {
     fn repo_size_view(&self, id: &str, f: ClusterFile) -> Value {
         let c = f.counts();
         let (next, why) = self.repo_size_next(id, f.last_day());
+        let (running, queued) = self.repo_size.status(id);
         json!({
             "ok": true, "clusterId": id, "everyDays": rs::EVERY_DAYS, "capPerRun": self.repo_size.cap.load(Ordering::Relaxed),
             "measuredAt": f.measured_at, "lastScheduledDay": f.last_scheduled_day, "lastRun": f.last_run,
-            "running": self.repo_size.running(id), "queued": self.repo_size.queued(id), "nextDueAt": next, "nextWhy": why,
+            "running": running, "queued": queued, "nextDueAt": next, "nextWhy": why,
             "counts": { "of": c.of, "counted": c.counted, "failed": c.failed, "more": c.more, "inProgress": c.in_progress },
             "unlisted": f.unlisted(), "repos": f.repos,
         })
@@ -624,12 +626,14 @@ impl Core {
             let res = self.repo_size_get(id, rs::status_path(repo, snap), rs::STATUS_TIMEOUT_MS).await;
             let at = now_ms() as i64;
             let Some(s) = f.repos.get_mut(repo).and_then(|r| r.snapshots.get_mut(snap)) else { continue };
-            match res.and_then(|v| rs::parse_status(&v).map_err(Fail::answer)) {
-                Ok((inc, total)) => {
+            match res.and_then(|v| rs::parse_status(&v).map(|sizes| (sizes, rs::parse_shards(&v))).map_err(Fail::answer)) {
+                Ok(((inc, total), shards)) => {
                     s.incremental = Some(inc);
                     s.total = Some(total);
                     s.measured_at = Some(at);
                     s.error = None;
+                    s.no_shards = shards.is_none();
+                    s.shards = shards;
                     measured += 1;
                     fails = 0;
                 }

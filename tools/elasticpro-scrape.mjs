@@ -246,16 +246,19 @@ await runAutomation();
 // The Volume report's Client plan, one row per client (cluster), from the same
 // CLIENT_COLUMNS the page draws — a figure in Zabbix and on the page are one calculation.
 // `repo/snapshot` → incremental bytes, and → total bytes (the oldest kept snapshot's total is part
-// of a repository's size, core/volume.js repoBytesOf). On disk {inc, total}; a file from before
-// totals were kept is the flat incremental map.
+// of a repository's size, core/volume.js repoBytesOf), and → the per-shard figures its proof needs
+// (null: the answer had none). On disk {inc, total, shards}; a file from before totals were kept is
+// the flat incremental map, one from before the shard figures has none (each snapshot is asked again).
 const repoCache = new Map();
 const repoTotals = new Map();
+const repoShards = new Map();
 if (repoCachePath) {
   try {
     const kept = JSON.parse(fs.readFileSync(repoCachePath, 'utf8'));
     const two = kept && typeof kept.inc === 'object' && typeof kept.total === 'object';
     for (const [k, v] of Object.entries(two ? kept.inc : kept)) repoCache.set(k, v);
     if (two) for (const [k, v] of Object.entries(kept.total)) repoTotals.set(k, v);
+    if (two && kept.shards && typeof kept.shards === 'object') for (const [k, v] of Object.entries(kept.shards)) repoShards.set(k, v);
   } catch { /* first run, or unreadable: measure afresh */ }
 }
 const plan = [];
@@ -264,7 +267,7 @@ for (const c of activeClusters()) {
   let repoBytes = null;
   if (measureRepos && data.reachable) {
     try {
-      const m = await measureRepoBytes(client(c.id), data, { cache: repoCache, totals: repoTotals });
+      const m = await measureRepoBytes(client(c.id), data, { cache: repoCache, totals: repoTotals, shards: repoShards });
       repoBytes = m.total;
       // A short sum is not the repository's size: the backup figures stay unknown until it is whole.
       if (m.total === null) problems.push(`${c.name}: backup figures not sent, ${repoMeasureText(m, (n) => `${(n / 1024 ** 3).toFixed(1)} GB`)}`);
@@ -311,7 +314,7 @@ if (memoryPath) {
   saveMemory();
 }
 if (repoCachePath) {
-  try { fs.writeFileSync(repoCachePath, JSON.stringify({ inc: Object.fromEntries(repoCache), total: Object.fromEntries(repoTotals) })); }
+  try { fs.writeFileSync(repoCachePath, JSON.stringify({ inc: Object.fromEntries(repoCache), total: Object.fromEntries(repoTotals), shards: Object.fromEntries(repoShards) })); }
   catch (e) { problems.push(`cannot write ${repoCachePath}: ${e.message || e}`); }
 }
 

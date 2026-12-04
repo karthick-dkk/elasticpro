@@ -524,7 +524,8 @@ async function loadRepoSizes() {
     // The size when whole; else "at least" (or nothing): never an older exact figure.
     const b = typeof d.bytes === 'number' ? d.bytes : null;
     const low = b === null && typeof d.atLeast === 'number' ? d.atLeast : null;
-    repoSize.set(id, { measuredAt: r.measuredAt, sizesAt: typeof d.sizesAt === 'number' ? d.sizesAt : null, bytes: b, atLeast: low });
+    repoSize.set(id, { measuredAt: r.measuredAt, sizesAt: typeof d.sizesAt === 'number' ? d.sizesAt : null, bytes: b, atLeast: low,
+      why: low !== null && typeof d.why === 'string' ? d.why : null });
   }
   draw();
 }

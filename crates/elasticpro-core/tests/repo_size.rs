@@ -40,8 +40,14 @@ async fn cluster(listing: Listing) -> TestServer {
         if let Some(rest) = path.strip_prefix("/_snapshot/nightly/") {
             let snap = rest.trim_end_matches("/_status");
             let n = snap.trim_start_matches('s').parse::<u64>().unwrap_or(1);
+            // Per index and shard too: index `logs`, shard 0 the snapshot's sizes, shard 1 failed
+            // in the PARTIAL one (s3) and empty in the others.
+            let shard = |inc: u64, tot: u64, stage: &str| json!({ "stage": stage, "stats": {
+                "incremental": { "size_in_bytes": inc }, "total": { "size_in_bytes": tot } } });
+            let second = if snap == "s3" { shard(7, 70, "FAILURE") } else { shard(0, 0, "DONE") };
             return (200, json!({ "snapshots": [{ "snapshot": snap, "stats": {
-                "incremental": { "size_in_bytes": n * 10 }, "total": { "size_in_bytes": n * 100 } } }] }).to_string());
+                "incremental": { "size_in_bytes": n * 10 }, "total": { "size_in_bytes": n * 100 } },
+                "indices": { "logs": { "shards": { "0": shard(n * 10, n * 100, "DONE"), "1": second } } } }] }).to_string());
         }
         (200, json!({ "status": "green" }).to_string())
     }).await
@@ -186,6 +192,9 @@ async fn a_run_measures_finished_snapshots_up_to_the_cap_never_twice_and_prunes_
     assert_eq!(g["counts"], json!({ "of": 3, "counted": 2, "failed": 0, "more": 1, "inProgress": 1 }), "{g}");
     let snaps = &g["repos"]["nightly"]["snapshots"];
     assert_eq!((snaps["s3"]["incremental"].clone(), snaps["s3"]["total"].clone()), (json!(30), json!(300)), "{g}");
+    // Per shard as well, a failed shard as 0, 0 (its upload may be referenced by nothing).
+    assert_eq!((snaps["s3"]["shards"].clone(), snaps["s2"]["shards"].clone()), (json!({ "logs": [30, 300, 0, 0] }), json!({ "logs": [20, 200, 0, 0] })), "{g}");
+    assert!(snaps["s3"].get("noShards").is_none());
     assert!(snaps["s1"]["incremental"].is_null(), "left for the next run: {g}");
     assert!(snaps.get("s9").is_none(), "a running snapshot is not kept");
     assert_eq!(g["repos"]["nightly"]["where"], json!("/mnt/backup/es"));
@@ -223,8 +232,25 @@ async fn a_run_measures_finished_snapshots_up_to_the_cap_never_twice_and_prunes_
     assert!(rs.iter().any(|r| r["status"] == "completed" && r["note"].as_str().is_some_and(|n| n.contains("3 of 3 snapshots measured"))), "{rs:?}");
 
     // On disk, per cluster.
-    let file: Value = serde_json::from_slice(&std::fs::read(dir.join("repo-size").join("prod.json")).unwrap()).unwrap();
+    let path = dir.join("repo-size").join("prod.json");
+    let mut file: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(file["repos"]["nightly"]["snapshots"]["s9"]["total"], json!(900));
+
+    // A file from before 0.3.104: s2's sizes without its per-shard ones. It is asked once more,
+    // for them, and then never again; its sizes stay counted meanwhile.
+    file["repos"]["nightly"]["snapshots"]["s2"].as_object_mut().unwrap().remove("shards");
+    std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+    assert_eq!(c.handle(json!({ "type": "REPO_SIZE_GET", "clusterId": "prod" })).await["counts"]["counted"], json!(3));
+    c.handle(json!({ "type": "JOB_RUN", "jobId": "repo.size", "clusterIds": ["prod"] })).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let g = wait_idle(&c, "prod").await;
+    assert_eq!(status_hits(&es).len(), 5, "{g}");
+    assert_eq!(status_hits(&es).last().map(String::as_str), Some("/_snapshot/nightly/s2/_status"));
+    assert_eq!(g["repos"]["nightly"]["snapshots"]["s2"]["shards"], json!({ "logs": [20, 200, 0, 0] }), "{g}");
+    c.handle(json!({ "type": "JOB_RUN", "jobId": "repo.size", "clusterIds": ["prod"] })).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    wait_idle(&c, "prod").await;
+    assert_eq!(status_hits(&es).len(), 5, "complete: not asked again");
 }
 
 #[tokio::test]
@@ -467,7 +493,8 @@ async fn a_run_that_crosses_into_closed_heavy_hours_stops_and_goes_on_when_they_
     assert!(tick(&c, at(today, "06:01")).await.is_empty());
     assert_eq!(tick(&c, at(today, "22:00")).await, vec!["night".to_string()]);
     let g = wait_idle(&c, "night").await;
-    assert_eq!(g["counts"]["counted"], json!(6), "{g}");
+    let r = last_run(&c, "night").await;
+    assert_eq!(g["counts"]["counted"], json!(6), "{g}\nthe last run: {r}");
     assert_eq!(asked(&es) - before, 6 - done, "only the rest asked");
 }
 
@@ -508,9 +535,9 @@ async fn three_failures_in_a_row_end_the_run_and_a_404_does_not_count() {
     let r = last_run(&c, "failing").await;
     assert_eq!(r["status"], json!("failed"), "{r}");
     assert!(r["error"].as_str().unwrap_or("").contains("refused or failed 3 requests in a row (the last: HTTP 500)"), "{r}");
-    c.handle(json!({ "type": "REPO_SIZE_RUN", "clusterId": "gone" })).await;
+    let started = c.handle(json!({ "type": "REPO_SIZE_RUN", "clusterId": "gone" })).await;
     let g = wait_idle(&c, "gone").await;
-    assert_eq!(asked(&gone), 6, "404s do not stop it");
+    assert_eq!(asked(&gone), 6, "404s do not stop it\nREPO_SIZE_RUN: {started}\n{g}\nthe last run: {}", last_run(&c, "gone").await);
     assert_eq!(g["counts"]["failed"], json!(6));
     assert_eq!(last_run(&c, "gone").await["status"], json!("completed"));
 }
@@ -566,8 +593,11 @@ async fn an_unreadable_file_is_left_as_it_is_and_another_address_starts_afresh()
 
     // Readable again (removed): measured; then the id moves to another cluster: afresh.
     std::fs::remove_file(&file).unwrap();
-    c.handle(json!({ "type": "JOB_RUN", "jobId": "repo.size", "clusterIds": ["prod"] })).await;
-    assert_eq!(wait_idle(&c, "prod").await["counts"]["counted"], json!(6));
+    // The run's record is written before the cluster is free (repo_size_start): wait for that too.
+    wait_idle(&c, "prod").await;
+    let j = c.handle(json!({ "type": "JOB_RUN", "jobId": "repo.size", "clusterIds": ["prod"] })).await;
+    let g = wait_idle(&c, "prod").await;
+    assert_eq!(g["counts"]["counted"], json!(6), "{g}\nJOB_RUN: {j}\nthe last run: {}", last_run(&c, "prod").await);
     let other = fake(Arc::new(Mutex::new(vec![])), Arc::default()).await;
     let p = c.handle(json!({ "type": "PRIME", "readOnly": true, "clusters": [{ "id": "prod", "url": other.url() }] })).await;
     assert_eq!(p["ok"], true, "{p}");

@@ -26,7 +26,7 @@ import { slmExempt, ulmLabel, ULM_WHY, clusterKindRev } from '../core/cluster-ki
 import { takeFocus, revealFocus } from '../core/focus.js';
 import { isOff, offText } from '../core/collection.js';
 import { listingTitle, listingEmptyText, repoOverview, openRepo, spanTitle, repoEmptyFacts } from '../core/snapshot-evidence.js';
-import { leftOutShort, leftOutText, repoBytesOf, repoMeasureText, repoMeasureLeft, repoShareData, repoShareable, sameLocation, REPO_SIZE_INFO } from '../core/volume.js';
+import { leftOutShort, leftOutText, repoBytesOf, repoMeasureText, repoMeasureLeft, repoProofText, repoShareData, repoShareable, sameLocation, REPO_SIZE_INFO } from '../core/volume.js';
 import { backupDisk, capacityBytes, levelClass, whenText, objectStorage, RATE_DAYS } from '../core/backup-disk.js';
 import { seededSizeCache, sizesFrom, measureNow, getRepoSizes, EVERY_DAYS } from '../core/repo-size.js';
 import { diskLines } from '../core/alert-tuning.js';
@@ -439,13 +439,13 @@ const bump = () => { sizesRev++; if (onScreen()) draw(); };
 function sizesOf(c) {
   let e = sized.get(c.id);
   if (!e) {
-    e = { loading: true, store: null, inc: new Map(), total: new Map(), failed: new Map(), measuring: false, why: '' };
+    e = { loading: true, store: null, inc: new Map(), total: new Map(), shards: new Map(), failed: new Map(), measuring: false, why: '' };
     sized.set(c.id, e);
     const cache = seededSizeCache(c.id);
     cache.ready.then(() => {
       if (sized.get(c.id) !== e) return;
       const s = sizesFrom(cache.server);
-      Object.assign(e, { loading: false, store: cache.server, inc: cache.map, total: cache.totals, failed: s.failed,
+      Object.assign(e, { loading: false, store: cache.server, inc: cache.map, total: cache.totals, shards: cache.shards, failed: s.failed,
         why: cache.server ? '' : cache.serverWhy || 'the measurements kept on the server could not be read' });
       bump();
     });
@@ -496,7 +496,7 @@ function backupCard(c, d) {
   const e = sizesOf(c);
   const store = e.store;
   const lines = diskLines(state.defaults);
-  const f = backupDisk({ data: d, sizes: e.inc, totals: e.total, failed: failedSet(e), capacity: capacityBytes(c), lines });
+  const f = backupDisk({ data: d, sizes: e.inc, totals: e.total, shards: e.shards, failed: failedSet(e), capacity: capacityBytes(c), lines });
   const repos = d.repos || [];
   const queued = e.measuring ? !!e.queued : !!(store && store.queued && !store.running);
   const running = e.measuring || !!(store && (store.running || store.queued));
@@ -541,9 +541,14 @@ function backupBody(c, d, f, e, lines) {
     case 'notMeasured': return line(f.m.failed || f.m.unlisted.length || f.m.counted
       ? notMeasured(repoMeasureText(f.m, bytes), MEASURE_FIX)
       : h('span', `Repository size not measured · one request per snapshot, ${plural(f.m.of, 'snapshot')}${f.m.more ? ' and more not listed' : ''}${running}`));
-    case 'part': return h('div',
-      line(h('b', repoMeasureText(f.m, bytes)), running),
-      note('Free, used % and "lasts" stay blank while the size is only "at least": a part sum is not the size.'));
+    case 'part': {
+      const most = f.freeAtMost === null ? ''
+        : `Free at most ${f.freeAtMost <= 0 ? 'none' : bytes(f.freeAtMost)}${f.lastsAtMost === null || f.freeAtMost <= 0 ? '' : ` · lasts at most about ${plural(f.lastsAtMost, 'day')}`}`;
+      return h('div',
+        line(h('b', repoMeasureText(f.m, bytes)), running),
+        most ? line(h('span', { title: 'Capacity − the "at least" size: the free space can only be less, and lasts no longer.' }, most)) : null,
+        note(`${f.freeAtMost === null ? 'Free, used % and "lasts" stay blank' : 'Used % and the bar stay blank'} while the size is only "at least": a lower bound is not the size.`));
+    }
     case 'noCapacity': return h('div',
       line(h('b', bytes(f.size)), ` in ${plural(f.repos, 'repository', 'repositories')}${added}${running}`),
       note(`Free space not known: Elasticsearch does not report the disk behind a repository. Set backupCapacity in Edit cluster (for example 2.5 TB) to see used, free and how long it lasts.`));
@@ -567,7 +572,7 @@ function backupBody(c, d, f, e, lines) {
     : f.added.perDay <= 0 ? `nothing was added in the last ${RATE_DAYS} days` : `estimate, at the last ${RATE_DAYS} days' rate`;
   return h('div',
     h('div.bk-tiles',
-      tileTitled(statTile(infoLabel('Repository size'), bytes(f.size), "oldest successful snapshot's full size + what later ones added"), REPO_SIZE_INFO),
+      tileTitled(statTile(infoLabel('Repository size'), bytes(f.size), 'exact: every check passed (ⓘ)'), repoProofText(f.m)),
       statTile('Capacity', bytes(f.capacity), 'Edit cluster › backupCapacity'),
       statTile('Free', f.free <= 0 ? 'none' : bytes(f.free), f.free < 0 ? `over by ${bytes(-f.free)}` : 'capacity − repository size'),
       tileTitled(statTile(`Added, last ${RATE_DAYS} days`, f.added.bytes === null ? 'not known' : bytes(f.added.bytes),
@@ -643,7 +648,7 @@ function openedRepoLine(c, d, repos, selected) {
   const r = repos.find((x) => x.name === selected);
   if (!r) return null;
   const e = sizesOf(c);
-  const m = repoBytesOf(d, e.inc, failedSet(e), { only: r.name, totals: e.total });
+  const m = repoBytesOf(d, e.inc, failedSet(e), { only: r.name, totals: e.total, shards: e.shards });
   const size = m.total !== null ? `${bytes(m.total)} (all measured)` : m.counted ? repoMeasureText(m, bytes) : '';
   const twin = sameLocation(repos).get(r.name);
   return h('span.muted.bk-repo-line', { style: { fontSize: '12px' } },
@@ -761,10 +766,11 @@ function tileTitled(tile, title) {
 function repoSizeCell(d, r, l, sz, unknown, notKnown, twin = '') {
   if (!l.rows) return unknown(notKnown);
   if (sz.loading) return notMeasured('…', 'Reading the measured sizes');
-  const m = repoBytesOf(d, sz.inc, failedSet(sz), { only: r.name, totals: sz.total });
+  const m = repoBytesOf(d, sz.inc, failedSet(sz), { only: r.name, totals: sz.total, shards: sz.shards });
   const same = twin ? ` Same location as ${twin}: counted once on Backup disk.` : '';
-  if (m.total !== null) return h('span', { title: `${num(m.counted)} snapshots measured${m.running ? `; ${m.running} running, not counted` : ''}.${same}` }, bytes(m.total), twin ? h('span.muted', ' (same location)') : null);
-  if (m.atLeast !== null) return notMeasured(`≥ ${bytes(m.atLeast)}`, `${repoMeasureText(m, bytes)}.${repoMeasureLeft(m) ? ` ${MEASURE_FIX}` : ''}`);
+  const checks = (m.checks || []).map((x) => `\n${x.ok ? '✓' : '✗'} ${x.what}`).join('');
+  if (m.total !== null) return h('span', { title: `Exact. ${num(m.counted)} snapshots measured${m.running ? `; ${m.running} running, not counted` : ''}.${same}${checks}` }, bytes(m.total), twin ? h('span.muted', ' (same location)') : null);
+  if (m.atLeast !== null) return notMeasured(`≥ ${bytes(m.atLeast)}`, `${repoMeasureText(m, bytes)}.${repoMeasureLeft(m) ? ` ${MEASURE_FIX}` : ''}${checks}`);
   if (m.failed) return notMeasured('not known', `${repoMeasureText(m, bytes)}. ${MEASURE_FIX}`);
   // Measured, but nothing that adds to the size (the base not yet): not "≥ 0 B".
   if (m.counted) return notMeasured('not measured', `${repoMeasureText(m, bytes)}. ${MEASURE_FIX}`);
