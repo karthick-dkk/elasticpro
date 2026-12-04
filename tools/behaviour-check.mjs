@@ -891,7 +891,23 @@ await go('overview');
   const b2 = doc.getElementById('idx-search');
   ok(!!b2 && b2.value === '', `indices: a health hint kept the earlier search "${b2 && b2.value}"`);
   await waitFor(() => /logstash-beta-2026\.09\.09/.test((doc.getElementById('view') || {}).textContent || ''), 'indices: the yellow index after the health hint');
-  const clear = [...doc.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Clear');
+  // No Status box (0.3.105): the filter says itself above the list and clears on its own.
+  const note = doc.getElementById('ix-note-status');
+  ok(note && /Only yellow indices/.test(note.textContent) && note.querySelector('button'), `indices: the health filter is not said above the list (${note && note.textContent})`);
+  if (note && note.querySelector('button')) { note.querySelector('button').click(); await settleFor(150); }
+  ok(!doc.getElementById('ix-note-status'), 'indices: the health filter did not clear');
+  // The day filter a Log availability day sets: said, and cleared, the same way.
+  (await load('core/focus.js')).setFocus('indices', { day: '2026-09-09', pattern: 'logstash-*' });
+  await go('indices');
+  const dn = await waitFor(() => doc.getElementById('ix-note-day'), 'indices: a Log availability day is not said above the list');
+  ok(dn && /Day 2026-09-09, and indices with no day in the name/.test(dn.textContent), `indices: the day filter reads "${dn && dn.textContent}"`);
+  if (dn) { dn.querySelector('button').click(); await settleFor(150); }
+  ok(!doc.getElementById('ix-note-day'), 'indices: the day filter did not clear');
+  // The From day / To day / Status boxes are gone from every Indices view; Clear sits on the tabs' row.
+  const fields = [...doc.querySelectorAll('#view label.field')].map((l) => l.textContent.trim()).filter((t) => /^(From day|To day|Status)/.test(t));
+  ok(fields.length === 0, `indices: the boxes are still shown (${fields.join(', ')})`);
+  ok(!!doc.querySelector('#view .ix-views #ix-clear') && !doc.querySelector('#view input[type="date"]'), 'indices: Clear is not on the tabs row, or a date box is left');
+  const clear = doc.getElementById('ix-clear');
   if (clear) { clear.click(); await settleFor(150); }
 }
 
@@ -10236,7 +10252,7 @@ async function backToList() {
     ok(!!shown && shown.id === c.id, `indices: the page shows ${shown && shown.name}, not ${c.name}`);
     if (view().querySelectorAll('#idx-table tbody tr').length <= 1) await go('indices');
     // Earlier sections leave filters on the page (an ILM focus, a status): the toolbar's Clear.
-    const clear = [...view().querySelectorAll('.toolbar button')].find((b) => b.textContent.trim() === 'Clear');
+    const clear = view().querySelector('#ix-clear');
     if (clear) { clear.click(); await settleFor(250); }
   }
   const drawn = await waitFor(() => (view().querySelectorAll('#idx-table tbody tr').length > 1 ? true : null), 'indices: the list drawn with rows', 8000);

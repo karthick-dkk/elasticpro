@@ -696,7 +696,8 @@ index); and By index family (a row switches the pattern). There is no warning ba
 end is a Missing period. A day (on the map, or a period's Days) opens its panel: the live indices
 with docs, size and health, the successful snapshots that hold them ("holds N of M"), the snapshots
 named but not counted, ‹ previous / next ›, Copy list and Open in Indices (filtered to the day and
-pattern). The ▦ button (Clusters row, Overview, Capacity) opens the same result in a dialog on its
+pattern; the list says "Day YYYY-MM-DD" above it with its own clear — the Indices page has no day or
+status boxes since 0.3.105, only the search box over the table). The ▦ button (Clusters row, Overview, Capacity) opens the same result in a dialog on its
 Periods view, with a Day map tab and a link to this tab.
 
 **Comments (people).** Operators and admins add and edit a comment per period; every role that sees
