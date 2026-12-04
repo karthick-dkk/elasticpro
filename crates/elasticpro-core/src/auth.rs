@@ -646,6 +646,9 @@ pub fn required_role(msg_type: &str) -> Option<Role> {
         "LOGDELAY_REPORT_DAY" | "LOGDELAY_REPORT_WEEK" | "LOGDELAY_REPORT_LIST" | "LOGDELAY_REPORT_XLSX" | "LOGDELAY_REPORT_FILE"
         | "LOGDELAY_TREND" => Some(Role::User),
         "LOGDELAY_REPORT_GENERATE" => Some(Role::Operator),
+        // Rebuilding the reports list from the kept files, when it cannot be read: an admin's
+        // (a limited admin is refused in the handler: the entries' clusters are not known).
+        "LOGDELAY_REPORT_REINDEX" => Some(Role::Admin),
         // The history store: where the core writes unattended, with a credential it keeps.
         // Reading its settings, testing, arming and copying are an admin's (a limited admin may
         // read them, nothing more: history_store_msg). Its documents are the same facts as the

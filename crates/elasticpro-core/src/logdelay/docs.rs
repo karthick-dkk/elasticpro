@@ -88,7 +88,7 @@ pub fn measurement_doc(cluster: &str, r: &Row, bucket: &str, run_ms: i64) -> Val
 /// One log type of a measurement; `no_type` marks the documents without one.
 fn type_doc(t: &RowType) -> Value {
     let mut v = json!({ "log_type": t.name(), "state": t.state.as_str(), "delay_minutes": t.delay_minutes, "raw_gap_minutes": t.raw_gap_minutes, "docs": t.docs,
-                        "event_time": t.event_ms });
+                        "event_time": t.event_ms, "event_field": t.event_field });
     if t.log_type.is_none() {
         v["no_type"] = json!(true);
     }
@@ -275,7 +275,7 @@ mod tests {
                       types: Some(vec![t(Some("traffic"), 1.0, State::NoDelay), t(Some("threat"), 46.0, State::Delay), t(None, 2.0, State::NoDelay)]), ..Row::default() };
         let d = measurement_doc("prod", &r, "2026-11-04T14:00:00Z", 1);
         assert_eq!((d["state"].clone(), d["log_type"].clone(), d["late_types"].clone()), (json!("part_delay"), json!("threat"), json!(["threat"])));
-        assert_eq!(d["types"][2], json!({ "log_type": "(no log type)", "no_type": true, "state": "no_delay", "delay_minutes": 2.0, "raw_gap_minutes": null, "docs": 3, "event_time": null }));
+        assert_eq!(d["types"][2], json!({ "log_type": "(no log type)", "no_type": true, "state": "no_delay", "delay_minutes": 2.0, "raw_gap_minutes": null, "docs": 3, "event_time": null, "event_field": null }));
         assert!(d["types"][1].get("no_type").is_none());
         let p = &template_body("x")["template"]["mappings"]["properties"];
         for (k, v) in [("log_type", "keyword"), ("late_types", "keyword"), ("no_type", "boolean"), ("partDelayed", "long")] {

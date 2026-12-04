@@ -183,7 +183,7 @@ impl Core {
         };
         let mut out = if fwd.kind == "VOLUME_RUN" {
             self.volume_msg(&fwd.kind, &fwd.msg, caller.as_ref()).await
-        } else if fwd.kind == "LOGDELAY_REPORT_GENERATE" {
+        } else if fwd.kind == "LOGDELAY_REPORT_GENERATE" || fwd.kind == "LOGDELAY_REPORT_REINDEX" {
             self.ldr_msg(&fwd.kind, &fwd.msg, caller.as_ref()).await
         } else if fwd.kind.starts_with("JOB_") {
             self.job_msg(&fwd.kind, &fwd.msg, caller.as_ref()).await

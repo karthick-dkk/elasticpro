@@ -787,16 +787,20 @@ impl Core {
 
     /// Mail several kept files, with an HTML body and its plain-text copy. Files over
     /// `UI_REPORT_MAIL_MAX_MB` together are left out and the text says where they are.
+    /// `kept_at`: where the files can be downloaded instead, said when they are too large to
+    /// attach (`None`: Reports › Exports, kept `KEEP_FILE_DAYS`).
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn report_mail_parts(&self, kind: ReportKind, by: &str, subject: &str, text: &str, html: Option<&str>,
-                                          files: Vec<(String, String, Vec<u8>)>) -> Result<usize, String> {
+                                          files: Vec<(String, String, Vec<u8>)>, kept_at: Option<&str>) -> Result<usize, String> {
         let cap_mb = crate::settings::get().text("UI_REPORT_MAIL_MAX_MB").and_then(|v| v.parse::<u64>().ok()).unwrap_or(MAIL_MAX_MB_DEFAULT);
         let total: u64 = files.iter().map(|(_, _, b)| b.len() as u64).sum();
         let (files, text) = if total > cap_mb * 1024 * 1024 {
             let names: Vec<&str> = files.iter().map(|(n, _, _)| n.as_str()).collect();
             (vec![], format!("{text}
 The files {} ({}) are larger than the {cap_mb} MB a mail may carry (UI_REPORT_MAIL_MAX_MB), so they are not attached: \
-                              download them from ElasticPro, Reports › Exports (kept {} days).
-", names.join(", "), build::human_bytes(Some(total)), super::KEEP_FILE_DAYS))
+                              download them from ElasticPro, {}.
+", names.join(", "), build::human_bytes(Some(total)),
+                kept_at.map(String::from).unwrap_or_else(|| format!("Reports › Exports (kept {} days)", super::KEEP_FILE_DAYS))))
         } else {
             (files, text.to_string())
         };

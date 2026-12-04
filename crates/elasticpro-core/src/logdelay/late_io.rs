@@ -7,8 +7,9 @@
 //!   <data>/logdelay/<cluster>/digest/weeks.json              Thursday → Count (settled weeks)
 //! ```
 //!
-//! A settled day (`late::SETTLE_MS` after it ends) is read from its measurement lines once and
-//! kept; the day still being measured is read as it grows, from where the last read stopped
+//! A final day (`final_day`: `late::SETTLE_MS` after it ends, and no run begun before its end
+//! still writing) is read from its measurement lines once and kept — read again if a line of it
+//! lands later; the day still being measured is read as it grows, from where the last read stopped
 //! (the day files are append-only), and never kept. Every file here is a cache of the day files:
 //! deleting one costs a read, never a figure. Pruned with the day files (store.rs, 90 days).
 //! Both processes may write a settled day's digest; they write the same bytes.
@@ -66,6 +67,75 @@ pub fn settled(day: NaiveDate, now: i64) -> bool {
     now >= late::day_bounds(day).1 + late::SETTLE_MS
 }
 
+/* ------------------------------------ runs still writing ------------------------------------ */
+//
+// A measurement run stamps every line with the time it started, so a run begun before 24:00 IST
+// that is still writing after it adds lines to a day the clock calls over. Each run leaves a
+// marker while it writes (`InFlight`); a day is final only once its time has passed and no run
+// begun before its end is still writing. A marker left by a process that stopped is not believed
+// after `INFLIGHT_STALE_MS`.
+
+/// `<data>/logdelay-reports/`: the reports' own files, beside (not inside) the measurement
+/// store, so the store never reads them as a cluster (report/late_job.rs keeps its files here).
+pub const REPORTS_DIR: &str = "logdelay-reports";
+
+/// `<data>/logdelay-reports/inflight/<start>-<rand>`.
+fn inflight_dir(st: &Store) -> PathBuf {
+    st.root().parent().unwrap_or(st.root()).join(REPORTS_DIR).join("inflight")
+}
+
+/// A marker older than this is a run that stopped without removing it.
+pub const INFLIGHT_STALE_MS: i64 = 6 * 3_600_000;
+
+/// A run writing measurements: removed when dropped (the run ended, or failed).
+pub struct InFlight(Option<PathBuf>);
+
+impl InFlight {
+    /// Mark a run begun at `started` (the stamp its lines carry).
+    pub fn begin(st: &Store, started: i64) -> InFlight {
+        let d = inflight_dir(st);
+        let p = d.join(format!("{started}-{:08x}", rand::random::<u32>()));
+        let made = std::fs::create_dir_all(&d).and_then(|_| std::fs::write(&p, b""));
+        if let Err(e) = made {
+            tracing::warn!(error = %e, "log delay: the run's in-flight marker could not be written; reports settle by the clock alone");
+            return InFlight(None);
+        }
+        InFlight(Some(p))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Whether a run begun before `t` is still writing at `now` (stale markers are removed).
+pub fn in_flight_before(st: &Store, t: i64, now: i64) -> bool {
+    let Ok(rd) = std::fs::read_dir(inflight_dir(st)) else { return false };
+    let mut found = false;
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let Some(start) = name.split('-').next().and_then(|n| n.parse::<i64>().ok()) else { continue };
+        if start + INFLIGHT_STALE_MS < now {
+            let _ = std::fs::remove_file(e.path());
+            continue;
+        }
+        if start < t {
+            found = true;
+        }
+    }
+    found
+}
+
+/// A day whose measurements are final: settled by the clock, and no run begun before its end
+/// still writing. Only a final day's digest is kept, and only a final period is built and mailed.
+pub fn final_day(st: &Store, day: NaiveDate, now: i64) -> bool {
+    settled(day, now) && !in_flight_before(st, late::day_bounds(day).1, now)
+}
+
 fn read_json<T: serde::de::DeserializeOwned>(p: &Path) -> Option<T> {
     serde_json::from_reader(std::io::BufReader::with_capacity(1 << 18, std::fs::File::open(p).ok()?)).ok()
 }
@@ -115,13 +185,64 @@ pub fn has_files(st: &Store, cluster: &str, day: NaiveDate) -> bool {
     !st.day_files_between(cluster, from, to).is_empty()
 }
 
-fn build(st: &Store, cluster: &str, day: NaiveDate, levels: Levels) -> DigestBuilder {
+fn file_key(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+}
+
+/// The day read whole; with the bytes read of each file.
+fn build(st: &Store, cluster: &str, day: NaiveDate, levels: Levels) -> (DigestBuilder, BTreeMap<String, u64>) {
     let (from, to) = late::day_bounds(day);
     let mut b = DigestBuilder::new(day, levels);
+    let mut src = BTreeMap::new();
     for p in st.day_files_between(cluster, from, to) {
-        feed_file(&mut b, &p, 0);
+        let at = feed_file(&mut b, &p, 0);
+        src.insert(file_key(&p), at);
     }
-    b
+    (b, src)
+}
+
+/// Whether a kept digest is still the day's: none of its files grew, or what was added holds no
+/// line of the day (a day file of the process's local day can hold the next IST day's lines too).
+/// `Some(new sizes)` when only lines of other days were added (the digest is kept, with them).
+fn still_whole(st: &Store, cluster: &str, day: NaiveDate, kept: &DayDigest) -> Result<Option<BTreeMap<String, u64>>, ()> {
+    let (from, to) = late::day_bounds(day);
+    let mut grown = false;
+    let mut sizes = kept.src.clone();
+    for p in st.day_files_between(cluster, from, to) {
+        let k = file_key(&p);
+        let len = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+        let read = kept.src.get(&k).copied();
+        match read {
+            Some(r) if r == len => continue,
+            Some(r) if r < len => {
+                if tail_has_day(&p, r, from, to) {
+                    return Err(());
+                }
+                grown = true;
+                sizes.insert(k, len);
+            }
+            // A file it never read, or one shorter than read (replaced): read the day again.
+            _ => return Err(()),
+        }
+    }
+    Ok(grown.then_some(sizes))
+}
+
+/// Whether the part of `path` from byte `from` holds a line stamped in `[from_ms, to_ms)`.
+fn tail_has_day(path: &Path, from: u64, from_ms: i64, to_ms: i64) -> bool {
+    use std::io::{BufRead as _, Seek as _};
+    let Ok(mut f) = std::fs::File::open(path) else { return true };
+    if f.seek(std::io::SeekFrom::Start(from)).is_err() {
+        return true;
+    }
+    let r = std::io::BufReader::with_capacity(1 << 16, f);
+    for line in r.split(b'\n').map_while(Result::ok) {
+        let Ok(v) = serde_json::from_slice::<Value>(&line) else { continue };
+        if v.get("measured_at").and_then(Value::as_i64).is_some_and(|at| at >= from_ms && at < to_ms) {
+            return true;
+        }
+    }
+    false
 }
 
 /* ------------------------------------ the day being measured ------------------------------------ */
@@ -175,7 +296,7 @@ pub fn load(st: &Store, cluster: &str, day: NaiveDate, levels: Levels, now: i64,
     if from > now {
         return Some(Day { digest: empty(), masks: masks.then(Masks::new) });
     }
-    if !settled(day, now) {
+    if !final_day(st, day, now) {
         if !has_files(st, cluster, day) {
             return Some(Day { digest: empty(), masks: masks.then(Masks::new) });
         }
@@ -185,6 +306,16 @@ pub fn load(st: &Store, cluster: &str, day: NaiveDate, levels: Levels, now: i64,
     let d_path = dir(st, cluster).join(format!("{}.json", key(day)));
     let m_path = dir(st, cluster).join(format!("{}.masks.json", key(day)));
     let kept: Option<DayDigest> = read_json(&d_path).filter(|d: &DayDigest| d.v == DIGEST_VERSION && d.delay_from == levels.delay_from && d.settled);
+    // A line that landed after the digest was kept (a run that wrote late): read the day again.
+    let kept = kept.and_then(|mut d| match still_whole(st, cluster, day, &d) {
+        Err(()) => None,
+        Ok(None) => Some(d),
+        Ok(Some(sizes)) => {
+            d.src = sizes;
+            write_json(&d_path, &d);
+            Some(d)
+        }
+    });
     if let Some(d) = kept {
         if !masks {
             return Some(Day { digest: d, masks: None });
@@ -200,7 +331,9 @@ pub fn load(st: &Store, cluster: &str, day: NaiveDate, levels: Levels, now: i64,
     if !budget.may_read() {
         return None;
     }
-    let (d, m) = build(st, cluster, day, levels).finish(true);
+    let (b, src) = build(st, cluster, day, levels);
+    let (mut d, m) = b.finish(true);
+    d.src = src;
     write_json(&d_path, &d);
     write_json(&m_path, &m);
     put_steps(st, cluster, day, &late::step_counts(&m), now);
@@ -216,6 +349,13 @@ fn put_steps(st: &Store, cluster: &str, day: NaiveDate, s: &StepCounts, now: i64
     write_json(&p, &all);
 }
 
+/// Whether the day's kept digest is current: same delay line and version, and no line of the day
+/// added to its files since.
+fn kept_whole(st: &Store, cluster: &str, day: NaiveDate, levels: Levels) -> bool {
+    let fresh: Option<DayDigest> = read_json(&dir(st, cluster).join(format!("{}.json", key(day))));
+    fresh.is_some_and(|d| d.delay_from == levels.delay_from && d.v == DIGEST_VERSION && still_whole(st, cluster, day, &d).is_ok())
+}
+
 /// Every settled day's step counts the cluster keeps (`steps.json`), by day.
 pub fn kept_steps(st: &Store, cluster: &str) -> BTreeMap<String, StepCounts> {
     read_json(&dir(st, cluster).join("steps.json")).unwrap_or_default()
@@ -223,11 +363,10 @@ pub fn kept_steps(st: &Store, cluster: &str) -> BTreeMap<String, StepCounts> {
 
 /// A day's step counts: kept for a settled day, else read. `None`: not read within the budget.
 pub fn steps(st: &Store, cluster: &str, day: NaiveDate, levels: Levels, now: i64, kept: &BTreeMap<String, StepCounts>, budget: &mut Budget) -> Option<StepCounts> {
-    if settled(day, now) {
+    if final_day(st, day, now) {
         if let Some(s) = kept.get(&key(day)) {
-            // Kept under another delay line: read again (the late masks depend on it).
-            let fresh: Option<DayDigest> = read_json(&dir(st, cluster).join(format!("{}.json", key(day))));
-            if fresh.is_some_and(|d| d.delay_from == levels.delay_from && d.v == DIGEST_VERSION) {
+            // Kept under another delay line, or a late line landed since: read again.
+            if kept_whole(st, cluster, day, levels) {
                 return Some(s.clone());
             }
         }
@@ -240,10 +379,10 @@ pub fn steps(st: &Store, cluster: &str, day: NaiveDate, levels: Levels, now: i64
 /// days are settled. `None`: not read within the budget.
 pub fn week_count(st: &Store, cluster: &str, thu: NaiveDate, levels: Levels, now: i64, budget: &mut Budget) -> Option<Count> {
     let days = late::week_days(thu);
-    let all_settled = days.iter().all(|d| settled(*d, now));
+    let all_settled = days.iter().all(|d| final_day(st, *d, now));
     let p = dir(st, cluster).join("weeks.json");
     let wkey = format!("{}|{}", key(thu), levels.delay_from);
-    if all_settled {
+    if all_settled && days.iter().all(|d| !has_files(st, cluster, *d) || kept_whole(st, cluster, *d, levels)) {
         let kept: BTreeMap<String, Count> = read_json(&p).unwrap_or_default();
         if let Some(c) = kept.get(&wkey) {
             return Some(*c);
@@ -271,7 +410,7 @@ pub fn undigested(st: &Store, cluster: &str, now: i64, levels: Levels, max: usiz
     let mut out = vec![];
     for back in (1..=89).rev() {
         let d = today - chrono::Duration::days(back);
-        if !settled(d, now) {
+        if !final_day(st, d, now) {
             continue;
         }
         let kept: Option<DayDigest> = read_json(&dir(st, cluster).join(format!("{}.json", key(d))));
@@ -305,7 +444,7 @@ mod tests {
         let lv = Levels::default();
         let day = late::parse_day("2026-12-03").unwrap();
         let (from, to) = late::day_bounds(day);
-        let mk = |at: i64, dev: &str, raw: f64| json!({ "measured_at": at, "device": dev, "state": if raw >= 30.0 { "delay" } else { "no_delay" }, "raw_gap_minutes": raw, "extras": {} });
+        let mk = |at: i64, dev: &str, raw: f64| json!({ "measured_at": at, "device": dev, "state": if raw >= 30.0 { "delay" } else { "no_delay" }, "raw_gap_minutes": raw, "delay_minutes": raw, "extras": {} });
         // Written as the store writes them: one file per process-local day.
         for (at, dev, raw) in [(from + 3_600_000, "a", 40.0), (from + 7_200_000, "b", 1.0)] {
             st.append_measurements("c1", &crate::logdelay::time::local_day_key(at), [mk(at, dev, raw)].into_iter()).unwrap();
@@ -331,6 +470,46 @@ mod tests {
         assert_eq!(none.digest.lines, 0);
         let w = week_count(&st, "c1", late::week_of(day), lv, later, &mut Budget::unlimited()).unwrap();
         assert_eq!(w, Count { late: 2, measured: 2 });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Settled by the clock is not enough: a run begun before 24:00 still writing keeps the day
+    /// open, and a line that lands after the digest was kept has the day read again.
+    #[test]
+    fn a_run_still_writing_keeps_the_day_open_and_a_late_line_is_counted() {
+        let dir = tmp("inflight");
+        let st = Store::new(&dir);
+        let lv = Levels::default();
+        let day = late::parse_day("2026-12-03").unwrap();
+        let (from, to) = late::day_bounds(day);
+        let mk = |at: i64, dev: &str, raw: f64| json!({ "measured_at": at, "device": dev, "state": "delay", "raw_gap_minutes": raw, "delay_minutes": raw, "extras": {} });
+        let put = |at: i64, dev: &str| st.append_measurements("c1", &crate::logdelay::time::local_day_key(at), [mk(at, dev, 45.0)].into_iter()).unwrap();
+        put(from + 3_600_000, "a");
+        let later = to + late::SETTLE_MS + 60_000;
+        // A run that began at 23:55 is still writing at 00:41.
+        let run = InFlight::begin(&st, to - 5 * 60_000);
+        assert!(settled(day, later) && !final_day(&st, day, later), "the clock alone would call it final");
+        let open = load(&st, "c1", day, lv, later, false, &mut Budget::unlimited()).unwrap();
+        assert!(!open.digest.settled, "read, never kept, while the run writes");
+        assert!(!st.cluster_path("c1").join("digest").join("2026-12-03.json").exists());
+        // Its line, stamped with its start, lands; then it ends.
+        put(to - 5 * 60_000, "b");
+        drop(run);
+        assert!(final_day(&st, day, later));
+        let d = load(&st, "c1", day, lv, later, false, &mut Budget::unlimited()).unwrap();
+        assert_eq!((d.digest.settled, d.digest.late.len()), (true, 2));
+        // A line of the day written after the digest was kept: the day is read again, not served stale.
+        put(to - 60_000, "c");
+        let again = load(&st, "c1", day, lv, later + 60_000, false, &mut Budget::unlimited()).unwrap();
+        assert_eq!(again.digest.late.len(), 3, "the late line is counted");
+        // A line of the next day in the same file: the kept digest stands.
+        put(to + 3_600_000, "next-day");
+        let same = load(&st, "c1", day, lv, later + 120_000, false, &mut Budget::for_ms(0)).unwrap();
+        assert_eq!(same.digest.late.len(), 3, "kept, not read again (a spent budget would give None)");
+        // A marker left by a process that stopped is not believed after six hours.
+        let _stale = InFlight::begin(&st, to - 60_000);
+        assert!(!final_day(&st, day, later + 120_000));
+        assert!(final_day(&st, day, to + INFLIGHT_STALE_MS + 1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

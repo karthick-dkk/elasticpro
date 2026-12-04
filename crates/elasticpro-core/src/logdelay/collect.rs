@@ -30,8 +30,8 @@ use std::sync::Arc;
 /// Tries of one page (the first and two more) before the run keeps what it has.
 pub const PAGE_TRIES: u32 = 3;
 /// One page's time limit. A page is a thousand devices' newest documents: heavier than the
-/// one-aggregation search was per request, lighter in total.
-pub const PAGE_TIMEOUT_MS: u64 = 120_000;
+/// one-aggregation search was per request, lighter in total. 0.3.106: 300 s (was 120 s).
+pub const PAGE_TIMEOUT_MS: u64 = 300_000;
 
 /// The page limit in force: `ELASTICPRO_LOGDELAY_PAGE_TIMEOUT_SECONDS` (30–600) when set, else
 /// `PAGE_TIMEOUT_MS`. The gate's `ELASTICPRO_ES_MAX_TIMEOUT_MS` still caps what one request waits.
