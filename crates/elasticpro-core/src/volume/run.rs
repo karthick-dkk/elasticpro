@@ -1438,7 +1438,7 @@ impl Core {
         };
         drop(cat);
         // Kept for the scheduled indices mail, which never asks the cluster (docs/REPORTS.md).
-        if let Err(e) = store.write_listing(id, started, &cat_json) {
+        if let Err(e) = store.write_listing(id, started, &cat_json, &self.listing_dest(id), &ind.expr()) {
             tracing::warn!(cluster = %id, error = %e, "volume: the index listing could not be kept");
         }
         let listing = collect::read_cat(&cat_json, &ind);

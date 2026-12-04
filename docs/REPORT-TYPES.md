@@ -46,7 +46,13 @@ YYYY-MM-DD HH:MM (server time)", naming no source. A listing more than 24 h old
 "Warning: \<cluster\>: the listing held is from YYYY-MM-DD HH:MM (server time), more than 24 h
 old". A cluster with no listing held is a failed cluster in the file and the mail, "no listing
 held: no volume collection has read this cluster's indices yet, and a scheduled mail never asks
-the cluster".
+the cluster". The listing records where it was read — the cluster's address and route, any login removed
+(`listing_dest`), and the index expression — and is sent only while both are still the cluster's
+(review round 4): after a change of address, route or pattern, or for a listing kept before they
+were recorded, the cluster is failed with "listing not sent: the cluster's address or index
+pattern changed after this listing was read, …" (`indices::LISTING_MOVED`); with a listing held
+but an index pattern that cannot be read now, "listing not sent: the cluster's index pattern
+cannot be read now (…)".
 
 - An index counts on the day in its name (the cluster's `indexPattern` naming, docs/VOLUME.md
   "Which indices count"). Rollover/ILM and data-stream backing indices count by the date in

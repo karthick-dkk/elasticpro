@@ -600,6 +600,12 @@ impl Core {
         self.spec_for(cluster).map(|s| format!("{}|{}", s.url, s.via.unwrap_or_default())).unwrap_or_default()
     }
 
+    /// `shared_dest` with any login removed (`config_diff::redact_url`): what a kept listing
+    /// records of where it was read, so it can be told apart from the cluster's place now.
+    pub(crate) fn listing_dest(&self, cluster: &str) -> String {
+        crate::config_diff::redact_url(&self.shared_dest(cluster))
+    }
+
     /* ---------------------------------------- quiet hours ---------------------------------------- */
 
     /// `cluster`'s quietest hour (docs/JOBS.md "Quiet hours") among those its heavy-job window

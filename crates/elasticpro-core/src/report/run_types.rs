@@ -1482,19 +1482,34 @@ impl Core {
             let (mut listed, mut failed, mut held, mut stale) = (HashMap::new(), vec![], vec![], vec![]);
             let now = now_ms();
             for id in &job.cluster_ids {
-                let ind = settings.get(id).and_then(|s| Indices::from_settings(s).ok());
-                match (store.read_listing(id), ind) {
-                    (Some((at, rows)), Some(ind)) => {
-                        // The listing's time only: any volume collection writes it (the daily
-                        // run, Collect now, a report's), so no source is named (review round 3).
-                        held.push(format!("{}: indices as listed at {} (server time)", self.report_name(id), local_minute(at)));
-                        if now - at > indices::LISTING_STALE_MS {
-                            stale.push(format!("{}: the listing held is from {} (server time), more than 24 h old", self.report_name(id), local_minute(at)));
-                        }
-                        listed.insert(id.clone(), (indices::read_rows(&rows, &ind), at));
+                let Some(l) = store.read_listing(id) else {
+                    failed.push((id.clone(), indices::NOTHING_HELD.to_string()));
+                    continue;
+                };
+                let ind = match settings.get(id).map(Indices::from_settings) {
+                    Some(Ok(ind)) => ind,
+                    Some(Err(e)) => {
+                        failed.push((id.clone(), indices::pattern_unreadable(e)));
+                        continue;
                     }
-                    _ => failed.push((id.clone(), indices::NOTHING_HELD.to_string())),
+                    None => {
+                        failed.push((id.clone(), indices::pattern_unreadable("no settings")));
+                        continue;
+                    }
+                };
+                // Read from this cluster's place as it is now, or not sent (review round 4).
+                if l.dest.as_deref() != Some(self.listing_dest(id).as_str()) || l.pattern.as_deref() != Some(ind.expr().as_str()) {
+                    failed.push((id.clone(), indices::LISTING_MOVED.to_string()));
+                    continue;
                 }
+                let at = l.at;
+                // The listing's time only: any volume collection writes it (the daily run, Collect
+                // now, a report's), so no source is named (review round 3).
+                held.push(format!("{}: indices as listed at {} (server time)", self.report_name(id), local_minute(at)));
+                if now - at > indices::LISTING_STALE_MS {
+                    stale.push(format!("{}: the listing held is from {} (server time), more than 24 h old", self.report_name(id), local_minute(at)));
+                }
+                listed.insert(id.clone(), (indices::read_rows(&l.rows, &ind), at));
             }
             return self.report_indices_build(job, listed, failed, Some((held, stale))).await;
         }

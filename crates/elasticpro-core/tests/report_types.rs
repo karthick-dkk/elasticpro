@@ -633,6 +633,20 @@ async fn a_scheduled_indices_mail_sends_the_listing_held() {
     assert!(mail.contains(&format!("Production: indices as listed at {when} (server time)")), "{mail}");
     assert!(mail.contains(&format!("Warning: Production: the listing held is from {when} (server time), more than 24 h old.")), "{mail}");
     assert_eq!(cats(), read, "still nothing asked");
+
+    // The cluster moved (review round 4): its listing was read from the old address, so it is not
+    // sent as this cluster's — the job says why, and the new place is not asked either.
+    let moved = cluster(Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(Plan::default()))).await;
+    let p = c.handle(json!({ "type": "PRIME", "readOnly": true, "clusters": [{ "id": "prod", "name": "Production", "url": moved.url() }] })).await;
+    assert_eq!(p["ok"], true, "{p}");
+    let id = c.report_queue_scheduled_for_tests("indices", vec!["prod".into()], &key(d1), &key(d1)).unwrap();
+    let job = ended(&c, &id).await;
+    let w = job["warning"].as_str().unwrap_or_else(|| panic!("a moved cluster's listing is not sent: {job}"));
+    assert!(w.contains("the cluster's address or index pattern changed after this listing was read"), "{w}");
+    assert!(!w.contains("no volume collection has read"), "a listing is held; that is not the reason: {w}");
+    let mail = mail_text(smtp.mails.lock().unwrap().last().unwrap());
+    assert!(!mail.contains("indices as listed at"), "nothing listed is sent as this cluster's: {mail}");
+    assert!(moved.hits().is_empty(), "the new place is not asked: a scheduled mail never asks");
 }
 
 /// A file named `name` under `dir`, at any depth.

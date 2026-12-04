@@ -74,13 +74,23 @@ pub fn failure_reason(res: &Value) -> String {
 /// A scheduled indices mail's cluster with no listing held (it never asks the cluster).
 pub const NOTHING_HELD: &str = "no listing held: no volume collection has read this cluster's indices yet, and a scheduled mail never asks the cluster";
 
+/// A scheduled indices mail's cluster whose held listing was read from another place (review
+/// round 4): its address, route or index pattern changed since; not sent as this cluster's.
+pub const LISTING_MOVED: &str = "listing not sent: the cluster's address or index pattern changed after this listing was read, and a scheduled mail never asks the cluster";
+
+/// A scheduled indices mail's cluster whose listing is held but whose index pattern cannot be
+/// read now: the listing cannot be laid out, and is not sent.
+pub fn pattern_unreadable(why: &str) -> String {
+    format!("listing not sent: the cluster's index pattern cannot be read now ({why})")
+}
+
 /// A held listing older than this is said in a scheduled indices mail's warning, with its time
 /// (review round 3, 2026-12-04): the mail never asks the cluster, so its figures are that old.
 pub const LISTING_STALE_MS: i64 = 24 * 3_600_000;
 
 /// Why a cluster has no listing, as the file and the mail say it.
 fn failure_text(f: &str) -> String {
-    if f == NOTHING_HELD { f.to_string() } else { format!("_cat/indices did not answer: {f}") }
+    if f == NOTHING_HELD || f.starts_with("listing not sent:") { f.to_string() } else { format!("_cat/indices did not answer: {f}") }
 }
 
 /// One index as listed.

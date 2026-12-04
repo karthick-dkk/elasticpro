@@ -178,7 +178,8 @@ defaults:
 - **Each run, per cluster** (`<expr>` is the `indexPattern`, or under the legacy format
   `indexFormat` with `YYYY.MM.DD` → `*`):
   1. `GET /_cat/indices/<expr>?format=json&bytes=b&h=index,status,health,docs.count,pri.store.size,store.size,creation.date`.
-     Kept as read (`<data>/volume/<cluster>/listing.json`, with its time): the scheduled indices
+     Kept as read (`<data>/volume/<cluster>/listing.json`, with its time, the address and route it
+     was read from without any login, and the index expression): the scheduled indices
      mail sends it, since a scheduled mail never asks a cluster (docs/REPORT-TYPES.md). The
      columns are one definition, `collect::CAT_INDICES_COLUMNS`, which the indices report's own
      read uses too.

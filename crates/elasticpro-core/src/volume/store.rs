@@ -89,6 +89,15 @@ pub struct ClusterState {
     pub hosts_given: Option<HostsGiven>,
 }
 
+/// `Store::read_listing`'s answer.
+#[derive(Clone, Debug)]
+pub struct HeldListing {
+    pub at: i64,
+    pub dest: Option<String>,
+    pub pattern: Option<String>,
+    pub rows: serde_json::Value,
+}
+
 /// `ClusterState::hosts_given`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -233,17 +242,23 @@ impl Store {
     }
 
     /// The last `_cat/indices` listing the volume collection read of the cluster (`listing.json`:
-    /// when, and the answer as it came): what a scheduled indices mail sends, since a scheduled
-    /// mail never asks a cluster (docs/REPORTS.md). Written after every whole read of the list.
-    pub fn write_listing(&self, cluster: &str, at: i64, rows: &serde_json::Value) -> Result<(), String> {
-        let body = serde_json::to_vec(&serde_json::json!({ "at": at, "rows": rows })).map_err(|e| e.to_string())?;
+    /// when, where from and the answer as it came): what a scheduled indices mail sends, since a
+    /// scheduled mail never asks a cluster (docs/REPORTS.md). Written after every whole read of the
+    /// list, with the place it was read from — `dest`, the cluster's address and route with any
+    /// login removed, and `pattern`, the index expression asked for — so a listing of another
+    /// place is never sent as this cluster's (review round 4).
+    pub fn write_listing(&self, cluster: &str, at: i64, rows: &serde_json::Value, dest: &str, pattern: &str) -> Result<(), String> {
+        let body = serde_json::to_vec(&serde_json::json!({ "at": at, "dest": dest, "pattern": pattern, "rows": rows }))
+            .map_err(|e| e.to_string())?;
         write_atomic(&self.dir(cluster).join("listing.json"), &body)
     }
 
-    /// `write_listing`'s file: `(at, rows)`, `None` when nothing was read yet.
-    pub fn read_listing(&self, cluster: &str) -> Option<(i64, serde_json::Value)> {
+    /// `write_listing`'s file, `None` when nothing was read yet. `dest` and `pattern` are `None`
+    /// in a listing kept before they were recorded.
+    pub fn read_listing(&self, cluster: &str) -> Option<HeldListing> {
         let v: serde_json::Value = serde_json::from_slice(&std::fs::read(self.dir(cluster).join("listing.json")).ok()?).ok()?;
-        Some((v.get("at")?.as_i64()?, v.get("rows")?.clone()))
+        let text = |k: &str| v.get(k).and_then(serde_json::Value::as_str).map(String::from);
+        Some(HeldListing { at: v.get("at")?.as_i64()?, dest: text("dest"), pattern: text("pattern"), rows: v.get("rows")?.clone() })
     }
 
     /// Change one cluster's state under the store's lock.
