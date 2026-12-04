@@ -250,8 +250,10 @@ fn all_in(list: &str, allowed: &[&str]) -> bool {
 /// path is refused outright if it holds anything but plain name characters — no `%`
 /// escape (a `%2F` or `%2e%2e` would read differently to the proxy's URL parser or to
 /// Elasticsearch than to this check), no `..`, no empty segment (`//`) — and only then
-/// matched, exactly, against the list. Every query parameter is decoded and must be one of
-/// `GUEST_PARAMS`, `level` only `cluster`.
+/// matched, exactly, against the list. The query may hold no `;` or `#`, raw or escaped
+/// (Elasticsearch 7 reads `;` as a separator too, so `pretty=true;level=indices` would carry a
+/// second parameter past a split on `&`). Every parameter is decoded and must be one of
+/// `GUEST_PARAMS`, its value only `[A-Za-z0-9_.,*:-]`, `level` only `cluster`.
 pub fn guest_may_read(path: &str) -> bool {
     let (raw, query) = match path.split_once('?') {
         Some((p, q)) => (p, Some(q)),
@@ -279,12 +281,15 @@ pub fn guest_may_read(path: &str) -> bool {
     if !path_ok {
         return false;
     }
-    query.unwrap_or("").split('&').filter(|kv| !kv.is_empty()).all(|kv| {
+    let query = query.unwrap_or("");
+    if query.contains([';', '#']) {
+        return false;
+    }
+    let value_ok = |v: &str| v.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b',' | b'*' | b':' | b'-'));
+    query.split('&').filter(|kv| !kv.is_empty()).all(|kv| {
         let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
-        match (percent_decode(k), percent_decode(v)) {
-            (Some(k), Some(v)) => GUEST_PARAMS.contains(&k.as_str()) && (k != "level" || v == "cluster"),
-            _ => false,
-        }
+        let (Some(k), Some(v)) = (percent_decode(k), percent_decode(v)) else { return false };
+        GUEST_PARAMS.contains(&k.as_str()) && value_ok(&v) && (k != "level" || v == "cluster")
     })
 }
 
@@ -3168,6 +3173,10 @@ mod tests {
             "/_nodes/stats/%69ndices", "//_cluster/health", "/_cluster//health", "/_nodes//stats",
             "/_cat//nodes", "/_cat/nodes/../indices", "_cluster/health", "/_cluster/health#x", "/_cat/nodes\\..\\indices",
             "/_cat/allocation/node-1", "/_cat/health?bogus=1", "/_cluster/health?pretty=%ZZ",
+            // a `;` carries a second parameter past a split on `&` (Elasticsearch 7 reads it as one)
+            "/_cluster/health?pretty=true;level=indices", "/_nodes/stats/indices?human=1;level=shards",
+            "/_cluster/health?pretty=true%3Blevel=indices", "/_cluster/health?pretty#level=indices",
+            "/_cluster/health?pretty=a%23b", "/_cluster/health?pretty=a%20b", "/_cluster/health?pretty=a+b",
             // an escape is exactly two hex digits
             "/_cluster/health?pretty=%+f", "/_cluster/health?pretty=%-1", "/_cluster/health?pretty=%f",
         ];
