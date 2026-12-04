@@ -37,9 +37,10 @@ disagree, this file wins and the difference is a bug in one of them: fix it.
   the mail's *Not complete* lines and the file's About sheet name, per cluster, the days missing
   ("N of M days not measured …: days") and not final ("N of M days not final: days"); the hosts
   file's notes name its days not collected and not final the same way. The scheduled indices mail
-  sends the `_cat/indices` listing the daily volume collection last read of each cluster
-  (`<data>/volume/<cluster>/listing.json`) and says when: "\<cluster\>: indices as listed at 03:12
-  (server time), by the daily volume collection"; with none held it says "no listing held: …"
+  sends the `_cat/indices` listing a volume collection last read of each cluster
+  (`<data>/volume/<cluster>/listing.json`) and says when: "\<cluster\>: indices as listed at
+  2026-12-04 03:12 (server time)"; one more than 24 h old ends the job with a warning, and the
+  mail with a line, naming its time; with none held it says "no listing held: …"
   (`report::indices::NOTHING_HELD`) for that cluster. A person's **Send now**
   and **Run now** still collect what is missing first.
 

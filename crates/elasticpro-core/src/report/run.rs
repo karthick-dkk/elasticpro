@@ -1448,12 +1448,12 @@ The files {} ({}) are larger than the {cap_mb} MB a mail may carry (UI_REPORT_MA
     /// The day's scheduled collection has finished for every cluster the report covers (an
     /// unreachable one is not waited for: its run is skipped until it is back). The volume
     /// report waits for the daily volume run, the hosts report for the hosts collection; the
-    /// indices report reads the cluster afresh and waits for nothing.
+    /// indices report waits for nothing: it sends the listing held, saying when it was read.
     fn report_daily_collected(&self, kind: ReportKind, s: &ReportSchedule, local: NaiveDateTime) -> bool {
         let Some(store) = &self.volume.store else { return false };
         match kind {
-            // The indices report reads the cluster afresh; the log delay report reads the built-in
-            // store as it is: neither waits for anything.
+            // The indices mail sends the listing held (never asks the cluster, docs/REPORTS.md); the
+            // log delay report reads the built-in store as it is: neither waits for anything.
             ReportKind::Indices | ReportKind::LogDelay => true,
             ReportKind::Hosts => self.hosts_collected(s, local),
             ReportKind::Volume => {

@@ -179,7 +179,9 @@ defaults:
   `indexFormat` with `YYYY.MM.DD` → `*`):
   1. `GET /_cat/indices/<expr>?format=json&bytes=b&h=index,status,health,docs.count,pri.store.size,store.size,creation.date`.
      Kept as read (`<data>/volume/<cluster>/listing.json`, with its time): the scheduled indices
-     mail sends it, since a scheduled mail never asks a cluster (docs/REPORT-TYPES.md).
+     mail sends it, since a scheduled mail never asks a cluster (docs/REPORT-TYPES.md). The
+     columns are one definition, `collect::CAT_INDICES_COLUMNS`, which the indices report's own
+     read uses too.
      A 404 `index_not_found_exception` (a pattern that names an index outright) is an empty
      listing. Each index is dated by name or split by time ("What counts"). Group the dated
      ones by name day; refresh `indices`, `priBytes`, `totalBytes`, `sources` and `live: true`

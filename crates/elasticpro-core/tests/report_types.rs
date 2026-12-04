@@ -472,7 +472,7 @@ async fn the_indices_report_lists_a_fresh_listing_by_day_and_names_a_cluster_it_
     assert_eq!(job["report"], "indices");
     let cats: Vec<Hit> = es.hits().into_iter().filter(|h| h.path.starts_with("/_cat/indices")).collect();
     assert_eq!(cats.len(), 1, "one fresh listing per cluster");
-    assert!(cats[0].path.contains("h=index,status,health,docs.count,pri.store.size,creation.date"), "{}", cats[0].path);
+    assert!(cats[0].path.contains("h=index,status,health,docs.count,pri.store.size,store.size,creation.date"), "one column list with the volume collection's: {}", cats[0].path);
     assert!(cats[0].header("x-opaque-id").is_some_and(|v| v.contains("volume-indices")));
     let d = c.handle(json!({ "type": "REPORT_DOWNLOAD", "id": job["id"] })).await;
     let parts = unzip(d["base64"].as_str().unwrap());
@@ -581,6 +581,12 @@ async fn a_scheduled_indices_mail_sends_the_listing_held() {
     let c = Core::new_with_rounds(Some(dir.0.clone()), Edition::Portable, 1);
     let p = c.handle(json!({ "type": "PRIME", "readOnly": true, "clusters": [{ "id": "prod", "name": "Production", "url": es.url() }] })).await;
     assert_eq!(p["ok"], true, "{p}");
+    let smtp = support::fake_smtp().await;
+    let set = c.handle(json!({ "type": "MAIL_SETTINGS_SET", "host": "127.0.0.1", "port": smtp.port, "security": "none",
+                               "auth": "none", "from": "ElasticPro <ep@example.com>" })).await;
+    assert_eq!(set["ok"], true, "{set}");
+    let to = c.handle(json!({ "type": "REPORT_SCHEDULE_SET", "kind": "indices", "to": ["ops@example.com"] })).await;
+    assert_eq!(to["ok"], true, "{to}");
     let cats = || es.hits().iter().filter(|h| h.path.starts_with("/_cat/indices")).count();
     // Nothing held yet: the mail says so, and nothing is asked.
     let id = c.report_queue_scheduled_for_tests("indices", vec!["prod".into()], &key(d1), &key(d1)).unwrap();
@@ -607,6 +613,67 @@ async fn a_scheduled_indices_mail_sends_the_listing_held() {
     let parts = unzip(d["base64"].as_str().unwrap());
     let prod = part(&parts, "xl/worksheets/sheet2.xml");
     assert!(prod.contains(&format!("logstash-linux-{}", dot(d1))), "the held listing's index: {prod}");
+    // The mail says when the list was read, and names no source it cannot vouch for (review round 3).
+    let mail = mail_text(smtp.mails.lock().unwrap().last().expect("the mail was sent"));
+    assert!(mail.contains("Production: indices as listed at ") && mail.contains("(server time)"), "{mail}");
+    assert!(!mail.contains("by the daily volume collection") && !mail.contains("Warning:"), "{mail}");
+
+    // A listing older than 24 h: the job ends with a warning naming its time, and the mail ends with it.
+    let file = find_file(&dir.0, "listing.json").expect("the listing is held");
+    let mut held: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let old = elasticpro_core::fleet::now_ms() as i64 - 25 * 3_600_000;
+    held["at"] = json!(old);
+    std::fs::write(&file, held.to_string()).unwrap();
+    let when = { use chrono::TimeZone; chrono::Local.timestamp_millis_opt(old).unwrap().format("%Y-%m-%d %H:%M").to_string() };
+    let id = c.report_queue_scheduled_for_tests("indices", vec!["prod".into()], &key(d1), &key(d1)).unwrap();
+    let job = ended(&c, &id).await;
+    let w = job["warning"].as_str().unwrap_or_else(|| panic!("a stale listing warns: {job}"));
+    assert!(w.contains(&format!("Production: the listing held is from {when} (server time), more than 24 h old")), "{w}");
+    let mail = mail_text(smtp.mails.lock().unwrap().last().unwrap());
+    assert!(mail.contains(&format!("Production: indices as listed at {when} (server time)")), "{mail}");
+    assert!(mail.contains(&format!("Warning: Production: the listing held is from {when} (server time), more than 24 h old.")), "{mail}");
+    assert_eq!(cats(), read, "still nothing asked");
+}
+
+/// A file named `name` under `dir`, at any depth.
+fn find_file(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    for e in std::fs::read_dir(dir).ok()?.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if let Some(f) = find_file(&p, name) {
+                return Some(f);
+            }
+        } else if p.file_name().is_some_and(|n| n == name) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// A mail as sent, its text parts readable: quoted-printable soft breaks joined and each
+/// base64 part decoded, after the raw message.
+fn mail_text(m: &str) -> String {
+    let mut out = m.replace("=\r\n", "");
+    let lines: Vec<&str> = m.split("\r\n").collect();
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].eq_ignore_ascii_case("Content-Transfer-Encoding: base64") {
+            while i < lines.len() && !lines[i].is_empty() {
+                i += 1;
+            }
+            let mut b64 = String::new();
+            while i < lines.len() && !lines[i].starts_with("--") {
+                b64.push_str(lines[i].trim());
+                i += 1;
+            }
+            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) {
+                out.push('\n');
+                out.push_str(&String::from_utf8_lossy(&bytes));
+            }
+        }
+        i += 1;
+    }
+    out
 }
 
 /// Two finished days of the month (d2, d1), a cluster that lists both, and hosts/retry windows set

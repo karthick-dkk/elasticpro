@@ -48,7 +48,7 @@ pub fn cat_request(cluster: &str, ind: &Indices, timeout_ms: u64) -> EsRequest {
     EsRequest {
         cluster_id: cluster.to_string(),
         method: "GET".into(),
-        path: format!("/_cat/indices/{}?format=json&bytes=b&h=index,status,health,docs.count,pri.store.size,creation.date", ind.expr()),
+        path: crate::volume::collect::cat_indices_path(ind),
         timeout_ms: Some(timeout_ms),
         allow_writes: false,
         origin: Some(ORIGIN.into()),
@@ -72,7 +72,11 @@ pub fn failure_reason(res: &Value) -> String {
 }
 
 /// A scheduled indices mail's cluster with no listing held (it never asks the cluster).
-pub const NOTHING_HELD: &str = "no listing held: the daily volume collection has not read this cluster's indices yet, and a scheduled mail never asks the cluster";
+pub const NOTHING_HELD: &str = "no listing held: no volume collection has read this cluster's indices yet, and a scheduled mail never asks the cluster";
+
+/// A held listing older than this is said in a scheduled indices mail's warning, with its time
+/// (review round 3, 2026-12-04): the mail never asks the cluster, so its figures are that old.
+pub const LISTING_STALE_MS: i64 = 24 * 3_600_000;
 
 /// Why a cluster has no listing, as the file and the mail say it.
 fn failure_text(f: &str) -> String {

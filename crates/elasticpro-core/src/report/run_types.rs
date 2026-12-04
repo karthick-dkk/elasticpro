@@ -1479,18 +1479,24 @@ impl Core {
             .map(|id| (id.clone(), self.volume_resolve(raw.as_ref(), Some(id), None).settings)).collect();
         if scheduled {
             let Some(store) = self.volume.store.as_ref() else { return JobEnd::failed("no data directory") };
-            let (mut listed, mut failed, mut held) = (HashMap::new(), vec![], vec![]);
+            let (mut listed, mut failed, mut held, mut stale) = (HashMap::new(), vec![], vec![], vec![]);
+            let now = now_ms();
             for id in &job.cluster_ids {
                 let ind = settings.get(id).and_then(|s| Indices::from_settings(s).ok());
                 match (store.read_listing(id), ind) {
                     (Some((at, rows)), Some(ind)) => {
-                        held.push(format!("{}: indices as listed at {} (server time), by the daily volume collection", self.report_name(id), local_minute(at)));
+                        // The listing's time only: any volume collection writes it (the daily
+                        // run, Collect now, a report's), so no source is named (review round 3).
+                        held.push(format!("{}: indices as listed at {} (server time)", self.report_name(id), local_minute(at)));
+                        if now - at > indices::LISTING_STALE_MS {
+                            stale.push(format!("{}: the listing held is from {} (server time), more than 24 h old", self.report_name(id), local_minute(at)));
+                        }
                         listed.insert(id.clone(), (indices::read_rows(&rows, &ind), at));
                     }
                     _ => failed.push((id.clone(), indices::NOTHING_HELD.to_string())),
                 }
             }
-            return self.report_indices_build(job, listed, failed, Some(held)).await;
+            return self.report_indices_build(job, listed, failed, Some((held, stale))).await;
         }
         let stop = self.report_job_stop(job, None);
         let timeout = self.hosts_config().request_timeout_ms;
@@ -1542,7 +1548,7 @@ impl Core {
     /// The indices file and mail from the listings read (`listed`: rows and when) and the clusters
     /// not listed (`failed`). `held`: a scheduled mail's lines saying when each listing was read.
     async fn report_indices_build(self: &Arc<Self>, job: &Job, listed: HashMap<String, (Vec<indices::IndexRow>, i64)>,
-                                  failed: Vec<(String, String)>, held: Option<Vec<String>>) -> JobEnd {
+                                  failed: Vec<(String, String)>, held: Option<(Vec<String>, Vec<String>)>) -> JobEnd {
         self.job_state(&job.id, "building");
         // Assembled and written on a report thread: the record's days for the deleted ones.
         let names: Vec<(String, String)> = job.cluster_ids.iter().map(|id| (id.clone(), self.report_name(id))).collect();
@@ -1578,14 +1584,17 @@ impl Core {
             Ok(f) => f,
             Err(e) => return JobEnd::failed(format!("the file could not be kept: {e}")),
         };
-        let warning = (!failed.is_empty()).then(|| failed.iter().map(|(c, r)| format!("{c}: {r}")).collect::<Vec<_>>().join("; "));
-        let end = JobEnd::done(file, warning);
+        // A scheduled mail's listings older than 24 h end the job with a warning naming their time.
+        let stale = held.as_ref().map(|(_, st)| st.clone()).unwrap_or_default();
+        let warnings: Vec<String> = failed.iter().map(|(c, r)| format!("{c}: {r}")).chain(stale.iter().cloned()).collect();
+        let end = JobEnd::done(file, (!warnings.is_empty()).then(|| warnings.join("; ")));
+        let older = if stale.is_empty() { String::new() } else { format!("\n\nWarning: {}.", stale.join("; ")) };
         let held = match held {
-            Some(lines) if !lines.is_empty() => format!("A scheduled mail never asks a cluster: these are the listings already held.\n{}\n\n", lines.join("\n")),
+            Some((lines, _)) if !lines.is_empty() => format!("A scheduled mail never asks a cluster: these are the listings already held.\n{}\n\n", lines.join("\n")),
             Some(_) => "A scheduled mail never asks a cluster, and no listing is held yet.\n\n".to_string(),
             None => String::new(),
         };
-        let body = format!("ElasticPro indices report · {}\n\nIndex store size (pri.store.size), as listed when read.\n\n{held}{text}", job.period.label);
+        let body = format!("ElasticPro indices report · {}\n\nIndex store size (pri.store.size), as listed when read.\n\n{held}{text}{older}", job.period.label);
         self.report_mail_job(job, end, &name, body).await
     }
 
