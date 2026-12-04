@@ -742,6 +742,77 @@ The schedule itself (every N hours, destination, clusters) stays `DELAY_SINK_SET
   *Every (hours)* to 1 for an hourly report with a measurement in every hour. The other report
   kinds refuse `hourly` and `lastHour` (`bad_request`).
 
+## Reports — date-wise, weekly, trend (0.3.106; `logdelay/late.rs`, `logdelay/late_io.rs`, `report/late_job.rs`, `report/late_xlsx.rs`)
+
+Log Delay › Reports. Everything here is read from the built-in store's day files: no cluster is
+asked. The definitions are in one place each, `logdelay/late.rs`:
+
+| Quantity | Definition |
+|---|---|
+| IST day | 00:00–24:00 Asia/Kolkata (`day_bounds`), whatever the server's zone. Dates are written dd-mm-yyyy (`dmy`). |
+| week | Thu 00:00 → Thu 00:00 IST (`week_of`, `week_bounds`). |
+| late reading | `late_minutes`: a reading in state `delay` or `critical`, or `other_tz` with raw minutes at or past the cluster's delay level. Uses the stored state, so a device on time is never listed. |
+| delay_min | The **average** of the day's late readings of one device and log type: `raw_gap_minutes`, **raw**. It is never corrected for a time zone, so a device in another zone reads e.g. 330.059. The level (Delay / Critical) is the average classed by the cluster's levels (`level_of`). |
+| event_created | The event time of the day's newest late reading (the log type's own when it has one), IST. |
+| rows | Only devices late that day (one row per device and log type). The order is longest delay first. Capped at `MAX_ROWS` (20 000) in an answer; the .xlsx has every row. |
+| company, branch, device_ip, device, device_status | The fields of that name in the logs (`REPORT_FIELDS`, read with every measurement since 0.3.106). "—" when absent. Readings from before 0.3.106 do not carry them: the answer counts them (`linesBeforeFields`) and the footnote and About sheet say so. |
+| devices late (tile) | Distinct (cluster, device) with a row that day. Delay and Critical count each device once, by its highest row. |
+| not measured | A cluster with **no reading at all** in the period. It is listed at the end with its tries (`<cluster>/t/<day>.ndjson`, recorded since 0.3.106), the failures, the last error's reason, its code and the fix (`jobs::detail::what_to_do`). It is never counted as zero late. When no try was recorded the reason says so; it does not guess. |
+| delay % | devices late ÷ devices measured in the window (`delay_pct`). **null ("no data") when nothing was measured**, never 0 %. A device counts as measured or late in a window when any of its readings falls in one of the window's IST hours (`Masks`, a bit per hour). |
+| trend word | The last 4 days' average delay % against the 4 days before: rising or falling at ±0.5 points, steady otherwise. With fewer than 2 known days in either half the word is not given (—). |
+
+**Digests.** A settled day is one that ended (IST) 40 minutes or more ago. A settled day is read once into
+`<cluster>/digest/<day>.json` (the late aggregates) and `.masks.json` (the hourly bits). Its step counts
+are kept in `steps.json` and its week counts in `weeks.json`. Today is read incrementally (only the lines
+added since the last look). A digest is rebuilt when the cluster's delay level changes. The trend's answer
+spends at most 8 s reading days it has no digest of yet; any days left are `pending`, shown as "still being
+read", never zero. The report timer digests two days per cluster per minute, while nobody is waiting.
+Digests are pruned with the day files (90 days).
+
+**Timeouts and tries.** These are unchanged, and can now be set in config:
+- `ELASTICPRO_LOGDELAY_PAGE_TIMEOUT_SECONDS` sets the time limit per page read: 120 s by default, 30–600, and still bounded by the gate's `ELASTICPRO_ES_MAX_TIMEOUT_MS`.
+- A page is tried 3 times.
+- A cluster that failed is tried again on its own: `ELASTICPRO_LOGDELAY_RETRY_MINUTES`, `5,30` by default, so each slot has three tries.
+
+### Schedule (hosted; jobs `logdelay.report.datewise`, `logdelay.report.weekly`, worker)
+
+- Date-wise: at 01:00 IST, the day before. Weekly: Friday 01:00 IST, the week that ended Thursday 00:00.
+- The first tick after an upgrade only records where the schedule starts, so no build and no mail.
+- A missed build (the server was down) is caught up once, for the newest period. Older ones are built by hand.
+- A period is marked handled before it is built, so a failure is not retried every minute. The failure is on the Jobs page.
+- Kept in `<data>/logdelay-reports/` with `index.json` for 90 days (`KEEP_DAYS`). This is separate from the report queue's 7 days.
+- A scheduled file covers the log delay report's mailed schedule's clusters. It is mailed (the .xlsx, plain text) to that schedule's recipients while the schedule is on. With the schedule off, or no recipients, it is kept and the reason is recorded instead of a mail.
+- "+ Generate new report" (operator, not limited to some clusters) builds and keeps any day or week, every cluster. It is never mailed. In a split deployment it is forwarded to the worker (`/run`).
+
+### Messages (auth.rs: reads a user's on the clusters they see)
+
+- `LOGDELAY_REPORT_DAY {day?: YYYY-MM-DD|DD-MM-YYYY, clusterIds?}` (yesterday by default) returns `{day, date, tiles {devicesLate, devicesMeasured, delay, critical, criticalOtherTz, clustersMeasured, clusters}, rows [...], rowsTotal, notMeasured [{cluster, name, when, days, tries, failed, reason, code, todo}], perCluster [{cluster, name, measured, lateRows, devicesLate}], linesBeforeFields, built {id, at, by, scheduled} | null, builtPeriods [...], today, settled}`.
+- `LOGDELAY_REPORT_WEEK {week?, clusterIds?}` (any day of the week) returns `{week, label, tiles, days [{day, date, label, devicesLate, delay, critical, clustersMeasured, notMeasured}], byDay [...], byDevice [... daysLate, weekAvg, highest, highestOn], rowsTotal, devicesTotal, notMeasured, perCluster, built, builtPeriods}`.
+- `LOGDELAY_TREND {step: 2h|6h|12h|day|week, days: 1..90, series?: [ids ≤ 8], detail?: id, clusterIds?}` returns:
+  - `table` [{id, name, devices, h2, h6, h12, today, yesterday, week, lastWeek, trend, days[8]}], highest today first. Each window is `{late, measured, pct|null}`.
+  - `series {step, points [{from, to, label}], clusters [{id, name, values [{…}|null]}]}`. The four highest today are used when no series is named.
+  - `detail {row, topToday, lateToday}` and `pending`.
+- `LOGDELAY_REPORT_XLSX {report: datewise|weekly|trend, day|week | step+days+series, clusterIds?}` returns `{name, mime, base64}`. Only .xlsx exists: there is no csv anywhere. The About sheet names the clusters chosen.
+- `LOGDELAY_REPORT_LIST` returns:
+  - `schedules {datewise, weekly: {job, hosted, paused, nextAt, last, mail}}`.
+  - `reports [...index entry, fileKept, mayDownload, builtAtText]`, newest first, only those whose clusters the caller all sees.
+  - `fileKept: false` means the file is gone (pruned or removed) and gets no Download.
+- `LOGDELAY_REPORT_FILE {id}` returns base64. The caller must see every cluster in the file. If the file is gone the answer is `file_gone`.
+- `LOGDELAY_REPORT_GENERATE {report, day|week}`: Operator. It builds and keeps the file, and returns `{report: entry}`.
+
+### Workbooks (`report/late_xlsx.rs`)
+
+- Date-wise: sheets *Date-wise* (the eleven columns plus Cluster) and *About*.
+- Weekly: sheets *By day*, *By device*, *Day by day* and *About*.
+- Trend: sheets *Delay %*, *By cluster* and *About*.
+- Dates are real dates formatted dd-mm-yyyy and delay_min is a number with three decimals. Delay cells are yellow and Critical cells red.
+- The About sheet holds:
+  - the definitions above;
+  - the raw-minutes note for other time zones;
+  - who built the file and when;
+  - the clusters chosen;
+  - the not-measured clusters.
+
 ## Not built / notes for the UI agent
 
 * Elasticsearch-side retention (ILM) — the store owner's; documented above.

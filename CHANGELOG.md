@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.3.106
+
+- **Log Delay › Reports (new tab).** The devices late, in your sheet's eleven columns (Date (IST), company, branch, log_type, zone, device_ip, src_hostname, device, device_status, delay_min, event_created (IST)), built from the measurements ElasticPro already keeps. No cluster is asked.
+  - **Date-wise:** one IST day (00:00–24:00). Only the devices late that day are listed, one row per device and log type. delay_min is the average of that day's late readings (30 min or more, by each cluster's levels), in raw minutes. A device in another time zone is listed with its raw minutes (for example 330.059) and is never corrected; the page footnote and the file's About sheet say so. event_created is the event time of the day's newest late reading. Dates read dd-mm-yyyy.
+  - A Day button with a calendar for the last 90 days (a dot marks a day whose report is built), "+ Generate new report" (builds and keeps it, operator), ⤓ .xlsx and a green "built" pill. Tiles: devices late, Delay, Critical.
+  - Clusters with no reading at all that day are listed at the end with the tries that failed, the reason and the fix. They are never counted as zero late.
+  - **Weekly:** Thu 00:00 → Thu 00:00 IST, with a day-by-day graph, By day (your format), By device (days late, week average, highest day) and the clusters with no reading.
+  - **Trend:** delay % per cluster (devices late ÷ devices measured) for the last 2 h, 6 h, 12 h, today and this week, with an 8-day rising/steady/falling word. Graphs by 2 h, 6 h, 12 h, day or week, and a cluster's details (top devices today). A window with nothing measured reads "no data", never 0 %.
+  - Every graph has ⤢, a bigger view: find and tick up to 8 clusters, the step, 8/30/90 days, full screen and .xlsx. Lines are bold: Delay is green (#3fae5a) and Critical is blue (#2f7fd6).
+  - **.xlsx only.** The export asks first whether you want the whole report or specific clusters (find, tick), then downloads one file whose About sheet names the clusters chosen.
+  - **All reports:** the schedules, and every report built, newest first. A file no longer kept gets no Download button.
+  - **Schedule (hosted):** the date-wise report of a day is built at 01:00 IST the day after, and the weekly one on the Friday after its week at 01:00 IST. Both are kept 90 days and mailed with the .xlsx to the log delay report's recipients while its mailed schedule is on.
+    - The first tick after the upgrade only marks where the schedule starts, so no surprise mail goes out.
+    - A run missed while the server was down is caught up once, for the newest period. Older periods can be built by hand.
+    - Both are new jobs on the Jobs page (`logdelay.report.datewise`, `logdelay.report.weekly`) and can be paused there.
+- **Log delay measurement keeps more.**
+  - It now stores company, branch, device_ip, device and device_status from the logs with each reading, for the reports. Readings stored before this version do not have them: those rows show "—" and the footnote counts them.
+  - It records each scheduled try per cluster (`<data>/logdelay/<cluster>/t/`), so the reports can say how many tries failed.
+  - Each log type's event time is kept too.
+- **Log delay timeouts can be set in config.**
+  - `ELASTICPRO_LOGDELAY_PAGE_TIMEOUT_SECONDS` sets the time limit per page read (default 120, 30–600).
+  - `ELASTICPRO_LOGDELAY_RETRY_MINUTES` sets when a cluster that failed is tried again (default `5,30`; up to 4 waits, each 1–120 minutes).
+  - The defaults are unchanged.
+
 ## 0.3.103
 
 - **Indices › Log availability (new tab).** Shows, per day, where a cluster's logs are: dark green "Live + backup" (every live index of the day is in a successful snapshot), light green "Live only" (the day says "N of M backed up"), blue (only in successful snapshots), grey "Missing" (nothing holds the day) and hatched "Not known" (not every snapshot could be read; never counted as missing). Future days are blank.

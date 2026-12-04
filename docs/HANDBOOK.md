@@ -1092,6 +1092,33 @@ divide 24 starts again at midnight):
 Writes stay gated twice: the measurement still needs the config to permit writes and an admin to
 have armed it; none of this changes either gate.
 
+## Log Delay › Reports (0.3.106)
+
+Plain words for the operator. docs/LOGDELAY.md "Reports" has the contract.
+
+- **Date-wise.** Pick a day with **Day** (a calendar of the last 90 days; a dot = its report is
+  already built). The page lists only the devices late that IST day, in your sheet's eleven columns:
+  - **delay_min** is the average of that day's late readings (30 min or more) per device and log type, in raw minutes.
+  - A device in another time zone shows its raw minutes, for example 330.059, about 5 h 30 min. It is not corrected.
+  - The tiles count the devices late, at Delay and at Critical.
+  - Clusters that gave **no reading at all** are listed at the end, with the tries that failed, the reason and a link to the fix. They are never counted as zero late.
+- **+ Generate new report** builds the day (or week) on screen and keeps it under All reports. It is not mailed. The green pill says when it was built.
+- **⤓ .xlsx** asks first: the whole report, or specific clusters (Find, tick). Then it downloads one file. Reports are .xlsx only.
+- **Weekly** is Thursday 00:00 to Thursday 00:00 IST. It shows a day-by-day graph, By day and By device.
+- **Trend** shows delay % (devices late ÷ devices measured) per cluster for the last 2 h, 6 h, 12 h, today and this week. Click a cluster for its details. "no data" means nothing was measured, which is not 0 %.
+- Every graph has **⤢** for a bigger view: up to 8 clusters, the step, 8/30/90 days, full screen and .xlsx.
+- **All reports** lists the schedules and every file built in the last 90 days. A file that is no longer kept has no Download.
+- **Mail (hosted).**
+  - The date-wise report goes out every day at 01:00 IST for the day before.
+  - The weekly one goes out every Friday at 01:00 IST.
+  - Both go to the log delay report's recipients (Reports › Exports) while that schedule is on.
+  - After an upgrade the first one is the next 01:00, not a catch-up.
+  - Pause either on the Jobs page.
+- **Older days.** Company, branch, device_ip, device and device_status are read from the logs from 0.3.106 on. Rows from earlier readings show "—" for them, and the footnote says how many.
+- **Config.**
+  - `ELASTICPRO_LOGDELAY_PAGE_TIMEOUT_SECONDS` sets the time limit per read (default 120).
+  - `ELASTICPRO_LOGDELAY_RETRY_MINUTES` sets when a failed cluster is tried again (default `5,30`).
+
 ## Volume record — the message contract
 
 Index volume per day and per month, by field, for every cluster: the core collects it and keeps
