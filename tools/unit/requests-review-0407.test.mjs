@@ -209,3 +209,30 @@ test('heap at exactly 85 % is amber, as the High alert does not count it; over 8
   assert.match(COMMON.HEAP_TITLE, /red above 85 %/);
   assert.ok(!/red from 85/.test(COMMON.HEAP_TITLE), COMMON.HEAP_TITLE);
 });
+
+/* ---- 3, again: a health with no active_shards (one built from Zabbix items) keeps what it does say ---- */
+
+const ZH = { status: 'red', number_of_nodes: 3, unassigned_shards: 3, initializing_shards: 1, relocating_shards: 0, active_shards_percent_as_number: 92 };
+const CB = await at('ui/js/core/cluster-boxes.js');
+
+test('a health without active_shards: unassigned and moving are known, assigned and the whole are not (never 0)', () => {
+  const a = CD.shardAllocation(ZH);
+  assert.ok(a, 'not "not read": the health was read');
+  assert.deepEqual([a.unassigned, a.moving, a.initializing], [3, 1, 1]);
+  assert.deepEqual([a.active, a.assigned, a.total, a.assignedPct], [null, null, null, null]);
+  assert.match(a.noTotal, /active_shards/);
+  assert.equal(CD.shardAllocation({ status: 'green' }), null, 'no shard figure at all: unknown');
+  // Every reader keeps the figures the health has.
+  const r = { c: { id: 'z', name: 'z' }, d: { health: ZH }, cl: null };
+  assert.equal(CO.SORTS.unassign.get(r), 3);
+  assert.equal(CO.SORTS.shards.get(r), null, 'the whole is not known: sorts with the unknowns');
+  const m = NS.shardMix([], { health: ZH });
+  assert.deepEqual([m.known, m.unassigned, m.moving, m.total, m.assigned], [true, 3, 1, null, null]);
+  assert.equal(m.sub, '3 unassigned');
+  const card = CB.shardCard(ZH);
+  assert.deepEqual(card.pill, { tone: 'red', text: '3 unassigned' });
+  assert.equal(card.figure, null);
+  assert.equal(card.total, null);
+  const p = PS.clusterStatus({ id: 'z', name: 'z' }, { health: ZH, nodes: [] }, {}).problems.find((q) => q.family === 'health');
+  assert.ok(p && p.why.startsWith('3 shards have no node'), JSON.stringify(p));
+});

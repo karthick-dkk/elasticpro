@@ -205,7 +205,8 @@ export function shardCard(health) {
   else if (a.moving > 0) pill = { tone: 'blue', text: `${a.moving} moving` };
   else pill = { tone: 'green', text: 'All assigned' };
   const parts = [{ key: 'assigned', label: 'Assigned', n: a.assigned }, { key: 'moving', label: 'Moving', n: a.moving }, { key: 'unassigned', label: 'Unassigned', n: a.unassigned }];
-  return { pill, figure: a.assignedPct === null ? null : pct(a.assignedPct), parts, total: a.total };
+  // No whole (a health without active_shards): no share and no ring; the counts it has, and why.
+  return { pill, figure: a.assignedPct === null ? null : pct(a.assignedPct), parts, total: a.total, noTotal: a.noTotal };
 }
 
 /**

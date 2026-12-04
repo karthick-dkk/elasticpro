@@ -1085,10 +1085,11 @@ export function shardMix(all, d) {
   const a = shardAllocation(d && d.health);
   if (!a) return { known: false, assigned: null, moving: null, unassigned: null, total: null, sub: 'not read yet' };
   // The one wording (core/cluster-boxes.js shardCard says the same): assigned, moving, unassigned.
-  const sub = !a.total ? 'no shards'
+  const sub = a.total === null ? (a.unassigned ? `${num(a.unassigned)} unassigned` : a.moving ? `${num(a.moving)} moving` : 'none unassigned')
+    : !a.total ? 'no shards'
     : a.unassigned ? `${num(a.unassigned)} unassigned`
     : a.moving ? `all assigned · ${num(a.moving)} moving` : 'all assigned';
-  return { known: true, assigned: a.assigned, moving: a.moving, unassigned: a.unassigned, total: a.total, sub };
+  return { known: true, assigned: a.assigned, moving: a.moving, unassigned: a.unassigned, total: a.total, noTotal: a.noTotal, sub };
 }
 
 /** The Shard allocation and Query pressure cards are the compact kind (app.css .ns-compact): tighter, smaller figures. */
@@ -1121,6 +1122,12 @@ function allocationCard(c, all, d) {
 
   const body = !mix.known
     ? h('div.muted.ns-alloc-unread', { style: { fontSize: '11.5px' } }, 'Cluster health not read yet: assigned, moving and unassigned are not known, not zero.')
+    : mix.total === null
+      ? h('div.ns-alloc-tiles',
+          edgeTile('–', 'assigned', { edge: STATUS.good, title: `Not known: ${mix.noTotal}` }),
+          edgeTile(num(mix.moving), 'moving', { edge: 'var(--chart-info)', title: mix.moving ? `${num(mix.moving)} relocating or initialising` : 'no shard is relocating or initialising' }),
+          edgeTile(num(mix.unassigned), 'unassigned', { edge: STATUS.critical, alert: mix.unassigned > 0,
+            title: mix.unassigned ? `unassigned, by reason: ${reasonWords}` : 'no shard is unassigned' }))
     : !mix.total
       ? h('div.muted', { style: { fontSize: '11.5px' } }, 'The cluster reports no shards.')
       : h('div',

@@ -31,7 +31,7 @@ test('the tier is the hottest data_* role; plain data is "data"; no data role is
 test('shard allocation: the counts, the total, the split; relocating is inside active, never counted twice; unknown health is null', () => {
   const a = D.shardAllocation({ status: 'yellow', active_shards: 40, relocating_shards: 0, initializing_shards: 0, unassigned_shards: 2, active_shards_percent_as_number: 95.2 });
   assert.deepEqual(a, { active: 40, relocating: 0, initializing: 0, unassigned: 2, total: 42, pct: 95.2,
-    assigned: 40, moving: 0, assignedPct: (40 / 42) * 100, level: 'warn' });
+    assigned: 40, moving: 0, assignedPct: (40 / 42) * 100, noTotal: null, level: 'warn' });
   // active_shards includes the relocating ones: the whole is active + initializing + unassigned.
   const m = D.shardAllocation({ status: 'green', active_shards: 10, relocating_shards: 2, initializing_shards: 1, unassigned_shards: 0 });
   assert.deepEqual([m.total, m.assigned, m.moving, m.unassigned], [11, 8, 3, 0]);

@@ -1689,6 +1689,10 @@ function shardsCard(d) {
   const s = shardCard(d.health);
   if (!s) return card4('shards', '', cardHead('Shard allocation', { tone: 'grey', text: 'Unknown' }), h('div.cl-card-note', 'Cluster health has not been read.'));
   const n = (k) => (s.parts.find((p) => p.key === k) || { n: 0 }).n;
+  if (s.total === null) {
+    return card4('shards', '', cardHead('Shard allocation', s.pill),
+      h('div.cl-card-note', { title: s.noTotal }, `${num(n('unassigned'))} unassigned, ${num(n('moving'))} moving; assigned and the total not known.`));
+  }
   return card4('shards', '', cardHead('Shard allocation', s.pill),
     donutBody(s.parts, s.figure === null ? '–' : s.figure, 'assigned',
       `${num(n('assigned'))} assigned, ${num(n('moving'))} moving, ${num(n('unassigned'))} unassigned of ${num(s.total)} shards`));
