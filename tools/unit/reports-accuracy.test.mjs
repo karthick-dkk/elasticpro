@@ -58,7 +58,98 @@ test('a fleet tile that covers some clusters says how many of how many, and why 
   assert.equal(whole.month.detail, '1–23 Nov · 23 days · 1 cluster');
   assert.equal(whole.backups.detail, '1 cluster measured');
   assert.deepEqual(texts([row({ plan: { ulm: true, backupWhy: 'ulm' } })]).backups, { value: '—', detail: 'every cluster archives to S3 (ULM)' });
-  assert.equal(O.moreText([{ lasts: 100 }, { lasts: null }, { lasts: null }]), 'and 3 more clusters: 1 further out, 2 not measured');
+});
+
+/* -------- Top 10 changes in the 7-day average (0.3.107, board 4: in place of "How long the free disk lasts") -------- */
+
+test('7-day average change: the last 7 finished days against the 7 before, in bytes a day and per cent', () => {
+  // Days 1–7 (the last week) at 12 GB, days 8–14 at 10 GB: +2 GB a day, +20 %.
+  const rec = record(20, (i) => (i <= 7 ? 12 * GB : 10 * GB));
+  const ch = V.avgChange(rec, { today: TODAY });
+  assert.equal(ch.ranked, true);
+  assert.equal(ch.cur, 12 * GB);
+  assert.equal(ch.prev, 10 * GB);
+  assert.equal(ch.change, 2 * GB);
+  assert.ok(Math.abs(ch.pct - 20) < 1e-9);
+  // ONE definition: the current average is the By cluster "7-day avg" (perDayEventBytes / eventWindow).
+  assert.equal(ch.cur, V.perDayEventBytes(rec, 7, { today: TODAY }));
+  assert.equal(ch.prev, V.perDayEventBytes(rec, 7, { today: TODAY, before: V.addDays(TODAY, -7) }));
+  const down = V.avgChange(record(14, (i) => (i <= 7 ? 9 * GB : 10 * GB)), { today: TODAY });
+  assert.equal(down.change, -1 * GB);
+  assert.ok(Math.abs(down.pct + 10) < 1e-9);
+  assert.equal(V.avgChange(record(14, (i) => (i <= 7 ? GB : 0)), { today: TODAY }).pct, null, 'no base to compare with: no per cent, never Infinity');
+});
+
+test('7-day average change: fewer than 14 complete days is not ranked — never 0, never a change over part of a week', () => {
+  assert.equal(V.avgChange(record(13, () => GB), { today: TODAY }).ranked, false, '13 days');
+  assert.match(V.avgChange(record(13, () => GB), { today: TODAY }).why, /fewer than 14 complete days \(13 of 14/);
+  const gap = record(14, () => GB);
+  gap.days[9].eventBytes = null;  // day 10, in the earlier week, not measured
+  assert.equal(V.avgChange(gap, { today: TODAY }).ranked, false, 'a day missing in the earlier week');
+  const moving = record(14, () => GB, (i) => (i === 2 ? { final: false } : {}));
+  assert.equal(V.avgChange(moving, { today: TODAY }).ranked, false, 'a day not final is not complete');
+  assert.equal(V.avgChange(null, { today: TODAY }).ranked, false, 'no record');
+  // Today is never one of the days: a figure for today changes nothing.
+  const withToday = record(14, () => GB);
+  withToday.days.unshift({ day: TODAY, final: false, eventBytes: 99 * GB });
+  assert.equal(V.avgChange(withToday, { today: TODAY }).change, 0);
+});
+
+test('top changes: rises and falls together by GB a day, biggest first, ten at most; the rest named apart A–Z', () => {
+  const it = (name, change, ranked = true) => ({ name, ch: ranked ? { ranked: true, change } : { ranked: false, why: 'x' } });
+  const items = [it('a', 5), it('b', -9), it('c', 1), it('z', 0, false), it('d', 9), it('y', 0, false), ...Array.from({ length: 10 }, (_, i) => it(`m${i}`, 0.5))];
+  const t = V.topChanges(items);
+  assert.equal(t.top.length, 10);
+  assert.deepEqual(t.top.slice(0, 4).map((x) => x.name), ['b', 'd', 'a', 'c'], '|−9| and |9| first (tie by name), then 5, then 1');
+  assert.deepEqual(t.notRanked, ['y', 'z']);
+  assert.equal(t.ranked, 14);
+  assert.equal(V.topChanges(items, Infinity).top.length, 14, 'the ⤢ shows every ranked one');
+  assert.ok(!t.top.some((x) => x.name === 'y' || x.name === 'z'), 'not ranked is never shown as 0');
+});
+
+test('the change texts: ▲/▼ GB a day, the per cent, a dash without a base', () => {
+  assert.equal(O.changePerDayText(18.4e9), '\u25b2 +18.4 GB');
+  assert.equal(O.changePerDayText(-9.2e9), '\u25bc \u22129.2 GB');
+  assert.equal(O.changePctText(22.2), '+22 %');
+  assert.equal(O.changePctText(-9.5), '\u22129.5 %');
+  assert.equal(O.changePctText(null), '\u2013');
+});
+
+/* -------- Daily volume as a ring (0.3.107, board 4) -------- */
+
+test('the ring: every cluster its own slice (never "N others"), largest first; no record is named apart, never a zero slice', () => {
+  const rows = Array.from({ length: 12 }, (_, i) => row({ cluster: { id: `c${i}`, name: `c${i}` }, record: record(30, () => (i + 1) * GB) }));
+  rows.push(row({ cluster: { id: 'none', name: 'none' }, record: null }));
+  rows.push(row({ cluster: { id: 'wait', name: 'wait' }, waiting: true }));
+  const d = O.donutSlices(rows, '30d', { today: TODAY });
+  assert.equal(d.slices.length, 12, 'twelve clusters, twelve slices');
+  assert.ok(!d.slices.some((s) => /others?/i.test(s.name)));
+  assert.deepEqual(d.slices.slice(0, 2).map((s) => s.name), ['c11', 'c10']);
+  assert.deepEqual(d.none, [{ name: 'none', why: 'no daily record' }]);
+  assert.equal(d.waiting, 1);
+  assert.ok(Math.abs(d.slices.reduce((a, s) => a + s.share, 0) - 100) < 1e-9);
+  // ONE definition: the 7 d slice is the sum of the window the By cluster 7-day avg is the mean of.
+  const w = O.donutSlices(rows, '7d', { today: TODAY });
+  const r0 = rows[0];
+  const win = V.eventWindow(r0.record, 7, { today: TODAY });
+  assert.equal(w.slices.find((s) => s.name === 'c0').value, win.value * win.measured);
+  assert.equal(w.slices.find((s) => s.name === 'c0').value, win.total);
+  // Month: the By cluster "Month so far".
+  const m = O.donutSlices(rows, 'month', { today: TODAY });
+  assert.equal(m.slices.find((s) => s.name === 'c0').value, V.eventMonthSoFar(r0.record, { today: TODAY }).value);
+});
+
+test('the ring: a cluster keeps its colour whatever its rank or period; a part period is said', () => {
+  const a = row({ cluster: { id: 'alpha', name: 'alpha' }, record: record(30, () => GB) });
+  const b = row({ cluster: { id: 'beta', name: 'beta' }, record: record(30, () => 5 * GB) });
+  const one = O.donutSlices([a, b], '30d', { today: TODAY });
+  const two = O.donutSlices([row({ ...a, record: record(30, () => 9 * GB) }), b], '30d', { today: TODAY });
+  const col = (d, n) => d.slices.find((s) => s.name === n).colour;
+  assert.equal(col(one, 'alpha'), col(two, 'alpha'), 'alpha moved from rank 2 to rank 1, same colour');
+  assert.equal(col(one, 'alpha'), O.sliceColour('alpha'));
+  const part = O.donutSlices([row({ cluster: { id: 'p', name: 'p' }, record: record(26, () => GB) })], '30d', { today: TODAY }).slices[0];
+  assert.equal(part.measured, 26);
+  assert.match(O.sliceTitle(part, 1), /measured 26 of 30 days, missing days not counted, never 0/);
 });
 
 test('a day that is not final is counted: yesterday, the averages, the month', () => {
