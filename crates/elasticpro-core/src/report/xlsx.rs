@@ -26,6 +26,42 @@ pub enum Cell {
     Dec(f64),
     /// A number shown in full, however small: two decimals would show 2 MB as 0.00 GB.
     Num(f64),
+    /// A number in one of the log delay reports' formats (0.3.106): a date, minutes to three
+    /// decimals (plain, or filled the delay / critical colour), a one-decimal percentage.
+    Styled(f64, Fmt),
+}
+
+/// The log delay reports' cell formats (`Cell::Styled`). Custom number formats 164–166.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fmt {
+    /// An Excel date serial shown `dd-mm-yyyy` (the owner's format).
+    Date,
+    /// Minutes, `0.000`.
+    Mins,
+    /// Minutes, `0.000`, on the delay colour (30–60 min).
+    MinsDelay,
+    /// Minutes, `0.000`, on the critical colour (over 60 min).
+    MinsCrit,
+    /// `0.0`.
+    OneDec,
+}
+
+impl Fmt {
+    fn style(self) -> u8 {
+        match self {
+            Fmt::Date => 4,
+            Fmt::Mins => 5,
+            Fmt::MinsDelay => 6,
+            Fmt::MinsCrit => 7,
+            Fmt::OneDec => 8,
+        }
+    }
+}
+
+/// A day as Excel's date serial (days since 1899-12-30).
+pub fn date_serial(d: chrono::NaiveDate) -> f64 {
+    let base = chrono::NaiveDate::from_ymd_opt(1899, 12, 30).unwrap_or_default();
+    (d - base).num_days() as f64
 }
 
 impl Cell {
@@ -128,7 +164,8 @@ fn cell_xml(c: &Cell, col: usize, row: usize) -> String {
     let r = cell_ref(col, row);
     match c {
         Cell::Empty => String::new(),
-        Cell::Int(v) | Cell::Dec(v) | Cell::Num(v) if !v.is_finite() => String::new(),
+        Cell::Int(v) | Cell::Dec(v) | Cell::Num(v) | Cell::Styled(v, _) if !v.is_finite() => String::new(),
+        Cell::Styled(v, f) => format!(r#"<c r="{r}" s="{}"><v>{}</v></c>"#, f.style(), num(*v)),
         Cell::Int(v) => format!(r#"<c r="{r}" s="{S_INT}"><v>{}</v></c>"#, num(*v)),
         Cell::Dec(v) => format!(r#"<c r="{r}" s="{S_DEC}"><v>{}</v></c>"#, num(*v)),
         Cell::Num(v) => format!(r#"<c r="{r}"><v>{}</v></c>"#, num(*v)),
@@ -168,15 +205,23 @@ fn sheet_xml(rows: &[Vec<Cell>]) -> String {
 const STYLES: &str = concat!(
     r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
     r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+    r#"<numFmts count="3"><numFmt numFmtId="164" formatCode="dd\-mm\-yyyy"/><numFmt numFmtId="165" formatCode="0.000"/><numFmt numFmtId="166" formatCode="0.0"/></numFmts>"#,
     r#"<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts>"#,
-    r#"<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>"#,
+    r#"<fills count="4"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>"#,
+    r#"<fill><patternFill patternType="solid"><fgColor rgb="FFFFE07A"/><bgColor indexed="64"/></patternFill></fill>"#,
+    r#"<fill><patternFill patternType="solid"><fgColor rgb="FFFAE6E6"/><bgColor indexed="64"/></patternFill></fill></fills>"#,
     r#"<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>"#,
     r#"<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>"#,
-    r#"<cellXfs count="4">"#,
+    r#"<cellXfs count="9">"#,
     r#"<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>"#,
     r#"<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>"#,
     r#"<xf numFmtId="3" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>"#,
     r#"<xf numFmtId="4" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>"#,
+    r#"<xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>"#,
+    r#"<xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>"#,
+    r#"<xf numFmtId="165" fontId="0" fillId="2" borderId="0" xfId="0" applyNumberFormat="1" applyFill="1"/>"#,
+    r#"<xf numFmtId="165" fontId="0" fillId="3" borderId="0" xfId="0" applyNumberFormat="1" applyFill="1"/>"#,
+    r#"<xf numFmtId="166" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>"#,
     r#"</cellXfs>"#,
     r#"<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>"#,
     r#"</styleSheet>"#,
@@ -378,6 +423,8 @@ pub fn cols_widths(rows: &[Vec<Cell>]) -> Vec<usize> {
             let len = match c {
                 Cell::Text(s) | Cell::Head(s) => s.chars().count() + 2,
                 Cell::Int(v) | Cell::Dec(v) | Cell::Num(v) => num(*v).len() + 4,
+                Cell::Styled(_, Fmt::Date) => 12,
+                Cell::Styled(v, _) => format!("{v:.3}").len() + 3,
                 Cell::Empty => 0,
             };
             w[i] = w[i].max(len.min(60));

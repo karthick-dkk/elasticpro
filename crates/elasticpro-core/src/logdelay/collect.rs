@@ -33,6 +33,14 @@ pub const PAGE_TRIES: u32 = 3;
 /// one-aggregation search was per request, lighter in total.
 pub const PAGE_TIMEOUT_MS: u64 = 120_000;
 
+/// The page limit in force: `ELASTICPRO_LOGDELAY_PAGE_TIMEOUT_SECONDS` (30–600) when set, else
+/// `PAGE_TIMEOUT_MS`. The gate's `ELASTICPRO_ES_MAX_TIMEOUT_MS` still caps what one request waits.
+pub fn page_timeout_ms() -> u64 {
+    static T: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var("ELASTICPRO_LOGDELAY_PAGE_TIMEOUT_SECONDS").ok().and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|s| s.clamp(30, 600) * 1000).unwrap_or(PAGE_TIMEOUT_MS))
+}
+
 /// What one cluster's read gave.
 #[derive(Debug, Default)]
 pub struct Collected {
@@ -238,7 +246,7 @@ impl Core {
             // One more than the cap leaves room for: a device beyond it says the list was cut.
             let ask = size.min(max - out.readings.len() + 1).max(1);
             let body = measure::page_body(f, from_ms, to_ms, ask, after.as_ref(), devices);
-            let req = crate::delay_sink::search_request_for(id, &f.pattern, body, PAGE_TIMEOUT_MS);
+            let req = crate::delay_sink::search_request_for(id, &f.pattern, body, page_timeout_ms());
             let res = self.es_req(req).await;
             let failure = if res.get("ok").and_then(Value::as_bool) != Some(true) {
                 if res.get("kind").and_then(Value::as_str) == Some("response_too_large") && size > measure::PAGE_SIZE_MIN {

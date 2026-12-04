@@ -657,6 +657,22 @@ pub const SCHEDULE_FILE: &str = "delay-sink-state.json";
 /// A cluster the scheduled run could not read is read again this long after it, then after the
 /// second wait; what still fails waits for the next slot.
 pub const CLUSTER_RETRY_WAITS_MS: [i64; 2] = [5 * 60_000, 30 * 60_000];
+
+/// The waits in force: `ELASTICPRO_LOGDELAY_RETRY_MINUTES` (`5,30`; each 1–120 min, at most four)
+/// when set, else `CLUSTER_RETRY_WAITS_MS`. With the slot's own run that is three tries a slot by
+/// default — at :00, :05 and :35 on an hourly schedule — so a slow cluster is still counted in
+/// its hour (Log Delay › Reports lists a cluster only when every try of a day failed).
+pub fn cluster_retry_waits_ms() -> &'static [i64] {
+    static W: std::sync::OnceLock<Vec<i64>> = std::sync::OnceLock::new();
+    W.get_or_init(|| retry_waits_from(std::env::var("ELASTICPRO_LOGDELAY_RETRY_MINUTES").ok().as_deref()))
+}
+
+/// `cluster_retry_waits_ms` from the setting's text; anything unusable is the default.
+pub fn retry_waits_from(v: Option<&str>) -> Vec<i64> {
+    let parsed: Vec<i64> = v.map(|s| s.split(',').filter_map(|p| p.trim().parse::<i64>().ok()).filter(|m| (1..=120).contains(m)).take(4)
+        .map(|m| m * 60_000).collect()).unwrap_or_default();
+    if parsed.is_empty() { CLUSTER_RETRY_WAITS_MS.to_vec() } else { parsed }
+}
 /// Destination write failures in a row before the schedule takes every other slot (2× the
 /// interval, never more).
 pub const WRITE_FAILURES_TO_SLOW: u32 = 2;
@@ -760,7 +776,7 @@ impl Schedule {
             _ => None,
         };
         self.retries = if may_retry {
-            unread.iter().map(|(id, why)| ClusterRetry { id: id.clone(), at: now + CLUSTER_RETRY_WAITS_MS[0], attempt: 1, reason: why.clone() }).collect()
+            unread.iter().map(|(id, why)| ClusterRetry { id: id.clone(), at: now + cluster_retry_waits_ms()[0], attempt: 1, reason: why.clone() }).collect()
         } else {
             vec![]
         };
@@ -780,8 +796,8 @@ impl Schedule {
                 return true;
             }
             match unread.iter().find(|(id, _)| *id == r.id) {
-                Some((_, why)) if (r.attempt as usize) < CLUSTER_RETRY_WAITS_MS.len() => {
-                    r.at = now + CLUSTER_RETRY_WAITS_MS[r.attempt as usize];
+                Some((_, why)) if (r.attempt as usize) < cluster_retry_waits_ms().len() => {
+                    r.at = now + cluster_retry_waits_ms()[r.attempt as usize];
                     r.attempt += 1;
                     r.reason = why.clone();
                     true
@@ -1072,6 +1088,13 @@ mod tests {
 
     /// A cluster that could not be read is read again on its own, +5 min then +30 min; the
     /// schedule itself is not moved.
+    #[test]
+    fn the_retry_waits_can_be_set_and_nonsense_is_the_default() {
+        assert_eq!(retry_waits_from(None), vec![5 * 60_000, 30 * 60_000]);
+        assert_eq!(retry_waits_from(Some("10, 20,40")), vec![600_000, 1_200_000, 2_400_000]);
+        assert_eq!(retry_waits_from(Some("0,abc,999")), vec![5 * 60_000, 30 * 60_000]);
+    }
+
     #[test]
     fn a_failed_cluster_is_retried_on_its_own() {
         let mut s = Schedule::default();
