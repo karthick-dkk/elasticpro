@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.3.107
+
+Fixes from the code review and the browser review of 0.3.106. One theme: **unknown is not zero** — a day, a window or a figure that was not measured or could not be read now says so, and never shows 0, "no data" or a figure without its age.
+
+- **Log Delay › Reports: a day with nothing measured is "not measured", never 0.**
+  - Weekly and date-wise: the Delay and Critical tiles read — with "not measured" under them, and the devices tile says "nothing measured · not known, never 0". By day in the page and in the workbook writes "not measured" for such a day; the weekly graph leaves the day out of the line and its hover and legend say "not measured". Whether a day or a week was measured is decided once, on the server (`nothingMeasured`), and the page, the workbook and the mail read it.
+  - The scheduled mail of a period in which the clusters read measured no device says how many devices were late "is not known — not 0", as it already did when no cluster was measured; never "0 devices late".
+  - Trend: a figure still being read says "still being read", not "no data"; "no data" is kept for a window with nothing measured. The Devices column of a cluster not measured today reads "not measured" (page and workbook), and "pending" while it is still being read.
+  - Today's line counts devices (distinct hosts), not rows: "N devices late today"; the number of rows is in its tooltip.
+  - The weekly By day and By device lists, and the date-wise list, say "N of M shown here" when the 20,000-row cut applies; before, the cut was silent.
+  - Which levels decide what is now said in the workbook's About sheet, in the mail and in the Trend definition: late or not is each reading as it was classed when measured, by the cluster's levels then (another zone's raw minutes against the delay line now); a row's Delay or Critical is its delay_min against the levels now. Past readings are not classed again.
+- **Log Delay › Reports: a scheduled mail is never sent twice.** When the mail server took the message and did not answer in time, the mail may have gone: the run now ends Failed with "the mail may have gone … so it is not sent again — nobody gets it twice", and it is not retried. A time-out after the server answered the send (only the goodbye cut off) counts as sent. When the mark that a period's mail went could not be written, the period goes back to waiting instead of counting as done; and a mail retry checks first that the schedule is still on.
+- **Log Delay › Reports graphs:**
+  - A day with a figure between two days without one shows as a dot (before it was invisible).
+  - When Delay and Critical are equal, both stay visible: Delay is drawn wider, under Critical. Colours unchanged.
+  - The axis text keeps its size at any width (it is HTML now, not part of the scaled drawing), and the weekly count axis has whole numbers only.
+  - The All reports Schedules table no longer has text running over the next cell, the By device headers break only after an underscore, and the footnote reads "…IST; it shows — when that time came from a fallback field (when the log was stored, not when the event happened)" (it read "IST — —").
+- **Reports › Overview:**
+  - Top 10's Change per day uses the same bytes as every other column (1024-based, unit chosen by size: "▲ +18.4 GB", "▼ −7.30 MB"); it was always GB of 10⁹ bytes. The "7 complete days avg" and "Change per day" heads no longer run into each other.
+  - The Daily volume ring's total line says when days that are not final are in it: "· 3 days not final in 2 clusters, still counted as they stand", with the clusters in its tooltip. The figure is unchanged.
+- **Nodes & shards and Clusters:**
+  - "read N s ago" stays within the interval. A tick at 30 s landed just inside the server's 30 s minimum gap and was skipped as "recent", so every other tick read nothing (67–77 s). The tick now waits until the server's reading can be renewed. Opening the page reads at once when the reading held is older than the interval, and ↻ asks the cluster's health without the 10-second recent-answer shortcut.
+  - Query pressure and search rates: two readings more than a few minutes apart (a tab asleep, a missed poll) are "not a rate now · next poll", not an average over hours.
+  - The Nodes tab shows "–" and "could not be read" when the node list was not read, not "0".
+  - The ILM and SLM "Running" pill has one definition: green only when there is a policy, red with why when it runs with none (it was always green on Nodes & shards). Its tooltip says why.
+  - The cluster disk ring has one definition wherever it is drawn: drawn only when used, free and total are all known, the % in the centre of the ring (it sat below it), and the fullest node from one helper.
+  - A late answer no longer draws the Clusters page over the page you moved to.
+  - On a phone: the top bar keeps the cluster chooser readable (it read "Loca"), and the Clusters hover view puts the name on its own line with boxes and cards in one column.
+- **Snapshots, Play and the backup disk:**
+  - The backup size shows its age next to it, on Snapshots and on Play's Backups.
+  - The Backup disk card names only the repositories in the measured figure, and says which live repositories are not in it and which in the figure are gone.
+  - "Measuring…" no longer sticks: any viewer of the page follows a measurement that is running or queued, and a failed poll is tried again until the time limit, not dropped.
+  - When the sizes kept on the server could not be read, the card, the repository line, the size cells, the CSV ("not known: why") and Play say "could not be read" with why, not "not measured".
+  - "Lasts": "no free space" only when there is none; under a day it reads "less than a day".
+  - The backup disk level (High / Critical) has one definition, used by the card and by Reports › Capacity's bar.
+  - Measure ends Failed, not Completed, when the sizes file could not be written, and says the pages show the figure kept before.
+- **Indices: the search box keeps its place and focus while you type.** It was rebuilt on every key and every poll.
+- **Log Delay › Live (phone):** the range buttons wrap instead of running 10 px past the screen.
+- **Jobs › Up next:** the log delay measurement and housekeeping schedules show the values in force ("every 2 h while armed", "every 60 min"), not the setting's name.
+- **Daily volume: a cancelled retry run is not started again every minute.** It counts as the retry.
+
 ## 0.3.106
 
 Two themes. **Log Delay › Reports**: a new tab with date-wise, weekly and trend reports of the devices late, built and mailed on a schedule. **Requests**: Nodes & shards takes in Clusters › Overview with one refresh for the page, a hover view replaces the Clusters list's expanded row, and Reports › Overview gets a Daily volume ring and Top 10 changes in the 7-day average.
