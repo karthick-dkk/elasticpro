@@ -7,10 +7,11 @@
  * short by: core/volume.js storagePlanRow, the same row the Storage plan draws.
  */
 
-import { h } from '../lib/dom.js';
+import { h, svg } from '../lib/dom.js';
 import { bytes, num, toCsv, download, downloadBytes, plural } from '../lib/fmt.js';
 import { card, statTile, empty } from '../pages/common.js';
-import { utcDay, addDays, shortDay, eventBytesOf, eventYesterday, eventWindow, eventVsAvgPct, vsAvgWords, eventMonthSoFar, fleetEventTotals, notFinalDay, notFinalText, daysCoverText, recordEmptyWhy, NEEDS_VERSION } from '../core/volume-daily.js';
+import { hhmm, utcDay, shortDay, eventYesterday, eventWindow, eventVsAvgPct, vsAvgWords, eventMonthSoFar, fleetEventTotals, notFinalDay, notFinalText, daysCoverText, recordEmptyWhy, NEEDS_VERSION,
+  periodVolume, VOLUME_PERIODS, DEFAULT_VOLUME_PERIOD, avgChange, topChanges, dayRange } from '../core/volume-daily.js';
 import { DISK_LASTS_BASIS } from '../core/volume.js';
 import { noRepository } from '../core/snapshot-restorable.js';
 import { workbook, XLSX_MIME } from '../lib/xlsx.js';
@@ -24,6 +25,16 @@ import { amber, muted, tag, loading, sizeOr, change, changeText, daysText, runwa
 const TABLE = 'overview';
 const PILL = { red: 'red', yellow: 'yellow', green: 'green' };
 
+/**
+ * Where a cluster's record stands (pure; `ent` is record.js recordEntry): still coming, the error of
+ * the last read — which may sit beside an older record kept from before (a forced re-read that
+ * failed) — and when the record shown was read.
+ */
+export function recordStatus(record, ent) {
+  return { waiting: !record && (!ent || ent.loading), recordError: ent && ent.error ? ent.error : null,
+    recordAt: record && ent && ent.at ? ent.at : null };
+}
+
 /** One line per cluster: the figures every column reads. */
 function rowOf(c) {
   const f = clusterFigures(c);
@@ -32,8 +43,7 @@ function rowOf(c) {
   const y = f.record ? eventYesterday(f.record, { today }) : null;
   return {
     ...f,
-    waiting: !f.record && (!ent || ent.loading),
-    recordError: ent && ent.error ? ent.error : null,
+    ...recordStatus(f.record, ent),
     // Why there is no event_logsize to show for it (unknown is not zero): one definition with Daily.
     why: f.record ? recordEmptyWhy(f.record, { event: true }) : null,
     yesterday: y ? y.value : null,
@@ -178,38 +188,192 @@ function tiles(rows) {
 
 /* ------------------------------------- charts ------------------------------------- */
 
-const STACK = ['var(--series-1)', 'var(--series-2)', 'var(--series-3)', 'var(--series-4)', 'var(--series-5)'];
-const DAYS = 30;
+/**
+ * A cluster's colour in the Daily volume ring: its own, from its id, whatever its rank — the same
+ * cluster is the same colour on every visit and in every period (board 4: colour follows the
+ * cluster, never its rank). Light chart colours (app.css --series-*), never the status colours.
+ */
+export const SLICE_COLOURS = Object.freeze(['var(--series-1)', 'var(--series-2)', 'var(--series-3)', 'var(--series-4)',
+  'var(--series-5)', 'var(--series-6)', 'var(--series-7)', 'var(--series-8)']);
+export function sliceColour(id) {
+  let x = 2166136261;
+  for (const ch of String(id || '')) { x ^= ch.codePointAt(0); x = Math.imul(x, 16777619) >>> 0; }
+  return SLICE_COLOURS[x % SLICE_COLOURS.length];
+}
 
-/** Stacked bars of event_logsize per day, the five biggest clusters and the rest. */
+/** The period the ring shows (7 d / 30 d / Month), for the visit. */
+let period = DEFAULT_VOLUME_PERIOD;
+/** How many slices are named on leader lines; every one is named on hover. */
+export const NAMED_SLICES = 8;
+
+/**
+ * The ring's slices (pure; `rows` are rowOf's): one per cluster that measured event_logsize in the
+ * period — NEVER grouped into "others" (the owner: a hundred clusters, each its own slice) —
+ * largest first, with its share of the bytes measured; and the clusters with no figure, named apart
+ * (no daily record, or none in the period: never a zero slice).
+ *   { slices: [{ id, name, value, share, rank, measured, of, notFinal, colour }], total, of, from, to,
+ *     none: [{ name, why }], waiting }
+ * The figure is core/volume-daily.js periodVolume — the windows the By cluster table reads.
+ */
+/** A cluster drawn from a record kept from before, whose last read failed: `{name, at, error}`, or null. */
+const staleOf = (r) => (r.record && r.recordError ? { name: r.cluster.name, at: r.recordAt, error: r.recordError } : null);
+/**
+ * The line under the ring and under Top 10 for those: the figures are the old record's, said with its
+ * time and why the newer read is not there. One wording for both.
+ */
+export function staleLine(list) {
+  if (!list || !list.length) return null;
+  return list.map((x) => `${x.name}: showing the record read at ${x.at ? hhmm(x.at) : 'an earlier time'}; the last read failed: ${x.error}`).join(' · ');
+}
+/** Why a cluster has no record to read from: the read failed (with its error), or there is none. */
+const recordMissingWhy = (r) => (r.recordError ? `the daily record could not be read: ${r.recordError}` : 'no daily record');
+const someNames = (l, n) => `${l.slice(0, n).map((x) => x.name).join(', ')}${l.length > n ? ` and ${l.length - n} more` : ''}`;
+
+/**
+ * The line under the ring naming the clusters with no slice: those whose record could not be read
+ * (with the error), apart from those with no figure for the period. Never "no record" for a failed read.
+ */
+export function noneNote(none) {
+  const unread = none.filter((x) => x.unread);
+  const absent = none.filter((x) => !x.unread);
+  const parts = [];
+  if (unread.length === 1) parts.push(`${unread[0].name}: ${unread[0].why}`);
+  else if (unread.length) parts.push(`${plural(unread.length, 'cluster')}: the daily record could not be read (${someNames(unread, 6)})`);
+  if (absent.length) parts.push(`${absent.length === 1 ? `${absent[0].name} has` : `${plural(absent.length, 'cluster')} have`} no daily record for this period${absent.length > 1 ? `: ${someNames(absent, 6)}` : ''}`);
+  return `${parts.join(' · ')} — not in the ring, never 0.`;
+}
+
+export function donutSlices(rows, which = period, { today = utcDay() } = {}) {
+  const got = [];
+  const none = [];
+  const stale = [];
+  let of = null, from = null, to = null, waiting = 0;
+  for (const r of rows) {
+    if (r.waiting) { waiting += 1; continue; }
+    const old = staleOf(r);
+    if (old) stale.push(old);
+    const p = r.record ? periodVolume(r.record, which, { today }) : null;
+    if (p) { of = p.of; from = p.from; to = p.to; }
+    if (!p || p.value === null) { none.push({ name: r.cluster.name, unread: !r.record && !!r.recordError, why: !r.record ? recordMissingWhy(r) : 'nothing measured in this period' }); continue; }
+    got.push({ id: r.cluster.id, name: r.cluster.name, value: p.value, measured: p.measured, of: p.of, notFinal: p.notFinal, colour: sliceColour(r.cluster.id) });
+  }
+  if (of === null) { const p = periodVolume(null, which, { today }); of = p.of; from = p.from; to = p.to; }
+  got.sort((a, b) => b.value - a.value || String(a.name).localeCompare(String(b.name)));
+  const total = got.reduce((a, s) => a + s.value, 0);
+  got.forEach((s, i) => { s.rank = i + 1; s.share = total > 0 ? (s.value / total) * 100 : 0; });
+  return { slices: got, total, of, from, to, none, waiting, stale };
+}
+
+const sharePctText = (v) => `${v >= 10 ? Math.round(v) : v >= 1 ? v.toFixed(1) : v > 0 ? '<1' : '0'} %`;
+const partText = (s) => (s.measured < s.of ? `${s.measured} of ${s.of} days` : '');
+/** The words a slice is named by on hover. */
+export function sliceTitle(s, count) {
+  return `${s.name}, ${bytes(s.value)} · ${sharePctText(s.share)} of total · rank ${s.rank} of ${count}, measured ${s.measured} of ${s.of} days`
+    + `${s.measured < s.of ? ', missing days not counted, never 0' : ''}${s.notFinal ? ` · ${notFinalText(s.notFinal)}` : ''}`;
+}
+
+/** An annular sector, angles in radians from 12 o'clock, clockwise. */
+function sector(cx, cy, R, r, a0, a1) {
+  const p = (rad, a) => `${(cx + rad * Math.sin(a)).toFixed(2)},${(cy - rad * Math.cos(a)).toFixed(2)}`;
+  const large = a1 - a0 > Math.PI ? 1 : 0;
+  if (a1 - a0 >= 2 * Math.PI - 1e-6) a1 = a0 + 2 * Math.PI - 1e-4;
+  return `M${p(R, a0)}A${R},${R} 0 ${large} 1 ${p(R, a1)}L${p(r, a1)}A${r},${r} 0 ${large} 0 ${p(r, a0)}Z`;
+}
+
+/** Daily volume as a ring: every cluster its own slice, the eight largest named on leader lines (board 4). */
 function dailyVolume(rows) {
-  const today = utcDay();
-  const days = Array.from({ length: DAYS }, (_, i) => addDays(today, -(DAYS - i)));
-  const per = rows.filter((r) => r.record).map((r) => {
-    const by = new Map((r.record.days || []).map((d) => [d.day, eventBytesOf(d)]));
-    const vals = days.map((d) => by.get(d) ?? null);
-    return { name: r.cluster.name, vals, sum: vals.reduce((a, x) => a + (x || 0), 0) };
-  }).filter((s) => s.vals.some((x) => x !== null)).sort((a, b) => b.sum - a.sum);
-  if (!per.length) return noVolume(rows);
-  const top = per.slice(0, 5);
-  const rest = per.slice(5);
-  const series = [...top.map((s, i) => ({ ...s, color: STACK[i] })),
-    ...(rest.length ? [{ name: `${plural(rest.length, 'other')}`, color: 'var(--border-strong)', vals: days.map((_, i) => rest.reduce((a, s) => a + (s.vals[i] || 0), 0)) }] : [])];
-  const totals = days.map((_, i) => series.reduce((a, s) => a + (s.vals[i] || 0), 0));
-  const max = Math.max(1, ...totals);
-  // A day's total covers the clusters that measured it: how many, said on the bar.
-  const readOn = days.map((_, i) => per.filter((s) => s.vals[i] !== null).length);
-  const cols = days.map((d, i) => h('div.rp-col', { title: `${shortDay(d)} · ${readOn[i] ? `${bytes(totals[i])} · ${clustersOf(readOn[i], rows.length)}` : 'not measured'}` },
-    ...series.map((s) => (s.vals[i] ? h('i', { style: { height: `${(s.vals[i] / max) * 100}%`, background: s.color }, title: `${s.name} · ${shortDay(d)} · ${bytes(s.vals[i])}` }) : null))));
-  const ticks = [0, 7, 14, 21, DAYS - 1].map((i) => h('span', shortDay(days[i])));
-  return h('div',
-    h('div.rp-cols', { role: 'img', 'aria-label': `Stacked event_logsize per day for the last ${DAYS} days; highest day ${bytes(max)}` }, ...cols),
-    h('div.rp-axis', ...ticks),
-    h('div.legend', ...series.map((s) => h('span', h('i', { style: { background: s.color } }), s.name))));
+  const d = donutSlices(rows, period);
+  if (!d.slices.length) return noVolume(rows);
+  const W = 700, H = 340, cx = W / 2, cy = H / 2, R = 112, r = 70;
+  const count = d.slices.length;
+  const centreBig = svg('text', { x: cx, y: cy - 4, 'text-anchor': 'middle', class: 'rp-dv-big' }, bytes(d.total));
+  const centreSmall = svg('text', { x: cx, y: cy + 16, 'text-anchor': 'middle', class: 'rp-dv-small' }, `${num(count)} cluster${count === 1 ? '' : 's'}`);
+  const say = (s) => {
+    centreBig.textContent = s ? bytes(s.value) : bytes(d.total);
+    centreSmall.textContent = s ? `${s.name} · ${sharePctText(s.share)}` : `${num(count)} cluster${count === 1 ? '' : 's'}`;
+  };
+  let a = 0;
+  const arcs = d.slices.map((s) => {
+    const span = d.total > 0 ? (s.value / d.total) * 2 * Math.PI : 0;
+    const out = { s, a0: a, a1: a + span };
+    a += span;
+    return out;
+  });
+  const slicePaths = arcs.map(({ s, a0, a1 }) => svg('path', { d: sector(cx, cy, R, r, a0, a1), fill: s.colour, stroke: 'var(--surface-1, #fff)', 'stroke-width': 1,
+    class: 'rp-dv-slice', 'data-cluster': s.id }, svg('title', {}, sliceTitle(s, count))));
+  // A slice too thin to point at still answers: a hit area at least 1.5° wide over it, the thinnest on top.
+  const MIN = (1.5 * Math.PI) / 180;
+  const hits = arcs.slice().reverse().map(({ s, a0, a1 }) => {
+    const mid = (a0 + a1) / 2, half = Math.max(MIN, a1 - a0) / 2;
+    return svg('path', { d: sector(cx, cy, R + 4, r - 4, mid - half, mid + half), fill: 'transparent', class: 'rp-dv-hit', 'data-cluster': s.id,
+      tabindex: 0, role: 'img', 'aria-label': sliceTitle(s, count),
+      onmouseenter: () => say(s), onmouseleave: () => say(null), onfocus: () => say(s), onblur: () => say(null) }, svg('title', {}, sliceTitle(s, count)));
+  });
+  // The eight largest, named on leader lines: each side's labels kept at least 30 px apart.
+  const named = arcs.slice(0, Math.min(NAMED_SLICES, count)).map(({ s, a0, a1 }) => {
+    const mid = (a0 + a1) / 2;
+    const right = Math.sin(mid) >= 0;
+    return { s, mid, right, y: cy - (R + 18) * Math.cos(mid) };
+  });
+  for (const side of [true, false]) {
+    const list = named.filter((n) => n.right === side).sort((x, y) => x.y - y.y);
+    for (let i = 1; i < list.length; i += 1) if (list[i].y - list[i - 1].y < 30) list[i].y = list[i - 1].y + 30;
+    const over = list.length ? list[list.length - 1].y - (H - 14) : 0;
+    if (over > 0) list.forEach((n) => { n.y -= over; });
+    for (let i = list.length - 2; i >= 0; i -= 1) if (list[i + 1].y - list[i].y < 30) list[i].y = list[i + 1].y - 30;
+  }
+  const leaders = named.map(({ s, mid, right, y }) => {
+    const ox = cx + (R + 2) * Math.sin(mid), oy = cy - (R + 2) * Math.cos(mid);
+    const ex = cx + (R + 18) * Math.sin(mid);
+    const tx = right ? Math.max(ex + 8, cx + R + 40) : Math.min(ex - 8, cx - R - 40);
+    const anchor = right ? 'start' : 'end';
+    const lx = right ? tx + 4 : tx - 4;
+    const part = partText(s);
+    return svg('g', { class: 'rp-dv-lead', 'data-cluster': s.id },
+      svg('polyline', { points: `${ox.toFixed(1)},${oy.toFixed(1)} ${ex.toFixed(1)},${y.toFixed(1)} ${tx.toFixed(1)},${y.toFixed(1)}`, fill: 'none', stroke: 'var(--border-strong)', 'stroke-width': 1 }),
+      svg('text', { x: lx.toFixed(1), y: (y - 3).toFixed(1), 'text-anchor': anchor, class: 'rp-dv-name' }, s.name),
+      svg('text', { x: lx.toFixed(1), y: (y + 11).toFixed(1), 'text-anchor': anchor, class: 'rp-dv-fig' }, `${bytes(s.value)} · ${sharePctText(s.share)}${part ? ` · ${part}` : ''}`));
+  });
+  const ring = svg('svg', { class: 'rp-dv', viewBox: `0 0 ${W} ${H}`, role: 'group',
+    'aria-label': `event_logsize of each cluster from ${shortDay(d.from)} to ${shortDay(d.to)}: ${num(count)} clusters, ${bytes(d.total)} in all` },
+  ...slicePaths, svg('g', { class: 'rp-dv-leads' }, ...leaders), ...hits, centreBig, centreSmall);
+  const days = d.of;
+  const partial = d.slices.filter((s) => s.measured < s.of).length;
+  return h('div.rp-dvw',
+    h('div.rp-dv-total', h('b', bytes(d.total)), ` from ${shortDay(d.from)} to ${shortDay(d.to)} (${plural(days, 'day')}) · today is not final, so it is left out · every cluster is its own slice, none merged into “others”`),
+    ring,
+    phoneList(d),
+    h('div.muted.rp-dv-notes',
+      h('div', `Shares are of the bytes measured${partial ? `; ${plural(partial, 'cluster')} measured only part of the period (missing days not counted, never 0)` : ''}. Thin slices are still drawn: rest the pointer on one to name it.`),
+      d.waiting ? h('div', `${plural(d.waiting, 'cluster')}: reading the daily record…`) : null,
+      d.stale.length ? h('div.rp-stale', staleLine(d.stale)) : null,
+      d.none.length ? h('div.rp-dv-none', { title: d.none.map((x) => `${x.name}: ${x.why}`).join('\n') }, noneNote(d.none)) : null));
+}
+
+/** On a phone (board 4 phone): the clusters as a short ranked list under the ring, a finder, and "Show all". */
+let phoneAll = false;
+let phoneFind = '';
+const PHONE_ROWS = 8;
+function phoneList(d) {
+  const q = phoneFind.trim().toLowerCase();
+  const list = q ? d.slices.filter((s) => s.name.toLowerCase().includes(q)) : d.slices;
+  const shown = q || phoneAll ? list : list.slice(0, PHONE_ROWS);
+  const rowsEl = h('div.rp-dv-plist', ...shown.map((s) => h('div.rp-dv-prow', { title: sliceTitle(s, d.slices.length) },
+    h('span.muted.rp-dv-rank', `#${s.rank}`), h('i', { style: { background: s.colour } }), h('span.rp-dv-pn', s.name),
+    h('span.rp-dv-pv', bytes(s.value)), h('span.muted.rp-dv-ps', sharePctText(s.share)))));
+  const box = h('div.rp-dv-phone',
+    h('input.rp-dv-find', { type: 'search', placeholder: 'Find a cluster', value: phoneFind, 'aria-label': 'Find a cluster in the ring',
+      oninput: (e) => { phoneFind = e.target.value; const nb = phoneList(d); box.replaceWith(nb); const i = nb.querySelector('input'); if (i) { i.focus(); i.setSelectionRange(i.value.length, i.value.length); } } }),
+    rowsEl,
+    !q && list.length > PHONE_ROWS ? h('div.rp-dv-pmore',
+      phoneAll ? null : h('span.muted', `#${PHONE_ROWS + 1} to #${list.length} continue below`),
+      h('button.btn.sm', { type: 'button', onclick: () => { phoneAll = !phoneAll; const nb = phoneList(d); box.replaceWith(nb); } },
+        phoneAll ? `Show the first ${PHONE_ROWS}` : `Show all ${num(list.length)} clusters`)) : null);
+  return box;
 }
 
 /**
- * No event_logsize in the last 30 days: why, per cluster (core/volume-daily.js recordEmptyWhy),
+ * No event_logsize in the period: why, per cluster (core/volume-daily.js recordEmptyWhy),
  * not a bare "nothing". One cluster shown: its reason. Several: the first three, by name.
  */
 function noVolume(rows) {
@@ -220,40 +384,124 @@ function noVolume(rows) {
   if (rows.length === 1 && said.length === 1) {
     return empty(said[0].why ? said[0].why.reason : 'The daily record could not be read.', { detail: said[0].why ? said[0].why.detail : said[0].text });
   }
-  if (!said.length) return empty(`No ${rows.length === 1 ? '' : 'cluster has '}event_logsize recorded for the last 30 days.`, { detail: generic });
+  if (!said.length) return empty(`No ${rows.length === 1 ? '' : 'cluster has '}event_logsize recorded in this period.`, { detail: generic });
   const shown = said.slice(0, 3).map((x) => `${x.name}: ${x.text}`).join(' · ');
-  return empty('No event_logsize recorded for the last 30 days.', { detail: `${shown}${said.length > 3 ? ` · and ${plural(said.length - 3, 'more cluster')}` : ''}` });
+  return empty('No event_logsize recorded in this period.', { detail: `${shown}${said.length > 3 ? ` · and ${plural(said.length - 3, 'more cluster')}` : ''}` });
 }
 
-/** "and 5 more clusters: 3 further out, 2 not measured". */
-export function moreText(rest) {
-  const na = rest.filter((r) => r.lasts === null).length;
-  const far = rest.length - na;
-  return `and ${plural(rest.length, 'more cluster')}: ${[far ? `${far} further out` : null, na ? `${na} not measured` : null].filter(Boolean).join(', ')}`;
+/** The ring's period switch: 7 d · 30 d · Month. */
+function periodSeg(ctx) {
+  return h('div.seg.rp-dv-seg', { role: 'group', 'aria-label': 'Period' }, ...VOLUME_PERIODS.map((p) => h(`button${p.id === period ? '.on' : ''}`, {
+    type: 'button', 'aria-pressed': String(p.id === period), dataset: { period: p.id },
+    onclick: () => { if (period !== p.id) { period = p.id; ctx.redraw(); } } }, p.label)));
 }
 
-/** Free data-node disk at each cluster's 7-day rate, soonest first. */
-function runway(rows) {
-  const sorted = [...rows].sort((a, b) => (a.lasts === null) - (b.lasts === null) || (a.lasts ?? 0) - (b.lasts ?? 0));
-  const shown = sorted.slice(0, 12);
-  const color = { red: 'var(--chart-bad)', yellow: 'var(--chart-warn)', green: 'var(--chart-good)', na: 'var(--border-strong)' };
-  const items = shown.map((r) => {
-    const lvl = runwayLevel(r.lasts);
-    const w = r.lasts === null ? 100 : Math.max(2, Math.min(100, (r.lasts / 140) * 100));
-    return h('div.rp-hb',
-      h('span.nm', { title: r.cluster.name }, r.cluster.name),
-      h('span.rp-hbt', h('i', { style: { width: `${w}%`, background: color[lvl] } })),
-      h('span.n', r.lasts === null ? amber('not measured', !r.disk.measured ? r.disk.reason : 'No event_logsize per day yet') : daysText(r.lasts)));
-  });
-  return h('div',
-    ...items,
-    sorted.length > shown.length ? h('div.muted.rp-more', moreText(sorted.slice(12))) : null,
-    h('div.legend',
-      h('span', h('i', { style: { background: color.red } }), 'under 2 weeks'),
-      h('span', h('i', { style: { background: color.yellow } }), 'under 6 weeks'),
-      h('span', h('i', { style: { background: color.green } }), 'comfortable'),
-      h('span', h('i', { style: { background: color.na } }), 'not measured')));
+/* ----------------------------- Top 10 changes in the 7-day average ----------------------------- */
+
+/** Every ranked cluster instead of the ten (the ⤢), for the visit. */
+let changesAll = false;
+const TOP_CHANGES = 10;
+const GB = 1e9;
+/** "▲ +18.4 GB" / "▼ −9.2 GB": a change a day, in GB, with its direction. */
+export function changePerDayText(bytesPerDay) {
+  const gb = bytesPerDay / GB;
+  const abs = Math.abs(gb);
+  const fig = abs >= 100 ? Math.round(abs).toString() : abs >= 10 ? abs.toFixed(1) : abs.toFixed(abs >= 1 ? 1 : 2);
+  return gb > 0 ? `▲ +${fig} GB` : gb < 0 ? `▼ −${fig} GB` : '0 GB';
 }
+/** "+22 %" / "−9.5 %" / "–" when the earlier week averaged 0. */
+export function changePctText(p) {
+  if (p === null || p === undefined || !Number.isFinite(p)) return '–';
+  const a = Math.abs(p);
+  const fig = a >= 10 ? Math.round(a).toString() : a.toFixed(1);
+  return p > 0 ? `+${fig} %` : p < 0 ? `−${fig} %` : '0 %';
+}
+
+/**
+ * The clusters whose 7-day average moved most (the owner, 2026-12-04, in place of "How long the
+ * free disk lasts", which stays as the By cluster "Disk lasts" column and on Capacity): rises and
+ * falls together, by how many GB a day, biggest first. Fewer than 14 complete days: not ranked, and
+ * named under the list (never 0, never a change over part of a week).
+ */
+export function changeItems(rows, today = utcDay()) {
+  return rows.filter((r) => !r.waiting).map((r) => ({ id: r.cluster.id, name: r.cluster.name, unread: !r.record && !!r.recordError, stale: staleOf(r),
+    why: r.record ? null : recordMissingWhy(r), ch: r.record ? avgChange(r.record, { days: RATE_DAYS, today }) : null }));
+}
+
+/**
+ * The line under Top 10 naming the clusters not ranked: a record that could not be read (with the
+ * error, in the tooltip), apart from those with fewer than 14 complete days (each with its count).
+ * `{text, title}`, or null when every cluster is ranked.
+ */
+export function notRankedNote(items) {
+  const out = items.filter((x) => !x.ch || !x.ch.ranked).sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  if (!out.length) return null;
+  const unread = out.filter((x) => x.unread);
+  const none = out.filter((x) => !x.unread && !x.ch);
+  const short = out.filter((x) => !x.unread && x.ch);
+  const need = 2 * RATE_DAYS;
+  const parts = [];
+  if (unread.length) parts.push(`${unread.length === 1 ? '1 cluster is' : `${plural(unread.length, 'cluster')} are`} not ranked because the daily record could not be read: ${someNames(unread, 8)}`);
+  if (none.length) parts.push(`${none.length === 1 ? '1 cluster has' : `${plural(none.length, 'cluster')} have`} no daily record: ${someNames(none, 8)}`);
+  if (short.length) {
+    const named = short.map((x) => ({ name: `${x.name} (${x.ch.have} of ${need})` }));
+    parts.push(`${short.length === 1 ? '1 cluster has' : `${plural(short.length, 'cluster')} have`} fewer than ${need} complete days and ${short.length === 1 ? 'is' : 'are'} not ranked: ${someNames(named, 8)}`);
+  }
+  return { text: `${parts.join(' · ')} · By cluster below lists every one`, title: out.map((x) => `${x.name}: ${x.ch ? x.ch.why : x.why}`).join('\n') };
+}
+
+const leftOutText = (l) => (l.length > 4 ? `${l.length} days` : l.map(shortDay).join(', '));
+/** The days a ranked cluster's change compares, in words (its row's tooltip). */
+const changeDays = (c) => `${dayRange(c.curFrom, c.curTo)} against ${dayRange(c.prevFrom, c.prevTo)}`
+  + `${c.leftOut.length ? ` · ${leftOutText(c.leftOut)} left out (not measured or not final)` : ''}`;
+/**
+ * The line over Top 10 saying which days are compared: one span when every ranked cluster uses the
+ * same days, else that each uses its own newest 14 complete days. Null when none is ranked.
+ */
+const windowKey = (c) => `${c.curFrom}|${c.curTo}|${c.prevFrom}|${c.prevTo}|${c.leftOut.join(',')}`;
+/** Whether every ranked cluster compares the same days (one line says them), or each its own (each row does). */
+const sameWindows = (items) => { const r = items.filter((x) => x.ch && x.ch.ranked); return r.every((x) => windowKey(x.ch) === windowKey(r[0].ch)); };
+export function daysUsedLine(items) {
+  const r = items.filter((x) => x.ch && x.ch.ranked);
+  if (!r.length) return null;
+  if (!sameWindows(items)) {
+    return 'Each cluster: its newest 7 complete days against the 7 complete days before them; a row that left days out says how many (its tooltip names them). A day not measured or not final is left out, never 0.';
+  }
+  return `Complete days ${changeDays(r[0].ch)}.`;
+}
+/** What the Top 10 average column is, and why it can differ from By cluster's 7-day avg. */
+export const TOP_AVG_TITLE = `The mean a day of the newest ${RATE_DAYS} complete days (measured and final). By cluster's ${RATE_DAYS}-day avg is the last ${RATE_DAYS} days as they are, so the two differ while one of those days is not final or not measured.`;
+
+export function changesCard(rows, today = utcDay()) {
+  const items = changeItems(rows, today);
+  const t = topChanges(items, changesAll ? Infinity : TOP_CHANGES);
+  const max = Math.max(1, ...t.top.map((x) => Math.abs(x.ch.change)));
+  const more = '#5b9bea', less = '#74c67e';
+  const head = h('div.rp-ch.rp-ch-h', h('span', 'Cluster'), h('span'),
+    h('span.n', { title: TOP_AVG_TITLE }, `${RATE_DAYS} complete days avg`),
+    h('span.n', 'Change per day'), h('span.n', '%'));
+  const own = !sameWindows(items);
+  const lines = t.top.map((x) => h('div.rp-ch', { dataset: { cluster: x.id }, title: `${x.name}: ${bytes(x.ch.cur)} a day over ${dayRange(x.ch.curFrom, x.ch.curTo)} against ${bytes(x.ch.prev)} a day over ${dayRange(x.ch.prevFrom, x.ch.prevTo)}${x.ch.leftOut.length ? ` · ${leftOutText(x.ch.leftOut)} left out (not measured or not final)` : ''}` },
+    h('span.mono.rp-ch-n', x.name,
+      own && x.ch.leftOut.length ? h('span.muted.rp-ch-left', ` · ${plural(x.ch.leftOut.length, 'day')} left out`) : null),
+    h('span.rp-ch-bar', h('i', { style: { width: `${Math.max(2, (Math.abs(x.ch.change) / max) * 100)}%`, background: x.ch.change >= 0 ? more : less } })),
+    h('span.n', bytes(x.ch.cur)),
+    h('b.n', changePerDayText(x.ch.change)),
+    h('span.n.muted', changePctText(x.ch.pct))));
+  const waiting = rows.filter((r) => r.waiting).length;
+  const nr = notRankedNote(items);
+  const used = daysUsedLine(items);
+  return h('div.rp-chw',
+    used ? h('div.muted.rp-ch-days', used) : null,
+    t.top.length ? h('div.rp-ch-list', head, ...lines)
+      : empty(waiting ? 'Reading the daily record…' : 'No cluster has 14 complete days yet', { detail: waiting ? null : `A change needs 14 complete days (measured and final) in the last ${4 * RATE_DAYS} finished days: the newest 7 against the 7 before them.` }),
+    nr ? h('div.muted.rp-ch-nr', { title: nr.title }, nr.text) : null,
+    items.some((x) => x.stale) ? h('div.rp-stale', staleLine(items.filter((x) => x.stale).map((x) => x.stale))) : null,
+    h('div.legend', h('span', h('i', { style: { background: more } }), 'more per day'), h('span', h('i', { style: { background: less } }), 'less per day')));
+}
+const expandChanges = (ctx) => h('button.linkish.rp-ch-x', { type: 'button', 'aria-pressed': String(changesAll),
+  'aria-label': changesAll ? 'Show the top 10 only' : 'Show every ranked cluster', title: changesAll ? 'Show the top 10 only' : 'Show every ranked cluster',
+  onclick: () => { changesAll = !changesAll; ctx.redraw(); } }, changesAll ? '⤡' : '⤢');
 
 /* ------------------------------------- section ------------------------------------- */
 
@@ -285,10 +533,12 @@ export function overviewSection(ctx) {
     banner,
     tiles(rows),
     h('div.grid.c2',
-      card('Daily volume', `event_logsize per day · top 5 clusters + the rest`, dailyVolume(rows),
-        [h('button.linkish', { type: 'button', onclick: () => ctx.goSection('daily') }, 'Open daily ›')]),
-      card('How long the free disk lasts', DISK_LASTS_BASIS, runway(rows),
-        [h('button.linkish', { type: 'button', onclick: () => ctx.goSection('capacity') }, 'Capacity ›')])),
+      // Board 4 (0.3.107): a ring, every cluster its own slice; beside it the ten biggest changes in
+      // the 7-day average (the owner, 2026-12-04). "Disk lasts" stays in By cluster and on Capacity.
+      card('Daily volume', 'event_logsize · share of each cluster', dailyVolume(rows),
+        [periodSeg(ctx), h('button.linkish', { type: 'button', onclick: () => ctx.goSection('daily') }, 'Open daily ›')]),
+      card(`Top ${TOP_CHANGES} changes in the ${RATE_DAYS}-day average`, `last ${RATE_DAYS} days vs the ${RATE_DAYS} days before · biggest change first`, changesCard(rows),
+        [expandChanges(ctx)])),
     card('By cluster', `${plural(rows.length, 'cluster')} · one line each`,
       layoutTable({ defs, layout, rows, emptyText: 'No cluster is selected', sort: tableSort('reports.overview') }),
       [menuBtn || (menuBtn = columnsMenu(menuState)),

@@ -27,8 +27,6 @@ import { onSessionLost, bridge, setSession, setSignedIn, abortPage } from './cor
 import { readLaunch, withoutCode, withoutTrouble, troubleshootTarget, themeFor, exchangeCode, rememberEmbedTheme, askZabbixToSignIn, rememberPageForReauth, takeRememberedPage } from './core/embed.js';
 import { pageForProblem } from './core/alert-rules.js';
 import { EVIDENCE_PAGES, evidenceLayout, evidenceSelection, createHeldNotices } from './core/evidence.js';
-// Clusters › Overview: the one sub-item of the page menu, and the section a hash of the Clusters page names.
-import { clustersSection, overviewHash, OVERVIEW } from './core/cluster-overview.js';
 import { setHostedEdition } from './core/server-credentials.js';
 import { pausedPill, pausedKey } from './ui/paused-pill.js';
 import { reportsPill } from './ui/reports-pill.js';
@@ -99,14 +97,17 @@ import { registerPages } from './core/page-labels.js';
 const PAGES = [
   // Order is the order of a shift: what is wrong, then what it is wrong on, then the
   // things you reach for to fix it, then the things you only change deliberately.
-  // The page menu (board of 2026-11-05): Alerts · Clusters · Indices · Nodes & shards · Log
-  // Delay · REST · Snapshots · Reports · Jobs (Jobs plan, 2026-11) · Config-Management.
+  // The page menu (board of 2026-11-05; 0.3.107 board 2A: Nodes & shards after Clusters): Alerts ·
+  // Clusters · Nodes & shards · Indices · Log Delay · REST · Snapshots · Reports · Jobs · Config-Management.
   { id: 'alerts',    label: 'Alerts',         icon: '⚠', mod: pAlerts,    multi: true,  minRole: 'user' },
-  // `path`: its address is #/clusters (and #/clusters/overview for its Overview section — pages/cluster-overview.js);
-  // the id stays `overview`, so every navigateTo('overview'), focus and #/overview still land here.
+  // `path`: its address is #/clusters; the id stays `overview`, so every navigateTo('overview'),
+  // focus and #/overview still land here. The list only (0.3.107): its Overview section is part of
+  // Nodes & shards now, and #/clusters/overview[/<id>] opens that (reports/route.js movedPath).
   { id: 'overview',  label: 'Clusters',       icon: '▦', mod: pOverview,  multi: true,  minRole: 'guest', path: 'clusters' },
+  // One cluster on one screen (0.3.107, Clusters › Overview merged in): the page says so through
+  // `singleCluster`, so the chooser offers no "All clusters" here and the shell lends it one.
+  { id: 'shards',    label: 'Nodes & shards', icon: '☷', mod: pShards,    multi: true,  minRole: 'user' },
   { id: 'indices',   label: 'Indices',        icon: '≡', mod: pIndices,   multi: false, minRole: 'user' },
-  { id: 'shards',    label: 'Nodes & shards', icon: '☷', mod: pShards,    multi: true,  minRole: 'user', defaultSingle: true },
   // Log Delay (was "Logs & Delay", id `logs`, until 0.3.60; #/logs still opens it — reports/route.js):
   // the delay boards, Live Watch and Live logs. multi: Live Watch asks every selected cluster at
   // once; Live logs is one cluster's stream and picks which, without narrowing the selection.
@@ -666,15 +667,6 @@ function renderNav() {
       // The name is the tooltip and the label too: in the icon rail (toggleRail) it is all there is.
       nav.append(h('button', { dataset: { page: p.id }, title: p.label, 'aria-label': p.label, onclick: () => go(p.id) },
         h('span.ico', { 'aria-hidden': 'true' }, p.icon), h('span.nav-label', p.label)));
-      // Clusters › Overview, the menu's one sub-item (the owner, 2026-11-14: "cluster └ overview"):
-      // one cluster on one screen. The address names the section; go() draws it.
-      // Only in the left menu (the owner, 0.3.72): across the top the Clusters page's own List ·
-      // Overview tabs are enough, and the row has no room for it.
-      if (p.id === 'overview' && menuPosition === 'left') {
-        nav.append(h('button.nav-sub', { dataset: { page: p.id, section: OVERVIEW }, title: 'One cluster on one screen',
-          onclick: () => { location.hash = overviewHash(); go(p.id); } },
-        h('span.ico', '└'), h('span', 'Overview')));
-      }
     });
     if (menuPosition === 'left') nav.append(railButton('nav-rail-foot'));
     wireRailPeek(nav);
@@ -713,11 +705,7 @@ function renderNav() {
   const here = tabOf(currentPage);
   for (const b of nav.querySelectorAll('button[data-page]')) {
     const id = b.dataset.page;
-    // A sub-item is current when its section is the one on screen, and then it alone is marked: the
-    // page's own button steps back (the owner, 0.3.72). Folded to icons the sub-item is hidden, so
-    // the page's icon stays marked there.
-    const subOn = !railOn() && [...nav.querySelectorAll('button.nav-sub')].some((x) => x.dataset.page === id && clustersSection(location.hash) === x.dataset.section);
-    const cur = here === id && (b.dataset.section ? clustersSection(location.hash) === b.dataset.section : !subOn);
+    const cur = here === id;
     if (cur) { if (b.getAttribute('aria-current') !== 'page') b.setAttribute('aria-current', 'page'); }
     else if (b.hasAttribute('aria-current')) b.removeAttribute('aria-current');
     // The alert count belongs on the tab: it is the reason to go there. Nothing else
@@ -835,7 +823,7 @@ function renderTopbar() {
   const L = layout();
   const ev = L.evidence;
   // One cluster at a time, no "All clusters": an evidence page, or a page section that shows one
-  // cluster (Clusters › Overview says so through `singleCluster`).
+  // cluster (Nodes & shards says so through `singleCluster`).
   const single = ev || !!(page.mod.singleCluster && page.mod.singleCluster());
   const mine = (list) => (ev ? list.filter((c) => c.id === state.selected) : list);
   // Open alerts only — acknowledged or silenced ones are on the Alerts page, not in a count.
@@ -860,7 +848,7 @@ function renderTopbar() {
     // for; picking one cluster withdraws it.
     fleetChosen = e.target.value === 'all';
     setAside = null;
-    // A page whose address names the cluster (Clusters › Overview: #/clusters/overview/<id>) moves
+    // A page whose address names the cluster (Nodes & shards: #/shards/<id>) moves
     // its address first: drawn again under the old one, the page read the old cluster out of it
     // and put the chooser straight back.
     const cur = PAGES.find((p) => p.id === currentPage);
@@ -893,6 +881,10 @@ function renderTopbar() {
     h('h1.sr-only', page.home ? (PAGES.find((p) => p.id === page.home) || page).label : page.label),
     // Evidence: the same chooser, one cluster at a time — no "All clusters", no finder (its
     // placeholder counts the fleet) and the dot is that cluster's, not the fleet's.
+    // The page's own controls before the chooser (Nodes & shards: its one ↻, the interval and the
+    // age of what is on screen — board 1). The page keeps the element, so a rebuilt bar never
+    // resets them.
+    !ev && page.mod.barTools ? page.mod.barTools() : null,
     ev && !evCluster ? null
       : h('label.field.cluster-pick', { style: { flexDirection: 'row', alignItems: 'center', gap: '6px' } }, pickDot(ev ? [evCluster] : activeClusters()), sel, finder),
     h('div.spacer'),
@@ -947,7 +939,7 @@ function renderTopbar() {
       : null,
     // Inside Zabbix the theme follows the Zabbix user's; a second switch here would be one
     // that the next page load undoes.
-    // The bell lists every cluster's notices. It is drawn on Clusters and Clusters › Overview only
+    // The bell lists every cluster's notices. It is drawn on Clusters and Nodes & shards only
     // (the owner, 2026-11-17) — never on an evidence page. Elsewhere notices still go into it
     // (ui/menu.js keeps the history whether or not the bell is on screen) and it shows them all
     // the next time it is drawn.
@@ -957,7 +949,7 @@ function renderTopbar() {
     ev || !visiblePages().some((p) => p.id === 'play') ? null
       : h('button.btn.sm#play-btn', { type: 'button', onclick: () => { try { fullscreen().request().catch(() => {}); } catch (_) { /* no API: Play opens in the window */ } go('play'); },
           title: 'Play: the fleet as a wall display, full screen, slide after slide (Esc leaves)' }, '\u25B6 Play'),
-    ev || page.id !== 'overview' ? null : notificationBell(),
+    ev || (page.id !== 'overview' && page.id !== 'shards') ? null : notificationBell(),
     // Your settings (page menu, theme, opens on, sign out), from the person's name. With the
     // menu on the left the name sits at the foot of the menu instead. Not on an evidence page
     // where accounts exist: the name is not part of a client's screenshot.
@@ -1076,7 +1068,7 @@ function resolveSelection(page) {
   }
   onFleetList = fleetList;
   // An evidence page shows one cluster: the one it was left on, else the one last chosen,
-  // else the first. So does a page section that shows one cluster (Clusters › Overview, `singleCluster`).
+  // else the first. So does a page section that shows one cluster (Nodes & shards, `singleCluster`).
   if (EVIDENCE_PAGES.has(page.id) || (page.mod.singleCluster && page.mod.singleCluster())) {
     borrow(evidenceSelection(state.selected, lastCluster, clusters().map((c) => c.id)));
     return;
@@ -1653,8 +1645,8 @@ window.addEventListener('hashchange', () => {
   // An old address of the page on screen (#/settings/requests/centre while on Jobs › Requests):
   // drawn again, which puts its own address back.
   if (wanted === currentPage && p && p.path && !String(location.hash).startsWith(`#/${p.path}`)) { go(wanted); return; }
-  // A page whose sections differ in what the chooser offers (Clusters: the List shows the fleet, the
-  // Overview one cluster) is drawn again as the shell draws a page — selection, top bar, menu and all.
+  // A page whose address names its one cluster (Nodes & shards: #/shards/<id>) is drawn again when a
+  // link names another — as the shell draws a page: selection, top bar, menu and all.
   if (wanted === currentPage && p && p.mod.singleCluster) { if (location.hash !== routedHash) go(wanted); return; }
   if (wanted === currentPage && p && p.mod.onRoute) { try { p.mod.onRoute(); } catch (err) { console.error(err); } }
 });

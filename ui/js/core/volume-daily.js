@@ -192,6 +192,9 @@ export const shortDay = (ymd) => {
   return m ? `${Number(m[2])} ${['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][Number(m[1]) - 1]}` : String(ymd || '');
 };
 
+/** "16–22 Nov", "28 Oct–3 Nov", or one day: "7 Oct". */
+export const dayRange = (from, to) => (from === to ? shortDay(from) : `${from.slice(0, 7) === to.slice(0, 7) ? Number(from.slice(8, 10)) : shortDay(from)}–${shortDay(to)}`);
+
 /** The daily chart's points (lib/charts.js lineChart), oldest first: the core's figures, picked. */
 export function dailyPoints(reply, today = utcDay()) {
   const basis = basisOf(reply && reply.settings);
@@ -448,18 +451,104 @@ export const notFinalText = (n) => (n > 0 ? `${n} ${n === 1 ? 'day' : 'days'} no
 
 /**
  * The `days` calendar days before `before` (default: today, UTC), and the mean event_logsize
- * of those that measured it. `{value|null, measured, notFinal, of, from, to}`: `measured` of `of`
- * days carried a figure, `notFinal` of those may still move. Today is never counted (it is still
- * filling up).
+ * of those that measured it. `{value|null, total|null, measured, notFinal, of, from, to}`:
+ * `measured` of `of` days carried a figure, `notFinal` of those may still move; `total` is their
+ * sum (the Daily volume ring's slice). Today is never counted (it is still filling up).
  */
 export function eventWindow(record, days = 7, { today = utcDay(), before = null } = {}) {
   const n = Math.max(1, Math.floor(Number(days) || 7));
   const to = addDays(before || today, -1);
   const from = addDays(to, -(n - 1));
   const rows = rowsOf(record).filter((d) => d.day >= from && d.day <= to && d.day < today);
-  const vals = rows.map(eventBytesOf).filter((v) => v !== null);
-  return { value: vals.length ? vals.reduce((a, v) => a + v, 0) / vals.length : null, measured: vals.length,
+  const m = eventMean(rows);
+  return { value: m.value, total: m.total, measured: m.measured,
     notFinal: rows.filter(notFinalDay).length, of: n, from, to };
+}
+
+/**
+ * THE mean event_logsize of some day rows: over those that measured it (a day not measured is left
+ * out, never 0). `{value|null, total|null, measured}`. eventWindow and avgChange both take it.
+ */
+export function eventMean(rows) {
+  const vals = (rows || []).map(eventBytesOf).filter((v) => v !== null);
+  const total = vals.length ? vals.reduce((a, v) => a + v, 0) : null;
+  return { value: total === null ? null : total / vals.length, total, measured: vals.length };
+}
+
+/**
+ * The periods the Daily volume ring offers (Reports › Overview): the last 7 or 30 finished days,
+ * or this month's finished days. 30 days is the default (board 4).
+ */
+export const VOLUME_PERIODS = Object.freeze([
+  { id: '7d', label: '7 d', days: 7 },
+  { id: '30d', label: '30 d', days: 30 },
+  { id: 'month', label: 'Month', days: null },
+]);
+export const DEFAULT_VOLUME_PERIOD = '30d';
+
+/**
+ * One cluster's event_logsize over a period — the Daily volume ring's slice, from the same windows
+ * the By cluster table reads (eventWindow for 7 / 30 days, eventMonthSoFar for the month):
+ * `{value|null, measured, of, notFinal, from, to}`. `value` is the sum of the days that measured
+ * it; null when none did (that cluster has no slice — never a zero one).
+ */
+export function periodVolume(record, period = DEFAULT_VOLUME_PERIOD, { today = utcDay() } = {}) {
+  if (period === 'month') {
+    const m = eventMonthSoFar(record, { today });
+    return { value: m.value, measured: m.measured, of: m.days, notFinal: m.notFinal, from: m.from, to: m.to };
+  }
+  const p = VOLUME_PERIODS.find((x) => x.id === period) || VOLUME_PERIODS.find((x) => x.id === DEFAULT_VOLUME_PERIOD);
+  const w = eventWindow(record, p.days, { today });
+  return { value: w.total, measured: w.measured, of: w.of, notFinal: w.notFinal, from: w.from, to: w.to };
+}
+
+/**
+ * The change in a cluster's 7-day average (Reports › Overview, "Top 10 changes in the 7-day
+ * average", the owner 2026-12-04): the mean event_logsize per day of the newest 7 COMPLETE days
+ * (measured and final) against the 7 complete days before them, looked for in the last `lookBack`
+ * finished days (4 weeks: a change is never against data a month old). A day not final yet
+ * (yesterday, often) or not measured is left out and named, not counted as 0.
+ *   { ranked: true, cur, prev, change (bytes a day, + is more), pct|null,
+ *     curFrom, curTo, prevFrom, prevTo, from (= prevFrom), to (= curTo), leftOut: [day] }
+ *     leftOut: the days from prevFrom to yesterday not used (not measured, or not final).
+ *   { ranked: false, have, of, from, to, why }   fewer than 14 complete days in the look-back.
+ * When the 14 newest finished days are all complete, cur is the By cluster "7-day avg" (eventWindow).
+ * `pct` is null when the earlier average is 0 (no base to compare with).
+ */
+export function avgChange(record, { days = 7, today = utcDay(), lookBack = 4 * days } = {}) {
+  const need = 2 * days;
+  const to = addDays(today, -1);
+  const from = addDays(today, -lookBack);
+  const seen = new Set();
+  const complete = rowsOf(record)
+    .filter((d) => d.day >= from && d.day <= to && eventBytesOf(d) !== null && !notFinalDay(d))
+    .sort((a, b) => (a.day < b.day ? 1 : a.day > b.day ? -1 : 0))
+    .filter((d) => (seen.has(d.day) ? false : seen.add(d.day)));
+  if (complete.length < need) {
+    return { ranked: false, have: complete.length, of: need, from, to,
+      why: `fewer than ${need} complete days (${complete.length} of ${need} in the ${lookBack} days from ${from} to ${to})` };
+  }
+  const cur = complete.slice(0, days);
+  const prev = complete.slice(days, need);
+  const c = eventMean(cur).value, p = eventMean(prev).value, change = c - p;
+  const used = new Set(complete.slice(0, need).map((d) => d.day));
+  const prevFrom = prev[days - 1].day;
+  const leftOut = [];
+  for (let d = prevFrom; d <= to; d = addDays(d, 1)) if (!used.has(d)) leftOut.push(d);
+  return { ranked: true, cur: c, prev: p, change, pct: p > 0 ? (change / p) * 100 : null,
+    curFrom: cur[days - 1].day, curTo: cur[0].day, prevFrom, prevTo: prev[0].day, from: prevFrom, to: cur[0].day, leftOut };
+}
+
+/**
+ * The ten biggest changes, rises and falls together, by how much a day they moved (absolute bytes),
+ * biggest first; ties by name. `items` are `{ name, ch: avgChange(...) }`. Those not ranked are
+ * named apart, A–Z: `{ top, notRanked: [name], ranked: count }`.
+ */
+export function topChanges(items, n = 10) {
+  const ranked = (items || []).filter((x) => x && x.ch && x.ch.ranked);
+  const top = ranked.slice().sort((a, b) => Math.abs(b.ch.change) - Math.abs(a.ch.change) || String(a.name).localeCompare(String(b.name))).slice(0, n);
+  const notRanked = (items || []).filter((x) => x && (!x.ch || !x.ch.ranked)).map((x) => x.name).sort((a, b) => String(a).localeCompare(String(b)));
+  return { top, notRanked, ranked: ranked.length };
 }
 
 /**

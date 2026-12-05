@@ -701,10 +701,6 @@ table.cl-tbl > tbody > tr.cl-detail-row > td { white-space: normal; }
 
 /* A cluster's name opens its menu: reads as a name, behaves as a button. */
 .cl-name-td { max-width: 300px; }
-/* "Overview →" beside the name (overview.js overviewButton): there only while the pointer is on the
-   name cell or the keyboard is in it. Opacity, not display, so it keeps its place and nothing moves. */
-.cl-ov { opacity: 0; pointer-events: none; margin-left: 4px; transition: opacity .12s; }
-.cl-name-td:hover .cl-ov, .cl-name-td:focus-within .cl-ov { opacity: 1; pointer-events: auto; }
 .cl-name {
   display: inline-flex; align-items: center; gap: 5px; max-width: 100%;
   padding: 1px 4px; margin-left: -4px; border: 0; border-radius: var(--radius-sm);
@@ -727,6 +723,10 @@ table.cl-tbl > tbody > tr.cl-detail-row > td { white-space: normal; }
 /* Unreachable clusters are rows in the table. One line above it points at the Alerts page,
    where the reasons, Retry and Diagnose are. Tints are mixed from the theme's own status
    colours, so they follow every theme. */
+/* A pinned hover view that had to close says so in the list (0.3.107 review), until ✕. */
+.cl-hv-closed { display: flex; align-items: center; gap: 8px; margin: 0 0 6px; padding: 4px 10px; font-size: 12px;
+  color: var(--text-secondary); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius); }
+.cl-hv-closed > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .cl-down-note {
   display: flex; align-items: center; gap: 9px; flex-wrap: wrap; min-width: 0;
   padding: 8px 12px; margin-bottom: 12px; font-size: 13px; color: var(--text-primary);
@@ -1009,21 +1009,21 @@ a.arow-cluster:hover { text-decoration: underline; }
    edgeTile): one 22 px number over a small upper-case label, a 3 px colour edge. Narrower windows:
    two and the disk under them (below 1100 px), then one column (below 760 px). In a third of the width the allocation counts
    stack beside the gauge, the pressure tiles go two by two, and the dangling line goes under the ring. */
-.ns-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; align-items: stretch; }
-.ns-row > .card { margin: 0; min-width: 0; }
-.ns-row .ns-compact .ns-alloc { flex-wrap: wrap; }
-.ns-row .ns-compact .ns-alloc-tiles { grid-template-columns: minmax(0, 1fr); gap: 4px; flex: 1 1 110px; }
-.ns-row .ns-compact .ns-pressure { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.ns-row .ns-disk-dangling { flex-basis: 100%; }
-.ns-row .ns-disk-dangling .ns-nodes { overflow-x: auto; }
+.ns-r2 { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1.2fr) minmax(0, 1fr) minmax(0, 1fr); gap: 8px; align-items: stretch; }
+.ns-r2 > .card { margin: 0; min-width: 0; }
+.ns-r2 .ns-compact .ns-alloc { flex-wrap: wrap; }
+.ns-r2 .ns-compact .ns-alloc-tiles { grid-template-columns: minmax(0, 1fr); gap: 4px; flex: 1 1 110px; }
+.ns-r2 .ns-compact .ns-pressure { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.ns-r2 .ns-disk-dangling { flex-basis: 100%; }
+.ns-r2 .ns-disk-dangling .ns-nodes { overflow-x: auto; }
 /* A third of the width: the UUID moves into the index name's tooltip, so the "i" with the fix stays in view. */
-.ns-row .ns-disk-dangling .ns-nodes th:nth-child(2), .ns-row .ns-disk-dangling .ns-nodes td:nth-child(2) { display: none; }
-.ns-row .ns-disk-dangling .ns-nodes .ns-name { max-width: 120px; }
+.ns-r2 .ns-disk-dangling .ns-nodes th:nth-child(2), .ns-r2 .ns-disk-dangling .ns-nodes td:nth-child(2) { display: none; }
+.ns-r2 .ns-disk-dangling .ns-nodes .ns-name { max-width: 120px; }
 /* Narrow card heads wrap instead of clipping their control (Allocation ▾, the pressure pill). */
-.ns-row > .card > header { flex-wrap: wrap; row-gap: 4px; }
-.ns-row > .card > header .sub { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-@media (max-width: 1099px) { .ns-row { grid-template-columns: repeat(2, minmax(0, 1fr)); } .ns-row > .card:nth-child(3) { grid-column: 1 / -1; } }
-@media (max-width: 760px) { .ns-row { grid-template-columns: minmax(0, 1fr); } }
+.ns-r2 > .card > header { flex-wrap: wrap; row-gap: 4px; }
+.ns-r2 > .card > header .sub { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 1099px) { .ns-r2 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 760px) { .ns-r2 { grid-template-columns: minmax(0, 1fr); } }
 .edge-tile { border-left: 3px solid var(--border-strong); padding: 2px 0 2px 10px; display: grid; gap: 1px; min-width: 0; }
 .edge-tile > .v { font-size: 22px; font-weight: 680; line-height: 1.1; font-variant-numeric: tabular-nums; }
 .edge-tile > .k { font-size: 10px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-muted); display: flex; gap: 6px; align-items: baseline; flex-wrap: wrap; }
@@ -1060,7 +1060,8 @@ a.arow-cluster:hover { text-decoration: underline; }
 .ns-compact .edge-tile > .k { letter-spacing: 0.03em; }
 .ns-compact .ns-alloc { gap: 14px; flex-wrap: nowrap; }
 .ns-compact .ns-alloc-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px 12px; flex: 1 1 auto; }
-.ns-compact .ns-pressure { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px 12px; }
+.ns-compact .ns-pressure { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px 8px; }
+.ns-compact .ns-pressure .edge-tile > .k { font-size: 10.5px; white-space: normal; line-height: 1.2; }
 .ns-compact .ns-note { margin-top: 4px; font-size: 11px; }
 /* The node table: one 32 px line per node, no stacked cells, and no sideways scroll at the owner's
    1440 px window with the menu on the left (1208 px of page) nor at 1280 (1048): tight cells,
@@ -2815,7 +2816,6 @@ details.pol-fine.card > .pol-fine-body { padding: 0 14px 12px; }
   html[data-menu="left"][data-rail="on"] #nav.nav button[data-page] { position: relative; justify-content: center; padding: 0; gap: 0; }
   html[data-menu="left"][data-rail="on"] #nav.nav button[data-page] .ico { font-size: 15px; }
   html[data-menu="left"][data-rail="on"] #nav.nav .nav-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; }
-  html[data-menu="left"][data-rail="on"] #nav.nav button.nav-sub { display: none; }
   html[data-menu="left"][data-rail="on"] #nav.nav button[data-page] > .pill { position: absolute; top: 1px; right: 1px; font-size: 9px !important; padding: 0 3px !important; line-height: 13px; min-width: 14px; justify-content: center; gap: 0; }
   html[data-menu="left"][data-rail="on"] #nav.nav button[data-page] .nav-run-dot,
   html[data-menu="left"][data-rail="on"] #nav.nav button[data-page] .nav-health-dot { position: absolute; top: 5px; right: 5px; margin: 0; }
@@ -2834,7 +2834,6 @@ details.pol-fine.card > .pol-fine-body { padding: 0 14px 12px; }
   html[data-menu="left"][data-rail="on"][data-peek="on"] #nav.nav button[data-page] { justify-content: flex-start; padding: 0 10px; gap: 7px; }
   html[data-menu="left"][data-rail="on"][data-peek="on"] #nav.nav button[data-page] .ico { font-size: inherit; }
   html[data-menu="left"][data-rail="on"][data-peek="on"] #nav.nav .nav-label { position: static; width: auto; height: auto; overflow: visible; clip: auto; clip-path: none; }
-  html[data-menu="left"][data-rail="on"][data-peek="on"] #nav.nav button.nav-sub { display: inline-flex; padding-left: 22px; }
   html[data-menu="left"][data-rail="on"][data-peek="on"] #nav.nav button[data-page] > .pill { position: static; }
   html[data-menu="left"][data-rail="on"][data-peek="on"] .nav-brand { flex-direction: row; justify-content: flex-start; padding: 0 8px 12px; }
   html[data-menu="left"][data-rail="on"][data-peek="on"] .nav-brand b { display: inline; }
@@ -3587,132 +3586,158 @@ tr.jb-focus td { background: var(--accent-soft); }
 .app-foot .theme-btn:focus-visible { outline: 2px solid #fff; outline-offset: 1px; }
 .app-foot .theme-btn svg { display: block; }
 html.play .app-foot { display: none; }
-/* The Clusters › Overview board gives the footer its row: the page shrinks, the footer never pushes it to scroll. */
+/* The Nodes & shards board gives the footer its row: the page shrinks, the footer never pushes it to scroll. */
 html.ov-fit .app > .app-foot { flex: none; }
 
-/* The page menu's one sub-item: └ Overview under Clusters (app.js renderNav), smaller and quieter than a page. */
-.nav button.nav-sub { font-size: 11.5px; padding: 7px 9px 8px 4px; gap: 4px; color: var(--text-muted); }
-.nav button.nav-sub .ico { font-size: 10px; opacity: .7; }
-.nav button.nav-sub[aria-current="page"] { color: var(--accent); }
-@media (min-width: 901px) {
-  html[data-menu="left"] #nav.nav button.nav-sub { height: 26px; padding-left: 22px; font-size: 11.5px; color: #a9a8a0; }
-}
 /* Config-Management's header: the tab's status pill after the page's line (no page name — it is in the menu). */
 .cm-head-pill { margin-left: 8px; }
 .cm-head-pill .pill { font-size: 11px; }
 
-/* ------------------------------ Clusters › Overview ------------------------------ */
-/* One cluster on one screen (pages/cluster-overview.js; docs/HANDBOOK.md "Overview"). The window
-   is the board: html and body stop scrolling, the board is a grid of five rows whose last takes
-   what is left, and the two panels in it scroll inside themselves. Below 1280 px the rows stack
-   and the page scrolls as any other. Tokens only: light and dark come from :root. */
+/* ------------------------------ Nodes & shards: the board ------------------------------ */
+/* One cluster on one screen (pages/shards.js; board 2A, 0.3.107 — Clusters › Overview merged in;
+   docs/HANDBOOK.md "Nodes & shards"). The window is the board from 1280 px up: html and body stop
+   scrolling, the board is a grid whose last row (the tabbed panel) takes what is left and scrolls
+   inside itself. Below 1280 px the rows stack and the page scrolls as any other. Tokens only. */
 html.ov-fit, html.ov-fit body { height: 100%; overflow: hidden; }
 html.ov-fit .app { height: 100vh; height: 100dvh; min-height: 0; }
 html.ov-fit .main { min-height: 0; }
-html.ov-fit .page.ov-page { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; padding: 6px 16px 10px; }
-.cl-tabs { flex: none; margin-bottom: 8px; }
-.cl-tabs a { padding: 5px 10px; font-size: 12.5px; }
-/* The Overview's bar: the tabs, and at the right ↻ joined to the interval (the age is the button's title). */
-.ov-bar { display: flex; align-items: center; gap: 12px; flex: none; margin-bottom: 8px; }
-.ov-bar .cl-tabs { margin-bottom: 0; flex: 1 1 auto; }
+html.ov-fit .page.ns-page { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; padding: 6px 16px 10px; }
+.ns-board { display: grid; grid-template-rows: auto auto auto minmax(0, 1fr); gap: 8px; min-height: 0; flex: 1 1 auto; }
+.ns-board .card { margin: 0; min-width: 0; }
+.ns-r1 { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
+.ns-r3 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+/* Row 1: the cluster, and two facts. */
+.ns-head { display: flex; align-items: center; gap: 12px; padding: 7px 12px; min-height: 0; }
+.ns-head-main { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1 1 auto; }
+.ns-cname { margin: 0; font-size: 16px; font-weight: 680; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ns-meta { font-size: 12px; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ns-url { font-size: 11.5px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ns-head-side { display: flex; align-items: center; gap: 6px; flex: none; }
+.ns-alerts { text-decoration: none; }
+.ns-fact { display: flex; flex-direction: column; justify-content: center; gap: 2px; padding: 7px 12px; }
+.ns-fact-t { font-size: 16px; font-weight: 680; }
+.ns-fact-s { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Row 2: Disk watermark — the cluster's own setting, as read. */
+.ns-wm { display: flex; flex-direction: column; gap: 1px; padding: 7px 12px; }
+.ns-wm-v { font-size: 22px; font-weight: 680; line-height: 1.2; font-variant-numeric: tabular-nums; }
+.ns-wm-s { font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Row 3: four small cards, one pattern — title + pill | link, the figure, one detail line. */
+.ns-small { display: flex; flex-direction: column; gap: 1px; padding: 6px 12px 7px; min-width: 0; }
+.ns-small-h { display: flex; align-items: center; gap: 6px; min-height: 22px; }
+.ns-small-h .pill { font-size: 10.5px; padding: 0 7px; }
+.ns-small-t { font-size: 12.5px; font-weight: 650; white-space: nowrap; }
+.ns-small-l { font-size: 11.5px; }
+.ns-spacer { flex: 1 1 auto; }
+.ns-link { font-size: 12px; color: var(--accent); text-decoration: none; white-space: nowrap; }
+.ns-link:hover { text-decoration: underline; }
+.ns-links { display: inline-flex; align-items: center; gap: 6px; }
+.ns-small-f { font-size: 16px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.ns-small-d { font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ns-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; vertical-align: baseline; }
+/* Row 4: the tabbed panel, the rest of the height, scrolling inside. */
+.ns-panel { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+.ns-tabs { display: flex; gap: 2px; flex: none; padding: 0 8px; border-bottom: 1px solid var(--border); }
+.ns-tab { height: 32px; padding: 0 12px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--text-secondary);
+  font: inherit; font-size: 12.5px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.ns-tab:hover { color: var(--text-primary); }
+.ns-tab[aria-selected="true"] { color: var(--text-primary); font-weight: 650; border-bottom-color: var(--accent); }
+.ns-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.ns-tab-n { font-size: 11px; color: var(--text-muted); font-weight: 400; }
+.ns-tab-n.bad { color: var(--critical-ink); }
+.ns-panel-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 6px 10px 8px; }
+.ns-panel-body > .ns-nodes .table-wrap, .ns-panel-body > .ns-nodes .tbl-wrap { max-height: none; }
+.ns-nodes tr.ns-data > td { background: color-mix(in srgb, var(--chart-info) 6%, transparent); }
+.ns-shards-sub { font-size: 11.5px; margin: -4px 0 6px; }
+.ns-itbl td.num { white-space: nowrap; }
+.ns-more td { text-align: center; }
+/* The one ↻ for the page, in the top bar (app.js renderTopbar `barTools`): the age, ↻, the interval. */
 .ov-refresh { display: inline-flex; align-items: stretch; flex: none; }
 .ov-refresh .btn { height: 28px; padding: 0 9px; border-radius: var(--radius-sm) 0 0 var(--radius-sm); font-size: 14px; line-height: 1; }
 .ov-refresh select { height: 28px; padding: 0 4px 0 6px; font-size: 11.5px; border: 1px solid var(--border-strong); border-left: 0; border-radius: 0 var(--radius-sm) var(--radius-sm) 0; background: var(--surface-1); color: var(--text-primary); }
-.ov-board { flex: 1 1 auto; min-height: 0; display: grid; grid-template-rows: auto auto auto auto minmax(0, 1fr); gap: 8px; }
-.ov-row { display: grid; gap: 8px; min-width: 0; }
-.ov-top, .ov-rates { grid-template-columns: 2fr 1fr 1fr; }
-.ov-gauges { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-.ov-lifecycle { grid-template-columns: 1fr 1fr; }
-.ov-bottom { grid-template-columns: 1fr 1fr; min-height: 0; }
-.ov-card { min-width: 0; box-shadow: none; }
-.dense .ov-card { padding: 10px 14px; }
-.ov-fact-t { font-size: 14px; font-weight: 700; display: block; }
-.ov-fact { display: flex; flex-direction: column; gap: 3px; font-size: 13px; }
-.ov-fact-s { font-size: 12px; }
-/* the cluster card: the name block at the left, the pill and the placed line at the right */
-.ov-head { display: flex; gap: 12px; align-items: flex-start; }
-.ov-head-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.ov-name { margin: 0; font-size: 22px; font-weight: 700; line-height: 1.15; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ov-meta { color: var(--text-muted); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ov-version { margin-top: 4px; font-size: 14px; }
-.ov-url { font-size: 12px; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ov-uuid { font-size: 11px; color: var(--text-muted); }
-.ov-head-side { flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; max-width: 48%; }
-/* the corner: the alerts badge (a link) left of the health pill */
-.ov-head-pills { display: flex; align-items: center; gap: 8px; }
-.dense .pill.ov-health { font-size: 13.5px; padding: 3px 12px; }
-.dense .pill.ov-alerts { font-size: 12px; padding: 2px 9px; font-weight: 600; text-decoration: none; cursor: pointer; }
-a.pill.ov-alerts:hover { filter: brightness(.95); }
-.ov-placed { font-size: 12px; text-align: right; line-height: 1.35; }
-/* the gauges: text at the left, the ring at the right */
-.ov-gauge { display: flex; align-items: center; gap: 12px; }
-.ov-gauge-text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.ov-gauge-k { font-size: 12px; }
-.ov-gauge-node { font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ov-gauge-c { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ov-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; vertical-align: 0; }
-.ring-gauge { position: relative; flex: none; display: grid; place-items: center; }
-.ring-gauge > svg { display: block; grid-area: 1 / 1; }
-.ring-gauge > .ring-centre { grid-area: 1 / 1; font-weight: 700; font-size: 17px; font-variant-numeric: tabular-nums; }
-.ov-spacer { flex: 1 1 auto; }
-.ov-link { font-size: 12px; white-space: nowrap; }
-/* the rates, and the Devices & log delay card in their row */
-.ov-rate { display: flex; flex-direction: column; gap: 2px; }
-.ov-ld-line { font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ov-ld-line b { font-variant-numeric: tabular-nums; }
-.ov-rate-v > b { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; }
-/* the long-running searches under Search: the pill, each query (one line, the rest on hover), its time, the Tasks link */
-.ov-long { display: flex; align-items: center; gap: 8px; margin-top: 2px; font-size: 12px; min-width: 0; }
-.dense .pill.ov-long-pill { font-size: 11px; padding: 0 7px; font-weight: 600; flex: none; }
-.ov-long-q { min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); font-size: 11.5px; }
-.ov-long-t { flex: none; font-variant-numeric: tabular-nums; }
-/* SLM and ILM: a heading line and one status line */
-.ov-lc { display: flex; flex-direction: column; gap: 4px; }
-.ov-lc-h { display: flex; align-items: center; gap: 10px; min-width: 0; }
-.ov-lc-h .ov-fact-t { display: inline; }
-.ov-lc-note { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ov-lc-line { font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ov-lc-line .q { font-weight: 600; }
-.ov-lc-line .q .qdot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 5px; vertical-align: 1px; background: currentColor; }
-/* the two panels: a head (the order on hover) and a scroll box that takes the rest */
-.ov-panel { display: flex; flex-direction: column; min-height: 0; }
-.dense .ov-card.ov-panel { padding: 0; }
-.ov-panel-h { display: flex; align-items: center; gap: 10px; padding: 8px 14px 4px; flex: none; }
-.ov-panel-h h2 { margin: 0; font-size: 14px; font-weight: 700; }
-.ov-panel-s { overflow: auto; min-height: 0; flex: 1 1 auto; padding: 0 6px 4px; }
-.ov-tbl th { position: sticky; top: 0; }
-.dense .ov-tbl th { padding: 6px 10px; font-size: 11px; }
-.dense .ov-tbl td { height: 36px; padding: 0 10px; font-size: 12.5px; }
-.ov-tbl td:first-child, .ov-tbl th:first-child { padding-left: 12px; }
-.ov-tbl th.ov-bar-th { width: 120px; }
-.ov-node-name { white-space: nowrap; }
-.ov-ip { white-space: nowrap; color: var(--text-secondary); }
-.ov-master { margin-left: 6px; background: var(--accent); color: var(--on-accent); border-radius: 4px; padding: 1px 6px; font-size: 11px; font-weight: 600; }
-.ov-idx-name { max-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* The Nodes card, a little more compact (0.3.77): 28 px rows, a smaller head, narrower bars; every column kept */
-.ov-panel[data-card="nodes-table"] .ov-panel-h { padding: 5px 12px 2px; }
-.ov-panel[data-card="nodes-table"] .ov-panel-h h2 { font-size: 13px; }
-.dense .ov-panel[data-card="nodes-table"] .ov-tbl th { padding: 4px 8px; font-size: 10.5px; }
-.dense .ov-panel[data-card="nodes-table"] .ov-tbl td { height: 28px; padding: 0 8px; font-size: 12px; }
-.ov-panel[data-card="nodes-table"] .ov-tbl td:first-child, .ov-panel[data-card="nodes-table"] .ov-tbl th:first-child { padding-left: 10px; }
-.ov-panel[data-card="nodes-table"] .ov-tbl th.ov-bar-th { width: 92px; }
-.ov-panel[data-card="nodes-table"] .use-bar { min-width: 72px; gap: 4px; }
-.ov-panel[data-card="nodes-table"] .use-bar > .bar-mini { flex: 1 1 40px; min-width: 28px; max-width: 56px; height: 5px; }
-.ov-panel[data-card="nodes-table"] .use-num { min-width: 30px; font-size: 11px; }
-.ov-panel[data-card="nodes-table"] .ov-master { margin-left: 5px; padding: 0 5px; font-size: 10px; line-height: 15px; }
-.ov-panel[data-card="nodes-table"] .ov-node-name .mono, .ov-panel[data-card="nodes-table"] .ov-ip { font-size: 11.5px; }
-.ov-tbl td.num { white-space: nowrap; }
+.ns-refresh { align-items: center; gap: 0; margin-right: 8px; }
+.ns-refresh .ns-age { font-size: 11.5px; margin-right: 8px; white-space: nowrap; }
 /* The board is one screen from 1280 px up. Narrower, it stacks and the page scrolls. */
 @media (max-width: 1279px) {
   html.ov-fit, html.ov-fit body { height: auto; overflow: auto; }
   html.ov-fit .app { height: auto; min-height: 100vh; }
-  .ov-board { display: flex; flex-direction: column; }
-  .ov-top, .ov-rates { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .ov-top > .ov-head, .ov-rates > :first-child { grid-column: 1 / -1; }
-  .ov-gauges { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .ov-lifecycle, .ov-bottom { grid-template-columns: 1fr; }
-  .ov-panel-s { max-height: 50vh; }
+  .ns-board { display: flex; flex-direction: column; }
+  .ns-r1, .ns-r3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ns-r1 > .ns-head { grid-column: 1 / -1; }
+  .ns-panel-body { max-height: 70vh; }
 }
+@media (max-width: 640px) {
+  .ns-r1, .ns-r3 { grid-template-columns: minmax(0, 1fr); }
+  .ns-refresh .ns-age { display: none; }
+  .ns-compact .ns-pressure { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+/* ------------------------------ Clusters: the hover view ------------------------------ */
+/* A row's details float just under it (pages/overview.js; board 3B, 0.3.107), over the rows below:
+   the list never moves. Fixed to the window, so a redraw of the list never removes it; at most as
+   tall as the room it has, scrolling inside. */
+.cl-hover { position: fixed; z-index: 60; overflow: auto; overscroll-behavior: contain; background: var(--surface-1); border: 1px solid var(--border-strong);
+  border-radius: var(--radius); box-shadow: 0 10px 28px rgba(0, 0, 0, .18); padding: 8px 10px 10px; }
+.cl-hover.pinned { border-color: var(--accent); }
+.cl-hover:focus { outline: none; }
+.cl-hover:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cl-hv-body { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.cl-hv-h { display: flex; align-items: center; gap: 8px; min-height: 26px; }
+.cl-hv-name { font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.cl-hv-age { font-size: 11.5px; white-space: nowrap; }
+.cl-hv-sp { flex: 1 1 auto; }
+.cl-hv-pin[aria-pressed="true"] { color: var(--accent); font-weight: 650; }
+/* The four boxes, two by two; content never spills out of a box. */
+.cl-hover .cl-strip { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.cl-hover .cl-box { height: 34px; min-width: 0; overflow: hidden; }
+.cl-hover .cl-box-v { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cl-hover .cl-box-v > * { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cl-hover .cl-cards { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; }
+.cl-hover .cl-sec .table-wrap, .cl-hover .cl-sec .tbl-wrap { max-height: none; }
+.cl-hover .use-bar { min-width: 0; gap: 4px; }
+.cl-hover .use-bar > .bar-mini { flex: 1 1 40px; min-width: 22px; max-width: 56px; }
+tr.cl-row.open > td { background: var(--accent-soft); }
+@media (max-width: 900px) { .cl-hover .cl-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* ------------------------------ Reports › Overview: Daily volume ring ------------------------------ */
+/* Every cluster its own slice (reports/overview.js; board 4, 0.3.107). */
+.rp-dvw { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.rp-dv-total { font-size: 12px; color: var(--text-secondary); }
+.rp-dv { width: 100%; height: auto; max-height: 340px; display: block; }
+.rp-dv .rp-dv-hit { cursor: pointer; outline: none; }
+.rp-dv .rp-dv-hit:focus-visible { stroke: var(--accent); stroke-width: 2; }
+.rp-dv-big { font-size: 18px; font-weight: 700; fill: var(--text-primary); }
+.rp-dv-small { font-size: 12px; fill: var(--text-muted); }
+.rp-dv-name { font-size: 12px; font-weight: 650; fill: var(--text-primary); }
+.rp-dv-fig { font-size: 11px; fill: var(--text-muted); }
+.rp-dv-notes { font-size: 11.5px; display: grid; gap: 2px; }
+.rp-dv-seg button { font-size: 11.5px; }
+.rp-dv-phone { display: none; }
+.rp-dv-plist { display: grid; gap: 2px; }
+.rp-dv-prow { display: grid; grid-template-columns: 34px 10px minmax(0, 1fr) auto 44px; gap: 6px; align-items: center; min-height: 28px; font-size: 12.5px; }
+.rp-dv-prow i { width: 10px; height: 10px; border-radius: 2px; }
+.rp-dv-pn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rp-dv-pv, .rp-dv-ps { text-align: right; font-variant-numeric: tabular-nums; }
+.rp-dv-find { width: 100%; height: 30px; box-sizing: border-box; margin-bottom: 4px; }
+.rp-dv-pmore { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 4px; font-size: 11.5px; }
+@media (max-width: 640px) {
+  .rp-dv .rp-dv-leads { display: none; }
+  .rp-dv-phone { display: block; }
+}
+/* Top 10 changes in the 7-day average. */
+.rp-chw { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.rp-ch-list { display: grid; gap: 0; }
+.rp-ch { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(40px, 1fr) 64px 92px 52px; gap: 8px; align-items: center; min-height: 28px; font-size: 12.5px; }
+.rp-ch-h { min-height: 22px; font-size: 11.5px; color: var(--text-secondary); }
+.rp-ch .n { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.rp-ch-n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rp-ch-bar { display: block; height: 8px; border-radius: 4px; background: var(--surface-2); overflow: hidden; }
+.rp-ch-bar i { display: block; height: 8px; }
+.rp-ch-nr, .rp-ch-days { font-size: 11.5px; }
+.rp-ch-left { font-family: inherit; font-size: 11px; }
+.rp-ch-days { margin-bottom: 4px; }
+/* A cluster drawn from an older record because the last read failed (unknown is not zero, and old is not now). */
+.rp-stale { font-size: 11.5px; color: var(--warning-ink); }
+.rp-ch-x { font-size: 15px; line-height: 1; padding: 0 4px; }
 
 /* ------------------------- Indices › Documents (ui/documents-view.js) ------------------------- */
 /* Compact (32 px rows), existing tokens only. One row of controls, then fields | table | document. */

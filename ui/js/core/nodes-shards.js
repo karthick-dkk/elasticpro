@@ -10,28 +10,12 @@
  */
 
 import { parseRetention } from './volume.js';
+import { HEAP_HIGH_PERCENT, heapOverHigh } from './alert-rules.js';
 
 /* --------------------------------- shards --------------------------------- */
 
-/** The states in which a shard is assigned but not settled. */
-const MOVING = new Set(['RELOCATING', 'INITIALIZING']);
-
-/**
- * One population divided. `rows` are normalised shards (state upper-case); the counts add up
- * to `total` only when every state is one of the three — a shard in some other state is in
- * the total and in none of the parts, which is what the bar then shows as a gap.
- */
-export function shardSplit(rows) {
-  const out = { started: 0, moving: 0, unassigned: 0, total: 0 };
-  for (const x of rows || []) {
-    const st = String(x.state || '').toUpperCase();
-    out.total++;
-    if (st === 'STARTED') out.started++;
-    else if (MOVING.has(st)) out.moving++;
-    else if (st === 'UNASSIGNED') out.unassigned++;
-  }
-  return out;
-}
+// The shard split (assigned / moving / unassigned) is core/cluster-detail.js shardAllocation, from
+// cluster health: one definition for every card. The listing below gives only the detail.
 
 /**
  * The unassigned shards by the reason Elasticsearch recorded (`unassigned.reason`), most
@@ -139,8 +123,14 @@ export function visibleShards(rows, showHidden, indexFilter) {
  * Elasticsearch's own watermarks and is what RAM, CPU and load are read against too, there
  * being no Elasticsearch-defined line for those.
  */
+/**
+ * The ONE definition of a node's usage levels (0.3.107: the Clusters hover view's node table had a
+ * second one, NODE_LOAD_LEVELS, that disagreed — heap red at 90, disk amber at 85). Every node
+ * table reads these through common.js usageBar. Heap turns red at the High alert's line
+ * (alert-rules.js HEAP_HIGH_PERCENT), so a cell and the alert it raises agree.
+ */
 export const USAGE_THRESHOLDS = Object.freeze({
-  heap: Object.freeze({ warn: 75, crit: 85 }),
+  heap: Object.freeze({ warn: 75, crit: HEAP_HIGH_PERCENT }),
   disk: Object.freeze({ warn: 80, crit: 90 }),
 });
 
@@ -152,7 +142,9 @@ export function usageLevel(p, kind = 'disk') {
   const n = blank(p) ? NaN : Number(p);
   if (!Number.isFinite(n)) return null;
   const t = USAGE_THRESHOLDS[kind] || USAGE_THRESHOLDS.disk;
-  return n >= t.crit ? 'crit' : n >= t.warn ? 'warn' : 'ok';
+  // Heap: red exactly where the High alert counts a reading (alert-rules.js heapOverHigh: over 85 %, not at it).
+  const crit = kind === 'heap' ? heapOverHigh(n) : n >= t.crit;
+  return crit ? 'crit' : n >= t.warn ? 'warn' : 'ok';
 }
 
 /**

@@ -12,6 +12,7 @@ import { diskLevel, DISK_HYSTERESIS } from '../core/alert-tuning.js';
 import { unreachableReason } from '../core/alert-groups.js';
 import { levelRank, countLevels } from '../core/alert-levels.js';
 import { bytes } from '../lib/fmt.js';
+import { shardAllocation } from '../core/cluster-detail.js';
 
 export const HEALTH_WORD = { green: 'Health green', yellow: 'Health yellow', red: 'Health red', unreachable: 'Not answering', loading: 'No data' };
 /**
@@ -74,7 +75,9 @@ export function clusterStatus(c, d, { alerts = [], nodes = null, client = null, 
   const read = st !== 'unreachable' && st !== 'loading';
   const fullest = read ? fullestOf(d) : null;
   const left = nodes && Array.isArray(nodes.left) ? nodes.left : [];
-  const unassigned = d && d.health && Number.isFinite(d.health.unassigned_shards) ? d.health.unassigned_shards : null;
+  // The one shard split (core/cluster-detail.js shardAllocation), as every card reads it.
+  const alloc = shardAllocation(d && d.health);
+  const unassigned = alloc ? alloc.unassigned : null;
   const problems = [];
   for (const m of alerts) {
     if (m.level !== 'critical' && m.level !== 'high') continue;

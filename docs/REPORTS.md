@@ -59,7 +59,7 @@ disagree, this file wins and the difference is a bug in one of them: fix it.
   Capacity and Measure are fleet-wide (one row per cluster), Daily & monthly and Volume by host
   are one cluster: the one in the top bar's chooser, and only that one (since 0.3.83 there is
   no second picker on these sections; the chooser offers no "All clusters" there and opens on
-  the cluster last chosen, else the first, as Clusters › Overview does — `singleCluster` in
+  the cluster last chosen, else the first, as Nodes & shards does — `singleCluster` in
   `ui/js/pages/reports.js`). Overview's *Daily ›* on a row chooses that cluster.
 
 ### Overview (board 1)
@@ -73,11 +73,31 @@ disagree, this file wins and the difference is a bug in one of them: fix it.
   has no day count; a month short of days says "46 of 115 cluster-days measured"; a day that is
   not final is counted beside the figure. A row's 7-day average and month over fewer days say
   "3/7 d". The CSV and xlsx end with *Yesterday final*, *7-day avg days measured*, *Month days
-  measured* and *Not measured because*. A bar of Daily volume says how many clusters it covers.
-- Two cards: *Daily volume* (stacked bars, 30 days, top 5 clusters + the rest) and *How long
-  the free disk lasts* (`DISK_LASTS_BASIS`: free data-node disk ÷ event_logsize per day, 7-day
-  average, replicas not counted; red < 2 weeks, amber < 6
-  weeks, green, grey = not measured).
+  measured* and *Not measured because*.
+- Two cards (0.3.107, board 4). **Daily volume** is a ring of event_logsize over the period
+  chosen (7 d / 30 d / Month, 30 d by default): every cluster is its own slice — no "N others" —
+  coloured by the cluster (a hash of its id over the series colours), never by its rank, so a
+  cluster keeps its colour from one day to the next. The eight largest are named on leader lines;
+  every slice names itself on hover or focus (size, share, rank, days measured, days not final). A
+  cluster with no daily record in the period is named under the ring as "no daily record", and one
+  whose record could not be read is named apart with the error; neither is drawn as a zero slice.
+  The period's figure is `periodVolume` (`core/volume-daily.js`), a sum: the Month slice is the By
+  cluster table's *Month so far* (`eventMonthSoFar`); the 7 d slice is the total of the 7 days whose
+  mean is the table's *7-day avg* (`eventWindow`), so it is not the same figure as that column; the
+  30 d slice has no column in the table. On a phone the ring is followed by a short list (the eight largest, *Find a
+  cluster*, *Show all N clusters*). **Top 10 changes in the 7-day average** (`avgChange` /
+  `topChanges`): the newest 7 complete days (measured and final) against the 7 complete days
+  before them, found in the last 28 finished days; a day not measured or not final (often
+  yesterday) is left out and named, never counted as 0. A line over the list says which days are
+  compared; when clusters compare different days, a row that left days out says "N days left out" (its
+  tooltip names them). When the 14 newest finished
+  days are all complete its "7 complete days avg" equals By cluster's *7-day avg*; with a day not
+  final they differ, and the column's name and tooltip say which days it averages. Per cluster the bar, the 7-day average, the change per day in GB (▲ more,
+  ▼ less) and the change in %; ranked by the size of the change in GB/day, the ten largest shown,
+  ⤢ for all. A cluster with fewer than 14 complete days in the 28 is not ranked and is named under
+  the list with its count ("x (9 of 14)"; past eight names, "and N more", all in the tooltip); a
+  cluster whose record could not be read is named apart, with the error in the tooltip. How long the free disk lasts
+  (`DISK_LASTS_BASIS`) is the By cluster table's *Disk lasts* column and the Capacity section.
 - *By cluster* table: Cluster, Type (CI/DI/On-Prem), Yesterday, 7-day avg, vs avg, Month so
   far, Data-node disk used, Disk lasts, Live retention (fits / short by / not set), Backups,
   link to Daily. Columns menu (below) and Export CSV.
