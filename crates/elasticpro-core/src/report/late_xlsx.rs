@@ -253,7 +253,9 @@ pub fn trend(answer: &Value, b: &Built<'_>) -> Result<Vec<u8>, String> {
         let pct = |k: &str| match c[k]["pct"].as_f64() { Some(p) => Cell::Styled(p, Fmt::OneDec), None => Cell::text("no data") };
         // Today's devices not read yet within the answer's time: pending, never 0.
         let devices = c["devices"].as_f64().map(Cell::Int).unwrap_or_else(|| Cell::text("pending"));
-        table.push(vec![Cell::text(c["name"].as_str().unwrap_or("")), devices, pct("h2"), pct("h6"), pct("h12"),
+        let name = c["name"].as_str().unwrap_or("");
+        let name = if c["coverage"] == "partly" { format!("{name} (partly measured today: {})", c["runs"].as_str().unwrap_or("some tries failed")) } else { name.to_string() };
+        table.push(vec![Cell::text(name), devices, pct("h2"), pct("h6"), pct("h12"),
                         pct("today"), pct("week"), Cell::text(c["trend"].as_str().unwrap_or("—"))]);
     }
     let about = vec![
@@ -374,9 +376,11 @@ mod tests {
     fn the_trend_book_says_pending_for_devices_not_read_yet() {
         let answer = json!({ "days": 8, "levelsText": "Delay from 30 min, Critical over 60 min (every cluster in the report)",
             "series": { "step": "day", "points": [], "clusters": [] },
-            "table": [{ "name": "slow", "devices": null, "h2": null, "h6": null, "h12": null, "today": null, "week": null, "trend": null }] });
+            "table": [{ "name": "slow", "devices": null, "h2": null, "h6": null, "h12": null, "today": null, "week": null, "trend": null },
+                      { "name": "flaky", "devices": 4, "coverage": "partly", "runs": "measured in 3 of 24 runs", "h2": null, "h6": null, "h12": null, "today": null, "week": null, "trend": null }] });
         let book = open(&trend(&answer, &built(false, "Every cluster you see: slow.", None)).unwrap());
         assert_eq!(book[1].1[1][1], "pending");
+        assert_eq!(book[1].1[2][0], "flaky (partly measured today: measured in 3 of 24 runs)");
         let about: Vec<String> = book[2].1.iter().map(|r| r.join(" ")).collect();
         assert!(about.iter().any(|l| l.contains("pending") && l.contains("not read yet")), "{about:?}");
     }

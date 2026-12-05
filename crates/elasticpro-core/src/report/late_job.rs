@@ -556,13 +556,16 @@ fn trend_row(st: &Store, c: &LdCluster, now: i64, budget: &mut Budget) -> (Value
     let yesterday = today - Duration::days(1);
     let td = late_io::load(st, &c.id, today, c.levels, now, true, budget);
     // Today's coverage, by the one definition (`late::coverage`): a cluster whose tries fail is
-    // "partly measured", never shown as a clean figure.
-    let (lines, runs) = td.as_ref().map_or((0, 0), |d| (d.digest.lines, d.digest.runs));
-    let (from, to) = late::day_bounds(today);
-    let tries = st.read_tries(&c.id, from, to);
-    let failed = tries.iter().filter(|t| !t.1).count() as u64;
-    let cov = late::coverage(lines, tries.len() as u64, failed);
-    let runs_today = late::runs_text(runs, tries.len() as u64, failed);
+    // "partly measured", never shown as a clean figure. Not read yet (pending): unknown, null.
+    let (cov, runs_today) = match td.as_ref() {
+        Some(d) => {
+            let (from, to) = late::day_bounds(today);
+            let tries = st.read_tries(&c.id, from, to);
+            let failed = tries.iter().filter(|t| !t.1).count() as u64;
+            (Some(late::coverage(d.digest.lines, tries.len() as u64, failed)), Some(late::runs_text(d.digest.runs, tries.len() as u64, failed)))
+        }
+        None => (None, None),
+    };
     let t = td.and_then(|d| d.masks);
     let y = late_io::load(st, &c.id, yesterday, c.levels, now, true, budget).and_then(|d| d.masks);
     let window = |n: u32| -> Option<Count> {

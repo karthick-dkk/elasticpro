@@ -2106,6 +2106,16 @@ mod tests {
         let late: Vec<_> = d.late.iter().map(|a| (a.device.as_str(), a.late, a.sum, a.other_tz)).collect();
         assert_eq!(late, [("slow", 1, 40.0, false)], "the ten on-time devices are not late at 330");
         assert_eq!(d.measured, 11);
+        // A device in another zone on time there (Singapore, +08:00 on IST): Live says "other time
+        // zone", not late; the reports list it by its raw gap when that is at or over the delay
+        // line (late::late_minutes, "raw only for other_tz") — 481 raw minutes here.
+        t.apply(NOW + 8 * H, ist(NOW + 8 * H, &[("sg", 150.0)]), &l, 2 * H);
+        let a6 = t.apply(NOW + 10 * H, ist(NOW + 10 * H, &[("sg", 151.0)]), &l, 2 * H);
+        let sg = a6.rows.iter().find(|x| x.device == "sg").unwrap();
+        assert_eq!((sg.state, sg.delay_minutes), (State::OtherTz, Some(1.0)));
+        let d = digest_of(NOW + 10 * H, &a6.rows);
+        let late: Vec<_> = d.late.iter().map(|a| (a.device.as_str(), a.sum, a.other_tz)).collect();
+        assert_eq!(late, [("sg", 481.0, true)], "listed late by its raw gap, marked as another zone");
 
         // A UTC cluster, an India device 45 min late (raw −285): 45 late; a device on time in its
         // own zone (raw −345, other zone) is measured and never late by a negative gap.
