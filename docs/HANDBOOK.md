@@ -870,7 +870,10 @@ belong to the cluster they were asked of and are dropped on another.
 decimal, then ">99.9 %" and "<0.1 %".
 
 **Query pressure** (`core/node-rates.js`): a counter that reset, a section not reported, a reading
-over six minutes old or two readings from different nodes is *not measured*, never "No pressure".
+over six minutes old (or the core's minimum gap and a minute, when that is longer) or two readings
+from different nodes is *not measured*, never "No pressure". A reading is stamped with when the
+cluster gave it (`takeReading`): the core's cached copy of a reading inside its minimum gap is not a
+second reading, and the second is asked only once the gap is over (`nextReadingAt`).
 
 **Log delay** (`core/logdelay-report.js`): *No delay* = on time + silent + can't measure, always with
 its split (`noDelayOf`, LOGDELAY.md "Levels"); a clock ahead is can't measure, never on time. A
@@ -1686,6 +1689,7 @@ the *Clusters* section removes overlays the backup does not hold, like everythin
 |---|---|---|
 | `ZABBIX_CLUSTER_SAVE {hostId, set?: {field: value}, reset?: [field]}` | operator | `{ok, clusterId, hostId, overridden: [field], cluster: <the ZABBIX_CLUSTERS row after the change>}` — applied at once from the last sync's reading, without asking Zabbix. Refusals: `url_from_zabbix` (`url`, `host`, `port`, `scheme`…), `credential` (`username`, `password`, `apiKey`, `bearer`…: `CREDENTIAL_SET`), `cluster_type` (`type`, `ulm`, `slm`: `CLUSTER_META_SET`), `unknown_field`, `bad_request` (a value out of range; an empty value — reset instead), `unknown_jump`, `name_taken`, `credential_destination` and `tls_insecure` (below admin), `forbidden`, `not_found` (no such host in the last sync), `bad_message`. Audit line `zabbix cluster edited in ElasticPro` with `user`, `cluster`, `host`, `set` (field names), `reset`. |
 | `ZABBIX_CLUSTERS` (row fields) | guest | Effective `name`, `via`, `tls`, `enabled`, `tags`, `note`, `liveRetention`, `snapshotRetention`, `backupCapacity`, `volume*`, `logTimeZone` (null when not set — never a guess); `overridden: [field]`, `zabbixValues: {name, via, tags}`, `overriddenBy`, `overriddenAt`, `ownCredential`, `ownCredentialMoved`, `credentialIsOwn` (its credential is its own — Zabbix's per-cluster or ElasticPro's — so its route is an admin's). |
+| `ZABBIX_CLUSTERS` (sync state, 0.3.109) | guest | `listFailed` (the last sync failed) and `neverRead` (no sync has worked since the start, so no Zabbix cluster is listed; the list is kept in memory only and is empty after a restart until a sync works). `error` (Zabbix's words) only for an administrator; anyone else gets `null`. Clusters and Config › Zabbix show a notice from these: the detail and the fix for an admin, a plain notice for everyone else. |
 
 ## Plan templates — the message contract
 

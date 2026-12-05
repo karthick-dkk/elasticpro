@@ -294,13 +294,23 @@ export function mayReindex(caller) {
 export const istTime = (ms) => new Date(ms + IST_OFFSET_MS).toISOString().slice(11, 16);
 
 /** A kept report's mail, in words (late_job.rs `MailState`). */
+/**
+ * The clusters a built report covers that are not in the cluster list now (LOGDELAY_REPORT_LIST
+ * `notListed`, 0.3.109), in words: "1 cluster not in the cluster list now: zbx-a".
+ */
+export function notListedText(ids) {
+  const n = (ids || []).length;
+  return n ? `${n} cluster${n === 1 ? '' : 's'} not in the cluster list now: ${ids.join(', ')}` : '';
+}
+
 export function mailText(m) {
   if (!m) return '';
   switch (m.status) {
     case 'sent': return `mailed to ${m.to}`;
     case 'off': return `not mailed: ${m.error || 'its mailed schedule is off'}`;
     // A try given back (late_job.rs: the send-once marker could not be written): why, and when again.
-    case 'pending': if (m.error) return `mail not tried: ${m.error}${m.nextAt ? ` — tried again at ${istTime(m.nextAt)} IST` : ''}`; return 'mail pending';
+    // `notTried`: tries in a row given back so (0.3.109) — each waits longer, up to two hours.
+    case 'pending': if (m.error) return `mail not tried${m.notTried > 1 ? ` (${m.notTried} times in a row)` : ''}: ${m.error}${m.nextAt ? ` — tried again at ${istTime(m.nextAt)} IST` : ''}`; return 'mail pending';
     case 'sending': return 'mail pending';
     case 'failed': return m.nextAt ? `mail failed (try ${m.attempts}): ${m.error || ''} — tried again at ${istTime(m.nextAt)} IST` : `mail failed: ${m.error || ''}`;
     default: return '';

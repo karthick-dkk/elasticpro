@@ -2284,7 +2284,9 @@ function zabbixCard() {
       h('span.sub', `${n} host${n === 1 ? '' : 's'} carry the cluster template${zbx.lastSync ? ` · synced ${ago(zbx.lastSync * 1000)}` : ''}${(zbx.templates || []).length ? ` · ${templatesRead(zbx.templates)}` : ''}`),
       h('div', { style: { marginLeft: 'auto' } },
         h('input', { type: 'search', placeholder: 'Filter hosts', 'aria-label': 'Filter hosts', value: zhFilter, oninput: (e) => { zhFilter = e.target.value; apply(); } }))),
-    zbx.error ? h('div.banner.err', { style: { margin: '10px 14px 0' } }, h('div', h('div.ttl', 'Last sync failed'), h('div', zbx.error), h('div.muted', 'Showing the list from the last sync that worked.'))) : null,
+    // 0.3.109: the words the Clusters page uses (config.js zabbixListText). "Showing the list from the
+    // last sync that worked" was false after a restart: the server keeps that list only while it runs.
+    (() => { const t = cfg.zabbixListText(cfg.zabbixListProblem(zbx)); return t ? h('div.banner.err', { style: { margin: '10px 14px 0' }, dataset: { zbx: 'failed' } }, h('div', h('div.ttl', `Last sync failed — ${t.title.toLowerCase()}`), h('div', t.body))) : null; })(),
     !zbx.vault ? h('div.banner.warn', { style: { margin: '10px 14px 0' } }, 'Vault is not configured on this server, so passwords held as Vault macros cannot be read.') : null,
     pending.length ? h('div.banner.warn', { style: { margin: '10px 14px 0' } }, h('div', h('div.ttl', 'Waiting for a working password'),
       h('div', `${pending.map((p) => p.name).join(', ')} ${pending.length === 1 ? 'is' : 'are'} not used yet: the password could not be read. `

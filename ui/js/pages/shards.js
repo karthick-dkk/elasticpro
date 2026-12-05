@@ -32,8 +32,8 @@ import { tableSort } from '../lib/table-sort.js';
 import { nodeCache, objId } from '../lib/keyed.js';
 import { bytes, num, compact, pct, sharePct, ago, dur, dt } from '../lib/fmt.js';
 import { state, clusters, client, refreshAll, fetchIndices, fetchShards, fetchedAt, healthState, openAlertsNow,
-         datasetFreshness, askForPage, fleetPolicy, setDangling, danglingFor, bus } from '../core/state.js';
-import { pauseFor, GAP } from '../core/policy.js';
+         datasetFreshness, askForPage, fleetPolicy, minGapMs, setDangling, danglingFor, bus } from '../core/state.js';
+import { pauseFor } from '../core/policy.js';
 import { freshnessText } from '../lib/freshness.js';
 import { card, table, empty, pill, edgeTile, connectionBanner, usageBar, HEAP_TITLE } from './common.js';
 import { navigateTo, canOpenPage } from '../core/intent.js';
@@ -46,8 +46,8 @@ import { splitGauge, ringGauge, STATUS } from '../lib/charts.js';
 import { takeFocus, revealFocus } from '../core/focus.js';
 import { visibleShards, loadPercent, coresByNode, queueSizes,
          unassignedByReason, allocationSetting, ALLOCATION_VALUES, ALLOCATION_MEANING,
-         diskRing, danglingAnswer, danglingProblem, tickDelay, tickDue } from '../core/nodes-shards.js';
-import { nodeRates, pressureState, recordReading, readingCount, PERPETUAL } from '../core/node-rates.js';
+         diskRing, danglingAnswer, danglingProblem, tickDelay, tickMovedTo } from '../core/nodes-shards.js';
+import { nodeRates, pressureState, takeReading, readingCount, latestReadingAt, nextReadingAt, PERPETUAL } from '../core/node-rates.js';
 import { explainInWords, explainBody } from '../core/shard-fixes.js';
 import { withFreshReads } from '../core/es.js';
 import { nodeFreeBytes, isDataNode } from '../core/cluster-boxes.js';
@@ -352,43 +352,37 @@ function stopTimers() {
   if (ageTimer) clearInterval(ageTimer);
   tickTimer = null; ageTimer = null; refreshing = false;
 }
+/** The core's minimum gap (Config › Requests), one definition: core/state.js minGapMs. */
+const gapMs = () => minGapMs(fleetPolicy());
 /**
- * The core's minimum gap between two reads of the same thing, as it runs (FLEET_STATE `minGapSec`,
- * Config › Requests). It holds a page's own reads too, so when the policy is not known yet the
- * shipped default is assumed, never none.
+ * The newest of the readings a tick renews besides the health (they land after it), and the
+ * newest rate reading (core/node-rates.js, stamped with when the cluster gave it).
  */
-function gapMs() {
-  const p = fleetPolicy();
-  const s = Number(p && p.minGapSec);
-  return (Number.isFinite(s) && s > 0 ? s : GAP.def) * 1000;
-}
-/** The newest of the readings a tick renews besides the health (they land after it). */
 const PAGE_READS = ['health', 'nodes', 'shards', 'indices'];
-const lastReadAt = (c) => (c ? Math.max(0, ...PAGE_READS.map((k) => datasetFreshness(c.id, k).ts || 0)) : 0);
+const lastReadAt = (c) => (c ? Math.max(0, latestReadingAt(c.id), ...PAGE_READS.map((k) => datasetFreshness(c.id, k).ts || 0)) : 0);
+/** When the tick goes, and when it was first set for (`schedule`): a late reading moves it at most one interval past that. */
 let tickAt = 0;
+let tickFirst = 0;
 function schedule() {
   if (tickTimer) clearTimeout(tickTimer);
   const c = pick();
   const ms = tickDelay((every || REFRESH_DEFAULT) * 1000, figuresAt(c), Date.now(), gapMs(), lastReadAt(c));
-  tickAt = Date.now() + ms;
+  tickAt = tickFirst = Date.now() + ms;
   tickTimer = setTimeout(tick, ms);
 }
 /**
- * A reading that landed after the tick was set (the nodes after the health, in the fleet): the
- * tick moves to past its gap too, or it would be handed that reading back. Only ever later, and
- * only by what the readings say — never pushed on by a push that brought nothing new.
+ * A reading that landed after the tick was set (the nodes after the health; a newer health from a
+ * background poll): the tick moves past that reading's gap, or it would be handed it back — and no
+ * further than one interval past when it was first set (core/nodes-shards.js tickMovedTo). A
+ * poller reading the health more often than the interval can no longer push it on for ever.
  */
 function rescheduleForLateReadings() {
   if (!tickTimer || refreshing) return;
-  const c = pick();
-  const due = tickDue((every || REFRESH_DEFAULT) * 1000, figuresAt(c), gapMs(), lastReadAt(c));
-  if (due === null || due <= tickAt + 500) return;
-  const ms = Math.min(Math.max(0, due - Date.now()), Math.max((every || REFRESH_DEFAULT) * 1000, gapMs()) + 3000);
+  const to = tickMovedTo(tickFirst, tickAt, (every || REFRESH_DEFAULT) * 1000, gapMs(), lastReadAt(pick()));
+  if (to === null) return;
   clearTimeout(tickTimer);
-  // The target is kept even when capped (a reading stamped ahead of this clock): the next push
-  // compares against it and does not move the tick again.
-  tickAt = due;
-  tickTimer = setTimeout(tick, ms);
+  tickAt = to;
+  tickTimer = setTimeout(tick, Math.max(0, to - Date.now()));
 }
 
 async function tick() {
@@ -513,9 +507,12 @@ async function loadCores(c) {
 
 /**
  * The Query pressure and Search readings (core/node-rates.js): one `_nodes/stats` reading per
- * refresh. Two readings make a measurement, so on opening the second is taken ten seconds after
- * the first; after that a reading comes with every refresh of the page (the ↻ and its interval).
- * A reading that failed is kept as the card's reason; nothing is shown as zero that was not measured.
+ * refresh, through takeReading (stamped with when the cluster gave it). Two readings make a
+ * measurement, so on opening the second is taken once the core would read the cluster again — its
+ * minimum gap after the first (60 s unless changed), never sooner than ten seconds: asked inside
+ * the gap, the core hands the first reading back, and a copy is no second reading (0.3.109). After
+ * that a reading comes with every refresh of the page (the ↻ and its interval). A reading that
+ * failed is kept as the card's reason; nothing is shown as zero that was not measured.
  */
 const RATES_SECOND_MS = 10000;
 const ratesIo = new Map();    // cluster id → { inflight, timer, error }
@@ -525,25 +522,35 @@ async function readRates(c) {
   ratesIo.set(c.id, e);
   if (!cl || e.inflight || typeof cl.nodesRates !== 'function') return;
   e.inflight = true;
-  try { recordReading(c.id, await cl.nodesRates(), Date.now()); e.error = null; }
+  try { await takeReading(c.id, cl); e.error = null; }
   catch (err) { if (!wasLeft(err)) e.error = err.message || String(err); }
   e.inflight = false;
   draw();
 }
-/** On opening: a reading now when there is none, and the second ten seconds later. */
+/** On opening: a reading now when there is none, and the second past the core's gap after it. */
 function firstRates(c) {
   const e = ratesIo.get(c.id);
   if (readingCount(c.id) >= 2 || (e && (e.inflight || e.timer))) return;
   const second = () => {
     const x = ratesIo.get(c.id);
-    if (!x || x.timer) return;
+    if (!x || x.timer || readingCount(c.id) !== 1) return;
     x.timer = setTimeout(() => {
       x.timer = null;
       // Only while this page is on screen, on the same cluster.
-      if (onScreen() && isReachable(c.id) && (pick() || {}).id === c.id && readingCount(c.id) < 2) readRates(c);
-    }, RATES_SECOND_MS);
+      // A read that failed is the card's reason; it is not asked again every ten seconds.
+      if (onScreen() && isReachable(c.id) && (pick() || {}).id === c.id && readingCount(c.id) < 2) readRates(c).then(() => { if (!x.error) second(); });
+    }, Math.max(RATES_SECOND_MS, nextReadingAt(c.id, gapMs()) - Date.now()));
   };
   if (readingCount(c.id) === 0) readRates(c).then(second); else second();
+}
+/**
+ * What the rate cards say before two readings exist, one definition for Query pressure and Search:
+ * with one held, the second comes once the core's minimum gap is over — say so, not "next poll".
+ */
+function measuringText(c) {
+  return readingCount(c.id) === 1
+    ? `measuring · the second reading comes after the server's ${Math.round(gapMs() / 1000)} s minimum gap (Config › Requests)`
+    : 'measuring · next poll';
 }
 
 /**
@@ -707,7 +714,7 @@ function block(c) {
     keptBox(`r2:${c.id}`, 'div.ns-r2', {}, [allocationCard(c, all, d), pressureCard(c),
       built.get(`flood:${c.id}`, `${objId(d.clusterSettings)}`, () => watermarkCard(c, d)), diskCard(c, d)]),
     keptBox(`r3:${c.id}`, 'div.ns-r3', {}, [
-      built.get(`search:${c.id}`, `${rateSig(rates, 'searchPerSec', 'indexPerSec', 'sinceMs', 'why')}|${objId(tasks)}|${(ratesIo.get(c.id) || {}).error || ''}`, () => searchCard(c, rates, tasks)),
+      built.get(`search:${c.id}`, `${rateSig(rates, 'searchPerSec', 'indexPerSec', 'sinceMs', 'why')}|${objId(tasks)}|${(ratesIo.get(c.id) || {}).error || ''}|${readingCount(c.id)}|${gapMs()}`, () => searchCard(c, rates, tasks)),
       built.get(`ld:${c.id}`, `${objId(ldRead.get(c.id))}|${Math.floor(Date.now() / 60000)}`, () => devicesCard(c, ldRead.get(c.id) || null)),
       built.get(`slm:${c.id}`, `${rev}|${objId(d.slm)}|${objId(d.slmStatus)}|${snapSig}|${objId(c)}|${objId(state.defaults)}|${objId(idx)}`, () => slmCardEl(c, d)),
       built.get(`ilm:${c.id}`, `${rev}|${objId(c)}|${objId(idx)}|${objId(state.defaults)}|${Math.floor(Date.now() / 3600000)}`, () => ilmCardEl(c, d, idx))]),
@@ -825,7 +832,7 @@ function searchCard(c, r, tasks) {
   const err = (ratesIo.get(c.id) || {}).error;
   if (!r.measured) {
     return smallCard('search', 'Search', pillEl, link, '–',
-      err ? `not measured: _nodes/stats could not be read (${err})` : r.why ? `not measured: ${r.why}` : 'measuring · next poll', { state: 'measuring' });
+      err ? `not measured: _nodes/stats could not be read (${err})` : r.why ? `not measured: ${r.why}` : measuringText(c), { state: 'measuring' });
   }
   return smallCard('search', 'Search', pillEl, link, `${rateText(r.searchPerSec)} queries/s`,
     `indexing ${r.indexPerSec === null || r.indexPerSec === undefined ? '–' : rateText(r.indexPerSec)} docs/s`,
@@ -1331,7 +1338,7 @@ function pressureCard(c) {
     ? `between the last two polls, ${Math.round(r.sinceMs / 1000)} s apart${[...ps.why, ...ps.missing].map((x) => ` · ${x}`).join('')}`
     : io && io.error ? `could not read _nodes/stats: ${io.error}`
     : r.why ? `not measured: ${r.why}`
-    : 'measuring · next poll';
+    : measuringText(c);
   const by = r.rejectedBy || {}, tb = r.tripsBy || {};
   return snug(card('Query pressure', 'last two polls',
     h('div',

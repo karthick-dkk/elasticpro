@@ -10,7 +10,7 @@ import { pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(import.meta.dirname, '../..');
 const { isHiddenIndex, wantsHidden, visibleShards, USAGE_THRESHOLDS, usageLevel, loadPercent, coresByNode,
-  diskUse, danglingAnswer, danglingProblem, fullestNode, diskRing, tickDelay, tickDue } =
+  diskUse, danglingAnswer, danglingProblem, fullestNode, diskRing, tickDelay, tickDue, tickMovedTo, TICK_MARGIN_MS } =
   await import(pathToFileURL(path.join(ROOT, 'ui/js/core/nodes-shards.js')).href);
 
 const rows = [
@@ -195,4 +195,61 @@ test('a refresh tick never lands just inside the core\'s minimum gap after the r
   assert.equal(tickDelay(30000, 1000, 5000, 60000, 5000), 61500, 'past the gap of the newest of the page\'s readings');
   assert.equal(tickDue(30000, 1000, 60000, 5000), 66500);
   assert.equal(tickDue(30000, 0, 60000, 0), null, 'no reading: nothing to wait for');
+});
+
+/*
+ * 0.3.109: a background poller that reads the health more often than the page's interval (auto or
+ * hybrid polling every 180–300 s, a Play display, a gap as long as the health's interval) pushed
+ * the Nodes & shards tick on with every push in 0.3.108, so it never went. The page's tick as
+ * shards.js runs it — schedule() sets it (tickDelay), every push moves it (tickMovedTo) — driven
+ * through a pretend clock.
+ */
+function simulate({ everyMs, gapMs, pushEveryMs, until = 60 * 60000 }) {
+  let health = 0, last = 0;                 // the newest health, and the newest of the page's readings
+  const t0 = 0;
+  let tickAt = t0 + tickDelay(everyMs, health, t0, gapMs, last), first = tickAt;
+  const fired = [];
+  for (let now = pushEveryMs; now <= until; now += pushEveryMs) {
+    while (tickAt <= now) {                  // the tick went: the page read everything again
+      fired.push(tickAt);
+      health = last = tickAt;
+      tickAt = first = tickAt + tickDelay(everyMs, health, tickAt, gapMs, last);
+    }
+    health = last = now;                     // a push with a newer health (and nodes with it)
+    const to = tickMovedTo(first, tickAt, everyMs, gapMs, last);
+    if (to !== null) tickAt = to;
+  }
+  return fired;
+}
+
+test('a background poll reading the health every 100 s cannot keep the 5-minute tick from going', () => {
+  for (const gapMs of [60000, 120000, 300000, 600000]) {
+    const fired = simulate({ everyMs: 300000, gapMs, pushEveryMs: 100000 });
+    const most = 2 * Math.max(300000, gapMs) + 3000 + TICK_MARGIN_MS;
+    assert.ok(fired.length > 0, `gap ${gapMs / 1000} s: the tick never went in an hour`);
+    assert.ok(fired[0] <= most, `gap ${gapMs / 1000} s: the first tick went at ${fired[0] / 1000} s`);
+    for (let i = 1; i < fired.length; i += 1) {
+      assert.ok(fired[i] - fired[i - 1] <= most, `gap ${gapMs / 1000} s: ${(fired[i] - fired[i - 1]) / 1000} s between two ticks`);
+    }
+  }
+  // 10 s and 30 s under the default gap, a push every 20 s: still a tick at least every two minutes.
+  for (const everyMs of [10000, 30000]) {
+    const fired = simulate({ everyMs, gapMs: 60000, pushEveryMs: 20000 });
+    assert.ok(fired.length >= 25, `every ${everyMs / 1000} s: ${fired.length} ticks in an hour`);
+  }
+});
+
+test('a late reading moves the tick past its gap, only later, and never past one interval from where it was set', () => {
+  // The nodes landed 4 s after the health: past their gap (L11), as before.
+  // The health read at 1 s, 30 s interval, 60 s gap: the tick was set for 62.5 s (tickDue).
+  assert.equal(tickDue(30000, 1000, 60000, 1000), 62500);
+  assert.equal(tickMovedTo(62500, 62500, 30000, 60000, 5000), 66500);
+  assert.equal(tickMovedTo(62500, 66500, 30000, 60000, 5000), null, 'the same reading again: it stays');
+  assert.equal(tickMovedTo(62500, 62500, 30000, 60000, 1000), null, 'nothing newer: it stays');
+  // A newer health is waited past its gap, not "the interval after it".
+  assert.equal(tickMovedTo(301500, 301500, 300000, 60000, 290000), 351500);
+  // Capped: one interval (the longer of the interval and the gap) after it was first set.
+  assert.equal(tickMovedTo(301500, 551500, 300000, 600000, 500000), 901500);
+  assert.equal(tickMovedTo(301500, 601500, 300000, 60000, 590000), null, 'already at its furthest');
+  assert.equal(tickMovedTo(0, 0, 30000, 60000, 5000), null, 'no tick set');
 });

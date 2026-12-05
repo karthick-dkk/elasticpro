@@ -533,7 +533,7 @@ async function loadRepoSizes() {
     repoSize.set(c.id, { measuredAt: m.at, sizesAt: m.at, bytes: m.total, atLeast: low,
       why: low !== null && m.why.length ? String(m.why[0]) : null,
       // No figure at all: the words Snapshots › Backup disk says ("measured: nothing could be read"), 0.3.108.
-      noFigure: m.total === null && low === null ? repoNoFigureText(m) : null });
+      noFigure: m.total === null && low === null ? repoNoFigureText(m, { short: true }) : null });
   }, { limit: 4 });
   draw();
 }

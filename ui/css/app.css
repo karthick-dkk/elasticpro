@@ -2530,18 +2530,20 @@ table.cl-tbl > tbody > tr.cl-detail-row:hover > td {
 .cl-big.muted { color: var(--text-muted); }
 .cl-when { font-size: 12px; }
 .cl-warnink { font-size: 12px; color: var(--warning-ink); font-weight: 600; }
-.cl-dwrap { display: flex; align-items: center; gap: 12px; }
+.cl-dwrap { display: flex; align-items: center; gap: 10px; }
 .cl-donut { flex: none; transform: rotate(-90deg); }
 .cl-card .ring-gauge .ring-centre { font-size: 13px; } /* the hover view's 64 px disk ring (0.3.108) */
 .cl-dleg { flex: 1; min-width: 0; min-height: 64px; display: flex; flex-direction: column; justify-content: center; gap: 1px; font-size: 12px; line-height: 14px; }
-.cl-dhead { display: flex; align-items: baseline; gap: 5px; line-height: 16px; }
-.cl-dhead b { font-size: 13.5px; }
+/* 0.3.109: a figure never breaks inside ("156 / GB"); the words after it wrap under it instead. */
+.cl-dhead { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 5px; line-height: 16px; }
+.cl-dhead b { font-size: 13.5px; white-space: nowrap; }
+.cl-dhead .muted { white-space: nowrap; }
 .cl-dhead .muted { font-size: 11.5px; }
 .cl-dl { display: flex; align-items: center; gap: 6px; }
 .cl-dl.zero { color: var(--text-muted); }
 .cl-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
 .cl-dn { flex: 1; min-width: 0; }
-.cl-dc { font-variant-numeric: tabular-nums; }
+.cl-dc { font-variant-numeric: tabular-nums; white-space: nowrap; }
 
 /* Repositories and Nodes: one bordered section each, a 34 px header. */
 .cl-sec { border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; background: var(--surface-1); }
@@ -4023,6 +4025,12 @@ td.la-bad { color: var(--critical-ink); font-weight: 600; }
 .ldr .ldr-tile-sub { font-size: 11px; }
 .ldr .ldr-tile-delay .ldr-tile-value { color: #3fae5a; }
 .ldr .ldr-tile-crit .ldr-tile-value { color: #2f7fd6; }
+/* 0.3.109: the Reports cards had no inner padding (their heads and tables ran to the border). */
+.ldr section.card { padding: 10px 12px; }
+.ldr section.card > .card-h { margin: 0 0 6px; }
+.ldr .ldr-weeknav { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
+.ldr .ldr-weeknav .ldr-week { min-width: 0; }
+.ldr .ldr-weeknav .btn { flex: none; }
 .ldr .card-h { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: baseline; }
 .ldr .card-h .ldr-find, .ldr .card-h .ldr-big, .ldr .card-h label { margin-left: auto; }
 .ldr .ldr-find, .ldr-export .ldr-find, .ldr-bigview .ldr-find { max-width: 100%; min-width: 0; width: 220px; }

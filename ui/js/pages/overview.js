@@ -41,8 +41,9 @@ import { sumKnown } from '../core/index-figures.js';
 import { repoOverview, spanTitle } from '../core/snapshot-evidence.js';
 import { leftOutShort, repoSizeOf, repoMeasureText, repoNoFigureText, repoMeasureLeft, repoMeasuredText, REPO_SIZE_INFO } from '../core/volume.js';
 import { logMapButton } from '../ui/log-map.js';
+import { zabbixListText } from '../core/config.js';
 import { repoListing, cutText, spanText, reposRead, noRepository } from '../core/snapshot-restorable.js';
-import { nodeRates, pressureState, recordReading, readingCount } from '../core/node-rates.js';
+import { nodeRates, pressureState, takeReading, nextReadingAt } from '../core/node-rates.js';
 import { diskRing, usageLevel } from '../core/nodes-shards.js';
 import { rateText as rateFig, busiestFirst } from '../core/cluster-overview.js';
 
@@ -471,6 +472,7 @@ function draw() {
   built.begin();
 
   mount(host,
+    zabbixNote(),
     downNote(unreachableRows(rows).length),
     closedNote(),
     summaryCard(rows, all),
@@ -497,6 +499,17 @@ function draw() {
     const i = document.getElementById('clusters-search');
     if (i) i.focus({ preventScroll: true });
   }
+}
+
+/**
+ * The Zabbix cluster list could not be read (0.3.109, config.js zabbixListText): a cluster that
+ * comes from Zabbix is missing, and the page says so and why — never a list that just got shorter.
+ */
+function zabbixNote() {
+  const t = zabbixListText(state.zabbixList);
+  if (!t) return null;
+  return h('div.banner.warn.cl-zbx-note', { role: 'note', dataset: { zbx: state.zabbixList.neverRead ? 'empty' : 'stale' } },
+    h('div', h('div.ttl', t.title), h('div', t.body)));
 }
 
 /**
@@ -1002,7 +1015,7 @@ export const HOVER_GRACE_MS = 250;
  * from. `dwell` is the half-second wait for a row the pointer rests on; nothing is read for a
  * row until it has passed (no storm of requests as the pointer crosses the list).
  */
-const hv = { id: null, pinned: false, el: null, body: null, sig: '', print: '', dwell: null, dwellId: null, close: null };
+const hv = { id: null, pinned: false, el: null, body: null, sig: '', print: '', prints: null, dwell: null, dwellId: null, close: null };
 /** A pinned view that had to close (its row filtered out, its cluster gone quiet): said in the list until dismissed. */
 let hvClosed = null;
 const isOpen = (id) => hv.id === id;
@@ -1028,7 +1041,7 @@ function openHover(id, { pinned = false, focus = false } = {}) {
   if (!host || !host.isConnected) return;
   clearTimeout(hv.dwell); hv.dwell = null; hv.dwellId = null;
   clearTimeout(hv.close); hv.close = null;
-  if (hv.id !== id) { closeHover(); hv.id = id; hv.sig = ''; hv.print = ''; }
+  if (hv.id !== id) { closeHover(); hv.id = id; hv.sig = ''; hv.print = ''; hv.prints = null; }
   // A pin is a new choice: the note about the last pinned one goes. A plain hover leaves it.
   if (pinned) hvClosed = null;
   hv.pinned = pinned || hv.pinned;
@@ -1059,7 +1072,7 @@ function closeHover({ restoreFocus = false } = {}) {
     window.removeEventListener('resize', placeHover);
     hv.el.remove();
   }
-  hv.el = null; hv.body = null; hv.id = null; hv.pinned = false; hv.sig = ''; hv.print = '';
+  hv.el = null; hv.body = null; hv.id = null; hv.pinned = false; hv.sig = ''; hv.print = ''; hv.prints = null;
   paintOpenMarks();
   stopLiveForClosed();
   if (restoreFocus && id) {
@@ -1232,6 +1245,17 @@ const agesIn = (kids) => kids.flatMap((k) => (k && k.nodeType === 1 ? [...(k.mat
  * What the view shows, as text to compare: its markup with the ages left out, so a minute passing
  * is not a change. Pure over the nodes given; they are left as they were.
  */
+/** The ages of the `fresh` nodes said in the kept ones, one for one (the same print has the same ages in the same order). */
+function agesInPlace(keptRoots, fresh) {
+  const now = keptRoots.flatMap((k) => [...(k.matches && k.matches(AGES) ? [k] : []), ...k.querySelectorAll(AGES)]);
+  agesIn(fresh).forEach((f, i) => {
+    const age = now[i];
+    if (!age) return;
+    if (age.textContent !== f.textContent) age.textContent = f.textContent;
+    const t = f.getAttribute('title');
+    if (t) age.setAttribute('title', t); else age.removeAttribute('title');
+  });
+}
 export function hoverPrint(kids) {
   const ages = agesIn(kids);
   const kept = ages.map((a) => [a.textContent, a.getAttribute('title')]);
@@ -1279,23 +1303,30 @@ function fillHover() {
   if (sig !== hv.sig) {
     hv.sig = sig;
     hv.el.setAttribute('aria-label', `Details of ${c.name}`);
-    const kids = hoverContent(r);
+    const kids = hoverContent(r).filter(Boolean);
     const print = hoverPrint(kids);
+    // One print per part (the head, each card, each section): a change rebuilds only the parts it
+    // touched, so the head — its Pin and ✕, and the keyboard on them — stays put when Query pressure
+    // goes from "Measuring…" to a figure (0.3.109; it rebuilt the whole view and focus blinked out).
+    const prints = kids.map((k) => hoverPrint([k]));
+    const parts = [...hv.body.childNodes];
+    const sameShape = hv.prints && parts.length === kids.length && hv.prints.length === kids.length
+      && kids.every((k) => k.nodeType === 1) && parts.every((p) => p.nodeType === 1);
     if (print !== hv.print || !hv.body.firstChild) {
       hv.print = print;
       const mark = focusMark(hv.body);
-      mount(hv.body, ...kids);
-      refocus(hv.body, mark, hv.el);
+      if (sameShape) {
+        kids.forEach((k, i) => { if (prints[i] !== hv.prints[i]) parts[i].replaceWith(k); else agesInPlace([parts[i]], [k]); });
+        const a = document.activeElement;
+        if (mark && !(a && a.isConnected && hv.body.contains(a))) refocus(hv.body, mark, hv.el);
+      } else {
+        mount(hv.body, ...kids);
+        refocus(hv.body, mark, hv.el);
+      }
+      hv.prints = prints;
     } else {
       // Only the ages moved: said in place, one for one (the same print has the same ages in the same order).
-      const now = [...hv.body.querySelectorAll(AGES)];
-      agesIn(kids).forEach((fresh, i) => {
-        const age = now[i];
-        if (!age) return;
-        if (age.textContent !== fresh.textContent) age.textContent = fresh.textContent;
-        const t = fresh.getAttribute('title');
-        if (t) age.setAttribute('title', t); else age.removeAttribute('title');
-      });
+      agesInPlace([hv.body], kids);
     }
   }
   placeHover();
@@ -1486,7 +1517,11 @@ function columnsPanel(ctx) {
  * The live readings the open panel makes for itself: how many tasks the cluster is running (the
  * slow ones) and a `_nodes/stats` reading for core/node-rates.js — the one definition of the search
  * time and rates, the one Nodes & shards reads. Not part of the refresh: only after the panel has
- * opened (the dwell), again every 30 s while it stays open (the second reading 10 s after the first).
+ * opened (the dwell), the tasks again every 30 s while it stays open. A rate reading is asked only
+ * once the core would read the cluster again (its minimum gap after the reading held, 60 s unless
+ * changed; node-rates.js nextReadingAt): asked inside the gap, the core hands the last reading back,
+ * and taken as new it made the rates swing between 0 and two or three times the true figure
+ * (0.3.109). `L.at` is when the panel last asked; the readings carry when the cluster gave them.
  * A closed panel and a left page stop them.
  */
 const live = new Map();
@@ -1498,13 +1533,19 @@ function ensureLive(c) {
   if (!cl || L.busy || Date.now() < L.due) return L;
   L.busy = true;
   const refill = () => { if (host && host.isConnected && isOpen(c.id)) fillHover(); };
-  Promise.allSettled([cl.taskCounts(), typeof cl.nodesRates === 'function' ? cl.nodesRates() : Promise.reject(new Error('no rate reading'))]).then(([t, s]) => {
+  const rate = typeof cl.nodesRates !== 'function' ? Promise.reject(new Error('no rate reading'))
+    : Date.now() >= nextReadingAt(c.id) ? takeReading(c.id, cl) : Promise.resolve(null);
+  Promise.allSettled([cl.taskCounts(), rate]).then(([t, s]) => {
     L.busy = false; L.at = Date.now();
     if (t.status === 'fulfilled') { L.tasks = taskSummary(t.value); L.tasksError = null; }
     else L.tasksError = privilegeHint(t.reason && t.reason.res && t.reason.res.status, 'list') || (t.reason && t.reason.message) || 'not readable';
-    if (s.status === 'fulfilled') { recordReading(c.id, s.value, L.at); L.rateError = null; }
+    if (s.status === 'fulfilled') { if (s.value) L.rateError = null; }
     else L.rateError = (s.reason && s.reason.message) || 'not readable';
-    L.due = L.at + (readingCount(c.id) < 2 ? LIVE_SECOND : LIVE_EVERY);
+    // The tasks every LIVE_EVERY; the next rate reading when the gap is over, if that is sooner —
+    // never sooner than LIVE_SECOND. A rate read that failed waits the full LIVE_EVERY: a held
+    // reading would otherwise make the gap look over and ask again every LIVE_SECOND.
+    L.due = s.status === 'rejected' ? L.at + LIVE_EVERY
+      : Math.min(L.at + LIVE_EVERY, Math.max(L.at + LIVE_SECOND, nextReadingAt(c.id)));
     if (L.timer) clearTimeout(L.timer);
     L.timer = setTimeout(() => { L.timer = null; refill(); }, L.due - L.at);
     refill();
@@ -1675,16 +1716,22 @@ function healthBox(r) {
   const key = `${c.id}:${st}`;
   livePops.set(key, { pop, btn });
   const repaint = () => {
-    const L = livePops.get(key);
-    if (!L || !L.pop.isConnected) return;
+    // The newest one built, or — when the hover view kept the part it sits in and dropped the
+    // newer copy (fillHover rebuilds only the parts that changed) — the one on the page.
+    let L = livePops.get(key);
+    if (!L || !L.pop.isConnected) {
+      const w = [...document.querySelectorAll('.cl-hp')].find((x) => x.dataset.hp === key);
+      L = w ? { pop: w.querySelector('.cl-hp-pop'), btn: w.querySelector('.cl-hp-btn') } : null;
+    }
+    if (!L || !L.pop || !L.pop.isConnected) return;
     paintProblems(L.pop, c, st);
     const P = problems.get(key);
-    if (P && P.rows) L.btn.textContent = problemButtonText(st, P.rows.length);
+    if (P && P.rows && L.btn) L.btn.textContent = problemButtonText(st, P.rows.length);
   };
   const open = () => { loadProblems(c, st, repaint); paintProblems(pop, c, st); };
   if (known) paintProblems(pop, c, st);
   // Hover and keyboard focus only: nothing is asked until the pointer or the keyboard gets here.
-  const wrap = h('span.cl-hp', { onmouseenter: open, onfocusin: open }, btn, pop);
+  const wrap = h('span.cl-hp', { dataset: { hp: key }, onmouseenter: open, onfocusin: open }, btn, pop);
   return box('health', 'Cluster health', pill, wrap);
 }
 

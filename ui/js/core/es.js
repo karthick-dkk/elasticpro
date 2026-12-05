@@ -222,6 +222,17 @@ export async function forgetWorker() { return send({ type: 'FORGET' }); }
 export async function setBadge(text, color, title) { return send({ type: 'BADGE', text, color, title }); }
 export async function openApp() { return send({ type: 'OPEN_APP' }); }
 
+/**
+ * When the cluster gave an answer (ms, this browser's clock): now, or — when the core answered from
+ * its read cache inside the duplicate-request gap (`cached`, `ageMs`) — that long ago. A reading
+ * stamped "now" when it is a copy of one a minute old is shown as fresh, and a rate divided by the
+ * wrong time. One definition: readingSince() windows and EsClient.jsonAt read it.
+ */
+export function answeredAt(res, now = Date.now()) {
+  const age = res && res.cached && Number(res.ageMs) > 0 ? Number(res.ageMs) : 0;
+  return now - age;
+}
+
 /** Connection state machine per cluster, with exponential backoff re-connect. */
 export class EsClient {
   constructor(cluster, defaults, onPrimeNeeded) {
@@ -286,8 +297,7 @@ export class EsClient {
       await this.onPrimeNeeded();
       res = await send(msg, o);
     }
-    const age = res && res.cached && Number(res.ageMs) > 0 ? Number(res.ageMs) : 0;
-    const at = Date.now() - age;
+    const at = answeredAt(res);
     for (const w of this._reads) if (at < w.oldest) w.oldest = at;
     this._track(res);
     return res;
@@ -328,13 +338,22 @@ export class EsClient {
 
   /** Convenience wrapper returning the JSON payload or throwing. */
   async json(method, path, body = null, opts = {}) {
+    return (await this.jsonAt(method, path, body, opts)).json;
+  }
+
+  /**
+   * json(), with when the cluster gave the answer (`answeredAt`: now, or the age of the reading the
+   * core answered from its cache) and whether it was such a copy (`cached`). Taken from this
+   * answer alone — a readingSince() window would take the oldest of every read made meanwhile.
+   */
+  async jsonAt(method, path, body = null, opts = {}) {
     const res = await this.request(method, path, body, opts);
     if (!res.ok) {
       const e = new Error(res.message || `HTTP ${res.status}`);
       e.res = res;
       throw e;
     }
-    return res.json;
+    return { json: res.json, at: answeredAt(res), cached: !!res.cached };
   }
 
   /* ------------------------------ ES endpoints ------------------------------ */
@@ -353,7 +372,8 @@ export class EsClient {
    * The counters behind the Query pressure card (core/node-rates.js): searches and their time,
    * documents indexed and deleted, the search and write pools' rejections and queues, and the
    * breaker trips — per node, filtered to those fields so the answer does not grow with what
-   * else a node reports. Two readings make the rates; one is only a baseline.
+   * else a node reports. Two readings make the rates; one is only a baseline. `{json, at, cached}`
+   * (jsonAt): a reading is stamped with when the cluster gave it — core/node-rates.js takeReading.
    */
   nodesRates() {
     const want = ['name', 'indices.search.query_total', 'indices.search.query_time_in_millis',
@@ -361,7 +381,7 @@ export class EsClient {
       'thread_pool.search.rejected', 'thread_pool.search.queue', 'thread_pool.write.rejected', 'thread_pool.write.queue',
       'thread_pool.bulk.rejected', // clusters before 6.3 (core/node-rates.js bulkRejected)
       'breakers.*.tripped'].map((f) => `nodes.*.${f}`).join(',');
-    return this.json('GET', `/_nodes/stats/indices,thread_pool,breaker?filter_path=${want}`);
+    return this.jsonAt('GET', `/_nodes/stats/indices,thread_pool,breaker?filter_path=${want}`);
   }
   /**
    * Each node's processor count (`os.allocated_processors`, what Elasticsearch sizes its

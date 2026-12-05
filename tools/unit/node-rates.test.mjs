@@ -189,3 +189,66 @@ test('an old pair, or a pair read from different nodes, is not a measurement', (
   const one = { nodes: { a: answer({ q: 40 }).nodes.a } };
   assert.match(R.ratesBetween(R.readingOf(one, 0), b, 20000).why, /nodes that answered changed/);
 });
+
+/*
+ * 0.3.109: the rate read is an Interactive GET the core answers from its read cache inside the
+ * duplicate-request gap (`cached`, `ageMs`). A copy is stamped with when the cluster gave the
+ * reading it copies, so it is never a second reading ("0/s", a measured "No pressure"), and the
+ * first true rate is divided by the true time between the two readings.
+ */
+const ES = await import(pathToFileURL(path.join(ROOT, 'ui/js/core/es.js')).href);
+/** The pill's state for a cluster's held readings. */
+const pressureOf = (id, now) => R.pressureState(R.nodeRates(id, now)).state;
+
+test('answeredAt: now for an answer read now, now − ageMs for the core\'s copy', () => {
+  assert.equal(ES.answeredAt({ ok: true }, 50000), 50000);
+  assert.equal(ES.answeredAt({ ok: true, cached: true, ageMs: 9500 }, 50000), 40500);
+  assert.equal(ES.answeredAt({ ok: true, cached: true }, 50000), 50000, 'no age said: now');
+  assert.equal(ES.answeredAt(null, 50000), 50000);
+});
+
+test('takeReading: a copy from the core\'s cache is no second reading, whichever side of the first it lands', async () => {
+  // A stand-in client: each call hands back the next of the answers given, as EsClient.nodesRates does.
+  const client = (...replies) => ({ nodesRates: async () => replies.shift() });
+  const first = answer({ q: 10, rej: 0 });
+  const cl = client(
+    { json: first, at: 100000, cached: false },
+    // The core's copy of that reading, ten seconds on: its time is the first's, give or take the
+    // few ms a reply takes to come back — before it, equal, or just after.
+    { json: first, at: 99997, cached: true },
+    { json: first, at: 100000, cached: true },
+    { json: first, at: 100004, cached: true },
+    // Past the gap: a true second reading, 61.5 s after the first.
+    { json: answer({ q: 133, rej: 0 }), at: 161500, cached: false },
+  );
+  assert.deepEqual(await R.takeReading('cache1', cl), { at: 100000, cached: false, count: 1 });
+  for (let i = 0; i < 3; i += 1) {
+    const got = await R.takeReading('cache1', cl);
+    assert.equal(got.count, 1, `copy ${i + 1}: held as a second reading`);
+    assert.equal(R.nodeRates('cache1', 110000).measured, false, `copy ${i + 1}: a copy measured the rates`);
+    assert.equal(pressureOf('cache1', 110000), 'unknown', `copy ${i + 1}: a copy said "No pressure"`);
+  }
+  const second = await R.takeReading('cache1', cl);
+  assert.equal(second.count, 2);
+  const r = R.nodeRates('cache1', 162000);
+  assert.equal(r.measured, true);
+  assert.ok(Math.abs(r.sinceMs - 61500) <= 4, `the rate is over the true time between the readings (${r.sinceMs} ms)`);
+  assert.ok(Math.abs(r.searchPerSec - (123 * 3) / 61.5) < 0.01, `searches a second: ${r.searchPerSec}`);
+});
+
+test('nextReadingAt: the core\'s gap after the reading held, and a little; 0 with none', () => {
+  assert.equal(R.nextReadingAt('never-read', 60000), 0);
+  R.recordReading('gap1', answer({ q: 1 }), 5000);
+  assert.equal(R.nextReadingAt('gap1', 60000), 5000 + 60000 + R.GAP_MARGIN_MS);
+  assert.equal(R.nextReadingAt('gap1', 600000), 5000 + 600000 + R.GAP_MARGIN_MS);
+});
+
+test('under a minimum gap longer than six minutes, two readings a gap apart are still a rate now', () => {
+  assert.equal(R.readingWindowMs(60000), R.READING_MAX_AGE_MS, 'the shipped 60 s gap: six minutes, as before');
+  assert.equal(R.readingWindowMs(600000), 660000, 'a 600 s gap: the gap and a minute');
+  const a = R.readingOf(answer({ q: 10 }), 0), b = R.readingOf(answer({ q: 70 }), 601500);
+  assert.equal(R.ratesBetween(a, b, 602000).measured, false, 'the six-minute window alone never measures under a 600 s gap');
+  const r = R.ratesBetween(a, b, 602000, R.readingWindowMs(600000));
+  assert.equal(r.measured, true);
+  assert.equal(r.sinceMs, 601500);
+});
