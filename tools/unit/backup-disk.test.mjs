@@ -56,6 +56,14 @@ test('the figure is the core\'s, shown as it is: whole, "at least" with why, or 
   assert.equal(VOL.repoMeasureText(low, String), 'at least 900 · a shard did not finish');
   assert.equal(VOL.repoMeasureLeft(low), false, 'what measuring cannot change does not send anyone to Measure');
   assert.equal(VOL.repoMeasureLeft(VOL.repoSizeOf(storeOf(d, { atLeast: 900, why: ['1 snapshot not measured'], again: true }))), true);
+  // 0.3.108: a Measure that read none of 23 is measured — "nothing could be read", not "not measured" under "measured 1 min ago".
+  const darkStore = storeOf(d, { why: ['0 of 23 snapshots measured (23 could not be read)'], again: true });
+  Object.assign(darkStore.size, { counted: 0, of: 23, failed: 23 });
+  const dark = VOL.repoSizeOf(darkStore);
+  assert.equal(dark.measured, true);
+  assert.equal(VOL.repoNoFigureText(dark), 'measured: nothing could be read');
+  assert.equal(VOL.repoMeasureText(dark, String), 'measured: nothing could be read · 0 of 23 snapshots measured (23 could not be read)');
+  assert.equal(VOL.repoNoFigureText(VOL.repoSizeOf(null)), 'not measured');
   for (const store of [null, { ok: true }, { ok: true, size: null }, storeOf(d, { bytes: 5, def: 2 }), storeOf(d, { bytes: 5, def: 3 })]) {
     const m = VOL.repoSizeOf(store);
     assert.deepEqual([m.total, m.atLeast, m.measured], [null, null, false], 'no figure, or one of an older definition: not measured');
@@ -276,4 +284,21 @@ test('a Measure poll that gets no answer is asked again, not taken for the end o
   let asked = 0, t = 0;
   await RS.waitMeasured('c1', { sleepFn: async () => { t += 1000; }, now: () => t, poll: async () => answers[Math.min(asked++, answers.length - 1)] });
   assert.equal(asked, 3, 'the failed poll did not end the wait');
+});
+
+test('a Measure poll answered with a refusal ends the wait; no answer is asked again (0.3.108)', async () => {
+  for (const kind of ['forbidden', 'bad_message', 'not_configured', 'unauthenticated']) {
+    let asked = 0, t = 0;
+    const r = await RS.waitMeasured('c1', { sleepFn: async () => { t += 1000; }, now: () => t,
+      poll: async () => { asked++; return { ok: false, kind, why: `refused: ${kind}` }; } });
+    assert.equal(asked, 1, `${kind}: asked once, not every 3 s until the deadline`);
+    assert.deepEqual(r, { stopped: `refused: ${kind}` });
+  }
+  for (const kind of ['worker_error', 'core_unavailable', 'core_timeout', 'proxy_rate_limited', 'overloaded', null]) {
+    const answers = [{ ok: false, kind, why: 'no answer' }, { ok: true, store: { running: false, queued: false } }];
+    let asked = 0, t = 0;
+    const r = await RS.waitMeasured('c1', { sleepFn: async () => { t += 1000; }, now: () => t, poll: async () => answers[Math.min(asked++, answers.length - 1)] });
+    assert.equal(asked, 2, `${kind}: asked again`);
+    assert.deepEqual(r, { ended: true });
+  }
 });

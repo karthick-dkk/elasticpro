@@ -867,7 +867,9 @@ function renderTopbar() {
   // moved the page under the reader. Capped, so a fleet of long names keeps the bar on one
   // line; the list it opens shows every name whole.
   const longest = Math.max(single ? 0 : `All clusters (${clusters().length})`.length, ...clusters().map((c) => c.name.length));
-  sel.style.width = `${Math.min(26, Math.max(12, longest + 1))}ch`;
+  // The name's width and room for the box's own arrow and padding, which differ by browser: at
+  // "Nch" alone WebKit cut "Local-ES-Cl…" where Chromium showed the whole name (0.3.108).
+  sel.style.width = `calc(${Math.min(26, Math.max(12, longest))}ch + 30px)`;
   resolveSelection(page);
   sel.value = state.selected;
   // On a large fleet a dropdown of a hundred names is scrolled, not read: a box beside it

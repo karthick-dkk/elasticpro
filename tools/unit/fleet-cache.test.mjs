@@ -110,6 +110,27 @@ test('entry → pairs → the SAME figures buildClusterData gives a direct fetch
   assert.equal(d.healthUnknown, false);
 });
 
+test('nodesRead: read, could not be read, or not asked — never "0 nodes" for the last two (0.3.108)', () => {
+  const raw = (nodes) => ({
+    root: { ok: true, value: ROOT_BODY }, health: { ok: true, value: HEALTH_BODY }, nodes, alloc: { ok: true, value: ALLOC_BODY },
+    ilmErr: { ok: true, value: { indices: {} } }, repos: { ok: true, value: REPOS_BODY }, slm: { ok: true, value: SLM_BODY },
+    slmStatus: { ok: true, value: { operation_mode: 'RUNNING' } }, ilm: { ok: true, value: { operation_mode: 'RUNNING' } },
+    ilmPolicies: { ok: true, value: {} }, repoPaths: { ok: true, value: { nodes: {} } }, clusterSettings: { ok: true, value: { persistent: {} } },
+    ilmOfIndices: { ok: true, value: {} },
+  });
+  assert.equal(buildClusterData('c1', {}, raw({ ok: true, value: NODES_BODY })).nodesRead, true);
+  assert.equal(buildClusterData('c1', {}, raw({ ok: false, error: new Error('403') })).nodesRead, false, 'the read failed');
+  assert.equal(buildClusterData('c1', {}, raw({ ok: false, unknown: true })).nodesRead, null, 'never fetched: not read yet');
+  assert.equal(buildClusterData('c1', {}, raw({ ok: false, skipped: true })).nodesRead, null, 'not asked (the cluster did not answer): not read yet');
+  // In the fleet: never fetched is not read yet; a fetch that failed (its own error) could not be read.
+  const cs = fullCluster();
+  delete cs.datasets.nodes;
+  assert.equal(applyFleetEntry('nr-never', cs).nodesRead, null, 'never fetched');
+  const cs2 = fullCluster();
+  cs2.datasets.nodes = entry(null, { status: 'error', fetchedAt: NOW, error: { kind: 'timeout', message: 'timed out', query: 'nodes' } });
+  assert.equal(applyFleetEntry('nr-failed', cs2).nodesRead, false, 'fetched and failed, nothing kept');
+});
+
 test('an HTTP error on one request stays on that figure; the entry is still ok', () => {
   const cs = fullCluster();
   cs.datasets.policies.data.slm = httpErr(405, 'no SLM on a basic licence');

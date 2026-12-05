@@ -263,14 +263,31 @@ export function danglingProblem(status, message) {
   return { why: message, fix: 'Try again; if it stays, run GET /_dangling in the REST console to see the whole answer.' };
 }
 
+/** How far past the gap a tick lands: the core's clock and this page's are a little apart. */
+export const TICK_MARGIN_MS = 1500;
+
 /**
- * When the next refresh goes: `everyMs` after the reading on screen was taken, plus a little, so
- * it never lands just inside the core's minimum gap between two reads of a cluster (30 s at
- * least). A tick that did was handed the same reading back, and with a 30 s interval every other
- * tick read nothing new: "read 70 s ago". Never sooner than `everyMs`, at most 3 s later.
+ * When the next refresh is due, as a time (null with no reading): the interval after the reading
+ * on screen (`readAt`), and not before the core's minimum gap (`gapMs`, Config › Requests
+ * "Duplicate requests", 60 s unless changed, 30–600 s) has passed since the reading AND since the
+ * newest of the page's other readings (`lastAt`: the nodes, the shard listing, the index list,
+ * which land after the health). A read asked inside the gap is handed the same reading back.
  */
-export function tickDelay(everyMs, readAt, now = Date.now()) {
-  if (!readAt) return everyMs;
-  const due = readAt + everyMs + 1500 - now;
-  return Math.min(everyMs + 3000, Math.max(everyMs, due));
+export function tickDue(everyMs, readAt, gapMs = 0, lastAt = readAt) {
+  if (!readAt && !lastAt) return null;
+  const gap = Math.max(0, gapMs || 0);
+  return Math.max(readAt ? readAt + Math.max(everyMs, gap) : 0, lastAt ? lastAt + gap : 0) + TICK_MARGIN_MS;
+}
+
+/**
+ * When the next refresh goes, from now (`tickDue`). A tick that landed inside the gap was handed
+ * the same reading back: with a 30 s interval under the default 60 s gap, every tick but one in
+ * two read nothing new ("read 67–77 s ago"). So the page refreshes at the interval or at the gap,
+ * whichever is longer. Never sooner than `everyMs`; at most 3 s past the longer of the two.
+ */
+export function tickDelay(everyMs, readAt, now = Date.now(), gapMs = 0, lastAt = readAt) {
+  const due = tickDue(everyMs, readAt, gapMs, lastAt);
+  if (due === null) return everyMs;
+  const wait = Math.max(everyMs, gapMs || 0);
+  return Math.min(wait + 3000, Math.max(everyMs, due - now));
 }

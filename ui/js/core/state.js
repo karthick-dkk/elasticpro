@@ -489,8 +489,11 @@ export function buildClusterData(id, prev, raw) {
     };
   }
   out.nodes = nodes.ok ? nodes.value : [];
-  // Whether the node list was read: an empty list from a failed read is not "0 nodes".
-  out.nodesRead = !!nodes.ok;
+  // Whether the node list was read: true, false when the read failed, null when it was not asked
+  // (never fetched in the fleet — `unknown` with no error of its own — or skipped because the
+  // cluster did not answer). An empty list from a read that failed or never went is not "0 nodes".
+  const failedRead = !!(nodes.error && nodes.error.res && nodes.error.res.kind && nodes.error.res.kind !== 'unknown');
+  out.nodesRead = nodes.ok ? true : nodes.skipped || (nodes.unknown && !failedRead) ? null : false;
 
   // Total disk CAPACITY, and whether it changed since the last look.
   //
