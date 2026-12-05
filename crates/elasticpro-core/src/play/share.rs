@@ -2,8 +2,9 @@
 //! page made, kept so the next page — another TV, another person — reads it instead of
 //! asking the cluster again. N walls measure the log delay once.
 //!
-//! Two kinds: `delay` (the Logs page's device-delay measurement) and `repoSize` (a snapshot
-//! repository's size, from the Volume page or the scraper). One record per kind and cluster —
+//! One kind: `delay` (the Logs page's device-delay measurement). A snapshot repository's size
+//! is not here: the core measures and keeps it (`repo_size`), and Play reads it from there
+//! (`REPO_SIZE_GET`), so no copy of it can outlive or contradict the core's. One record per kind and cluster —
 //! the newest by `measuredAt`; an older one offered later is not kept. On disk, one small file
 //! each under `<data>/play/share/<kind>/`, read when asked for, so the core holds none of it
 //! in memory; kept 48 h. Without a data directory (the desktop app before a config is chosen)
@@ -22,14 +23,13 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 pub const DIR: &str = "share";
-pub const KINDS: &[&str] = &["delay", "repoSize"];
+pub const KINDS: &[&str] = &["delay"];
 /// How long a measurement is offered.
 pub const KEEP_MS: u64 = 48 * 3600 * 1000;
 /// Device records in one delay measurement, at most.
 pub const MAX_DELAY_RECORDS: usize = 2000;
-/// A measurement's data, serialised, at most: delay / repoSize.
+/// A measurement's data, serialised, at most.
 pub const MAX_DELAY_BYTES: usize = 1024 * 1024;
-pub const MAX_REPO_BYTES: usize = 64 * 1024;
 /// A measurement claiming to be from the future by more than this is refused.
 const CLOCK_SKEW_MS: u64 = 5 * 60_000;
 /// Devices on a delay record's late list, at most (the re-check names each: auth.rs
@@ -132,24 +132,15 @@ impl Share {
             return Err("measuredAt: older than 48 hours, which nobody would be shown".into());
         }
         let bytes = data.to_string().len();
-        if kind == "delay" {
-            match delay_records(&data) {
-                None => return Err("data: a delay measurement is a list of device records, or {devices: [...]}".into()),
-                Some(n) if n > MAX_DELAY_RECORDS => return Err(format!("data: at most {MAX_DELAY_RECORDS} device records per cluster ({n} sent)")),
-                _ => {}
-            }
-            if bytes > MAX_DELAY_BYTES {
-                return Err(format!("data: at most {} KB", MAX_DELAY_BYTES / 1024));
-            }
-            delay_tiers(&data, measured_at)?;
-        } else {
-            if !data.is_object() {
-                return Err("data: a repository size is an object".into());
-            }
-            if bytes > MAX_REPO_BYTES {
-                return Err(format!("data: at most {} KB", MAX_REPO_BYTES / 1024));
-            }
+        match delay_records(&data) {
+            None => return Err("data: a delay measurement is a list of device records, or {devices: [...]}".into()),
+            Some(n) if n > MAX_DELAY_RECORDS => return Err(format!("data: at most {MAX_DELAY_RECORDS} device records per cluster ({n} sent)")),
+            _ => {}
         }
+        if bytes > MAX_DELAY_BYTES {
+            return Err(format!("data: at most {} KB", MAX_DELAY_BYTES / 1024));
+        }
+        delay_tiers(&data, measured_at)?;
         let _one = self.writing.lock();
         if self.read(kind, cluster).is_some_and(|r| r.measured_at >= measured_at && now_ms.saturating_sub(r.measured_at) < KEEP_MS) {
             return Ok(false);
@@ -196,6 +187,11 @@ impl Share {
             return before - m.len();
         };
         let mut gone = 0;
+        // Repository sizes were offered here before 0.3.104: the core keeps them now.
+        if let Ok(rd) = std::fs::read_dir(dir.join("repoSize")) {
+            gone += rd.flatten().count();
+            let _ = std::fs::remove_dir_all(dir.join("repoSize"));
+        }
         for kind in KINDS {
             let Ok(rd) = std::fs::read_dir(dir.join(kind)) else { continue };
             for f in rd.flatten() {
@@ -229,7 +225,7 @@ mod tests {
             let many: Vec<Value> = (0..=MAX_DELAY_RECORDS).map(|i| json!({ "d": i })).collect();
             assert!(s.put("delay", "c2", now, Value::Array(many), "tv", now).unwrap_err().contains("2000"));
             assert!(s.put("delay", "c2", now, json!({ "x": 1 }), "tv", now).is_err(), "not a delay measurement");
-            assert!(s.put("repoSize", "c2", now, json!({ "repo": "r", "bytes": "x".repeat(MAX_REPO_BYTES) }), "u", now).is_err());
+            assert!(s.put("repoSize", "c2", now, json!({ "repo": "r", "bytes": 1 }), "u", now).is_err(), "the core keeps repository sizes, not this cache");
             assert!(s.put("other", "c2", now, json!({}), "u", now).is_err());
             assert!(s.put("delay", "c2", now - KEEP_MS, json!([]), "u", now).is_err(), "too old to keep");
             assert!(s.put("delay", "c2", now + 3_600_000, json!([]), "u", now).is_err(), "from the future");

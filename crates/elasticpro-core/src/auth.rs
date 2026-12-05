@@ -211,10 +211,12 @@ pub fn guest_may_read(path: &str) -> bool {
 /// credential-free list of the clusters that are Zabbix hosts, without which a wall could
 /// not name them; and CLUSTER_META_GET, each cluster's type and ULM, without which the wall
 /// would raise "no snapshot" for a ULM cluster that takes none (docs/PLAY.md, Fleet and
-/// Backups); and LOGDELAY_BOARD, the late devices as counts per cluster (no device is named).
+/// Backups); LOGDELAY_BOARD, the late devices as counts per cluster (no device is named); and
+/// REPO_SIZE_GET, a cluster's repository size as the core kept it — the figure only
+/// (`sizeOnly`, checked in `repo_size_msg`), never the snapshots or a Measure.
 pub const PLAY_READS: &[&str] = &[
     "FLEET_STATE", "CLUSTER_DATASET", "EVENTS_TICKET", "REFRESH",
-    "VOLUME_DAILY", "VOLUME_MONTHLY", "VOLUME_MONTHLY_ALL", "LOGDELAY_BOARD",
+    "VOLUME_DAILY", "VOLUME_MONTHLY", "VOLUME_MONTHLY_ALL", "LOGDELAY_BOARD", "REPO_SIZE_GET",
     "SILENCE_LIST", "ACK_LIST", "PLAY_STATE", "PLAY_ZOOM_SET", "PLAY_SHARE_GET", "PLAY_SHARE_PUT",
     "PING", "CONFIG_VIEW", "ES", "ZABBIX_CLUSTERS", "CLUSTER_META_GET",
     "WHOAMI", "LOGOUT", "BADGE", "OPEN_APP", "ENABLE_NET_ERRORS",
@@ -227,8 +229,7 @@ pub const PLAY_REFUSED: &str = "a display link only shows Play";
 ///
 /// `ES` only as the log-delay measurement sends it: a `_search` or a `_field_caps`, read
 /// (GET, or a POST search), with no scroll context left open on the cluster. Of the shared
-/// cache, only `delay` measurements may be offered by a TV (a repository size is measured by
-/// a person on the Volume page, or by the scraper).
+/// cache, only `delay` measurements may be offered by a TV (the only kind there is).
 pub fn play_may(msg_type: &str, method: &str, path: &str, kind: Option<&str>) -> Result<(), String> {
     if !PLAY_READS.contains(&msg_type) {
         return Err(PLAY_REFUSED.into());
@@ -687,6 +688,12 @@ pub fn required_role(msg_type: &str) -> Option<Role> {
         // handler. A display link reaches none of it: not in PLAY_READS.
         "LOGMAP_NOTE_LIST" => Some(Role::User),
         "LOGMAP_NOTE_SET" | "LOGMAP_NOTE_CLEAR" => Some(Role::Operator),
+        // Each snapshot's size (repo_size): the same facts as the Snapshots page, so a user's, on
+        // the clusters they see (checked in the handler). Measure now sends only reads, one at a
+        // time, and is limited to once a minute per cluster in the handler — like VOLUME_RUN.
+        // A display link reads the kept figure only (REPO_SIZE_GET sizeOnly, in PLAY_READS and
+        // checked in the handler) and never starts a Measure.
+        "REPO_SIZE_GET" | "REPO_SIZE_RUN" => Some(Role::User),
         // A cluster's type, ULM bucket and whether SLM is expected (cluster_meta): read by every
         // page that decides whether "no snapshot" is a problem, so a user's; setting it changes
         // which alerts the whole team is shown, so an administrator's (audited).

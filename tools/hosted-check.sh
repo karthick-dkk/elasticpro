@@ -467,6 +467,20 @@ for _ in $(seq 1 25); do
   N=$(grep '"target":"audit"' "$OUT5" | grep -c 'log availability note' || true); [ "$N" -ge 3 ] && break; sleep 0.2
 done
 check "notes: added, edited and cleared are audited" "$N" "3"
+# Snapshot sizes (docs/HANDBOOK.md "Snapshot sizes", 0.3.104): a user reads a cluster's measured
+# sizes and may ask for a measurement (GET requests only, at most once a minute per cluster); a
+# display link and a cluster the caller cannot see get nothing. The job itself (cap, never asking
+# twice, pruning, the switches and hours) is proved in-process (tests/repo_size.rs).
+check "REPO_SIZE_GET needs a caller"              "$(post "$B5" -d '{"type":"REPO_SIZE_GET","clusterId":"hc-es"}' | field kind)" "unauthenticated"
+check "REPO_SIZE_RUN needs a caller"              "$(post "$B5" -d '{"type":"REPO_SIZE_RUN","clusterId":"hc-es"}' | field kind)" "unauthenticated"
+check "sizes: a user reads them; nothing measures on a timer" "$(as_jar "$JUS" -d '{"type":"REPO_SIZE_GET","clusterId":"hc-es"}' | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d.get("ok"),"everyDays" in d,d.get("measuredAt"),d.get("size"),d.get("repos"))')" "True False None None {}"
+check "sizes: the light form, status only"       "$(as_jar "$JUS" -d '{"type":"REPO_SIZE_GET","clusterId":"hc-es","statusOnly":true}' | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d.get("ok"),d.get("running"),d.get("queued"),"repos" in d)')" "True False False False"
+check "sizes: a display link may not"             "$(as_jar "$JTV" -d '{"type":"REPO_SIZE_GET","clusterId":"hc-es"}' | field kind)" "forbidden"
+check "sizes: a display link reads the figure only" "$(as_jar "$JTV" -d '{"type":"REPO_SIZE_GET","clusterId":"hc-es","sizeOnly":true}' | python3 -c 'import json,sys;d=json.load(sys.stdin);print(sorted(d) if d.get("ok") else d.get("kind"))')" "['clusterId', 'ok', 'queued', 'running', 'size']"
+check "sizes: nor ask for a measurement"          "$(as_jar "$JTV" -d '{"type":"REPO_SIZE_RUN","clusterId":"hc-es"}' | field kind)" "forbidden"
+check "sizes: a cluster nobody configured is refused" "$(as_jar "$JUS" -d '{"type":"REPO_SIZE_GET","clusterId":"hc-nowhere"}' | field kind)" "forbidden"
+check "sizes: a user may ask for a measurement"   "$(as_jar "$JUS" -d '{"type":"REPO_SIZE_RUN","clusterId":"hc-es"}' | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d.get("ok"),d.get("started"))')" "True True"
+check "sizes: but not twice in a minute"          "$(as_jar "$JUS" -d '{"type":"REPO_SIZE_RUN","clusterId":"hc-es"}' | python3 -c 'import json,sys;print(json.load(sys.stdin).get("kind") in ("rate_limited","already_running"))')" "True"
 # Backup and restore (docs/HANDBOOK.md "Backup and restore — the message contract"): an
 # administrator's and nobody else's; a backup made without a password carries no secret and a
 # sealed one none in the clear; the wrong password is refused; a preview writes nothing; a
@@ -501,8 +515,8 @@ check "the right one previews"                  "$(cookie --data-binary "@$BKF" 
 # Settings files only: the session store, the health samples and the activity log move on their own,
 # and so do the files the minute timers own (the history-store queue retrying the alert queued above,
 # its spool, the in-flight searches' clusters (instance.json), a cluster's volume state, the log delay store its run keeps, the job run log a timer's run
-# writes). A slow sealed preview on CI is wide enough to catch a tick.
-PREVIEW_WROTE=$(find "$D5" -type f -newer "$MARK" \( -name '*.json' -o -path '*/backups/*' -o -path '*/config-history/*' \) ! -name sessions.json ! -name instance.json ! -name history-store-queue.json ! -path '*/history-store-spool/*' ! -path '*/volume/*/state.json' ! -path '*/logdelay/*' ! -path '*/health/*' ! -path '*/worker/*' ! -path '*/cache/*' ! -path '*/job-runs/*')
+# writes, the snapshot sizes the measurement asked for above writes as it goes). A slow sealed preview on CI is wide enough to catch a tick.
+PREVIEW_WROTE=$(find "$D5" -type f -newer "$MARK" \( -name '*.json' -o -path '*/backups/*' -o -path '*/config-history/*' \) ! -name sessions.json ! -name instance.json ! -name history-store-queue.json ! -path '*/history-store-spool/*' ! -path '*/volume/*/state.json' ! -path '*/logdelay/*' ! -path '*/repo-size/*' ! -path '*/health/*' ! -path '*/worker/*' ! -path '*/cache/*' ! -path '*/job-runs/*')
 # Named when it fails, so a timer's file caught in the window can be told from a real write.
 [ -n "$PREVIEW_WROTE" ] && echo "  written during the preview: $(echo "$PREVIEW_WROTE" | sed "s|$D5/||" | tr '\n' ' ')"
 check "and a preview writes nothing"            "$(printf '%s' "$PREVIEW_WROTE" | grep -c . || true)" "0"
@@ -565,7 +579,7 @@ check "and PING still answers" "$(post "http://127.0.0.1:$CP/bridge" -d '{"type"
 check "and the jobs are still read" "$(post "http://127.0.0.1:$CP/bridge" -d '{"type":"REPORT_JOBS"}' | field ok)" "True"
 # docs/JOBS.md: the core lists every job, the worker's from the files the worker writes; it writes
 # no file of the worker's.
-check "the core lists every job with the worker down" "$(post "http://127.0.0.1:$CP/bridge" -d '{"type":"JOBS_LIST"}' | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["ok"],len(d["jobs"]),d["process"]["worker"]["state"] in ("down","late","up"))')" "True 13 True"
+check "the core lists every job with the worker down" "$(post "http://127.0.0.1:$CP/bridge" -d '{"type":"JOBS_LIST"}' | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["ok"],len(d["jobs"]),d["process"]["worker"]["state"] in ("down","late","up"))')" "True 14 True"
 check "and never writes the worker's run file" "$( [ -e "$DW/job-runs/worker.json" ] && echo written || echo none)" "none"
 kill $PIDC; wait $PIDC 2>/dev/null || true
 

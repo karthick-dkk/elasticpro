@@ -3886,3 +3886,23 @@ td.la-bad { color: var(--critical-ink); font-weight: 600; }
 .la-dayfoot { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; align-items: center; }
 .la-day-modal .modal-foot { flex-wrap: wrap; }
 @media (max-width: 520px) { .la-mrow { grid-template-columns: 46px repeat(31, minmax(0, 1fr)); gap: 1px; } .la-ym { font-size: 10px; white-space: nowrap; } .la-c { height: 12px; } .la-seg { font-size: 0; } }
+
+/* Snapshots › Repositories: Backup disk card and the Log availability row (0.3.104). */
+.bk-line { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; font-size: 13px; min-height: 22px; }
+.bk-note { font-size: 12px; margin-top: 4px; overflow-wrap: anywhere; }
+.bk-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); gap: 8px; }
+.bk-tiles .stat { padding: 8px 10px; min-width: 0; }
+.bk-tiles .stat .v { font-size: 18px; }
+.bk-tiles .stat .d { overflow-wrap: anywhere; }
+.bk-bar { margin-top: 10px; }
+.bk-bar-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 10px; font-size: 12px; margin-bottom: 6px; }
+.bk-used { font-weight: 600; }
+.bk-used.low { color: var(--warning-ink); }
+.bk-used.high { color: var(--critical-ink); }
+.bk-disk { height: 8px; }
+.bk-where { max-width: 220px; }
+.bk-repo-line { overflow-wrap: anywhere; min-width: 0; }
+.bk-la > header { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.bk-la-toggle { font-weight: 600; }
+.bk-la-chev { display: inline-block; width: 1em; }
+.th-i { font-size: 11px; color: var(--text-muted); font-weight: 400; cursor: help; }

@@ -157,7 +157,7 @@ say a problem of it opened earlier than it did.
 | cluster log delay, delayed devices, top devices | `measureDelay()` + `summarise()` + `classify()` (thresholds from Play watch rules, default 30/60), in two tiers per cluster — a full check every 2 h, the late devices every 15 min (below) — **shared through the core cache** so N TVs measure once |
 | node left | NEW core node-name history (24 h) |
 | last good snapshot, failures in 24 h | snapshot rows (`d.snapshots`): NEW small helpers in `ui/js/play/snapshots.js` (filter by status / end time) |
-| backup size | `measureRepoBytes()` result **shared through the core cache** (written by whoever measured it: Volume page, scraper); "not measured" when none |
+| backup size | the core's kept figure, `REPO_SIZE_GET sizeOnly` (measured when a person presses Measure: Snapshots › Backup disk, Reports › Capacity, Jobs); "≥ …" when only "at least"; "not measured" when none |
 | volume per day, 7-day avg | volume record (`VOLUME_DAILY` rows: `finishedDays`, `dayBasis`) |
 | disk used of a cluster | `nodes` dataset → `disk.percent`, as the Clusters page |
 
@@ -303,10 +303,23 @@ late; none when none is) — about 54–58, from about 95.
 
 ### Shared measurement cache
 
-- `PLAY_SHARE_PUT {kind: "delay"|"repoSize", clusterId, measuredAt, data}` (User, play_only
-  allowed for "delay") / `PLAY_SHARE_GET {kind, clusterIds?}` → newest per cluster.
-  Size-capped (delay records ≤ 2,000 per cluster), kept 48 h, memory-light (on disk,
-  `<data>/play/share/`). Cluster visibility applies.
+- `PLAY_SHARE_PUT {kind: "delay", clusterId, measuredAt, data}` (User, play_only allowed) /
+  `PLAY_SHARE_GET {kind, clusterIds?}` → newest per cluster. Size-capped (delay records ≤ 2,000
+  per cluster), kept 48 h, memory-light (on disk, `<data>/play/share/`). Cluster visibility
+  applies. `delay` is the only kind since 0.3.104: a repository size is not relayed through here.
+- **Backup size**: Play reads the core's kept figure, `REPO_SIZE_GET {clusterId, sizeOnly: true}`
+  (in `PLAY_READS`; a display link may send nothing else of it, and never `REPO_SIZE_RUN`), every
+  10 minutes, for the clusters it shows — the same figure Snapshots and Reports show, with when
+  it was measured (`size.at`), so no copy can outlive or contradict it. A display link gets its
+  own answer, exactly `{ok, clusterId, running, queued, size}` with `size` null (never measured)
+  or exactly `{def, at, bytes, atLeast, counted, of, why}`: never who measured (`by`), the
+  repositories, snapshot names, the last run, the counts or the per-run cap — the link is held by
+  a TV and by whoever was given it. `why` is empty when the figure is whole, else one fixed text
+  per kind of reason with no snapshot, repository or user name (`repo_size::play_reason`); the
+  reasons with names stay on Snapshots › Backup disk. `size.def` must be `REPO_SIZE_DEF` (4 since
+  0.3.104's review; docs/HANDBOOK.md "Snapshot sizes"): a figure of another definition is "not
+  measured". `bytes` when whole, else "≥ atLeast" with the reason in the hover; "not measured"
+  when there is none.
 
 ### PLAY_STATE
 

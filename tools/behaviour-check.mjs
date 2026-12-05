@@ -1337,7 +1337,7 @@ await go('reports');
     ok(!doc.querySelector('#vol-report-jobs') || !doc.querySelector('.vs #vol-report-jobs'), 'daily (stubbed): Generate report is still on Monthly (it moved to Exports & schedules)');
     vsBtn('Export CSV').click();
     const fm = files.at(-1);
-    ok(fm && fm.text.split('\n')[0] === 'cluster,month,days_with_data,days_in_month,docs,event_bytes,peak_day,peak_event_bytes,vs_previous_pct,event_bytes_days_measured,docs_days_measured,final_days',
+    ok(fm && fm.text.split('\n')[0] === 'cluster,month,days_with_data,days_in_month,docs,event_bytes,peak_day,peak_event_bytes,vs_previous_pct,event_bytes_days_measured,docs_days_measured,final_days,note',
       `daily (stubbed): the monthly CSV header is "${fm && fm.text.split('\n')[0]}"`);
     segBtn('Daily').click();
     await settleFor(150);
@@ -1367,7 +1367,85 @@ await goOne('snapshots');
     ok(heads.includes(hd), `snapshots: the Repositories table has no "${hd}" column`);
   }
   // Where the backups are kept is not evidence (0.3.23): no Location column on this level either.
+  // The Backup disk design (2026-12-02) brings the place back as "Where", beside the Size.
   ok(!heads.includes('Location'), 'snapshots: the Repositories table shows a Location column');
+  ok(heads.includes('Where'), 'snapshots: the Repositories table has no "Where" column');
+  const sizeHead = [...panel('Repositories').querySelectorAll('thead th')].find((x) => /^Size/.test(x.textContent.trim()));
+  ok(!!sizeHead && sizeHead.textContent.includes('ⓘ') && /space used by the kept snapshots/.test(sizeHead.title || '') && /Measured only when someone presses Measure/.test(sizeHead.title || ''),
+    'snapshots: the Size header does not carry its meaning in its hover, with an ⓘ');
+  ok(!/Snapshots share files|Where: /.test(panel('Repositories').textContent), 'snapshots: a footnote under Repositories is back');
+
+  // Backup disk, above Repositories: one card for every repository, Measure asks the core.
+  const bk = panel('Backup disk');
+  ok(!!bk && shown('Backup disk'), 'snapshots: no Backup disk card above Repositories');
+  if (bk) {
+    ok(bk.compareDocumentPosition(panel('Repositories')) & 4, 'snapshots: Backup disk is not above Repositories');
+    const measureBtn = bk.querySelector('button[data-act="measure-backup"]');
+    ok(!!measureBtn && /^Measure/.test(measureBtn.textContent), `snapshots: Backup disk has no Measure button (${measureBtn && measureBtn.textContent})`);
+    ok(!/\b0 B\b/.test(bk.textContent) || /measured/.test(bk.textContent), 'snapshots: Backup disk shows 0 B for a size nobody measured');
+    if (measureBtn && !measureBtn.disabled) {
+      const n = sent.length;
+      measureBtn.click();
+      await settleFor(400);
+      const asked = sent.slice(n).filter((m) => m.type === 'REPO_SIZE_RUN');
+      const shownId = (await load('core/state.js')).state.selected;
+      ok(asked.length === 1 && asked[0].clusterId === shownId, `snapshots: Measure sent ${asked.length} REPO_SIZE_RUN for ${asked[0] && asked[0].clusterId}, page shows ${shownId}`);
+      const after = panel('Backup disk') && panel('Backup disk').querySelector('button[data-act="measure-backup"]');
+      ok(!!after && (after.disabled || /Measuring|Queued/.test(after.textContent) || doc.querySelector('.toast')),
+        'snapshots: Measure neither shows the measurement running nor says why not');
+      await settleFor(3300);   // the card looks at the measurement every 3 s, in the light form
+      ok(sent.slice(n).some((m) => m.type === 'REPO_SIZE_GET' && m.statusOnly === true), 'snapshots: Measure does not follow the measurement (REPO_SIZE_GET statusOnly)');
+    }
+  }
+
+  // Play reads the size from the core itself (0.3.104's review): Snapshots hands it nothing — no
+  // PLAY_SHARE_PUT, whatever the core's figure is.
+  {
+    const st = await load('core/state.js');
+    const DEF = (await load('core/volume.js')).REPO_SIZE_DEF;
+    const realFetch = globalThis.fetch;
+    const puts = [];
+    let gets = 0;
+    globalThis.fetch = async (input, init) => {
+      const body = init && typeof init.body === 'string' ? (() => { try { return JSON.parse(init.body); } catch (_) { return {}; } })() : {};
+      if (body.type === 'REPO_SIZE_GET') {
+        gets++;
+        const at = Date.now() - 60000;
+        return stubReply({ ok: true, clusterId: body.clusterId, measuredAt: at, running: false, queued: false, repos: {},
+          size: { def: DEF, at, by: 'ann', bytes: 5 * 1024 ** 3, atLeast: null, why: [], counted: 3, of: 3, failed: 0, more: 0, inProgress: 0, again: false, unlisted: [], repos: {} } });
+      }
+      if (body.type === 'PLAY_SHARE_PUT') puts.push(body);
+      return realFetch(input, init);
+    };
+    try {
+      await go('reports'); await goOne('snapshots'); await settleFor(1200);
+      ok(puts.length === 0, `snapshots: Backup disk still hands Play a size (${JSON.stringify(puts.map((x) => [x.kind, x.clusterId]))}; REPO_SIZE_GET asked ${gets}; selected ${st.state.selected})`);
+    } finally {
+      globalThis.fetch = realFetch;
+      await settleFor(200);
+    }
+  }
+
+  // Log availability: one row below Policies, closed each time the page opens; ▸ shows tiles and band.
+  const laBtn = () => doc.querySelector('button[data-act="log-avail"]');
+  ok(!!laBtn() && laBtn().getAttribute('aria-expanded') === 'false', 'snapshots: the Log availability row is not there, closed');
+  ok(!doc.querySelector('.bk-la .la-tiles') && !doc.querySelector('.bk-la .la-band'), 'snapshots: Log availability shows its days while closed');
+  ok(!!doc.querySelector('.bk-la button.lm-btn'), 'snapshots: the Log availability row has no ▦ map button');
+  if (laBtn()) {
+    ok(panel('Policies (SLM)').compareDocumentPosition(laBtn()) & 4, 'snapshots: Log availability is not below Policies');
+    laBtn().click();
+    await waitFor(() => doc.querySelector('.bk-la .la-tiles, .bk-la p.muted'), 'log availability tiles', 8000).catch(() => {});
+    await settleFor(300);
+    ok(laBtn().getAttribute('aria-expanded') === 'true', 'snapshots: ▸ did not open Log availability');
+    const la = doc.querySelector('.bk-la');
+    ok(!!(la && (la.querySelector('.la-tiles') || /No logstash-\* index|Reading the index list/.test(la.textContent))),
+      'snapshots: the open Log availability row shows neither tiles nor why not');
+    if (la && la.querySelector('.la-tiles')) ok(!!la.querySelector('.la-band'), 'snapshots: Log availability shows tiles without the band');
+    ok(!(la && /The same figures as/.test(la.textContent)), 'snapshots: the footnote under Log availability is back');
+    await go('reports');
+    await goOne('snapshots');
+    ok(!!laBtn() && laBtn().getAttribute('aria-expanded') === 'false', 'snapshots: Log availability stayed open across a page change');
+  }
 
   // Open one, by its own Open control, as a person would.
   const openBtn = repoRows()[0].querySelector('button[data-act="open-repo"]');
@@ -1845,7 +1923,13 @@ await go('reports');
       const bar = panel('Storage plan').querySelector('td[data-col="liveDisk"] .rp-disk');
       ok(!!bar && /\d+ %/.test(bar.querySelector('.rp-dp').textContent) && / of .+, .+ avail/.test(bar.querySelector('.rp-dl').textContent),
         'reports capacity: the live disk bar has no bold % or "used of total, avail" label');
-      ok(/not measured · set backupCapacity|in S3|size not measured/.test(panel('Storage plan').textContent), 'reports capacity: the backup disk does not say why it is unknown');
+      ok(/not measured · set backupCapacity|in S3|not measured yet|could not be read|at least/.test(panel('Storage plan').textContent), 'reports capacity: the backup disk does not say why it is unknown');
+      // Never measured: the cell says so and its button reads "Measure", not "Measure the rest".
+      for (const m of panel('Storage plan').querySelectorAll('.rp-measure')) {
+        const btn = m.querySelector('button');
+        if (/not measured yet/.test(m.textContent)) ok(!!btn && btn.textContent.trim() === 'Measure', `reports capacity: a never-measured cluster's button reads "${btn && btn.textContent}"`);
+        ok(!/not measured yet: press Measure/.test(m.textContent), 'reports capacity: the cell repeats "press Measure" beside the button');
+      }
       ok(!panel('Will the indices fit on disk?') && !panel('Will the backups fit?'), 'reports capacity: the fit cards are back (docs/REPORTS.md: none)');
       // A reorder that mixes the groups hides the band.
       doc.getElementById('rp-cols-capacity').click();
@@ -3748,29 +3832,29 @@ if (config.clusters.length >= 2 && viaFleet) {
   ok(![...doc.querySelectorAll('.toolbar button, .toolbar label')].some((b) => /^Columns/.test(b.textContent)), 'snapshot columns: the toolbar should not show a "Columns" caption or button');
   const colsBtn = doc.querySelector('.toolbar button.menu-trigger');
   const colsLabel = () => (colsBtn && colsBtn.getAttribute('aria-label')) || '';
-  ok(!!colsBtn && colsBtn.textContent === '⋮' && /9 of 9 columns shown/.test(colsLabel()), `snapshot columns: no ⋮ trigger, or it miscounts (${colsLabel()})`);
+  ok(!!colsBtn && colsBtn.textContent === '⋮' && /11 of 11 columns shown/.test(colsLabel()), `snapshot columns: no ⋮ trigger, or it miscounts (${colsLabel()})`);
   // Without the select-all tick's column, which is not one of the chooser's.
   const ths = () => (list() ? [...list().querySelectorAll('thead th')].filter((th) => !th.querySelector('input.snap-all')).map((th) => th.textContent.replace(/ [▲▼]$/, '')) : []);
   if (colsBtn) {
     colsBtn.click(); await settleFor(50);
     const pop = doc.querySelector('.pop');
     ok(!!pop, 'snapshot columns: the ⋮ opened nothing');
-    ok(!!pop && /Show columns/.test(pop.textContent) && /9 of 9 shown/.test(pop.textContent), 'snapshot columns: the menu should be titled Show columns and count 9 of 9 shown');
+    ok(!!pop && /Show columns/.test(pop.textContent) && /11 of 11 shown/.test(pop.textContent), 'snapshot columns: the menu should be titled Show columns and count 11 of 11 shown');
     if (pop) {
       const boxes = [...pop.querySelectorAll('input[type="checkbox"]')];
-      ok(boxes.length === 9 && boxes.every((b) => b.checked), `snapshot columns: expected 9 ticked boxes, got ${boxes.length}`);
+      ok(boxes.length === 11 && boxes.every((b) => b.checked), `snapshot columns: expected 11 ticked boxes, got ${boxes.length}`);
       ok(boxes[0].disabled, 'snapshot columns: the Snapshot column should not be hideable');
       const ended = boxes.find((b) => /Ended/.test(b.getAttribute('aria-label') || ''));
       if (ended) {
         ended.checked = false; ended.dispatchEvent(new window.Event('change', { bubbles: true })); await settleFor(50);
-        ok(!ths().includes('Ended') && ths().length === 9, `snapshot columns: unticking Ended should drop its column, headers now ${ths().join('|')}`);
-        ok([...list().querySelector('tbody tr').children].filter((td) => !td.classList.contains('sel')).length === 9, 'snapshot columns: the rows should lose the cell too');
-        ok(/8 of 9 columns shown/.test(colsLabel()), `snapshot columns: the trigger should count 8 of 9, says ${colsLabel()}`);
-        ok(/8 of 9 shown/.test(pop.textContent), 'snapshot columns: the menu should say 8 of 9 shown');
+        ok(!ths().includes('Ended') && ths().length === 11, `snapshot columns: unticking Ended should drop its column, headers now ${ths().join('|')}`);
+        ok([...list().querySelector('tbody tr').children].filter((td) => !td.classList.contains('sel')).length === 11, 'snapshot columns: the rows should lose the cell too');
+        ok(/10 of 11 columns shown/.test(colsLabel()), `snapshot columns: the trigger should count 10 of 11, says ${colsLabel()}`);
+        ok(/10 of 11 shown/.test(pop.textContent), 'snapshot columns: the menu should say 10 of 11 shown');
         ok(rowIds().length === 10 && rowIds()[0] === 'snap-22', 'snapshot columns: hiding a column changed the rows');
       }
       const reset = [...pop.querySelectorAll('button')].find((b) => /Show all columns/.test(b.textContent));
-      if (reset) { reset.click(); await settleFor(50); ok(ths().includes('Ended') && ths().length === 10, 'snapshot columns: Show all did not bring Ended back'); }
+      if (reset) { reset.click(); await settleFor(50); ok(ths().includes('Ended') && ths().length === 12, 'snapshot columns: Show all did not bring Ended back'); }
       const away = doc.body; away.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true })); await settleFor(30);
       ok(!doc.querySelector('.pop'), 'snapshot columns: a click outside should close the chooser');
     }
@@ -7045,9 +7129,10 @@ if (viaFleet) {
     ok(![...doc.querySelectorAll('#topbar button')].some((b) => /Refresh|▶ Play/.test(b.textContent)), `evidence ${id}: a Refresh or Play control is in the top bar`);
     noFleetChrome(id);
     if (id === 'snapshots') {
-      // Where the backups are kept (a bucket, an NFS path) is not evidence and must not be in
-      // it (user decision, 0.3.23): no Location column and no repository path, in either view.
-      // The mock's "daily" repository is an fs repository at /mnt/backups.
+      // Where the backups are kept (a bucket, an NFS path) was left out of evidence (user
+      // decision, 0.3.23). The Backup disk design (owner, 2026-12-02) brings it back on this page
+      // as the Repositories table's "Where" column and the opened repository's line, and nowhere
+      // else: still no Location column. The mock's "daily" repository is an fs one at /mnt/backups.
       // Both levels: the repositories and policies, then one repository opened.
       { const back = doc.querySelector('#view button[data-act="back-to-repos"]'); if (back) { back.click(); await settleFor(200); } }
       for (const label of ['Repositories', 'Opened repository']) {
@@ -7057,7 +7142,10 @@ if (viaFleet) {
           ok(!!b && !!doc.querySelector('input[aria-label="Search snapshots"]'), 'evidence snapshots: Open did not show the snapshot list');
         }
         ok(![...doc.querySelectorAll('#view th')].some((th) => /^Location/.test(th.textContent.trim())), `evidence snapshots (${label}): a Location column is shown`);
-        ok(!text().includes('/mnt/backups'), `evidence snapshots (${label}): the repository path /mnt/backups is on the page`);
+        const where = label === 'Repositories' ? [...doc.querySelectorAll('#view td.bk-where')] : [...doc.querySelectorAll('#view .bk-repo-line')];
+        const elsewhere = where.reduce((t, el) => t.replace(el.textContent, ''), text());
+        ok(where.some((el) => el.textContent.includes('/mnt/backups')), `evidence snapshots (${label}): the repository path is not where the design puts it`);
+        ok(!elsewhere.includes('/mnt/backups'), `evidence snapshots (${label}): the repository path /mnt/backups is on the page outside Where`);
       }
     }
     if (id === 'console') {
@@ -7679,8 +7767,15 @@ if (viaFleet) {
   const putD = await core({ type: 'PLAY_SHARE_PUT', kind: 'delay', clusterId: shown.id, measuredAt: Date.now() - 60000,
     data: M.shareData({ records: devices, truncated: 0 }) });
   ok(putD.ok && putD.kept, `play: the core refused the page's own delay payload: ${JSON.stringify(putD)}`);
-  const putR = await core({ type: 'PLAY_SHARE_PUT', kind: 'repoSize', clusterId: shown.id, measuredAt: Date.now() - 600000, data: { bytes: 5 * 1024 ** 3 } });
-  ok(putR.ok, `play: the core refused a repository size: ${JSON.stringify(putR)}`);
+  const REPO_SIZE_DEF = (await load('core/volume.js')).REPO_SIZE_DEF;
+  // The core's kept figure, exactly as REPO_SIZE_GET answers a display link (0.3.104's review: Play
+  // reads it from the core, nothing is relayed; the wall's own view has no by, repositories,
+  // counts or names, and its reason is a fixed text). Another cluster's is of an older
+  // definition: not shown.
+  const sizeOf = (fig) => ({ def: REPO_SIZE_DEF, at: Date.now() - 3 * 86400000, bytes: null, atLeast: null, counted: 3, of: 3, why: [], ...fig });
+  const legacy = list.find((c) => c !== shown && c !== hidden);
+  const repoSz = { [shown.id]: sizeOf({ bytes: 5 * 1024 ** 3, atLeast: null }) };
+  if (legacy) repoSz[legacy.id] = sizeOf({ def: 3, bytes: 7 * 1024 ** 3, atLeast: null });
   globalThis.fetch = async (input, init) => {
     const body = init && init.body ? JSON.parse(init.body) : {};
     const t = String(body.type || '');
@@ -7694,6 +7789,12 @@ if (viaFleet) {
       }
       if (t === 'ACK_LIST') return stubReply({ ok: true, acks: play.notesOnly || {} });
       return realFetch(input, init);
+    }
+    if (t === 'REPO_SIZE_GET') {
+      sent.push(body);
+      if (play.older) return stubReply(older);
+      if (body.sizeOnly !== true) return stubReply({ ok: false, kind: 'forbidden', message: 'a display link only shows Play' });
+      return stubReply({ ok: true, clusterId: body.clusterId, running: false, queued: false, size: repoSz[body.clusterId] || null });
     }
     if (t === 'LOGDELAY_BOARD') {
       sent.push(body);
@@ -7778,7 +7879,10 @@ if (viaFleet) {
       ok(others.length === list.length - 2 && others.every((r) => /not read/.test(r.textContent)), 'play: a cluster with no record is not said to be not read');
     }
     for (let i = 0; i < 14 && titleText() !== 'Backups'; i++) { key('ArrowRight'); await settleFor(100); }
-    ok(/5\.00 GB/.test(viewText()), 'play: Backups does not show the shared backup size');
+    ok(/5\.00 GB/.test(viewText()), 'play: Backups does not show the core\'s backup size');
+    ok(!/7\.00 GB/.test(viewText()), 'play: Backups shows a size of an older definition');
+    ok(sent.some((m) => m.type === 'REPO_SIZE_GET' && m.sizeOnly === true) && !sent.some((m) => m.type === 'PLAY_SHARE_GET' && m.kind === 'repoSize'),
+      'play: the backup size is not read from the core (REPO_SIZE_GET sizeOnly), or still from the shared cache');
     ok(/not measured/.test(viewText()) || list.length - 1 === 1, 'play: a cluster with no shared size should read "not measured"');
     for (let i = 0; i < 14 && titleText() !== 'Volume and capacity'; i++) { key('ArrowRight'); await settleFor(100); }
     ok(sent.some((m) => m.type === 'VOLUME_DAILY' && m.days === 30 && m.avgDays === 7), 'play: the volume record was not asked (30 days, 7-day average)');
@@ -7860,6 +7964,19 @@ if (viaFleet) {
       st.state.data.set(shown.id, was);
       st.invalidateAlerts(); st.bus.emit('data', shown.id);
       await settleFor(300);
+    }
+
+    // A size that turned "at least" (the core's figure, bytes null): Play shows "≥ …" in place
+    // of the exact size it showed before, never the old one.
+    {
+      const why = 'a snapshot in the middle was deleted, and the files it left may still be held by later snapshots';
+      repoSz[shown.id] = sizeOf({ bytes: null, atLeast: 3 * 1024 ** 3, why: [why], at: Date.now() - 86400000 });
+      await go('overview'); await go('play'); await settleFor(3200);   // the sizes are read 2.5 s after opening
+      for (let i = 0; i < 14 && titleText() !== 'Backups'; i++) { key('ArrowRight'); await settleFor(100); }
+      ok(/≥ 3\.00 GB/.test(viewText()), `play: Backups does not show the core's "at least" size as "≥ …" (${titleText()})`);
+      ok(!/5\.00 GB/.test(viewText()), 'play: Backups still shows the exact size it showed before it turned "at least"');
+      const atLeast = [...doc.querySelectorAll('.pl-bkrow span[title]')].find((e) => /^≥/.test(e.textContent));
+      ok(!!atLeast && atLeast.title.includes(why), `play: the "at least" hover does not carry the core's reason (${atLeast && atLeast.title})`);
     }
 
     // a display link: no Exit, Escape stays
@@ -10501,7 +10618,7 @@ async function backToList() {
       await settleFor(100);
       const f = files.length > before ? files.at(-1) : null;
       const lines = f ? f.text.split('\n') : [];
-      ok(lines[0] && lines[0].startsWith('cluster,day,status,indices,docs,size_basis,size_bytes,avg_7d_bytes,avg_7d_days_recorded,tag1=') && lines[0].endsWith(',tag1=other_bytes_estimated'), `summary: the CSV header is "${lines[0]}"`);
+      ok(lines[0] && lines[0].startsWith('cluster,day,status,indices,docs,size_basis,size_bytes,avg_7d_bytes,avg_7d_days_recorded,tag1=') && lines[0].endsWith(',tag1=other_bytes_estimated,note'), `summary: the CSV header is "${lines[0]}"`);
       ok(lines.length === 16, `summary: the CSV has ${lines.length - 1} rows for 15 days`);
 
       // A cluster with no tag1 field says so and names the setting; no chips.
@@ -10530,6 +10647,596 @@ async function backToList() {
   } finally {
     globalThis.fetch = realFetch;
     try { window.localStorage.removeItem('elasticpro.indices.summary.chart'); } catch (_) { /* no storage */ }
+  }
+  await go('overview');
+}
+
+/* ---------- Indices › Summary, Collect now followed (0.3.104, the owner: "the page flickers") ---------- */
+// A record never collected; Collect now; the run stays "running" for three reads of the record,
+// then ends. Twice:
+//   steady  — the same 15 days on every read, only the run's progress moving: the view, its chart
+//             and its tag1 table stay the same elements throughout (an answer that reads the same
+//             draws nothing), and no tag1 breakdown is asked again.
+//   growing — today's figures move on every read (a run still writing today): the view stays the
+//             one element, and only today's breakdown is asked again.
+// Neither goes back to "Reading the daily record…" or "Reading the tag1 values…", and the run is
+// followed to its end. Before 0.3.104 every answer rebuilt the view; one that drew the same left
+// the view taking itself for gone, so the run stopped being followed ("Collecting…" for good);
+// and the end of a run forgot every answer and read them all again.
+{
+  const { volumeAnswer } = await import(pathToFileURL(path.join(ROOT, 'tools/lib/volume-fixture.mjs')).href);
+  const realFetch = globalThis.fetch;
+  const now = Date.now();
+  const today = new Date(now).toISOString().slice(0, 10);
+  const RUN = 'run-isum-follow';
+  const RUNNING_READS = 3;
+  const sim = { scenario: 'steady', started: false, k: 0, asked: [] };
+  const ended = () => sim.started && sim.k > RUNNING_READS;
+  globalThis.fetch = async (input, init) => {
+    const body = init && init.body ? JSON.parse(init.body) : {};
+    if (body.type === 'VOLUME_RUN') { sim.started = true; sim.k = 0; return stubReply({ ok: true, started: body.clusterIds, already: [], tooSoon: [], skipped: [], runId: RUN }); }
+    if (body.type === 'JOBS_LIST') {
+      const r = { id: RUN, jobId: 'volume.daily', status: ended() ? 'completed' : 'running', done: ended() ? 1 : 0, total: 1, records: ended() ? 15 : null };
+      return stubReply({ ok: true, role: 'core', jobs: [{ id: 'volume.daily', state: { current: ended() ? null : r } }], runs: sim.started ? [r] : [], next: null });
+    }
+    if (body.type === 'VOLUME_DAILY') {
+      if (!sim.started) return stubReply(volumeAnswer(body, { now, mode: 'empty' }));
+      sim.k++;
+      const a = volumeAnswer({ ...body, days: 100 }, { now });
+      const grow = sim.scenario === 'growing' ? 1 + 0.04 * sim.k : 1;
+      const days = a.days.slice(0, 15).map((r, i) => (i === 0 && grow !== 1
+        ? { ...r, docs: Math.round(r.docs * grow), priBytes: Math.round(r.priBytes * grow), totalBytes: Math.round(r.totalBytes * grow), basis: Math.round(r.basis * grow) } : r));
+      const running = !ended();
+      return stubReply({ ...a, days, newestDay: days[0].day, status: { ...a.status, running, progress: running ? { done: 5 * sim.k, total: 15 } : null, lastRunAt: running ? null : now } });
+    }
+    if (body.type === 'VOLUME_BREAKDOWN') { sim.asked.push(`${body.from}..${body.to}`); return stubReply(volumeAnswer(body, { now })); }
+    return realFetch(input, init);
+  };
+  const view = () => doc.getElementById('view');
+  const seen = { readingDaily: 0, readingTags: 0, full: false };
+  const mo = new window.MutationObserver(() => {
+    const v = view();
+    if (!v) return;
+    if (v.querySelector('svg.isum-cols') && v.querySelector('#isum-tag-table')) seen.full = true;
+    if (!seen.full) return;
+    if (/Reading the daily record/.test(v.textContent)) seen.readingDaily++;
+    if (/Reading the tag1 values/.test(v.textContent)) seen.readingTags++;
+  });
+  try {
+    try { window.localStorage.removeItem('elasticpro.indices.summary.chart'); } catch (_) { /* no storage */ }
+    await go('indices');
+    const tab = [...doc.querySelectorAll('.ix-views .seg .btn')].find((b) => b.textContent.trim() === 'Summary');
+    if (tab) tab.click();
+    for (const scenario of ['steady', 'growing']) {
+      const say = (m) => `summary follow (${scenario}): ${m}`;
+      Object.assign(sim, { scenario, started: false, k: 0, asked: [] });
+      Object.assign(seen, { readingDaily: 0, readingTags: 0, full: false });
+      // The second pass starts from a record never collected again: Refresh reads it as it is now.
+      if (scenario !== 'steady') { const r = view().querySelector('#isum-refresh'); if (r) r.click(); }
+      const btn = await waitFor(() => view().querySelector('#isum-collect'), say('a record never collected does not offer Collect now'), 60000);
+      if (!btn) break;
+      mo.observe(view(), { childList: true, subtree: true, characterData: true });
+      btn.click();
+      // The first read of the run: the days and the tag1 values are drawn.
+      const filled = await waitFor(() => (sim.k >= 1 && view().querySelector('svg.isum-cols') && [...view().querySelectorAll('#isum-tag-table tbody tr td:nth-child(3)')].some((td) => /\d (KB|MB|GB|TB)$/.test(td.textContent)) ? true : null),
+        say('the days the run collected were not drawn'), 60000);
+      if (!filled) { mo.disconnect(); break; }
+      await settleFor(400);
+      const first = { isum: view().querySelector('.isum'), chart: view().querySelector('svg.isum-cols'), table: view().querySelector('#isum-tag-table') };
+      const askedBefore = sim.asked.length;
+      ok(/Collecting…/.test(view().querySelector('.isum-toolbar').textContent), say('the toolbar does not say Collecting… while the run goes'));
+      // The rest of the run and its end: three reads every 3 s, then one more.
+      const until = Date.now() + 60000;
+      while (Date.now() < until && !(ended() && sim.k >= RUNNING_READS + 2)) await settleFor(100);
+      ok(ended() && sim.k >= RUNNING_READS + 2, say(`the run was not followed to its end: the record was read ${sim.k} time(s) after Collect now, and the page says "${view().querySelector('.isum-toolbar').textContent.includes('Collecting…') ? 'Collecting…' : 'nothing'}"`));
+      await settleFor(800);
+      mo.disconnect();
+      const v = view();
+      const again = sim.asked.slice(askedBefore);
+      ok(v.querySelector('.isum') === first.isum && first.isum.isConnected, say('the Summary view was replaced while the run was followed'));
+      ok(seen.readingDaily === 0, say(`"Reading the daily record…" came back ${seen.readingDaily} time(s) during or after the run`));
+      ok(seen.readingTags === 0, say(`"Reading the tag1 values…" came back ${seen.readingTags} time(s) during or after the run`));
+      ok(!/Collecting…/.test(v.querySelector('.isum-toolbar').textContent), say('the toolbar still says Collecting… after the run ended'));
+      if (scenario === 'steady') {
+        ok(v.querySelector('svg.isum-cols') === first.chart && first.chart.isConnected, say('the chart was drawn again although its days did not change'));
+        ok(v.querySelector('#isum-tag-table') === first.table && first.table.isConnected, say('the tag1 table was drawn again although its days did not change'));
+        ok(!again.length, say(`tag1 breakdowns asked again for days that did not change: ${again.join(', ')}`));
+      } else {
+        // Today moved: its own breakdown and the window's ranking (which holds today) are asked again; no other day.
+        const other = again.filter((r) => r !== `${today}..${today}` && !r.endsWith(`..${today}`));
+        ok(again.includes(`${today}..${today}`), say(`today's breakdown was not asked again after its figures moved (${again.join(', ') || 'nothing asked'})`));
+        ok(!other.length, say(`breakdowns asked again for days that did not change: ${other.join(', ')}`));
+        const cell = v.querySelector(`#isum-tag-table tr[data-day="${today}"] td:nth-child(2)`);
+        ok(cell && /\d (KB|MB|GB|TB)$/.test(cell.textContent), say(`today's row does not show its size after the run (${cell && cell.textContent})`));
+      }
+    }
+  } finally {
+    mo.disconnect();
+    globalThis.fetch = realFetch;
+  }
+  await go('overview');
+}
+
+/* ---------- A run followed per cluster, across leaving, and kept figures said to be kept (0.3.104 review) ---------- */
+// Two clusters, A and B, each with its own run: one that ends after RUNNING_READS reads of its
+// record ('reads'), or one that goes on until the test ends it (`over`, as the server would).
+//   Indices › Summary
+//     away        — Collect now, the Indices tab for longer than a read, back mid-run: the record
+//                   is read again and the run followed to its end (it was dropped for good).
+//     ended away  — the run ends while the view is away: read once more before the view is back,
+//                   which then does not say "Collecting…".
+//     two         — A collecting, then Collect now on B: B is followed (A's reading kept it out);
+//                   then A again and straight away, its run ending at once: read once more (the
+//                   view took B's "not collecting" for A's).
+//     read failed — a read of the record fails with figures on screen: a banner says they are
+//                   from an earlier read, when, and why, with Try again.
+//     day failed  — a tag1 value chosen, today's breakdown read again and failing: today is a gap
+//                   in the chart, as the table says — not the estimate of the read before.
+//     updating    — the run's last read, slow: "Updating… (figures from HH:MM)" while it is out.
+//   Reports › Daily & monthly
+//     two         — A and B both collecting, Daily on B: A's progress never written into B's toolbar.
+//     updating    — Monthly, a run ending: the months kept while they are read again say so.
+//     limit       — two hours on and the record no longer answering: the view stops reading and says
+//                   "Last known: collecting at HH:MM; could not be read since", not "Collecting…".
+//     kept CSV    — Export CSV while the figures are kept after a failed read: every row's note says so.
+//   Reports › Daily & monthly
+//     back to A   — a read of A out when A comes back on screen: its answer is drawn.
+//     kept CSV    — Daily, Monthly and the breakdown exported from kept figures: the note says so.
+//   Log Delay
+//     updating    — after Fetch now (boardsForget) the boards keep their figures and the bar says
+//                   "Updating… (figures from HH:MM)" until the new answers are here.
+//     left        — a view left while its figures are read again: no "Updating…" over the next one.
+{
+  const { volumeAnswer } = await import(pathToFileURL(path.join(ROOT, 'tools/lib/volume-fixture.mjs')).href);
+  const St = await load('core/state.js');
+  const col = await load('reports/collect.js');
+  const ids = St.clusters().map((c) => c.id);
+  const [A, B] = ids;
+  const realFetch = globalThis.fetch;
+  const now = Date.now();
+  const today = new Date(now).toISOString().slice(0, 10);
+  const RUNNING_READS = 3;
+  // k: every read of a cluster's record (the Summary's, and reports/record.js's along with a run);
+  // sk / sAfterEnd: the Summary's own (days: 100), all and after the run ended.
+  const SUMMARY_DAYS = 100;
+  const fresh = () => ({ started: false, k: 0, sk: 0, sAfterEnd: 0, end: 'reads', over: false, afterEnd: 0, failDaily: false, slowEndMs: 0, slowMonthlyMs: 0, failDay: null, grow: false,
+    slowMs: 0, delivered: [], failMonthly: false, failBreakdownAll: false });
+  const sims = new Map(ids.map((id) => [id, fresh()]));
+  const sim = (id) => sims.get(id);
+  const ended = (s) => s.started && (s.over || (s.end === 'reads' && s.k > RUNNING_READS));
+  const runOf = (id) => `run-isum2-${id}`;
+  const total = (id) => (id === A ? 30 : 15);
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  // collect.js's run list, held while `jobs.gate` is set: no word on any run until it is let go.
+  const jobs = { gate: null, hits: 0 };
+  globalThis.fetch = async (input, init) => {
+    const body = init && init.body ? JSON.parse(init.body) : {};
+    if (body.type === 'VOLUME_RUN') {
+      for (const id of body.clusterIds) Object.assign(sim(id), { started: true, k: 0, sk: 0, sAfterEnd: 0, over: false, afterEnd: 0 });
+      return stubReply({ ok: true, started: body.clusterIds, already: [], tooSoon: [], skipped: [], runId: runOf(body.clusterIds[0]) });
+    }
+    if (body.type === 'JOBS_LIST' && body.jobId === 'volume.daily') {
+      if (jobs.gate) { jobs.hits++; await jobs.gate; }
+      const runs = ids.filter((id) => sim(id).started).map((id) => {
+        const e = ended(sim(id));
+        return { id: runOf(id), jobId: 'volume.daily', status: e ? 'completed' : 'running', done: e ? 1 : 0, total: 1, records: e ? 15 : null };
+      });
+      return stubReply({ ok: true, role: 'core', jobs: [{ id: 'volume.daily', state: { current: runs.find((r) => r.status === 'running') || null } }], runs, next: null });
+    }
+    if (body.type === 'VOLUME_DAILY' && sims.has(body.clusterId)) {
+      const s = sim(body.clusterId);
+      if (!s.started) return stubReply(volumeAnswer(body, { now, mode: 'empty' }));
+      const wasEnded = ended(s);
+      s.k++;
+      if (wasEnded) s.afterEnd++;
+      if (Number(body.days) === SUMMARY_DAYS) { s.sk++; if (wasEnded) s.sAfterEnd++; }
+      if (s.failDaily) return stubReply({ ok: false, kind: 'unreachable', message: 'the core did not answer (test)' });
+      if (wasEnded && s.slowEndMs && Number(body.days) === SUMMARY_DAYS) await sleep(s.slowEndMs);
+      // Reports › Daily's reads (not the Summary's), slowed: a switch can land while one is out.
+      const daily = Number(body.days) !== SUMMARY_DAYS;
+      if (daily && s.slowMs) await sleep(s.slowMs);
+      const a = volumeAnswer({ ...body, days: Math.max(100, Number(body.days) || 0) }, { now });
+      const grow = s.grow ? 1 + 0.04 * s.k : 1;
+      const days = a.days.slice(0, 15).map((r, i) => (i === 0 && grow !== 1
+        ? { ...r, docs: Math.round(r.docs * grow), priBytes: Math.round(r.priBytes * grow), totalBytes: Math.round(r.totalBytes * grow), basis: Math.round(r.basis * grow) } : r));
+      const running = !ended(s);
+      if (daily && running) s.delivered.push(Math.min(s.k, total(body.clusterId)));
+      return stubReply({ ...a, days, newestDay: days[0].day,
+        status: { ...a.status, running, progress: running ? { done: Math.min(s.k, total(body.clusterId)), total: total(body.clusterId) } : null, lastRunAt: running ? null : now } });
+    }
+    if (body.type === 'VOLUME_BREAKDOWN' && sims.has(body.clusterId)) {
+      const s = sim(body.clusterId);
+      if (s.failBreakdownAll || (s.failDay && body.from === s.failDay && body.to === s.failDay)) return stubReply({ ok: false, kind: 'unreachable', message: 'the breakdown was not read (test)' });
+      return stubReply(volumeAnswer(body, { now }));
+    }
+    if (body.type === 'VOLUME_MONTHLY' && sims.has(body.clusterId)) {
+      const s = sim(body.clusterId);
+      if (s.failMonthly) return stubReply({ ok: false, kind: 'unreachable', message: 'the months were not read (test)' });
+      if (ended(s) && s.slowMonthlyMs) await sleep(s.slowMonthlyMs);
+      // One month, as docs/VOLUME.md shapes it: something for an export to carry.
+      const ym = today.slice(0, 7);
+      return stubReply({ ok: true, settings: volumeAnswer({ type: 'VOLUME_DAILY', days: 1 }, { now }).settings,
+        status: { lastRunAt: now, running: false, lastError: null },
+        months: [{ month: ym, daysWithData: 3, docs: 9000, eventBytes: 5e9, priBytes: 8e9, finalDays: 2, daysMeasured: { eventBytes: 3, docs: 3 } }] });
+    }
+    return realFetch(input, init);
+  };
+  const view = () => doc.getElementById('view');
+  const g = (id) => doc.getElementById(id);
+  const choose = async (id) => {
+    const s = g('cluster-select');
+    if (s && s.value !== id) { s.value = id; s.dispatchEvent(new window.Event('change', { bubbles: true })); }
+    await settleFor(300);
+  };
+  /** Wait for `cond`, up to `ms`: true when it held. */
+  const until = async (cond, ms) => { const end = Date.now() + ms; while (Date.now() < end) { if (cond()) return true; await settleFor(100); } return !!cond(); };
+  const runDone = async (id) => { sim(id).over = true; await until(() => !col.collecting(id), 15000); await settleFor(1500); };
+  try {
+    /* ------------------------------ Indices › Summary ------------------------------ */
+    const bar = () => ((view().querySelector('.isum-toolbar') || {}).textContent || '');
+    // The Indices | Templates | Summary switch: above the list, and at the left of the Summary's own toolbar.
+    const tab = (label) => [...view().querySelectorAll('.ix-views .seg .btn, .isum-toolbar .seg .btn')].find((b) => b.textContent.trim() === label);
+    const summary = async () => { const t = tab('Summary'); if (t && t.getAttribute('aria-pressed') !== 'true') t.click(); await settleFor(300); };
+    const away = async () => {
+      const t = tab('Indices'); if (t) t.click(); await settleFor(300);
+      ok(!view().querySelector('.isum'), 'summary: the Indices tab did not leave the Summary');
+    };
+    /** The record of the cluster on screen as never collected, read again (Refresh), then Collect now and its first days. */
+    const startRun = async (id, opts, say) => {
+      Object.assign(sim(id), fresh(), opts);
+      const r = view().querySelector('#isum-refresh'); if (r) r.click();
+      const btn = await waitFor(() => view().querySelector('#isum-collect:not([disabled])'), say('a record never collected does not offer Collect now'), 60000);
+      if (!btn) return false;
+      btn.click();
+      return !!(await waitFor(() => (sim(id).k >= 1 && view().querySelector('svg.isum-cols') && view().querySelector('#isum-tag-table') ? true : null), say('the days the run collected were not drawn'), 60000));
+    };
+    await go('indices');
+    await choose(A);
+    await summary();
+    {
+      const say = (m) => `summary away: ${m}`;
+      if (await startRun(A, {}, say)) {
+        const node = view().querySelector('.isum');
+        await away();
+        await settleFor(4500);
+        const kAway = sim(A).sk;
+        await summary();
+        const again = await until(() => sim(A).sk > kAway, 15000);
+        ok(again, say(`back on the Summary mid-run, the Summary did not read the record again (${sim(A).sk} reads, ${kAway} before leaving)`));
+        if (again) {
+          const done = await until(() => ended(sim(A)) && sim(A).sAfterEnd >= 1, 60000);
+          await settleFor(800);
+          ok(done, say(`the run was not followed to its end (${sim(A).sk} reads by the Summary)`));
+          ok(!/Collecting…/.test(bar()), say('the toolbar still says Collecting… after the run ended'));
+          ok(view().querySelector('.isum') === node, say('the Summary view was replaced'));
+        }
+      }
+    }
+    {
+      const say = (m) => `summary ended away: ${m}`;
+      if (await startRun(A, { end: 'hold' }, say)) {
+        await away();
+        await settleFor(4500);
+        await runDone(A);
+        ok(await until(() => sim(A).sAfterEnd >= 1, 8000), say('a run that ended while the view was away was not read once more'));
+        await summary();
+        await settleFor(600);
+        ok(!/Collecting…/.test(bar()), say(`back on the Summary, the toolbar still says Collecting… (${bar().replace(/\s+/g, ' ').trim()})`));
+      }
+    }
+    {
+      const say = (m) => `summary two clusters: ${m}`;
+      if (await startRun(A, { end: 'hold' }, say)) {
+        await choose(B);
+        await summary();
+        if (await startRun(B, {}, say)) {
+          const done = await until(() => ended(sim(B)) && sim(B).sAfterEnd >= 1, 40000);
+          await settleFor(800);
+          ok(done, say(`Collect now on B while A was followed: B's run was not followed (${sim(B).sk} reads of its record by the Summary)`));
+          ok(!/Collecting…/.test(bar()), say('B\'s toolbar still says Collecting… after its run ended'));
+        }
+        // Back to A, still collecting, and away at once; A's run ends while away. collect.js's run
+        // list is held meanwhile, so the first word the view has of A from it is that the run ended
+        // (each of its ticks would otherwise tell the view A's state anyway). The page opened again
+        // reads A's record afresh (pages/indices.js render): that read is answered, saying the run
+        // goes, before the view is left and the run ends.
+        let release = () => {};
+        jobs.gate = new Promise((r) => { release = r; });
+        const held = jobs.hits;
+        await until(() => jobs.hits > held, 8000);
+        const onB = view().querySelector('.isum');
+        const skBefore = sim(A).sk;
+        const sel = g('cluster-select');
+        sel.value = A; sel.dispatchEvent(new window.Event('change', { bubbles: true }));
+        for (let i = 0; i < 100 && !(view().querySelector('.isum') && view().querySelector('.isum') !== onB && sim(A).sk > skBefore); i++) await settleFor(10);
+        ok(view().querySelector('.isum') !== onB, say('the Summary did not move to A'));
+        await settleFor(40);
+        const t = tab('Indices'); if (t) t.click();
+        sim(A).over = true;
+        jobs.gate = null; release();
+        await settleFor(100);
+        ok(!view().querySelector('.isum'), say('the Indices tab did not leave the Summary'));
+        await until(() => !col.collecting(A), 15000);
+        ok(await until(() => sim(A).sAfterEnd >= 1, 8000), say('A\'s run, ended while its view was away, was not read once more (the view still took B\'s "not collecting" for A\'s)'));
+        await summary();
+        await settleFor(600);
+        ok(!/Collecting…/.test(bar()), say('back on A, the toolbar still says Collecting…'));
+      }
+    }
+    {
+      const say = (m) => `summary read failed: ${m}`;
+      if (await startRun(A, { end: 'hold' }, say)) {
+        const chart = view().querySelector('svg.isum-cols');
+        sim(A).failDaily = true;
+        const banner = await waitFor(() => view().querySelector('#isum-read-failed'), say('a failed read of the record, with figures on screen, says nothing'), 10000);
+        if (banner) {
+          ok(/figures below are from (\d\d:\d\d|an earlier read)/.test(banner.textContent) && /did not answer \(test\)/.test(banner.textContent), say(`the banner reads "${banner.textContent.trim()}"`));
+          ok(view().querySelector('svg.isum-cols') === chart, say('the figures were taken off the page'));
+          // Export CSV now: the kept figures say so in every row (the file goes to auditors).
+          const csvBtn = view().querySelector('#isum-csv');
+          const n = files.length;
+          if (csvBtn) csvBtn.click();
+          const f = files.length > n ? files.at(-1) : null;
+          const lines = f ? f.text.split('\n') : [];
+          ok(f && lines[0].endsWith(',note'), say(`the CSV has no note column (${lines[0]})`));
+          ok(lines.length > 1 && lines.slice(1).every((l) => /figures from the read at \d{4}-\d\d-\d\dT[\d:.]+Z; latest read failed: the core did not answer \(test\)/.test(l)),
+            say(`a row of the CSV exported from kept figures does not say so: ${lines[1]}`));
+          sim(A).failDaily = false;
+          const again = [...banner.querySelectorAll('button')].find((b) => /Try again/.test(b.textContent));
+          ok(!!again, say('the banner has no Try again'));
+          if (again) again.click();
+          ok(await until(() => !view().querySelector('#isum-read-failed'), 10000), say('Try again, answered, left the banner up'));
+        }
+        sim(A).failDaily = false;
+        await runDone(A);
+      }
+    }
+    {
+      const say = (m) => `summary limit: ${m}`;
+      if (await startRun(A, { end: 'hold' }, say)) {
+        // Two hours on (the clock moved), the record no longer answering: collect.js lets the run go,
+        // and the view must too — not take it up again with a fresh limit on its next draw.
+        sim(A).failDaily = true;
+        const realNow = Date.now;
+        const skew = col.FOLLOW_LIMIT_MS + 60000;
+        Date.now = () => realNow() + skew;
+        try {
+          await until(() => !col.collecting(A), 15000);
+          await settleFor(4500);
+          const sk0 = sim(A).sk;
+          await settleFor(10000);
+          ok(sim(A).sk - sk0 <= 1, say(`the record was still read every few seconds after the run's ${col.FOLLOW_LIMIT_MS / 3600000} hours were up (${sim(A).sk - sk0} reads in 10 s)`));
+          ok(!/Collecting…/.test(bar()), say(`the toolbar still claims Collecting… (${bar().replace(/\s+/g, ' ').trim()})`));
+          ok(/Last known: collecting at (\d\d:\d\d|an earlier read); could not be read since/.test(bar()), say(`the toolbar does not say what was last known (${bar().replace(/\s+/g, ' ').trim()})`));
+        } finally { Date.now = realNow; }
+        sim(A).failDaily = false;
+        await runDone(A);
+      }
+    }
+    {
+      const say = (m) => `summary day failed: ${m}`;
+      if (await startRun(A, { grow: true }, say)) {
+        const chip = await waitFor(() => view().querySelector('.isum-chip[data-value]'), say('no tag1 value to choose'), 10000);
+        if (chip) {
+          chip.click();
+          await until(() => !!view().querySelector(`rect.isum-bar[data-day="${today}"]`), 10000);
+          sim(A).failDay = today;
+          await until(() => ended(sim(A)) && sim(A).sAfterEnd >= 1, 60000);
+          await settleFor(1500);
+          const barNow = view().querySelector(`rect.isum-bar[data-day="${today}"]`);
+          const gap = view().querySelector(`line.isum-nobar[data-day="${today}"]`);
+          const cell = view().querySelector(`#isum-tag-table tr[data-day="${today}"] td:nth-child(3)`);
+          ok(cell && /could not be read/.test(cell.getAttribute('title') || ''), say(`today's table cell does not say its breakdown could not be read (${cell && cell.getAttribute('title')})`));
+          ok(!barNow && !!gap, say('today\'s breakdown could not be read again, yet the chart draws the estimate of the read before'));
+          const all = [...view().querySelectorAll('.isum-chip')].find((b) => b.textContent.trim() === 'All');
+          if (all) all.click();
+        }
+        sim(A).failDay = null;
+        await settleFor(300);
+      }
+    }
+    {
+      const say = (m) => `summary updating: ${m}`;
+      let seen = '';
+      const mo = new window.MutationObserver(() => { const m = /Updating… \(figures from [^)]*\)/.exec(bar()); if (m) seen = m[0]; });
+      if (await startRun(A, { slowEndMs: 2500 }, say)) {
+        mo.observe(view(), { childList: true, subtree: true, characterData: true });
+        // The run's end as collect.js says it, then the view's last read: said while out, gone once answered.
+        await until(() => ended(sim(A)) && !col.collecting(A), 60000);
+        await until(() => !!seen && !/Updating…/.test(bar()), 20000);
+        await settleFor(500);
+        mo.disconnect();
+        ok(/^Updating… \(figures from (\d\d:\d\d|an earlier read)\)$/.test(seen), say(`the run's last read, kept figures on screen, never said "Updating… (figures from HH:MM)" (${seen || 'nothing'})`));
+        ok(!/Updating…/.test(bar()), say('the toolbar still says Updating… after the answer came'));
+      }
+      mo.disconnect();
+    }
+    await away();
+
+    /* ---------------------------- Reports › Daily & monthly ---------------------------- */
+    await go('reports');
+    const navTo = async (id) => { const a = doc.querySelector(`.rp-nav a[data-section="${id}"]`); if (a) { press(a); await settleFor(300); } return !!a; };
+    if (await navTo('daily')) {
+      const segBtn = (label) => [...doc.querySelectorAll('.vs .seg .btn')].find((b) => b.textContent.trim() === label);
+      /** Collect now for the cluster on screen (a desktop core may have started one on opening). */
+      const startDaily = async (id, opts, say) => {
+        Object.assign(sim(id), fresh(), opts);
+        await until(() => col.collecting(id) || !!view().querySelector('#vs-collect:not([disabled])'), 30000);
+        if (!col.collecting(id)) { const b = view().querySelector('#vs-collect:not([disabled])'); if (b) b.click(); }
+        return until(() => col.collecting(id) && sim(id).k >= 1, 30000).then((x) => { if (!x) ok(false, say('Collect now did not start a run')); return x; });
+      };
+      {
+        const say = (m) => `reports daily two clusters: ${m}`;
+        await choose(A);
+        if (await startDaily(A, { end: 'hold' }, say)) {
+          await choose(B);
+          if (await startDaily(B, { end: 'hold' }, say)) {
+            const texts = new Set();
+            const mo = new window.MutationObserver(() => { for (const el of view().querySelectorAll('.vs-progress')) texts.add(el.textContent); });
+            mo.observe(view(), { childList: true, subtree: true, characterData: true });
+            const kA = sim(A).k;
+            await until(() => sim(A).k >= kA + 3, 20000);
+            await settleFor(500);
+            mo.disconnect();
+            for (const el of view().querySelectorAll('.vs-progress')) texts.add(el.textContent);
+            const wrong = [...texts].filter((t) => /\/30 days/.test(t));
+            ok(sim(A).k >= kA + 3, say(`A's record was not read along with its run while B was shown (${sim(A).k - kA} reads)`));
+            ok(!wrong.length, say(`A's progress was written into B's toolbar: ${wrong.join(' | ')}`));
+            // A's read out when A comes back on screen: its answer is drawn, not left one behind.
+            Object.assign(sim(A), { slowMs: 1500, delivered: [] });
+            const k0 = sim(A).k;
+            await until(() => sim(A).k > k0, 10000);
+            await choose(A);
+            await until(() => sim(A).delivered.length > 0, 5000);
+            await settleFor(700);
+            const want = `Collecting ${sim(A).delivered.at(-1)}/30 days`;
+            const got = ((view().querySelector('.vs-progress') || {}).textContent || '').trim();
+            ok(got === want, `reports daily back to A: the answer of the read out when A came back was not drawn: the toolbar reads "${got}", the answer said "${want}"`);
+            sim(A).slowMs = 0;
+            await choose(B);
+          }
+          await runDone(B);
+        }
+        await runDone(A);
+      }
+      {
+        const say = (m) => `reports monthly updating: ${m}`;
+        const m = segBtn('Monthly');
+        if (m) { m.click(); await settleFor(300); }
+        await waitFor(() => view().querySelector('.vs table, .vs .tbl-empty, .vs .empty'), say('Monthly did not draw'), 20000);
+        await until(() => !/Reading the monthly record/.test(view().textContent), 20000);
+        if (await startDaily(B, { end: 'hold', slowMonthlyMs: 2500 }, say)) {
+          let seen = '';
+          const mo = new window.MutationObserver(() => { const x = /Updating… \(figures from [^)]*\)/.exec(view().querySelector('.vs-bar') ? view().querySelector('.vs-bar').textContent : ''); if (x) seen = x[0]; });
+          mo.observe(view(), { childList: true, subtree: true, characterData: true });
+          sim(B).over = true;
+          await until(() => !col.collecting(B), 15000);
+          // The poll's last read of the days, then the months read again: said while out, gone once answered.
+          const barText = () => ((view().querySelector('.vs-bar') || {}).textContent || '');
+          await until(() => !!seen && !/Updating…/.test(barText()), 25000);
+          await settleFor(500);
+          mo.disconnect();
+          ok(/^Updating… \(figures from (\d\d:\d\d|an earlier read)\)$/.test(seen), say(`the months kept on screen while read again after the run never said "Updating… (figures from HH:MM)" (${seen || 'nothing'})`));
+          ok(!/Updating…/.test((view().querySelector('.vs-bar') || {}).textContent || ''), say('the toolbar still says Updating… after the months were read'));
+          ok(!/Reading the monthly record/.test(view().textContent), say('the months went back to "Reading…"'));
+        }
+        // Exports from figures kept after a failed read: the breakdown, then Monthly, then Daily.
+        const say2 = (m) => `reports kept CSV: ${m}`;
+        const lastCsv = async (btn, name) => {
+          const n = files.length;
+          if (btn) btn.click();
+          await settleFor(100);
+          const f = files.length > n ? files.at(-1) : null;
+          ok(f && f.name.startsWith(name), say2(`Export CSV gave no ${name} file`));
+          return f ? f.text.split('\n') : [];
+        };
+        const keptRow = (l, why) => new RegExp(`figures from the read at \\d{4}-\\d\\d-\\d\\dT[\\d:.]+Z; latest read failed: ${why}`).test(l);
+        if (await startDaily(B, { end: 'hold', failBreakdownAll: true }, say2)) {
+          await runDone(B);
+          const card = await waitFor(() => (/the breakdown was not read \(test\)/.test(view().textContent) ? view() : null), say2('a breakdown that could not be read again says nothing'), 20000);
+          const bdBtn = card && [...((g('vs-bd-field') || view()).closest('.vs-bar') || view()).querySelectorAll('button')].find((x) => x.textContent.trim() === 'Export CSV');
+          const lines = card ? await lastCsv(bdBtn, 'reports-breakdown-') : [];
+          ok(!card || (lines.length > 1 && lines.slice(1).every((l) => keptRow(l, 'the breakdown was not read \\(test\\)'))), say2(`a breakdown row exported from kept figures does not say so: ${lines[1]}`));
+        }
+        if (await startDaily(B, { end: 'hold', failMonthly: true }, say2)) {
+          await runDone(B);
+          const shownFail = await waitFor(() => (/the months were not read \(test\)/.test(view().textContent) ? view() : null), say2('months that could not be read again say nothing'), 20000);
+          const mBtn = [...view().querySelectorAll('.vs-bar button.primary')].find((x) => x.textContent.trim() === 'Export CSV');
+          const lines = shownFail ? await lastCsv(mBtn, 'reports-monthly-') : [];
+          ok(!shownFail || (lines[0] && lines[0].endsWith(',note') && lines.length > 1 && lines.slice(1).every((l) => keptRow(l, 'the months were not read \\(test\\)'))),
+            say2(`a monthly row exported from kept figures does not say so: ${lines[0]} / ${lines[1]}`));
+        }
+        sim(B).failMonthly = false;
+        const d = segBtn('Daily');
+        if (d) { d.click(); await settleFor(300); }
+        await waitFor(() => view().querySelector('.vs table.coltbl'), say2('Daily did not draw'), 20000);
+        if (await startDaily(B, { end: 'hold', failDaily: true }, say2)) {
+          const banner = await waitFor(() => (/Could not read the daily record: the figures below are from/.test(view().textContent) ? view() : null), say2('a failed read of the days says nothing, or not when the figures are from'), 20000);
+          const dBtn = [...view().querySelectorAll('.vs-bar button.primary')].find((x) => x.textContent.trim() === 'Export CSV');
+          const lines = banner ? await lastCsv(dBtn, 'reports-daily-') : [];
+          ok(!banner || (lines.length > 1 && lines.slice(1).every((l) => keptRow(l, 'the core did not answer \\(test\\)'))), say2(`a daily row exported from kept figures does not say so: ${lines[1]}`));
+          sim(B).failDaily = false;
+          await runDone(B);
+        }
+      }
+    }
+  } finally {
+    jobs.gate = null;
+    globalThis.fetch = realFetch;
+  }
+  await go('overview');
+}
+
+{
+  const { logDelayAnswer } = await import(pathToFileURL(path.join(ROOT, 'tools/lib/logdelay-fixture.mjs')).href);
+  const St = await load('core/state.js');
+  const list = St.clusters().map((c) => ({ id: c.id, name: c.name }));
+  const realFetch = globalThis.fetch;
+  let slowMs = 0;
+  globalThis.fetch = async (input, init) => {
+    const body = init && init.body ? JSON.parse(init.body) : {};
+    const a = logDelayAnswer(body, list);
+    if (a) { if (slowMs) await new Promise((r) => setTimeout(r, slowMs)); return stubReply(a); }
+    return realFetch(input, init);
+  };
+  const say = (m) => `log delay updating: ${m}`;
+  const until = async (cond, ms) => { const end = Date.now() + ms; while (Date.now() < end) { if (cond()) return true; await settleFor(100); } return !!cond(); };
+  const barText = () => ((doc.querySelector('.ld-bar') || {}).textContent || '');
+  try {
+    await go('log-delay');
+    // A board's first card (the fleet's or one cluster's, whichever the chooser names), once every answer is here.
+    const firstCard = () => doc.querySelector('#view .ld[data-ld] section.card');
+    const card = await waitFor(() => (firstCard() && !/Loading…/.test((doc.querySelector('.ld-bar') || {}).textContent || '') ? firstCard() : null), say('the board did not draw'), 30000);
+    if (card) {
+      await settleFor(800);
+      slowMs = 2500;
+      let seen = '';
+      const mo = new window.MutationObserver(() => { const x = /Updating… \(figures from [^)]*\)/.exec(barText()); if (x) seen = x[0]; });
+      mo.observe(doc.getElementById('view'), { childList: true, subtree: true, characterData: true });
+      // What Fetch now does when its run ends (pages/log-delay.js `done`): forget, then draw.
+      (await load('logdelay/boards.js')).boardsForget();
+      (await load('pages/log-delay.js')).render(doc.getElementById('view'));
+      const shownWhileOut = await waitFor(() => (/Updating… \(figures from/.test(barText()) ? true : null), say('the boards kept their figures while reading them again and the bar said nothing'), 2000);
+      ok(!shownWhileOut || firstCard() === card, say('the board\'s first card was taken off while its figures were read again'));
+      const gone = await (async () => { const end = Date.now() + 15000; while (Date.now() < end) { if (!/Updating…/.test(barText())) return true; await settleFor(100); } return false; })();
+      mo.disconnect();
+      ok(!seen || /^Updating… \(figures from \d\d:\d\d\)$/.test(seen), say(`the line reads "${seen}"`));
+      ok(gone, say('the bar still says Updating… after the answers came'));
+      ok(firstCard() === card, say('the board\'s first card was drawn again although its figures did not change'));
+      // A view left while its kept figures are read again: the bar must not go on saying "Updating…"
+      // over the next one. Within one tab (the Dashboard moved to another cluster by the chooser):
+      // the last view's questions were let go of only after the bar was drawn, and nothing drew it again.
+      const idle = () => !/Loading…|Updating…/.test(barText());
+      const sel = doc.getElementById('cluster-select');
+      const ids = St.clusters().map((c) => c.id);
+      const from = ids.find((id) => sel && sel.value === id) || ids[0];
+      const to = ids.find((id) => id !== from);
+      if (sel && sel.value !== from) { sel.value = from; sel.dispatchEvent(new window.Event('change', { bubbles: true })); }
+      await settleFor(300); await until(idle, 15000);
+      (await load('logdelay/boards.js')).boardsForget();
+      slowMs = 2500;
+      (await load('pages/log-delay.js')).render(doc.getElementById('view'));
+      const reading = await until(() => /Updating…/.test(barText()), 3000);
+      ok(reading, say('the board, its figures read again, did not say Updating…'));
+      // The first draw of the other cluster's board: drawn before anything of it is read again, so
+      // an "Updating…" there can only be the last board's. (Figures both boards share may then be
+      // read again for this one, and say so: that is not this check.)
+      let first = null;
+      const mo2 = new window.MutationObserver(() => {
+        if (first === null && location.hash.includes(encodeURIComponent(to))) first = barText();
+      });
+      mo2.observe(doc.getElementById('view'), { childList: true, subtree: true, characterData: true, attributes: true });
+      sel.value = to; sel.dispatchEvent(new window.Event('change', { bubbles: true }));
+      await settleFor(600);
+      mo2.disconnect();
+      ok(location.hash.includes(encodeURIComponent(to)), say(`the chooser did not move the board to the other cluster (${location.hash})`));
+      ok(first !== null && !/Updating…/.test(first), say(`the board moved to another cluster while the last one's figures were read again: its bar said "${first}"`));
+      slowMs = 0;
+      await settleFor(3000);
+    }
+  } finally {
+    slowMs = 0;
+    globalThis.fetch = realFetch;
   }
   await go('overview');
 }

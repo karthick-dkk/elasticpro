@@ -28,6 +28,7 @@ mod governor_api;
 mod job_controls;
 mod jobs_api;
 mod request_cost_api;
+mod repo_size_api;
 mod slow_searches;
 /// SYSTEM_HEALTH and the minute task (docs/HEALTH.md); a child module so it reads what the core
 /// holds without widening any field.
@@ -327,6 +328,8 @@ pub struct Core {
     pub(crate) zbx_push: parking_lot::Mutex<crate::zbx_push::PushStatus>,
     /// The daily index-volume record: its files and the runs in progress. See `volume`.
     pub(crate) volume: crate::volume::Volume,
+    /// The space the snapshot repositories use, measured when a person presses Measure. See `repo_size`.
+    pub(crate) repo_size: crate::repo_size::RepoSize,
     /// Volume reports: the job queue, its files, the mail server and the mailed schedule.
     /// See `report`.
     pub(crate) reports: crate::report::Reports,
@@ -1003,6 +1006,7 @@ impl Core {
             housekeeping: crate::housekeeping::Housekeeping::from_env(),
             zbx_push: parking_lot::Mutex::new(crate::zbx_push::PushStatus::default()),
             volume: crate::volume::Volume::open(data_dir_for_volume.as_deref()),
+            repo_size: crate::repo_size::RepoSize::open(data_dir_for_volume.as_deref()),
             reports: crate::report::Reports::open(data_dir_for_reports.as_deref(), role.runs_batch()),
             play,
             data_routing: crate::data_routing::DataRouting::open(data_dir_for_history.as_deref(), hosted, role.serves_people()),
@@ -1663,6 +1667,8 @@ impl Core {
                 }
             }
             "LOGMAP_NOTE_LIST" | "LOGMAP_NOTE_SET" | "LOGMAP_NOTE_CLEAR" => self.logmap_note_msg(&t, &msg, caller.as_ref()),
+            // Snapshot sizes, measured by the core (repo_size; Snapshots › Repositories' backup disk).
+            "REPO_SIZE_GET" | "REPO_SIZE_RUN" => self.repo_size_msg(&t, &msg, caller.as_ref()).await,
             "TUNNELS" => json!({ "ok": true, "tunnels": self.tunnels_for(caller.as_ref()).await }),
             "TUNNEL_RECONNECT" => {
                 let id = msg.get("jumpId").and_then(|v| v.as_str()).unwrap_or("");

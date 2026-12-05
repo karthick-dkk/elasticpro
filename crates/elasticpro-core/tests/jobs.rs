@@ -81,7 +81,13 @@ async fn jobs_list_names_every_job_and_needs_a_user() {
 
     let list = c.handle(json!({ "type": "JOBS_LIST", "session": &u })).await;
     assert_eq!(list["ok"], json!(true), "{list}");
-    assert_eq!(list["jobs"].as_array().unwrap().len(), 13, "{list}");
+    assert_eq!(list["jobs"].as_array().unwrap().len(), 14, "{list}");
+    let rs = job(&list, "repo.size");
+    // Measured only when a person presses Measure (owner, 2026-12-04): no timer, no next run.
+    assert_eq!((rs["priority"].clone(), rs["owner"].clone(), rs["pausable"].clone(), rs["kind"].clone(), rs["nextRun"].clone()),
+               (json!("low"), json!("core"), json!(false), json!("manual"), json!("on_request")), "{rs}");
+    assert!(rs["schedule"].as_str().unwrap_or("").contains("only when a person presses Measure"), "{rs}");
+    assert_eq!(rs["state"]["nextRunAt"], Value::Null, "{rs}");
     assert_eq!(list["runs"], json!([]));
     assert_eq!(list["next"], Value::Null);
     let ld = job(&list, "logdelay.measure");

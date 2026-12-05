@@ -160,6 +160,8 @@ function sectionNav() {
  * chooser always names the cluster the section shows. There is no second picker on the page.
  */
 const SINGLE = new Set(['daily', 'hosts']);
+/** Daily & monthly's frame on screen (body below). */
+let dailyFrame = null;
 export const singleCluster = () => SINGLE.has(sectionOfHash(location.hash));
 function dailyCluster(list) {
   return list.find((c) => c.id === state.selected) || list[0];
@@ -169,8 +171,12 @@ function body(list) {
   const ctx = { clusters: list, redraw: draw, openDaily, goSection };
   switch (ui.section) {
     case 'daily': {
+      // The frame is kept, and the section in it stays in place: a new frame per draw moved the
+      // section into it on every push from the core, which a browser takes as removed and
+      // added again — hover, a table's scroll and an open menu went with it (0.3.104).
       const c = dailyCluster(list);
-      return h('div.rp-section',
+      if (!dailyFrame) dailyFrame = h('div.rp-section');
+      return mount(dailyFrame,
         focusField ? h('div', { dataset: { focus: 'field-volume' }, style: { marginBottom: '10px' } }, volumeAnalysisCard(c, draw)) : null,
         volumeSummary(c, { redraw: draw }));
     }

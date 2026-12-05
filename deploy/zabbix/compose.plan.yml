@@ -40,7 +40,7 @@ services:
           node /app/tools/elasticpro-scrape.mjs \
             --config /app/config/config_cluster.json \
             --bridge http://core:8765 \
-            --measure-repos --repo-cache /app/state/repo-cache.json \
+            --measure-repos \
             --memory /app/state/memory.json --delay-every 15 --indices-every 30 \
             --send "$$ZABBIX_TRAPPER" \
             --out /app/state/plan.json || true

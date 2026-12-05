@@ -1144,6 +1144,109 @@ short version.
 `nextRunAt` is `null` where nothing schedules. Without a data directory every record message
 answers `{ok: false, kind: "no_store"}`.
 
+## Snapshot sizes — the message contract (0.3.104)
+
+Snapshots › Repositories › **Backup disk** needs each snapshot's size, which Elasticsearch gives
+only one snapshot at a time (`/_snapshot/<repo>/<snapshot>/_status`). The core measures them
+**only when a person presses Measure** (Snapshots › Backup disk, Reports › Capacity, or Run now on
+Jobs; `repo.size`, docs/JOBS.md "Snapshot sizes"). Nothing measures on a timer (owner, 2026-12-04): the
+figure stays as the last Measure left it, with when and by whom, and until someone presses Measure
+it reads "not measured yet".
+
+**What the figure is.** The **space used by the kept snapshots, worked out from Elasticsearch's
+snapshot statistics for the kept snapshots** — the words the ⓘ, the CSV/XLSX notes and Play use
+(`ui/js/core/volume.js` REPO_SIZE_DEFINITION, `SIZE_DEF` 4). Per shard, over every kept snapshot
+(made by hand or by SLM alike), oldest first: `L = max(L + incremental, total)`, where
+`incremental` is what the snapshot uploaded new (`stats.incremental.size_in_bytes`) and `total`
+everything it references (`stats.total.size_in_bytes`); the figure is the sum over the shards and
+the repositories. Oldest first is by each snapshot's start in milliseconds from its `_status`
+answer (`stats.start_time_in_millis`; the listing's whole seconds until it is measured, any
+millisecond of that second). Snapshots tie when they may have started in either order: the same
+millisecond, or one known only to the second with every snapshot in that second (a whole run of
+them, not one neighbour), or a `_status` start more than a second from the listing's start, which
+then ties with every snapshot between the two (whether the two ever disagree on a real cluster
+has not been checked). Tied snapshots are taken in the order that gives the smaller figure, and no
+evidence is read from them. Two repositories registered at the same place count once and only the
+first is listed and asked; the others show its figure (`sameAs`). The same place: the same type
+and location (or bucket and base path) through the same endpoint and named client (the
+`default` client said or not is one; another endpoint or client may be another store), where an `fs` location and a `url` repository's `file:` URL of it are one
+kind of place and a trailing `/` is not another; the first is one this cluster writes to before
+a read-only one, then by name (one rule in the core and the pages, held to
+`tools/unit/fixtures/same-place.json`). What a snapshot uploaded was in no earlier one and every
+file it references is held, so the figure is never above what the kept snapshots use; under
+oldest-first retention it is exactly that (crates/elasticpro-core/src/repo_size.rs, the model
+test). Files left by a failed delete (which Clean up removes) are in no snapshot's statistics.
+
+After a snapshot in the middle was deleted before any Measure had listed it (before the first
+Measure, or taken and deleted between two), or an index was deleted and created again under the
+same name, the figure can be short without a sign. A snapshot taken and deleted between two
+Measures is as unseen as one deleted before the first: two SLM policies writing to one
+repository, or a snapshot taken by hand and deleted again, do it routinely. How often it ends
+short is measured by the model test (`repo_size.rs`, random histories of one repository):
+measured once at the end with deletions anywhere, 10 of 150 ended short with no sign (110 read
+"at least"); measured every third snapshot, 4 of 300 (274 read "at least"). Measured after every
+snapshot, never (150 of 150 whole or "at least").
+
+The core works the figure out at the end of every Measure (`repo_size.rs` `size_of`, the one
+definition) and keeps it in the cluster's file; the pages, the CSV/XLSX, the scraper and Play show
+it and work nothing out. It reads **"at least"** only for these, each with its reason:
+
+- a kept snapshot not measured (yet, or its answer had no size), or a repository not listed —
+  measuring again can change these; a repository with only a running snapshot has no figure
+  (never "0 B");
+- a snapshot measured without per-shard figures (the answer had none, or more than 20,000 shards,
+  or it was measured before the per-shard figures were kept and not asked again yet);
+- a shard that did not finish (not DONE, no statistics, no shard number, or an index that said no
+  shards);
+- a snapshot a Measure knew was found deleted by a later Measure while an older kept snapshot
+  still held a shard it had uploaded to (a deleted daily that uploaded nothing to the `.kibana`
+  shard a pinned old snapshot holds is not this): "a snapshot between X and Y was deleted; its
+  files may still be held by later snapshots". It stays until every snapshot that may have
+  started after it (of those listed when it was found gone; one listed in the same second counts)
+  is gone too. Retention from the oldest end is never this;
+- the per-shard figures themselves show a shard reusing more than the kept snapshots before it
+  hold (a snapshot between them was deleted). A shard's first kept snapshot is never evidence: its
+  total is every file it holds;
+- snapshots that may have started in either order (they tie, above), when another order of
+  them would give more;
+- the repository is registered read-only on this cluster (`readonly`, or a `url` repository): it
+  is registered read-only here, so another cluster writes to it: a snapshot that cluster is taking
+  or deleting is not listed on this cluster, and the files it has written so far are in no figure;
+- the per-shard sizes reached the bound for one cluster (1,000,000 shard figures, about 24 MB in
+  memory; a file over 64 MiB is not read): the Measure stops counting there, and measuring again
+  does not change it.
+
+Then free space is "at most" capacity − "at least", and the days that free space lasts are at the
+current upload rate, before retention frees anything; there is no used % or bar from a lower
+bound. Reports' CSV/XLSX leave the Backup space used and free columns blank and say "at least …"
+/ "at most …" with why in the notes. Play reads the kept figure from the core (`REPO_SIZE_GET
+sizeOnly`) and shows "≥ …" in its hover with one fixed reason that names no snapshot, repository
+or user (a display link is answered nothing more, not even who measured). Not with a desktop core: without a
+data directory both messages answer `not_configured`.
+
+**Files.** Per cluster `<data>/repo-size/<escaped id>.json` (0600, tmp + rename): the figure
+(`size`), the last run, `bookFull` (the last run stopped at the bound), and per repository its
+`type`, `where` (location, or bucket/base_path), `readonly`, `deleted` (snapshots found deleted in
+the middle: `{name, start, before, after, until}`), and per snapshot `{start, startMs, state,
+incremental, total, measuredAt, error, perShard, noShards, unfinished}`. An answer without a size is an `error`, never 0. The per-shard sizes are
+kept beside it in `<data>/repo-size/shards/<escaped id>.json`: a key table (`index#shard`) and per
+repository, per snapshot oldest first, the shards whose figures changed since the snapshot before,
+and the unchanged ones as runs of keys (168 daily snapshots of 1,500 one-shard indices: about
+890 KiB, beside a cluster file of 17 KiB); it is read only during a run, never for
+`REPO_SIZE_GET`, and read, encoded and written on the blocking pool, off the async threads. A per-shard file that cannot be read is started afresh (each snapshot
+asked again for its shards).
+
+The file is bound to the cluster's address (`url`, userinfo removed): a cluster id that now points
+elsewhere starts afresh. A snapshot listed with another start than the one kept was deleted and
+taken again under its name, and is measured again. A file that cannot be read is never replaced:
+`REPO_SIZE_GET` answers `unreadable` and a run fails without writing until it is readable or
+removed.
+
+| Message | Role | Answer |
+|---|---|---|
+| `REPO_SIZE_GET {clusterId, statusOnly?, sizeOnly?}` | user | `{ok, clusterId, capPerRun, measuredAt, lastRun, size, running, queued, counts: {of, counted, failed, more, inProgress}, unlisted, repos: {<repo>: {type, where, readonly, error, inProgress, snapshots: {<id>: {start, state, incremental, total, measuredAt, error, perShard, noShards, unfinished}}}}}`. `size` is `{def: 4, at, by, bytes, atLeast, why, of, counted, failed, more, inProgress, again, unlisted, repos: {<repo>: {bytes, atLeast, why, of, counted, failed, more, inProgress, again, perShard, sameAs}}}` or null (never measured); `bytes` when whole, else `atLeast` (or neither) with `why`; `again`: measuring again could change it; `at`/`by`: when the Measure ended and who pressed Measure, Run now or Retry. `lastRun` is `{startedAt, endedAt, trigger, asked, measured, of, counted, failed, more, inProgress, unlisted, stopped, error}` or null. `running`: measuring now; `queued`: started, waiting for the cluster before it (one at a time). `statusOnly: true` answers only `{ok, clusterId, running, queued}` without reading the file (what a Measure in progress polls, every 3 s); `sizeOnly: true` leaves out `repos`. `unreadable` when the file cannot be read; `forbidden` for a cluster the caller cannot see. A display link may send only `sizeOnly: true`, for its own clusters, and is answered exactly `{ok, clusterId, running, queued, size: null | {def, at, bytes, atLeast, counted, of, why}}` — no `by`, repositories, snapshot names, last run or counts; `why` is one fixed text per kind of reason, with no names (docs/PLAY.md) |
+| `REPO_SIZE_RUN {clusterId}` | user | `{ok, started: true, clusterId, runId}` — measures that cluster now, a run of `repo.size` by its person; at most once a minute per cluster (`rate_limited`, `retryAfterMs`). Refused: `already_running` (measuring or queued), `switched_off` (Snapshots off), `not_now` (outside the cluster's heavy hours), `unreachable`, `stopped` (emergency stop), `forbidden` (and always for a display link). Audited |
+
 ## Volume reports and mail — the message contract
 
 The short version of docs/VOLUME.md "Reports and mail". Code: `crates/elasticpro-core/src/report/`.

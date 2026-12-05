@@ -200,6 +200,7 @@ pub const HISTORY_MIRROR: &str = "history.mirror";
 pub const SETTINGS_BACKUP: &str = "settings.backup";
 pub const ZABBIX_SYNC: &str = "zabbix.sync";
 pub const ZABBIX_PUSH: &str = "zabbix.push";
+pub const REPO_SIZE: &str = "repo.size";
 
 /// The mailed schedule's job for a report kind.
 pub fn mailed_id(kind: ReportKind) -> &'static str {
@@ -224,7 +225,7 @@ const fn mailed(id: &'static str, name: &'static str, kind: ReportKind) -> Descr
 }
 
 /// Every job, once. The order is the Jobs page's.
-pub static REGISTRY: [Descriptor; 13] = [
+pub static REGISTRY: [Descriptor; 14] = [
     Descriptor {
         id: LOGDELAY_MEASURE, name: "Log delay measurement", kind: JobKind::Automatic, owner: Owner::Core,
         schedule: "every everyHours while armed (Config-Management › Data › Scheduled log delay, DELAY_SINK_SET); a failing run backs off; the timer's run spreads its clusters over the first quarter of the interval (at most 10 min)",
@@ -239,6 +240,11 @@ pub static REGISTRY: [Descriptor; 13] = [
         id: HOSTS_COLLECT, name: "Hosts collection", kind: JobKind::Automatic, owner: Owner::Worker,
         schedule: "daily from UI_REPORT_HOSTS_AT (06:00), each cluster at its fixed place in the two hours after, for clusters missing days of the month, at most three tries a cluster a day",
         next_run: NextRun::HostsDaily, priority: Priority::Medium, pausable: true, requests: req(1, 2), report: None, cluster_scoped: true, admin_details: false,
+    },
+    Descriptor {
+        id: REPO_SIZE, name: "Snapshot size measurement", kind: JobKind::Manual, owner: Owner::Core,
+        schedule: "only when a person presses Measure (Snapshots › Backup disk, Reports › Capacity, or Run now here), never on a timer; only snapshots not measured before, at most 300 a cluster a run, one at a time",
+        next_run: NextRun::OnRequest, priority: Priority::Low, pausable: false, requests: req(1, 1), report: None, cluster_scoped: true, admin_details: false,
     },
     Descriptor {
         id: REPORT_RUN, name: "Report runs", kind: JobKind::Manual, owner: Owner::Worker,

@@ -23,6 +23,7 @@ Jobs page.
 | `report.mailed.indices` | Mailed indices report | automatic | worker | Medium | 1–4 | yes | `mailed_schedule` |
 | `report.mailed.hosts` | Mailed volume by host report | automatic | worker | Medium | 1–4 | yes | `mailed_schedule` |
 | `report.mailed.log_delay` | Mailed log delay report | automatic | worker | Medium | 1–4 | yes | `mailed_schedule` |
+| `repo.size` | Snapshot size measurement | manual | core | Low | 1–1 | no | `on_request` — only when a person presses Measure; never on a timer |
 | `history.mirror` | History store mirror | automatic | core | Low | 1–2 | yes | `every_minute` — no fixed time |
 | `housekeeping` | Housekeeping | automatic | core | Low | 1–1 | yes | `housekeeping` — the timer's `nextRunAt` |
 | `settings.backup` | Settings backup | automatic | core | Medium | 1–4 | yes | `backup` — the backup schedule |
@@ -589,6 +590,47 @@ hosts collection having started all of them at 06:00 and retried them together. 
 decide when a cluster may start; the governor, the busy rule and the request gate still decide
 how much it asks.
 
+### Snapshot sizes (0.3.104)
+
+`repo.size` measures each snapshot's size (what it added, and everything it holds), for Snapshots ›
+Backup disk (docs/HANDBOOK.md "Snapshot sizes"). Hosted only, started by the core (role `core` or `all`).
+
+- **When.** Only when a person presses *Measure* (Snapshots › Backup disk, Reports › Capacity) or
+  *Run now* on Jobs (owner 2026-12-04). There is no timer: nothing measures on its own, and the
+  figure stays as the last Measure left it, with when (`size.at`) and by whom (`size.by`). Until
+  someone presses Measure the size reads "not measured yet". `size.by` is the person who pressed
+  Measure, Run now or Retry. A run cut short (busy, the emergency
+  stop, the heavy hours closing, the Snapshots switch, the cluster going away, the time limit)
+  keeps what it measured; the next Measure asks the rest.
+- **One at a time.** A Measure pressed while another cluster is measured is *queued* (`queued` in
+  `REPO_SIZE_GET`, "Queued…" on the button); once it is its turn, every gate below is asked again
+  before its first request, and a run whose gate closed ends `skipped` or `deferred` without
+  asking anything. A cluster has at most one run, queued or measuring.
+- **What it sends.** GET only, class Background, origin `repo-size`: `/_snapshot?local=false`, one
+  `_cat/snapshots/<repo>?format=json&h=id,status,start_epoch` per repository, then one
+  `/_snapshot/<repo>/<snapshot>/_status` per snapshot **not measured before** — newest first, then
+  those that failed last time, then those measured before the per-shard figures were kept — one
+  at a time, 500 ms apart, at most **300 a cluster a run**, at most 20 minutes a run. A finished snapshot is never asked twice; a running one (`IN_PROGRESS`)
+  is not asked until it ends; a snapshot no longer listed is dropped from the file; one listed
+  with another start than the one kept (deleted and taken again under its name) is asked again.
+  Three requests in a row the cluster refuses or fails (401, 403, 5xx, no connection, a timeout;
+  a 404 does not count) end the run as `failed` rather than marking every snapshot left.
+- **Obeys** *Stop*, the emergency stop, the cluster's Snapshots switch (one `skipped` run), its
+  heavy hours, an unreachable cluster and the busy rule (each one `deferred` run that says to press
+  Measure again). It is a person's run, so the pause does not hold it. Before every request of a
+  run: the emergency stop, the switch turned off, the heavy hours closing, the cluster going away,
+  the time limit, busy or a 429 stop it; what was measured is kept and the rest is asked next time.
+- **The figure.** At the end of every run the core works out the size (repo_size.rs `size_of`, the
+  one definition: the space used by the kept snapshots, worked out from Elasticsearch's snapshot
+  statistics for the kept snapshots) and keeps it in the cluster's file; every page, the scraper
+  and Play show that figure. The per-shard sizes are kept beside it in
+  `<data>/repo-size/shards/<cluster>.json`, read only during a run and on the blocking pool, at
+  most 1,000,000 shard figures a cluster: a run that reaches the bound stops counting there and
+  the figure reads "at least". A repository registered at the same place as another is not
+  listed or asked; it shows the other's figure.
+- **Run** note: "212 of 212 snapshots measured", or "60 of 212 snapshots measured · 152 left for the
+  next Measure · …". `JOB_RUN` (Run now on Jobs) measures the clusters given, or every one the caller sees.
+
 ### Daily volume within 24 h (0.3.103)
 
 `volume.daily` guarantees every enabled cluster with indices a *successful* measurement within 24 h:
@@ -678,10 +720,10 @@ what ElasticPro may ask one cluster for, and when its heavy jobs may run. One de
 | switch | holds back | where it shows |
 |---|---|---|
 | ILM checks | the poller's `ilm_errors` and `ilm_assign` | the Clusters page's ILM pill reads *Off* (its tooltip: where to turn it on); the Overview's ILM card *Off* |
-| Snapshots | the poller's `snapshots`, `snapshots_full`, `snapshot_status` | the Clusters page's snapshot cell *Off*; the Snapshots page's block for the cluster says so |
+| Snapshots | the poller's `snapshots`, `snapshots_full`, `snapshot_status`, and the snapshot size measurement (`repo.size`, *Measure*) | the Clusters page's snapshot cell *Off*; the Snapshots page's block for the cluster says so |
 | Log delay | the measurement, scheduled and *Fetch now* | a `skipped` part of each scheduled run; *Fetch now* is refused (`switched_off`); the Log Delay page says so |
 | Hosts collection | the hosts collection (volume by host), by the timer, *Run now* and a report | one `skipped` run a day; *Run now* skips it with the reason; Reports › Volume by host says so (days already held stay readable) |
-| Heavy jobs only between HH and HH | the daily volume collection (with its backfill) and the hosts collection | one `deferred` run per wait: "\<cluster\> waits for 22:00: heavy jobs only 22:00–06:00 for this cluster (Edit cluster › Collection)" |
+| Heavy jobs only between HH and HH | the daily volume collection (with its backfill), the hosts collection and the snapshot size measurement (`repo.size`, 0.3.104) | one `deferred` run per wait: "\<cluster\> waits for 22:00: heavy jobs only 22:00–06:00 for this cluster (Edit cluster › Collection)" |
 
 - **Never asked.** A switched-off dataset is never planned and a page's `CLUSTER_DATASET` for it is
   answered at once with `switchedOff: "<switch>"` and the sentence (no request, no wait). A

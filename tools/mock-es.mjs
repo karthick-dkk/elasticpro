@@ -178,6 +178,29 @@ const SNAPSHOTS = Array.from({ length: SCALE ? (Number(process.env.MOCK_SNAPSHOT
 });
 
 /**
+ * GET /_snapshot/<repo>/<snapshot>/_status: what one snapshot added to the repository
+ * (stats.incremental) and everything it needs to restore (stats.total), the two sizes the
+ * core's Measure (repo.size) reads. Fixed per name, so every run agrees: incremental 1–4 GiB,
+ * total 40–60 GiB. A name ending in "-nosize" answers without stats. No per-shard `indices`:
+ * the core's figure for this fixture is "at least", with "no per-shard figures" as the reason.
+ */
+const SNAPSHOT_STATUS = /^\/_snapshot\/[^/]+\/[^/?]+\/_status/;
+function snapshotStatus(url) {
+  const m = /^\/_snapshot\/([^/]+)\/([^/?]+)\/_status/.exec(url);
+  const repo = decodeURIComponent(m[1]), snap = decodeURIComponent(m[2]);
+  let h = 0;
+  for (const ch of snap) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  const GiB = 1024 ** 3;
+  const inc = GiB + (h % (3 * 1024)) * 1024 * 1024;
+  const total = 40 * GiB + (h % (20 * 1024)) * 1024 * 1024;
+  if (snap.endsWith('-nosize')) return { snapshots: [{ snapshot: snap, repository: repo, state: 'SUCCESS' }] };
+  return { snapshots: [{ snapshot: snap, repository: repo, uuid: `u-${h}`, state: 'SUCCESS', include_global_state: false,
+    shards_stats: { initializing: 0, started: 0, finalizing: 0, done: 10, failed: 0, total: 10 },
+    stats: { incremental: { file_count: 12, size_in_bytes: inc }, total: { file_count: 240, size_in_bytes: total },
+      start_time_in_millis: Date.now() - 3600000, time_in_millis: 300000 } }] };
+}
+
+/**
  * The fixture's devices: one per status the classifier can produce, including the two
  * that are easy to get wrong — a negative delay (the device's clock is ahead) and a
  * delay sitting exactly on a whole hour, which is what a timezone misconfiguration
@@ -473,6 +496,7 @@ const routes = [
     { index: '.kibana_1', shard: '0', prirep: 'p', state: 'STARTED', node: 'node-3', store: '120000', docs: '41' }])],
   [(u) => u.startsWith('/_cat/snapshots'), () => SNAPSHOTS.filter((s) => !deletedSnapshots.has(s.id))],
   [(u) => u.startsWith('/_cat/aliases'), () => ([{ alias: 'logstash', index: 'logstash-acme-2026.09.09', is_write_index: 'true' }])],
+  [(u) => SNAPSHOT_STATUS.test(u), ({ url }) => snapshotStatus(url)],
   [(u) => /^\/_snapshot\/[^/]+\//.test(u), () => ({ snapshots: snapshotsLeft([
     // A good copy of every logstash index — but NOT of metrics-2026.09, which is therefore
     // "not in any snapshot" and must be ticked on purpose before it can be deleted.
@@ -984,6 +1008,7 @@ if (SCALE) {
     phase_execution: { policy: 'logs-acme', version: 3, modified_date_in_millis: Date.now() - 30 * DAY } }]));
   routes.unshift(
     [(u) => u.startsWith('/_cat/shards'), ({ url }) => catProject(url, shards)],
+    [(u) => SNAPSHOT_STATUS.test(u), ({ url }) => snapshotStatus(url)],
     [(u) => /^\/_snapshot\/[^/]+\//.test(u), () => { const left = snapshotsLeft(verbose); return { snapshots: left, total: left.length, remaining: 0 }; }],
     [(u) => u.startsWith('/_ilm/policy'), () => policies],
     [(u) => u.includes('_ilm/explain'), () => ({ indices: errors })],

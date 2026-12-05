@@ -106,26 +106,21 @@ test('a breakdown with a row nobody measured has no shares', () => {
   assert.deepEqual(V.breakdownEventShares({ rows: [r(3), r(null, 0)] }).map((x) => x.share), [100, null], 'a row with no document takes nothing');
 });
 
-test('the repository size is whole or it is "at least": the cap limits calls, the cached ones are free', async () => {
-  const snaps = Array.from({ length: 5 }, (_, i) => ({ id: `s${i}`, status: 'SUCCESS' }));
-  const data = { reposRead: true, repos: [{ name: 'r' }], snapshots: { r: snaps }, snapshotTotals: { r: { whole: true } } };
-  let calls = 0;
-  const cl = { snapshotStatus: async () => { calls++; return { snapshots: [{ stats: { incremental: { size_in_bytes: 10 } } }] }; } };
-  const cache = new Map();
-  const first = await VOL.measureRepoBytes(cl, data, { cap: 3, cache });
-  assert.deepEqual([first.total, first.atLeast, first.counted, first.of, calls], [null, 30, 3, 5, 3]);
-  assert.equal(VOL.repoMeasureText(first, (n) => `${n} B`), 'measured 3 of 5 snapshots: at least 30 B');
-  const second = await VOL.measureRepoBytes(cl, data, { cap: 3, cache });
-  assert.deepEqual([second.total, second.counted, calls], [50, 5, 5]);
-  assert.equal(VOL.repoMeasureText(second, String), '');
-  const noSize = await VOL.measureRepoBytes({ snapshotStatus: async () => ({ snapshots: [{}] }) }, data, {});
-  assert.deepEqual([noSize.total, noSize.failed], [null, 5], 'an answer without a size is not a size of 0');
-  const unlisted = await VOL.measureRepoBytes(cl, { ...data, snapshots: {} }, {});
-  assert.equal(unlisted.total, null);
-  const cut = await VOL.measureRepoBytes(cl, { ...data, snapshotTotals: { r: { total: 9 } } }, { cache });
-  assert.deepEqual([cut.total, cut.more], [null, true]);
-  assert.equal((await VOL.measureRepoBytes(cl, { reposRead: false, repos: [] }, {})).total, null, 'a list nobody read is not an empty one');
-  assert.equal((await VOL.measureRepoBytes(cl, { reposRead: true, repos: [] }, {})).total, 0);
+test('the repository size is the core\'s figure: whole, "at least" with why, or not measured yet — never 0', () => {
+  const size = (fig) => ({ ok: true, size: { def: VOL.REPO_SIZE_DEF, at: 1000, by: 'ann', unlisted: [], repos: {}, ...fig } });
+  const whole = VOL.repoSizeOf(size({ bytes: 140, atLeast: null, why: [], counted: 5, of: 5 }));
+  assert.deepEqual([whole.total, whole.atLeast, whole.counted, whole.of], [140, null, 5, 5]);
+  assert.equal(VOL.repoMeasureText(whole, String), '');
+  const low = VOL.repoSizeOf(size({ bytes: null, atLeast: 120, why: ['2 of 5 snapshots not measured: left for the next Measure'], again: true, counted: 3, of: 5 }));
+  assert.equal(VOL.repoMeasureText(low, (n) => `${n} B`), 'at least 120 B · 2 of 5 snapshots not measured: left for the next Measure');
+  assert.equal(VOL.repoMeasureLeft(low), true);
+  const none = VOL.repoSizeOf({ ok: true, size: null });
+  assert.deepEqual([none.total, none.atLeast, VOL.repoMeasureText(none, String)], [null, null, 'not measured yet: press Measure']);
+  const zero = VOL.repoSizeOf(size({ bytes: 0, atLeast: null, why: [], counted: 0, of: 0 }));
+  assert.equal(zero.total, 0, 'no repository with snapshots, read in full: 0 is a measurement');
+  // The Reports sheet: the figure, else "at least" in the note and no number.
+  const r = VOL.volumeReport({ id: 'c', name: 'c' }, {}, [], null, { repoAtLeast: 120, repoWhy: VOL.repoMeasureText(low, String) });
+  assert.equal(r.repoGB, null);
 });
 
 test('volume by host: a filled value is marked, an event size nobody had is not 0', () => {

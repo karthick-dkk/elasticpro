@@ -51,14 +51,15 @@ impl Core {
         governor::within(Some(g.lane()), Box::pin(f)).instrument(span).await
     }
 
-    /// The worker's jobs running now: report jobs and the two collections' open runs. One
-    /// definition, for the view, the timers' room and the report queue's slots.
+    /// The worker's jobs running now: report jobs and the collections' open runs (daily volume,
+    /// hosts, repository sizes). One definition, for the view, the timers' room and the report
+    /// queue's slots.
     pub(crate) fn jobs_running_now(&self) -> u32 {
         self.reports.queue.lock().running() as u32 + self.collections_open()
     }
 
     fn collections_open(&self) -> u32 {
-        [jobs::VOLUME_DAILY, jobs::HOSTS_COLLECT].iter().filter(|j| self.jobs.running(j).is_some()).count() as u32
+        [jobs::VOLUME_DAILY, jobs::HOSTS_COLLECT, jobs::REPO_SIZE].iter().filter(|j| self.jobs.running(j).is_some()).count() as u32
     }
 
     /// Whether a timer may begin a new run of `job` (one already open takes more clusters in).

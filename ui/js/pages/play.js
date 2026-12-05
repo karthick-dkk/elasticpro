@@ -30,7 +30,9 @@ import { summarise } from '../core/log-delay.js';
 import { ldBoard } from '../core/logdelay-report.js';
 import { statusFor, loadLevels } from '../core/delay-levels.js';
 import { healthState } from '../core/state.js';
-import { playState, readPlayState, defaultPlayState, shareGet, zoomSet } from '../play/api.js';
+import { repoSizeOf } from '../core/volume.js';
+import { getRepoSizes } from '../core/repo-size.js';
+import { playState, readPlayState, defaultPlayState, zoomSet } from '../play/api.js';
 import { loadAcks, acksOnServer } from '../core/acks.js';
 import { credentialsKeptOnServer } from '../core/server-credentials.js';
 import { createEngine, zoomStep, ZOOM_STEPS, dwellMs, takeover, burnShift, staleness } from '../play/engine.js';
@@ -510,17 +512,26 @@ async function loadDelayBoard() {
   if (res && res.ok) { delayBoard = res; draw(); }
 }
 
+/**
+ * Each cluster's repository size as the core keeps it (REPO_SIZE_GET, the figure only; a display
+ * link is answered nothing more, not even who measured): the figure the last Measure worked out, with when —
+ * the same one Snapshots and Reports show, never a copy that could outlive it. A failed read keeps
+ * the last answer; a figure by another definition, or none, is not shown.
+ */
 async function loadRepoSizes() {
   if (isSnapshotMode()) return;
-  const ids = visible().map((c) => c.id);
-  if (!ids.length) return;
-  const res = await shareGet('repoSize', ids);
-  if (!res.ok) return;
-  for (const [id, r] of res.byCluster) {
-    const d = r.data || {};
-    const b = typeof d.bytes === 'number' ? d.bytes : typeof d.total === 'number' ? d.total : null;
-    repoSize.set(id, { measuredAt: r.measuredAt, bytes: b });
-  }
+  const list = visible();
+  if (!list.length) return;
+  await runBounded(list, async (c) => {
+    const g = await getRepoSizes(c.id, { sizeOnly: true });
+    if (!g.ok) return;
+    const m = repoSizeOf(g.store);
+    if (!m.measured) { repoSize.delete(c.id); return; }
+    // The size when whole; else "at least" (or nothing): never an older exact figure.
+    const low = m.total === null ? m.atLeast : null;
+    repoSize.set(c.id, { measuredAt: m.at, sizesAt: m.at, bytes: m.total, atLeast: low,
+      why: low !== null && m.why.length ? String(m.why[0]) : null });
+  }, { limit: 4 });
   draw();
 }
 

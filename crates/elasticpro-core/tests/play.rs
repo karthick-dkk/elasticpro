@@ -443,17 +443,44 @@ async fn the_shared_cache_keeps_the_newest_capped_and_only_for_visible_clusters(
     let big = tv(json!({ "type": "PLAY_SHARE_PUT", "kind": "delay", "clusterId": "c1", "measuredAt": now + 1, "data": many })).await;
     assert_eq!(big["kind"], json!("bad_request"), "{big}");
 
-    // A person's repository size, and what each reader gets back.
-    let rs = admin(&c, &s, json!({ "type": "PLAY_SHARE_PUT", "kind": "repoSize", "clusterId": "c2", "measuredAt": now,
-        "data": { "repo": "s3-backup", "bytes": 123456 } })).await;
-    assert_eq!(rs["ok"], json!(true), "{rs}");
     let got = tv(json!({ "type": "PLAY_SHARE_GET", "kind": "delay" })).await;
     assert_eq!(got["records"]["c1"]["data"]["devices"][0]["delayMin"], json!(42), "{got}");
     assert_eq!(got["records"]["c1"]["by"], json!("display:c1 wall"));
-    let theirs = tv(json!({ "type": "PLAY_SHARE_GET", "kind": "repoSize", "clusterIds": ["c2"] })).await;
-    assert_eq!(theirs["records"], json!({}), "c2 is not the wall's: {theirs}");
-    let all = admin(&c, &s, json!({ "type": "PLAY_SHARE_GET", "kind": "repoSize" })).await;
-    assert_eq!(all["records"]["c2"]["data"]["bytes"], json!(123456));
+    // A repository size is not shared here: the core keeps it, and the wall reads it from there —
+    // the figure only, of its own clusters, and it never starts a Measure.
+    let rs = admin(&c, &s, json!({ "type": "PLAY_SHARE_PUT", "kind": "repoSize", "clusterId": "c2", "measuredAt": now,
+        "data": { "repo": "s3-backup", "bytes": 123456 } })).await;
+    assert_eq!(rs["ok"], json!(false), "{rs}");
+    let mine = tv(json!({ "type": "REPO_SIZE_GET", "clusterId": "c1", "sizeOnly": true })).await;
+    assert_eq!((mine["ok"].clone(), mine["size"].clone()), (json!(true), Value::Null), "never measured: no figure, not 0: {mine}");
+    assert!(mine.get("repos").is_none(), "{mine}");
+    // Measured, with a user and snapshot and repository names in the file: the wall gets the
+    // figure and a fixed reason, exactly these keys, and none of the names.
+    let file = json!({ "version": 1, "measuredAt": now, "unlisted": ["secret-repo-x"],
+        "lastRun": { "startedAt": now, "endedAt": now, "trigger": "manual:alice.secret", "asked": 1, "measured": 1, "of": 2, "counted": 1, "failed": 0 },
+        "size": { "def": 4, "at": now, "by": "alice.secret", "atLeast": 1000, "of": 2, "counted": 1, "failed": 0, "more": 1, "inProgress": 0, "again": true,
+            "why": ["a snapshot between nightly-snap-0001 and nightly-snap-0003 was deleted"], "unlisted": ["secret-repo-x"],
+            "repos": { "secret-repo-x": { "atLeast": 1000, "why": ["nightly-snap-0002 not yet measured"], "of": 2, "counted": 1, "failed": 0, "more": 1, "inProgress": 0, "again": true, "perShard": true } } },
+        "repos": { "secret-repo-x": { "type": "fs", "where": "/mnt/secret-repo-x", "snapshots": { "nightly-snap-0001": { "state": "SUCCESS" } } } } });
+    std::fs::create_dir_all(dir.join("repo-size")).unwrap();
+    std::fs::write(dir.join("repo-size").join("c1.json"), serde_json::to_vec(&file).unwrap()).unwrap();
+    let wall = tv(json!({ "type": "REPO_SIZE_GET", "clusterId": "c1", "sizeOnly": true })).await;
+    let keys = |v: &Value| { let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect(); k.sort(); k };
+    assert_eq!(keys(&wall), ["clusterId", "ok", "queued", "running", "size"], "{wall}");
+    assert_eq!(keys(&wall["size"]), ["at", "atLeast", "bytes", "counted", "def", "of", "why"], "{wall}");
+    assert_eq!((wall["size"]["atLeast"].clone(), wall["size"]["bytes"].clone(), wall["size"]["def"].clone()), (json!(1000), Value::Null, json!(4)), "{wall}");
+    assert_eq!(wall["size"]["why"], json!(["not every snapshot is measured yet"]), "{wall}");
+    let text = wall.to_string();
+    for name in ["alice", "nightly-snap", "secret-repo"] {
+        assert!(!text.contains(name), "a display link learnt {name}: {wall}");
+    }
+    // A user's sizeOnly answer is unchanged by it: who measured is still there for a person.
+    let user = admin(&c, &s, json!({ "type": "REPO_SIZE_GET", "clusterId": "c1", "sizeOnly": true })).await;
+    assert_eq!(user["size"]["by"], json!("alice.secret"), "{user}");
+    for m in [json!({ "type": "REPO_SIZE_GET", "clusterId": "c2", "sizeOnly": true }), json!({ "type": "REPO_SIZE_GET", "clusterId": "c1" }),
+              json!({ "type": "REPO_SIZE_RUN", "clusterId": "c1" })] {
+        assert_eq!(tv(m.clone()).await["kind"], json!("forbidden"), "{m}");
+    }
     // On disk, not in memory.
     assert!(std::fs::read_dir(dir.join("play").join("share").join("delay")).unwrap().count() == 1);
 }

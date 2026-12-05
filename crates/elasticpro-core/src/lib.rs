@@ -38,6 +38,7 @@ pub mod memory;
 pub mod notify;
 pub mod plan_templates;
 pub mod play;
+pub mod repo_size;
 pub mod report;
 pub mod request_cost;
 pub mod silences;

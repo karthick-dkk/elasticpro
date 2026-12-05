@@ -1,6 +1,31 @@
 import { plural, gbDigits } from '../lib/fmt.js';
 import { nodeRoles } from './cluster-detail.js';
-import { restorableIndices, spanText, repoListing, reposRead } from './snapshot-restorable.js';
+import { restorableIndices, spanText } from './snapshot-restorable.js';
+
+/**
+ * Which definition a repository size was worked out by (the core's `repo_size::SIZE_DEF`). 4: the
+ * space used by the kept snapshots, per shard, every kept snapshot whoever took it, oldest first
+ * by start in milliseconds (ties taken low), a snapshot in the middle deleted between two Measures
+ * read as "at least"; measured only when a person presses Measure. A figure by another
+ * definition is not shown.
+ */
+export const REPO_SIZE_DEF = 4;
+
+/** What the figure is, in the words every page, the CSV and XLSX notes and the handbook use. */
+export const REPO_SIZE_DEFINITION = "space used by the kept snapshots, worked out from Elasticsearch's snapshot statistics for the kept snapshots";
+
+/** The one limit of the figure, said wherever it is explained (docs/HANDBOOK.md "Snapshot sizes"). */
+export const REPO_SIZE_LIMIT = 'After a snapshot in the middle was deleted before any Measure had listed it (before the first Measure, '
+  + 'or taken and deleted between two), or an index was deleted and created again under the same name, the figure can be short without a sign.';
+
+/** The ⓘ of a repository's size, on the Snapshots page's Size column and Backup disk's tile, the Clusters page, Reports and the CSV/XLSX. */
+export const REPO_SIZE_INFO = `The ${REPO_SIZE_DEFINITION}. Per shard, over every kept snapshot (made by hand or by SLM alike), oldest first: `
+  + 'what each snapshot uploaded new, and what it still uses of the files before it. Measured only when someone presses Measure; '
+  + 'the figure is from then. Elasticsearch does not report the space a repository takes on disk. "At least", with why, when there '
+  + 'is a sign it is short: a snapshot not measured, a snapshot without per-shard sizes, a shard that did not finish, a snapshot in '
+  + 'the middle deleted between two Measures (or shown deleted by the statistics), snapshots that started at the same moment, or '
+  + `another cluster writing to the repository. ${REPO_SIZE_LIMIT}`;
+
 /**
  * Capacity arithmetic: how much a cluster ingests per day, and what that means for the
  * disk it has and the retention it promises.
@@ -242,6 +267,8 @@ export function volumeReport(cluster, data = {}, indices = [], repoBytes = null,
   const snapWindow = snapshotWindow(data);
 
   const repoGB = repoBytes === null || repoBytes === undefined ? null : bytesToGB(repoBytes);
+  // Only "at least": the lower bound and why, for the notes only (never in a figure column).
+  const repoAtLeastGB = repoGB === null && typeof opts.repoAtLeast === 'number' && isFinite(opts.repoAtLeast) ? bytesToGB(opts.repoAtLeast) : null;
   const repos = data.repos || [];
 
   // The repository's total size is a fact only the operator has; the used figure is
@@ -294,7 +321,9 @@ export function volumeReport(cluster, data = {}, indices = [], repoBytes = null,
     liveLogsDays: vol.daysCovered,
     liveLogsLeftOut: vol.leftOut,
 
-    repoGB,
+    repoGB, repoAtLeastGB, repoWhy: repoAtLeastGB !== null ? String(opts.repoWhy || '') : '',
+    // When the size was measured (a person's Measure): the figure is from then.
+    repoAt: typeof opts.repoAt === 'number' && isFinite(opts.repoAt) ? opts.repoAt : null,
     repoSummary: repos.length
       ? repos.map((r) => `${r.name} (${r.type}${r.location ? ` @ ${r.location}` : ''})`).join('; ')
       : 'none registered',
@@ -719,12 +748,14 @@ export const SHEET_COLUMNS = [
         + 'point or a bucket, and only you know how big it is — so it comes from backupCapacity in the cluster '
         + 'config, written as "2TB", "500 GB" or a bare number of GB.' },
   { group: 'Backups (snapshots)', label: 'Backup space used', unit: 'GB', kind: 'num', get: (r) => gbDigits(r.repoGB),
-    note: (r) => (r.repoGB === null ? 'press Measure on the cluster card' : 'sum of every snapshot\'s incremental bytes'),
-    help: 'What the repository holds now. Elasticsearch will not total this cheaply, so it is read on demand with '
-        + 'the Measure button — one call per snapshot. Snapshots are incremental, so this is far less than the '
-        + 'sum of the indices in them.' },
+    // The core's figure (repoSizeOf); a lower bound is said in the note, never as the figure.
+    note: (r) => (r.repoGB !== null ? `${REPO_SIZE_DEFINITION}${r.repoAt ? ` (measured ${dayOf(r.repoAt)})` : ''}. ${REPO_SIZE_LIMIT}`
+      : r.repoAtLeastGB !== null ? `at least ${gb(r.repoAtLeastGB)}${r.repoWhy ? ` — ${r.repoWhy}` : ''}` : 'not measured yet: press Measure (Snapshots › Backup disk, or Measure here)'),
+    help: REPO_SIZE_INFO },
   { group: 'Backups (snapshots)', label: 'Backup space free', unit: 'GB', kind: 'num', get: (r) => gbDigits(r.backupFreeGB),
-    note: (r) => (r.backupFreeGB === null ? 'needs backupCapacity in the config and a measured size' : 'available − used'),
+    note: (r) => (r.backupFreeGB !== null ? 'available − used'
+      : r.backupCapacityGB !== null && r.repoAtLeastGB !== null ? `at most ${gb(Math.max(0, r.backupCapacityGB - r.repoAtLeastGB))}: the size is only "at least"`
+      : 'needs backupCapacity in the config and a measured size'),
     help: 'Backup space available − backup space used. Needs both the configured capacity and a measured size.' },
   { group: 'Backups (snapshots)', label: 'Backup space required for the policy', unit: 'GB', kind: 'num',
     get: (r) => gbDigits(r.requiredSnapshotGB),
@@ -842,6 +873,13 @@ const CLIENT_VIEW = [
   { from: 'Newest index day backed up',         group: 'Backup storage', label: 'Snapshot Indices To',                    key: 'backup.to' },
 ];
 
+/**
+ * The client plan values made from the repository size (repoBytes): the scraper sends them with
+ * the clock of the Measure they are from, once per Measure (tools/elasticpro-scrape.mjs). A unit
+ * test holds this list to what clientPlanValues actually changes with the size.
+ */
+export const REPO_SIZE_PLAN_KEYS = ['backup.days'];
+
 export const CLIENT_COLUMNS = CLIENT_VIEW.map(({ from, group, label, key }) => {
   const src = SHEET_COLUMNS.find((c) => c.label === from);
   if (!src) throw new Error(`client storage plan: no report column named "${from}"`);
@@ -863,63 +901,137 @@ export function clientPlanValues(r) {
   });
 }
 
-/**
- * What the snapshot repositories of one cluster hold, in bytes.
- *
- * Elasticsearch does not report a repository's size. The closest honest answer is the sum
- * of each snapshot's INCREMENTAL bytes — one _status call per snapshot, at most `cap` calls
- * per repository a run (a snapshot already in the cache costs none, so the next run goes on
- * where this one stopped).
- *
- * `{total, atLeast, counted, failed, of, more, unlisted}`: `total` only when every snapshot of
- * every repository was counted, else null — `atLeast` is then what was counted (null when
- * nothing was). `of` is how many snapshots the listings name, `more` that a listing was cut
- * (there are snapshots not listed), `unlisted` the repositories with no listing. A short sum is
- * never passed off as a complete one (repoMeasureText).
- *
- * `cache`, when given, is a Map of `repo/snapshot` → bytes. A finished snapshot never changes
- * size, so a caller that runs often need only ask about the new ones.
- */
-export async function measureRepoBytes(cl, data, { cap = 60, cache = null } = {}) {
-  let sum = 0, failed = 0, counted = 0, of = 0, more = false;
-  const unlisted = [];
-  for (const repo of (data && data.repos) || []) {
-    const listing = repoListing(data, repo);
-    if (!listing.rows) { unlisted.push(repo.name); continue; }
-    if (listing.cut) more = true;
-    of += listing.rows.length;
-    let calls = 0;
-    for (const s of listing.rows) {
-      const id = `${repo.name}/${s.id}`;
-      if (cache && cache.has(id)) { sum += cache.get(id); counted++; continue; }
-      if (calls >= cap) continue;
-      calls++;
-      try {
-        const st = await cl.snapshotStatus(repo.name, s.id);
-        const one = (st.snapshots || [])[0];
-        const bytes = one && one.stats && one.stats.incremental ? one.stats.incremental.size_in_bytes : null;
-        // No size in the answer is not a size of 0.
-        if (typeof bytes !== 'number' || !isFinite(bytes)) { failed++; continue; }
-        if (cache) cache.set(id, bytes);
-        sum += bytes;
-        counted++;
-      } catch (_) { failed++; }
-    }
-  }
-  // Repositories read and holding no snapshot: 0, measured. A list nobody read: not known.
-  const whole = reposRead(data) && counted === of && !more && !unlisted.length;
-  return { total: whole ? sum : null, atLeast: counted ? sum : null, counted, failed, of, more, unlisted };
+const snapshotRunning = (s) => String((s && s.status) || '').toUpperCase() === 'IN_PROGRESS';
+
+/** A repository's finished snapshots, oldest first (by start; one with no start last, then by name). */
+export function keptSnapshots(rows) {
+  const at = (s) => { const t = Number(s && s.start); return isFinite(t) && t > 0 ? t : Infinity; };
+  return (rows || []).filter((s) => !snapshotRunning(s))
+    .sort((a, b) => { const x = at(a), y = at(b); return x !== y ? (x < y ? -1 : 1) : String(a.id).localeCompare(String(b.id)); });
 }
 
-/** "measured 60 of 212 snapshots: at least 4.1 TB", for a measurement that is not whole; '' when it is. */
+/**
+ * The repository size as the core worked it out at the end of the last Measure (REPO_SIZE_GET
+ * `size`; crates/elasticpro-core/src/repo_size.rs size_of is the one definition — the pages, the
+ * CSV and the scraper only show it). `store` is the core's answer (core/repo-size.js); `only`
+ * one repository's figure.
+ *
+ * `{total, atLeast, why, counted, of, failed, more, running, unlisted, again, at, by, sameAs, measured}`:
+ * `total` the space used by the kept snapshots when nothing says it is short; else null, and
+ * `atLeast` the figure as a lower bound with `why` (each reason in words); both null when nothing is
+ * measured. `measured` false: never measured (or by another definition, or the repository was
+ * registered since). `again`: measuring again could take a reason away. `at`/`by`: when the
+ * figure was worked out, and by whom (the person who pressed Measure, Run now or Retry).
+ */
+export function repoSizeOf(store, only = null) {
+  const s = store && store.size;
+  const n = (v) => (typeof v === 'number' && isFinite(v) ? v : null);
+  const none = { total: null, atLeast: null, why: [], counted: 0, of: 0, failed: 0, more: 0, running: 0, unlisted: [], again: true,
+    at: null, by: null, sameAs: null, measured: false };
+  if (!s || s.def !== REPO_SIZE_DEF) return none;
+  const f = only === null ? s : (s.repos && s.repos[only]) || null;
+  if (!f) return { ...none, at: n(s.at), by: s.by || null };
+  const total = n(f.bytes);
+  return {
+    total, atLeast: total === null ? n(f.atLeast) : null, why: Array.isArray(f.why) ? f.why.map(String) : [],
+    counted: n(f.counted) || 0, of: n(f.of) || 0, failed: n(f.failed) || 0, more: n(f.more) || 0, running: n(f.inProgress) || 0,
+    unlisted: only === null && Array.isArray(s.unlisted) ? s.unlisted : [], again: !!f.again,
+    at: n(s.at), by: s.by || null, sameAs: only !== null ? f.sameAs || null : null, measured: true,
+  };
+}
+
+/** "at least 4.1 TB · 60 of 212 snapshots measured", for a figure that is not whole; '' when it is. */
 export function repoMeasureText(m, fmt) {
   if (!m || m.total !== null) return '';
-  if (!m.of && !m.more && !m.unlisted.length) return 'not measured: the repositories have not been read';
-  const parts = [m.atLeast === null ? `measured 0 of ${m.of}${m.more ? '+' : ''} snapshots` : `measured ${m.counted} of ${m.of}${m.more ? '+' : ''} snapshots: at least ${fmt(m.atLeast)}`];
-  if (m.failed) parts.push(`${m.failed} could not be read`);
-  if (m.unlisted && m.unlisted.length) parts.push(`${plural(m.unlisted.length, 'repository', 'repositories')} not listed`);
+  if (!m.measured) return 'not measured yet: press Measure';
+  const parts = [m.atLeast === null ? 'not measured' : `at least ${fmt(m.atLeast)}`, ...m.why];
+  if (m.running) parts.push(`${plural(m.running, 'snapshot')} running, not counted`);
   return parts.join(' · ');
 }
+
+/**
+ * Whether measuring again could make a figure that is not whole whole (something listed is not
+ * measured, not per shard yet, or not listed); false when it is "at least" only for what
+ * measuring cannot change (a shard that did not finish, files from snapshots no longer kept).
+ */
+export function repoMeasureLeft(m) {
+  return !!m && m.total === null && (!m.measured || m.again);
+}
+
+/** "measured 3 days ago by ann", or "not measured yet". */
+export function repoMeasuredText(m, now = Date.now()) {
+  if (!m || !m.at) return 'not measured yet';
+  return `measured ${agoText(m.at, now)}${m.by ? ` by ${m.by}` : ''}`;
+}
+
+function agoText(t, now) {
+  const ms = Math.max(0, now - t);
+  if (ms < 3600000) return `${Math.max(1, Math.round(ms / 60000))} min ago`;
+  if (ms < 86400000) return `${Math.round(ms / 3600000)} h ago`;
+  const d = Math.floor(ms / 86400000);
+  return `${d} day${d === 1 ? '' : 's'} ago`;
+}
+
+/** The day (UTC, YYYY-MM-DD) of an epoch-ms time. */
+function dayOf(t) { return new Date(t).toISOString().slice(0, 10); }
+
+/**
+ * Where a repository keeps its data, as one key: its kind and location (or bucket/base_path), and
+ * the service it is reached through (`repoVia`: its endpoint and named client). An `fs` location
+ * and a `url` repository's `file:` URL of it are one kind of place; a trailing `/` does not make
+ * another. '' when not said. The core's rule (repo_size.rs place_key); both are held to
+ * tools/unit/fixtures/same-place.json.
+ */
+export function placeKey(type, location, settings = null) {
+  let w = String(location || '').trim();
+  const kind = String(type || '').trim().toLowerCase();
+  let cls = kind;
+  if (kind === 'url') {
+    if (w.slice(0, 5).toLowerCase() === 'file:') { cls = 'fs'; w = w.slice(5).replace(/^(\/\/)+/, ''); } else cls = 'url';
+  }
+  const trimmed = w.replace(/\/+$/, '');
+  w = trimmed === '' && w.startsWith('/') ? '/' : trimmed;
+  if (!w) return '';
+  const via = repoVia(settings);
+  return via ? `${cls}|${w}#${via}` : `${cls}|${w}`;
+}
+
+/**
+ * The service a repository is reached through, from its settings: the `endpoint` (case and a
+ * trailing `/` aside) and the named `client` ("default" is the same as none). The same bucket and
+ * base path through another endpoint or client may be another store, so another place. '' when
+ * neither is said. The core's repo_size.rs repo_via.
+ */
+function repoVia(settings) {
+  const s = (k) => (settings && typeof settings[k] === 'string' ? settings[k].trim() : '');
+  const endpoint = s('endpoint').toLowerCase().replace(/\/+$/, '');
+  const client = s('client').toLowerCase() === 'default' ? '' : s('client');
+  return endpoint || client ? `${endpoint}|${client}` : '';
+}
+
+/** Registered read-only: `settings.readonly`, or a `url` repository (always read-only). */
+function repoReadOnly(r) {
+  const ro = r && (r.readonly !== undefined ? r.readonly : r.settings && r.settings.readonly);
+  return String((r && r.type) || '').toLowerCase() === 'url' || ro === true || String(ro).toLowerCase() === 'true';
+}
+
+/**
+ * Repositories registered twice at one place (`placeKey`): `Map` of the second (and later) name →
+ * the first's, the first being one the cluster writes to before a read-only one, then by name.
+ * They hold the same files, so they count once against the capacity and in a cluster's size.
+ * The core's figure uses the same rule (repo_size.rs same_place).
+ */
+export function sameLocation(repos) {
+  const all = (repos || []).map((r) => ({ name: String(r.name), ro: repoReadOnly(r), key: placeKey(r.type, r.location, r.settings) }))
+    .filter((r) => r.key)
+    .sort((a, b) => (a.ro !== b.ro ? (a.ro ? 1 : -1) : a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  const first = new Map(), out = new Map();
+  for (const r of all) {
+    if (first.has(r.key)) out.set(r.name, first.get(r.key)); else first.set(r.key, r.name);
+  }
+  return out;
+}
+
 function round1(v) { return v === null || v === undefined || !isFinite(v) ? null : Math.round(v * 10) / 10; }
 function floorOrNull(v) { return v === null || v === undefined || !isFinite(v) ? null : Math.floor(v); }
 

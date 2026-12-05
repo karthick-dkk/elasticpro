@@ -38,10 +38,19 @@
  *   --send HOST:PORT  push each cluster's client storage plan to its own Zabbix host on the
  *                     server's trapper port (10051), for the "ElasticPro client plan"
  *                     template. Needs no zabbix_sender: see tools/zabbix-sender.mjs.
- *   --measure-repos   also measure what the snapshot repositories hold (one _status call
- *                     per snapshot) — the plan's "backup storage store upto" needs it.
- *   --repo-cache PATH remember measured snapshot sizes between runs; a snapshot never
- *                     changes size once taken, so later runs only ask about new ones.
+ *   --measure-repos   also send what the snapshot repositories hold — the plan's "backup
+ *                     storage store upto" (elasticpro.plan[backup.days]) needs it. The scraper
+ *                     measures nothing itself: it reads the figure the core kept from the last
+ *                     time a person pressed Measure (REPO_SIZE_GET) and sends the values made
+ *                     from it (REPO_SIZE_PLAN_KEYS) with that Measure's time as their Zabbix
+ *                     clock, once per Measure: the Measure's time last sent is kept in the
+ *                     --memory file (clusters.<id>.repoSentAt, epoch ms), and only when Zabbix
+ *                     took every value of the send (else they go again); without --memory they
+ *                     are sent every run, still with the Measure's clock. A size not measured
+ *                     yet, or only "at least", is not sent and is not a problem: nobody has
+ *                     measured it whole, which is a fact, not a failure.
+ *   --repo-cache PATH accepted and ignored since 0.3.104 (the core keeps the sizes), so an
+ *                     older command line still runs.
  *   --memory PATH     what one run has to hand the next: who was master, how big the disk
  *                     was, and the last log-delay measurement. Without it every run starts
  *                     from nothing, and "master moved" or "capacity changed" can never fire
@@ -105,7 +114,7 @@ if (tokenFile) {
 }
 const sendTo = arg('--send', '');
 const measureRepos = process.argv.includes('--measure-repos');
-const repoCachePath = arg('--repo-cache', '');
+arg('--repo-cache', '');   // ignored since 0.3.104: the core keeps the sizes
 const memoryPath = arg('--memory', '');
 const delayEveryMs = (Number(arg('--delay-every', '15')) || 15) * 60000;
 const indicesEveryMs = (Number(arg('--indices-every', '30')) || 30) * 60000;
@@ -146,7 +155,8 @@ const { client, alerts, setDelaySummary, delaySummaryFor } = await import(path.j
 const { preflight, measureDelay, summarise, delayItemValues } = await import(path.join(UI, 'core/log-delay.js'));
 const { loadLevels } = await import(path.join(UI, 'core/delay-levels.js'));
 const { zabbixAlertsToSend, zabbixAlertsCleared, alertHostsToClear, ZABBIX_ALERT_RULES } = await import(path.join(UI, 'core/zabbix-alerts.js'));
-const { volumeReport, clientPlanValues, measureRepoBytes, repoMeasureText } = await import(path.join(UI, 'core/volume.js'));
+const { volumeReport, clientPlanValues, repoSizeOf, REPO_SIZE_PLAN_KEYS } = await import(path.join(UI, 'core/volume.js'));
+const { getRepoSizes } = await import(path.join(UI, 'core/repo-size.js'));
 
 /* ---------------------------------- gather ---------------------------------- */
 
@@ -245,25 +255,24 @@ await runAutomation();
 
 // The Volume report's Client plan, one row per client (cluster), from the same
 // CLIENT_COLUMNS the page draws — a figure in Zabbix and on the page are one calculation.
-const repoCache = new Map();
-if (repoCachePath) {
-  try { for (const [k, v] of Object.entries(JSON.parse(fs.readFileSync(repoCachePath, 'utf8')))) repoCache.set(k, v); }
-  catch { /* first run, or unreadable: measure afresh */ }
-}
 const plan = [];
 for (const c of activeClusters()) {
   const data = state.data.get(c.id) || {};
-  let repoBytes = null;
-  if (measureRepos && data.reachable) {
-    try {
-      const m = await measureRepoBytes(client(c.id), data, { cache: repoCache });
+  let repoBytes = null, repoSize = null;
+  if (measureRepos) {
+    // The figure the core kept from the last Measure a person pressed, with when and by whom.
+    const g = await getRepoSizes(c.id, { sizeOnly: true });
+    if (!g.ok) problems.push(`${c.name}: repository size not read — ${g.why}`);
+    else {
+      const m = repoSizeOf(g.store);
       repoBytes = m.total;
-      // A short sum is not the repository's size: the backup figures stay unknown until it is whole.
-      if (m.total === null) problems.push(`${c.name}: backup figures not sent, ${repoMeasureText(m, (n) => `${(n / 1024 ** 3).toFixed(1)} GB`)}`);
-    } catch (e) { problems.push(`${c.name}: repository measurement failed — ${e.message || e}`); }
+      repoSize = { bytes: m.total, atLeast: m.atLeast, measuredAt: m.at, by: m.by, why: m.why };
+      // "At least" is not the repository's size: the values made from it stay unknown (null,
+      // not sent) until it is whole. Not a problem: the run did what it could.
+    }
   }
-  const r = volumeReport(c, data, state.indices.get(c.id) || [], repoBytes);
-  plan.push({ id: c.id, name: c.name, reachable: !!data.reachable, values: clientPlanValues(r),
+  const r = volumeReport(c, data, state.indices.get(c.id) || [], repoBytes, { repoAt: repoSize ? repoSize.measuredAt : null });
+  plan.push({ id: c.id, name: c.name, reachable: !!data.reachable, values: clientPlanValues(r), repoSize,
               zabbixHost: (c.zabbix && c.zabbix.host) || null,
               delay: measuredNow.has(c.id) ? delayItemValues((delaySummaryFor(c.id) || {}).summary) : [],
               // The same alerts() the Alerts page lists, as the rules Zabbix raises.
@@ -289,6 +298,8 @@ if (memoryPath) {
     const d = state.data.get(c.id) || {};
     const prevIndices = memory.clusters[c.id] && memory.clusters[c.id].indices;
     next.clusters[c.id] = {
+      // The Measure whose size values Zabbix last took (push to Zabbix, below).
+      repoSentAt: (memory.clusters[c.id] || {}).repoSentAt ?? null,
       prev: Object.fromEntries(REMEMBERED.filter((k) => d[k] != null).map((k) => [k, d[k]])),
       delay: delaySummaryFor(c.id),
       // Refetched this run: remember it with THIS run's time. Skipped as still fresh:
@@ -301,10 +312,6 @@ if (memoryPath) {
   }
   nextMemory = next;
   saveMemory();
-}
-if (repoCachePath) {
-  try { fs.writeFileSync(repoCachePath, JSON.stringify(Object.fromEntries(repoCache))); }
-  catch (e) { problems.push(`cannot write ${repoCachePath}: ${e.message || e}`); }
 }
 
 /* ----------------------------------- shape ----------------------------------- */
@@ -378,6 +385,9 @@ const doc = {
   plan: Object.fromEntries(plan.map((p) => [p.id, {
     name: p.name, reachable: p.reachable,
     values: Object.fromEntries(p.values.map((v) => [v.key, v.value])),
+    // The repository size the core kept (--measure-repos): bytes when whole, else atLeast and
+    // why; measuredAt and by — the last Measure a person pressed. null: not asked or not read.
+    repoSize: p.repoSize,
     alerts: p.alerts,
   }])),
   discovery: {
@@ -434,14 +444,28 @@ if (sendTo) {
   const at = Math.floor(started / 1000);
   const values = [];
   const homeless = [];
+  // The values made from the repository size go with the clock of the Measure they are from,
+  // once per Measure (the --memory file keeps which one was last sent).
+  const sizeSent = [];
   for (const p of plan) {
     if (!p.zabbixHost) { homeless.push(p.name); continue; }
     values.push({ host: p.zabbixHost, key: 'elasticpro.plan.epoch', value: at, clock: at });
     values.push({ host: p.zabbixHost, key: 'elasticpro.plan.reachable', value: p.reachable ? 1 : 0, clock: at });
+    const sizeAt = p.repoSize && typeof p.repoSize.measuredAt === 'number' ? p.repoSize.measuredAt : null;
+    const lastSent = (memory.clusters[p.id] || {}).repoSentAt;
+    const sizeNew = sizeAt !== null && lastSent !== sizeAt;
+    let sizeSends = false;
     for (const v of p.values) {
       if (v.value === null || v.key === 'name') continue;
+      if (REPO_SIZE_PLAN_KEYS.includes(v.key)) {
+        if (!sizeNew) continue;
+        values.push({ host: p.zabbixHost, key: `elasticpro.plan[${v.key}]`, value: v.value, clock: Math.floor(sizeAt / 1000) });
+        sizeSends = true;
+        continue;
+      }
       values.push({ host: p.zabbixHost, key: `elasticpro.plan[${v.key}]`, value: v.value, clock: at });
     }
+    if (sizeSends) sizeSent.push([p.id, sizeAt]);
     // Log delay, when it was measured this run: template "ElasticPro log delay".
     for (const d of p.delay) values.push({ host: p.zabbixHost, key: `elasticpro.delay[${d.key}]`, value: d.value, clock: at });
     // Every rule, every run — 0 included — so a trigger resolves the run its condition does.
@@ -468,13 +492,18 @@ if (sendTo) {
   if (values.length) {
     try {
       const { send } = await import(path.join(ROOT, 'tools', 'zabbix-sender.mjs'));
+      const { sizesDelivered } = await import(path.join(ROOT, 'tools', 'lib', 'scrape-size.mjs'));
       const r = await send(sendTo, values);
       console.error(`elasticpro-scrape: sent to Zabbix ${sendTo} — processed ${r.processed ?? '?'}, `
         + `failed ${r.failed ?? '?'} of ${r.total ?? values.length}`
         + (r.failed ? ' (a failed value is an item the host does not have: link the "ElasticPro client plan" template)' : ''));
-      // Delivered: the removed clusters' clears are done, and they are forgotten.
-      if (sentHosts.clear.length && nextMemory) {
+      // Delivered: the removed clusters' clears are done, and they are forgotten. A Measure's
+      // size values are kept as sent only when Zabbix rejected none of the batch
+      // (tools/lib/scrape-size.mjs): else they go again next run, with the same clock.
+      const delivered = sizesDelivered(r, sizeSent);
+      if ((sentHosts.clear.length || delivered.length) && nextMemory) {
         for (const x of sentHosts.clear) delete nextMemory.zabbixSent[x.id];
+        for (const [id, sizeAt] of delivered) if (nextMemory.clusters[id]) nextMemory.clusters[id].repoSentAt = sizeAt;
         saveMemory();
       }
     } catch (e) {

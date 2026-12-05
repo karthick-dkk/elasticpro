@@ -72,15 +72,6 @@ test('the SLM policies that write to a repository, with what they last produced'
   assert.deepEqual(D.slmForRepo(null, 'daily'), []);
 });
 
-test('a repository size is the sum only when every finished snapshot is measured', () => {
-  const snaps = [{ id: 's3', status: 'IN_PROGRESS' }, { id: 's2', status: 'SUCCESS' }, { id: 's1', status: 'PARTIAL' }];
-  const cache = new Map([['daily/s1', 100], ['daily/s2', 250]]);
-  assert.equal(D.repoSizeFromCache('daily', snaps, cache), 350, 'the running one is not expected to be measured');
-  assert.equal(D.repoSizeFromCache('daily', snaps, new Map([['daily/s1', 100]])), null, 'one unmeasured snapshot: unknown, not a smaller number');
-  assert.equal(D.repoSizeFromCache('daily', [], cache), null);
-  assert.equal(D.repoSizeFromCache('daily', snaps, null), null);
-});
-
 test('the Refresh badge counts whole minutes, then hours and minutes', () => {
   const now = 10_000_000;
   assert.equal(D.refreshAge(0, now), '', 'nothing before the first refresh');

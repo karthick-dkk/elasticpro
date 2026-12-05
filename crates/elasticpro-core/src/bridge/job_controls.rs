@@ -198,6 +198,7 @@ impl Core {
             }
             jobs::VOLUME_DAILY => collection(self.volume_run_now(msg, caller, trigger, meta).await),
             jobs::HOSTS_COLLECT => collection(self.hosts_run_now(msg, caller, trigger, meta).await),
+            jobs::REPO_SIZE => collection(self.repo_size_run_now(msg, caller, trigger, meta).await),
             _ => {
                 if let Some(d) = jobs::descriptor(job).filter(|d| d.report.is_some()) {
                     let kind = d.report.unwrap_or_default();
@@ -325,7 +326,7 @@ impl Core {
             return refused;
         }
         let meta = RunMeta { retry_of: Some(r.id.clone()), attempt: r.attempt + 1 };
-        let m = if matches!(r.job_id.as_str(), jobs::VOLUME_DAILY | jobs::HOSTS_COLLECT) {
+        let m = if matches!(r.job_id.as_str(), jobs::VOLUME_DAILY | jobs::HOSTS_COLLECT | jobs::REPO_SIZE) {
             json!({ "clusterIds": r.clusters })
         } else if let Some(scope) = r.scope.clone().filter(|_| r.job_id == jobs::LOGDELAY_MEASURE) {
             // A Fetch now that was narrowed is tried again as narrowed.

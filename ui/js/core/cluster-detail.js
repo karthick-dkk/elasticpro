@@ -125,24 +125,6 @@ export function slmForRepo(slm, repoName) {
 }
 
 /**
- * A repository's size from the per-snapshot cache the Volume report and the Snapshots
- * page fill (lib/idb.js repoSizeCache, keyed `${repo}/${snapshotId}`): the sum when every
- * finished snapshot has an entry, otherwise null — unknown is not a smaller number.
- */
-export function repoSizeFromCache(repoName, snaps, cacheMap) {
-  const list = (snaps || []).filter((s) => String(s.status || '').toUpperCase() !== 'IN_PROGRESS');
-  if (!list.length || !cacheMap) return null;
-  let total = 0;
-  for (const s of list) {
-    const v = cacheMap.get ? cacheMap.get(`${repoName}/${s.id}`) : cacheMap[`${repoName}/${s.id}`];
-    const n = v && typeof v === 'object' ? Number(v.bytes) : Number(v);
-    if (!isFinite(n)) return null;
-    total += n;
-  }
-  return total;
-}
-
-/**
  * The age badge on a Refresh button: whole minutes since the last refresh ("0m" under a
  * minute, "19m", then "1h 5m"); nothing before the first refresh.
  */
