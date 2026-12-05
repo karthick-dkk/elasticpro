@@ -936,7 +936,7 @@ async fn a_cluster_the_volume_window_never_started_gets_only_its_own_days_in_the
 }
 
 /// Heavy-job hours that miss every window (22–02 against 03–05 and 08–09): the run is never moved
-/// outside its windows (0.3.104: no more `Shift`). One deferred run says the cluster is not
+/// outside its windows (0.3.105: no more `Shift`). One deferred run says the cluster is not
 /// collected in the window; nothing is asked at 22:00 either. Collect now is the way.
 #[tokio::test]
 async fn heavy_hours_outside_every_window_never_move_the_run() {
@@ -959,7 +959,7 @@ async fn heavy_hours_outside_every_window_never_move_the_run() {
     assert!(waits[0]["error"].as_str().unwrap_or("").contains("prod is not collected in this window (03:00–05:00): heavy jobs only 22:00–02:00"), "{}", waits[0]);
 }
 
-/// The retry window (docs/JOBS.md "Windows", 0.3.104): only a cluster whose run failed, or whose
+/// The retry window (docs/JOBS.md "Windows", 0.3.105): only a cluster whose run failed, or whose
 /// run left a day that is final by now and not yet read as final — never a cluster that is
 /// complete. Nothing after it closes; a person's Collect now at any hour.
 #[tokio::test]
@@ -1417,7 +1417,7 @@ async fn cluster_health(listing: Arc<Mutex<Vec<Index>>>) -> TestServer {
     .await
 }
 
-/// "Final" means the figures are complete (0.3.104): a read that could not reach every index of
+/// "Final" means the figures are complete (0.3.105): a read that could not reach every index of
 /// the day — one red, one closed — is never final, says why, and is read again by the next run;
 /// a red index is the day's, not a failed run. Indices deleted once the day is over by 24 hours,
 /// before its final read, keep it not final for good; deleted before that (today, yesterday), the
@@ -1648,7 +1648,7 @@ async fn final_days_an_older_version_read_are_proven_by_the_backfill() {
     let c = portable(&dir, &srv.url()).await;
     let daily = run_now(&c, 0).await;
     assert_eq!((row(&daily, d4)["final"].as_bool(), row(&daily, d5)["final"].as_bool()), (Some(true), Some(true)), "{daily}");
-    // The month files as 0.3.103 wrote them: the same days, without what 0.3.104 adds.
+    // The month files as 0.3.103 wrote them: the same days, without what 0.3.105 adds.
     let mut files = vec![];
     let mut stack = vec![dir.join("volume")];
     while let Some(p) = stack.pop() {

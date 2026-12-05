@@ -498,7 +498,7 @@ mod tests {
         let t = Part::not_ok(super::super::HOSTS_COLLECT, "x", PartStatus::Failed, "the request timed out", None, None);
         assert_eq!(t.retry.as_deref(), Some("Next tick in its window, up to 3 tries a window; else the retry window"));
         assert!(Part::ok("a", Some(3), Some(10)).retry.is_none());
-        // Unreachable (0.3.104): skipped, code UNREACHABLE, never a failure.
+        // Unreachable (0.3.105): skipped, code UNREACHABLE, never a failure.
         let u = Part::not_ok(super::super::VOLUME_DAILY, "dr", PartStatus::Skipped, "unreachable since 03:12", None, None);
         assert_eq!((u.status, u.code), (PartStatus::Skipped, Some(ErrorCode::Unreachable)));
         assert_eq!(u.retry.as_deref(), Some("When it answers again: in the retry window, or the next window"));

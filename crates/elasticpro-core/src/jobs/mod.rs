@@ -468,7 +468,7 @@ pub struct RunRecord {
     pub parts: Option<detail::PartCounts>,
     /// The clusters this run did not try because the health check could not reach them, each with
     /// since when (docs/JOBS.md "Unreachable clusters"): their parts are `skipped`, code
-    /// `UNREACHABLE`. Empty otherwise (and for a run from before 0.3.104).
+    /// `UNREACHABLE`. Empty otherwise (and for a run from before 0.3.105).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unreachable: Vec<Unreachable>,
     /// Each cluster's own error, as its part ended (review 2026-12-04): which cluster, its words,

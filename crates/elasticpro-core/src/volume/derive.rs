@@ -331,7 +331,7 @@ pub struct MonthSummary {
     pub peak_event_size: Option<Peak>,
     #[serde(default)]
     pub top: BTreeMap<String, Option<TopSum>>,
-    /// The rule of "final" the summary was made under (`SUMMARY_RULE`). One made before 0.3.104
+    /// The rule of "final" the summary was made under (`SUMMARY_RULE`). One made before 0.3.105
     /// (0) may count as final a day whose figures leave indices out: the views work such a
     /// month out again from its file (`Day::settle`) until the next run writes it again.
     #[serde(default)]

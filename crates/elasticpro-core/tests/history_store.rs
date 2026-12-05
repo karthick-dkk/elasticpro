@@ -543,7 +543,7 @@ async fn a_settled_day_is_written_back_only_from_a_full_read_and_keeps_its_sourc
     assert!(store.hits().iter().any(|x| x.path.contains("/_search") && x.body.contains("excludes")), "the month views read light");
     assert_eq!(get(&c, &s).await["status"]["queue"], json!(0), "nothing written back from a read without the sources");
 
-    // Daily reads it whole: written back once, sources and all, in the words of 0.3.104.
+    // Daily reads it whole: written back once, sources and all, in the words of 0.3.105.
     let daily = c.handle(json!({ "type": "VOLUME_DAILY", "session": &s, "clusterId": "prod", "days": 60, "avgDays": 3 })).await;
     let row = daily["days"].as_array().unwrap().iter().find(|r| r["day"] == json!(h::dash(old))).cloned().unwrap_or_else(|| panic!("{daily}"));
     assert!(row["error"].as_str().unwrap().starts_with("not final: indices deleted before the final read"), "{row}");

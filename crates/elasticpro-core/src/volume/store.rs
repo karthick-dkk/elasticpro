@@ -356,7 +356,7 @@ mod tests {
     /// record whether that read had every index (its `sizedWhole` is the last listing's): final with
     /// its figures, said so, never taken for whole nor dropped — whatever its listing said, whole,
     /// red, never sized, gone since. A day 0.3.103 left not final when its indices all went gets
-    /// the words of now and is written again. A day 0.3.104 made final by a whole read is plain
+    /// the words of now and is written again. A day 0.3.105 made final by a whole read is plain
     /// final; one it left not final stays as it is.
     #[test]
     fn records_of_an_older_version_are_read_by_the_rule_in_force() {
@@ -379,7 +379,7 @@ mod tests {
             day("2026-10-08", &|d| d.event_missing_docs = Some(3)),
             // 0.3.103, its indices all went before its final read.
             day("2026-10-05", &|d| { d.is_final = false; d.live = false; d.error = Some("its indices went before the day was aggregated as final: the figures are the last ones measured".into()); }),
-            // 0.3.104.
+            // 0.3.105.
             day("2026-10-09", &|d| d.read_whole = true),
             day("2026-10-10", &|d| { d.is_final = false; d.gone_before_final = 1; d.error = Some(super::super::deleted_before_final_note(Some((1, 2)))); }),
         ]);

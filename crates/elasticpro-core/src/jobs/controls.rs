@@ -82,7 +82,7 @@ pub struct Overall {
     pub es_background_reserve: Option<u32>,
     /// When the daily collections run by themselves (`jobs::windows`, docs/JOBS.md "Windows"):
     /// volume [03:00–05:00], hosts [05:00–07:00] and the retry window [08:00–09:00]. A file from
-    /// before 0.3.104 has none: the defaults.
+    /// before 0.3.105 has none: the defaults.
     pub windows: super::windows::Windows,
 }
 
@@ -374,7 +374,7 @@ mod tests {
     #[test]
     fn the_windows_are_settings_with_the_owners_defaults() {
         let known = |id: &str| descriptor(id).is_some();
-        // A controls.json from before 0.3.104 reads with the defaults.
+        // A controls.json from before 0.3.105 reads with the defaults.
         let old: Controls = serde_json::from_value(json!({ "version": 1, "overall": { "mostAtOnce": 3 } })).unwrap();
         assert_eq!((old.overall.windows, old.overall.most_at_once), (super::super::windows::Windows::default(), 3));
         let mut c = Controls::default();

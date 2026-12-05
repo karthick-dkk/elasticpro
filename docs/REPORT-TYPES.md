@@ -37,7 +37,7 @@ and up to `UI_REPORT_CLUSTERS_AT_ONCE` clusters at once ("Concurrency", below).
 Fresh every run: a re-run replaces, it never keeps the first figures it saw (the script's
 `awk '!seen[$1]++'` over an appended file did).
 
-The schedule's own run (0.3.104) asks no cluster (docs/REPORTS.md "A scheduled mail never
+The schedule's own run (0.3.105) asks no cluster (docs/REPORTS.md "A scheduled mail never
 collects"): it reads the listing the volume collection kept of its last whole `_cat/indices`
 read (`<data>/volume/<cluster>/listing.json`, the same columns; any volume collection writes it —
 the daily run, Collect now, a report's), and the mail says, per cluster, "indices as listed at
@@ -84,7 +84,7 @@ every file (docs/VOLUME.md "About").
 ### Collection
 
 - Runs **every day in the hosts window**, 05:00–07:00 server local time, and again in the
-  retry window, 08:00–09:00, for the clusters that still lack a day (0.3.104, docs/JOBS.md
+  retry window, 08:00–09:00, for the clusters that still lack a day (0.3.105, docs/JOBS.md
   "Windows"; set on Jobs › Settings; `UI_REPORT_HOSTS_AT` is now the hosts mail's time only), for
   **every cluster** (user decision: all clusters, not opt-in), for each day of the month so far
   that is not yet held (normally just yesterday; a cluster added mid-month gets its month).
@@ -100,7 +100,7 @@ every file (docs/VOLUME.md "About").
   has figures and the listing none — is not final, says why (`notFinalCause`, `notFinalWhy`),
   and is never an empty final day beside a record with figures. A held day file with rows is
   never replaced by an empty one (*Collect again* on a day whose indices went). A day file
-  written before 0.3.104 has no `reach` in its header: final, read by an older version, and said
+  written before 0.3.105 has no `reach` in its header: final, read by an older version, and said
   in the daily record's words (`readByOlder`, `finalNote`).
 - **The day** follows the Daily record's rule (`collect::day_query`: dated indices by name
   day, time-split ones by their time field's UTC day), so a host table's totals for a day equal
@@ -337,7 +337,7 @@ A report may push more than one request per cluster at a time, under control:
   sorted view pages at most 100,000 rows deep.
 - The hosts collection's time is its window (`config.collectWindow`, "05:00–07:00 (retry
   08:00–09:00)"; docs/JOBS.md "Windows"). The hosts schedule's `at` (locked by
-  `UI_REPORT_HOSTS_AT`) is the mail's time only, since 0.3.104.
+  `UI_REPORT_HOSTS_AT`) is the mail's time only, since 0.3.105.
 
 ## What the scripts did that is not carried over
 

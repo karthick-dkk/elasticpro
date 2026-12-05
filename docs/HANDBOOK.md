@@ -1044,7 +1044,7 @@ answers). Two things changed about *slow*:
   through only in the quiet early morning.
 - Slow ends by itself 10 minutes after the last slow answer, as well as after three quick ones.
 
-**Collection windows (0.3.104).** The daily collections run only in fixed windows of the
+**Collection windows (0.3.105).** The daily collections run only in fixed windows of the
 server's time (Asia/Kolkata on every ElasticPro server), set on Jobs › Settings › Overall:
 
 - 03:00–05:00 — daily volume, every cluster's previous days.
@@ -1066,7 +1066,7 @@ successful daily volume measurement within 24 hours:
 - The day counts as done only when its run *succeeded* (`lastScheduledDay` in the cluster's
   `state.json`). Before, the day was marked when the run began, so one failure lost the whole day.
 - A failed run is tried again 15 minutes later, then every hour, while its window is open; since
-  0.3.104 what does not fit is tried in the retry window, and then in the next day's window (that
+  0.3.105 what does not fit is tried in the retry window, and then in the next day's window (that
   run collects every day not yet final anyway). The tries are kept in `state.json` (`dayTries`): a restart neither forgets them nor
   hands out new ones, and a run that took the process down counts as a failed try (not again on
   every restart).
@@ -1119,7 +1119,7 @@ short version.
 
 - **When**: hosted only, in the volume window (server local time, `TZ` of the core; 03:00–05:00
   by default) and, for what failed or is not final yet, the retry window (08:00–09:00); nothing by
-  itself outside them (0.3.104, docs/JOBS.md "Windows"; `collectAt` is retired), from a 60 s tick started by the bridge binary (`volume daily: timer started`, an
+  itself outside them (0.3.105, docs/JOBS.md "Windows"; `collectAt` is retired), from a 60 s tick started by the bridge binary (`volume daily: timer started`, an
   audit line with no user). A restart neither repeats today's run nor skips a missed one: the
   local date of the last scheduled run that *succeeded* is kept in each cluster's `state.json`,
   with the day's tries while it has not (since 0.3.103 — "Job scheduling" below). **Refresh now**

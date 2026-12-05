@@ -169,20 +169,20 @@ pub struct Day {
     /// longer size: the figures are the recorded ones.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub gone_indices: u64,
-    /// Of the indices dated on this day, how many were deleted before a final read (0.3.104).
+    /// Of the indices dated on this day, how many were deleted before a final read (0.3.105).
     /// What they held is in no read that can still be taken: the day is never final again and is
     /// not searched again (a read now would count only what is left); its figures stay the last
     /// ones measured, while every index was there. Once above 0 it never goes back.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub gone_before_final: u64,
     /// Of the indices dated on this day, how many were deleted while the day was not yet over by
-    /// 24 hours (0.3.104), and when that was seen (`deleted_at`). The ones left are read on as
+    /// 24 hours (0.3.105), and when that was seen (`deleted_at`). The ones left are read on as
     /// any day's; the status says how many went and when.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub deleted_indices: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted_at: Option<i64>,
-    /// Of a final day, indices dated on it that its final read did not have (0.3.104): in no
+    /// Of a final day, indices dated on it that its final read did not have (0.3.105): in no
     /// figure. The day is read again, into a copy kept only when that read is whole
     /// (`collect::apply_search`); until then it stays final with the figures of its final read.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -192,14 +192,14 @@ pub struct Day {
     /// about the final read: that is `read_whole`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sized_whole: bool,
-    /// Written by the read that made the day final (0.3.104): it reached every index of the day
+    /// Written by the read that made the day final (0.3.105): it reached every index of the day
     /// (`collect::apply_search`). A final day without it was made final by an older version,
     /// which did not record that (`Day::read_by_older`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_whole: bool,
     /// The indices dated on the day by name, as the last listing taken into the day had them
-    /// (0.3.104): what is gone and what appeared is told by name, not by count
-    /// (`collect::Diff`). Empty in a record of before 0.3.104.
+    /// (0.3.105): what is gone and what appeared is told by name, not by count
+    /// (`collect::Diff`). Empty in a record of before 0.3.105.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub index_names: BTreeSet<String>,
     /// Documents that carry no event size / sub size: in no sum. `None`: not counted (before
@@ -255,7 +255,7 @@ impl Day {
         })
     }
 
-    /// A final day made final by a version before 0.3.104, which did not record whether that read
+    /// A final day made final by a version before 0.3.105, which did not record whether that read
     /// had every index of the day (`read_whole` absent). `sized_whole` cannot stand in for it: it
     /// is the last listing's, and 0.3.103 made a day final over a red index `_cat` still sized,
     /// and re-listed a red index that healed as whole. It stays final with its figures — they are
@@ -289,7 +289,7 @@ impl Day {
     }
 
     /// Read a kept day by the rule in force. A day whose indices all went before it was final
-    /// (an older version's words, "its indices went before…") gets the words of 0.3.104. A final
+    /// (an older version's words, "its indices went before…") gets the words of 0.3.105. A final
     /// day an older version made final (`read_by_older`) stays final and says so. A final day
     /// whose record says its final read was whole (`read_whole`) and also that it left indices out
     /// (`final_blocked`) is **not final** and says why: no version writes that, so this only keeps

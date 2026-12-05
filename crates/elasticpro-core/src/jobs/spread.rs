@@ -14,7 +14,7 @@
 //!    hash order). A cluster reached directly shares a jump host with nobody.
 //! 2. **Place.** The cluster at position `i` of `n` starts `i / n` of the way through the
 //!    span it is given (`offset_ms`): the first, and one cluster alone, start when it opens;
-//!    nobody starts before it. Since 0.3.104 the daily volume and hosts collections are placed
+//!    nobody starts before it. Since 0.3.105 the daily volume and hosts collections are placed
 //!    over the first half of their window (`jobs::windows::place`, docs/JOBS.md "Windows"), for
 //!    the tick and for the "next run" the pages show alike, so the two cannot differ.
 //!

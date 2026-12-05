@@ -2257,7 +2257,7 @@ mod tests {
     /// A document reads back by the rule in force (`Day::settle`), on states a collector really
     /// wrote. 0.3.103 sent `sizedWhole` (its last listing's) and no `readWhole`: whether its final
     /// read had every index is not recorded — final as sent, said so, nothing to write back. A day
-    /// final in 0.3.104 says its final read was whole. One deleted before its final read keeps
+    /// final in 0.3.105 says its final read was whole. One deleted before its final read keeps
     /// the count.
     #[test]
     fn a_volume_document_reads_back_by_the_rule_in_force() {
@@ -2271,7 +2271,7 @@ mod tests {
         (v["sizedWhole"], v["unreadableIndices"]) = (json!(false), json!(1));
         let (_, back, changed) = read_back_day(&v).unwrap();
         assert!(back.is_final && back.read_by_older() && !changed, "{back:?}");
-        // 0.3.104: final by a whole read.
+        // 0.3.105: final by a whole read.
         let mut d = day("2026-11-02");
         (d.sized_whole, d.read_whole) = (true, true);
         let (_, back, changed) = read_back_day(&volume_doc("prod", "Prod", &d, 1)).unwrap();
@@ -2283,7 +2283,7 @@ mod tests {
     }
 
     /// The one that fires in practice: a day 0.3.103 sent as not final because its indices all went
-    /// before its final read, in its words. It reads back in the words of 0.3.104 and is written
+    /// before its final read, in its words. It reads back in the words of 0.3.105 and is written
     /// back once — what it reads as after that write is unchanged, so it is never written again.
     #[test]
     fn a_settled_read_back_day_is_written_back_once() {

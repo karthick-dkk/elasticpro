@@ -388,8 +388,8 @@ pub struct DayHeader {
     pub fields: Vec<String>,
     pub resolved: Resolved,
     pub started_at: i64,
-    /// What the collection's read could reach of the day (0.3.104): judged by the daily
-    /// record's rule (`header_final`). A file of before 0.3.104 has none: final, read by an older
+    /// What the collection's read could reach of the day (0.3.105): judged by the daily
+    /// record's rule (`header_final`). A file of before 0.3.105 has none: final, read by an older
     /// version (`header_read_by_older`), as a daily record of then is.
     #[serde(default)]
     pub reach: Option<Reach>,
@@ -935,7 +935,7 @@ pub fn header_not_final(h: &DayHeader) -> Option<NotFinal> {
     h.reach.and_then(|r| r.short_of()).map(|(s, why)| NotFinal::Short(s, why))
 }
 
-/// A day file written before 0.3.104, which kept no reach: whether its read had every index of the
+/// A day file written before 0.3.105, which kept no reach: whether its read had every index of the
 /// day is not recorded. Final, and said so in the daily record's words (`volume::read_by_older_status`).
 pub fn header_read_by_older(h: &DayHeader) -> bool {
     h.reach.is_none()

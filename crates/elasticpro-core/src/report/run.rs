@@ -1117,7 +1117,7 @@ The files {} ({}) are larger than the {cap_mb} MB a mail may carry (UI_REPORT_MA
         }
         if kind == ReportKind::Hosts {
             // The collection runs in its window whether or not the mail is on (docs/JOBS.md
-            // "Windows"); UI_REPORT_HOSTS_AT is the mail's time only (0.3.104).
+            // "Windows"); UI_REPORT_HOSTS_AT is the mail's time only (0.3.105).
             let cfg = self.hosts_config();
             let s = crate::settings::get();
             let keys = ["UI_REPORT_HOSTS_FIELDS", "UI_REPORT_CLIENT_ID_FIELD", "UI_REPORT_BRANCH_FIELD", "UI_REPORT_BRANCH_DEFAULT",

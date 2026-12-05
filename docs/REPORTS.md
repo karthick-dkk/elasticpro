@@ -22,7 +22,7 @@ disagree, this file wins and the difference is a bug in one of them: fix it.
   *needs a policy* in amber and, where a setting would fix it, names it. A planning value not
   set in a template says `[set]` and totals leave it out and say how many they left out.
 - **Compact density**, 32 px rows, ElasticPro tokens (`ui/css/app.css`). No new colours.
-- **A mail before 09:00 can carry a day that is not final** (0.3.104). Mailed reports keep their
+- **A mail before 09:00 can carry a day that is not final** (0.3.105). Mailed reports keep their
   own schedule (`at`), apart from the collection windows (docs/JOBS.md "Windows"). Index days are
   UTC days and the newest becomes final at 05:30 IST; the 03:00–05:00 volume run reads it live and
   the 08:00–09:00 retry window makes it final. A mail sent before the retry window has run can

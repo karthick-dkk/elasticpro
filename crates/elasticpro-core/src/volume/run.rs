@@ -26,7 +26,7 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// The timer's run of one cluster (0.3.103, windows 0.3.104): the volume window's session it is
+/// The timer's run of one cluster (0.3.103, windows 0.3.105): the volume window's session it is
 /// for (`YYYY-MM-DD`, what `lastScheduledDay` becomes when it succeeds), the key its tries are
 /// kept under (`jobs::windows::Phase::key`: the retry window has tries of its own), whether it is
 /// the retry window's — only days that may be final now, no backfill — whether it goes though
@@ -462,7 +462,7 @@ impl Core {
             "running": run.running,
             "progress": run.running.then(|| json!({ "done": run.done, "total": run.total })),
             "lastError": st.last_error,
-            // When the timer collects (docs/JOBS.md "Windows"); `collectAt` is retired (0.3.104).
+            // When the timer collects (docs/JOBS.md "Windows"); `collectAt` is retired (0.3.105).
             "window": win.volume.text(),
             "retryWindow": win.retry.text(),
             "backfill": st.backfill,
@@ -517,7 +517,7 @@ impl Core {
             // that carry it too, so the page can say so without reading the settings' shape.
             json!({ "ok": true, "clusterId": id, "patternSource": r.settings.pattern_source, "settings": r.settings,
                     "managed": r.managed, "source": r.source.as_str(), "overrides": overrides,
-                    // When the timer collects (docs/JOBS.md "Windows"): `collectAt` no longer does (0.3.104).
+                    // When the timer collects (docs/JOBS.md "Windows"): `collectAt` no longer does (0.3.105).
                     "windows": self.job_windows().view() })
         } else {
             let Some(id) = id else { return bad("bad_request", "clusterId is required") };
@@ -2272,7 +2272,7 @@ mod tests {
     /// A month summary made under an older rule of "final" is not read as kept: the Monthly views
     /// work that month out again from its file, by the rule in force, until the next run writes
     /// the summary again. The days are as collectors wrote them — one final by a whole read
-    /// (0.3.104), one 0.3.103 left not final in its words when its indices all went — and the old
+    /// (0.3.105), one 0.3.103 left not final in its words when its indices all went — and the old
     /// summary's count is set apart from the file's, to show which of the two is read.
     #[test]
     fn a_month_summed_under_the_old_rule_of_final_is_worked_out_again() {

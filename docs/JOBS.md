@@ -111,7 +111,7 @@ if any was, else `cancelled`, else `completed`; its `note` counts each.
 | `deferred` | a busy cluster's wait: `{cluster, signal, reason, since}` — `signal` `hours` for a wait for the cluster's heavy-job hours ("Per-cluster switches"); null otherwise |
 | `scope` | what a person narrowed the run to (the log delay measurement's *Fetch now*: `{clusterIds: [one], devices: "late"\|"all", device}`); absent otherwise. `JOB_RETRY` runs the same scope again |
 | `stale` | role core: a worker run still open while the worker's heartbeat is late or never came — it may have ended with the worker. Never ended by the core, only marked |
-| `unreachable` | 0.3.104: the clusters a timer run skipped because they did not answer, `[{cluster, unreachableSince}]` (unix ms: when the poller last saw it go down); absent when none ("Unreachable clusters" below) |
+| `unreachable` | 0.3.105: the clusters a timer run skipped because they did not answer, `[{cluster, unreachableSince}]` (unix ms: when the poller last saw it go down); absent when none ("Unreachable clusters" below) |
 | `clusterErrors` | 0.3.105: each cluster's own error as its part ended, `[{cluster, text, at}]` (a report job: its clusters not read, with why). `error` stays the first of them, or the run's own error about no cluster. The Jobs page builds a job's error line from these, never by splitting `error`; empty for a run about no cluster |
 | `parts` | 0.3.81: how its clusters' parts ended, when the run reported parts — `{succeeded, partial, failed, deferred, skipped}`, which always add up to the clusters it worked on; absent otherwise. The parts themselves and the run's lines are its detail ("Run details" below) |
 
@@ -392,11 +392,11 @@ A running job's `state` also has `allocation` (`null` while it does not run):
   the worker's last heartbeat (`state` `up`, `late`, `down`, `missing`, `version`, `unreadable`).
 - `problems`: a run file that could not be read (its runs are missing from the list, not none).
 - `busy`: the busy clusters the caller sees (below), `[{cluster, signal, reason, since}]`.
-- `windows` (0.3.104): the collection windows in force, `{volume, hosts, retry}` each `{from, to}`
+- `windows` (0.3.105): the collection windows in force, `{volume, hosts, retry}` each `{from, to}`
   ("HH:MM", server time), and `text: {volume, hosts, retry}` ("03:00–05:00"). `volume.daily` and
   `hosts.collect` also carry their own `windows: {main, retry}` (text), and their `schedule` names
   them ("Windows" below).
-- `unreachable` (0.3.104): the clusters the caller sees that the server holds unreachable now:
+- `unreachable` (0.3.105): the clusters the caller sees that the server holds unreachable now:
   `[{cluster, unreachableSince, checkedAt, reason, skipped: [jobId, …]}]`, `skipped` the jobs
   whose runs (of those this answer read) left it out since then — empty while none has come due
   ("Unreachable clusters" below). `checkedAt` (0.3.105) is when its health check last failed and
@@ -595,7 +595,7 @@ pressure (…); tried again on the next run"); a run over several clusters adds 
 counts ("5 clusters: 5 completed; 12 days backfilled, 1 backfills paused for query pressure").
 Pressure pauses the backfill only — the run's own days are collected — and is not a failure.
 
-### Windows (0.3.104)
+### Windows (0.3.105)
 
 The owner's decision (2026-12-03): the daily collections run in fixed windows of the server's
 time (the stack's `TZ`, Asia/Kolkata on every ElasticPro server), and at no other time by
@@ -703,7 +703,7 @@ Settings page and the mails' waits alike.
   report sent before the retry window has run (09:00 by default) can carry the newest day not yet
   final; the mail says so (docs/REPORTS.md).
 
-### Unreachable clusters (0.3.104)
+### Unreachable clusters (0.3.105)
 
 The timer runs of `volume.daily`, `hosts.collect` and the log delay measurement (its slot runs
 and its own retries) do not send a cluster anything while the poller holds it **confirmed down**
@@ -803,7 +803,7 @@ Backup disk (docs/HANDBOOK.md "Snapshot sizes"). Hosted only, started by the cor
   (`volume::schedule::DayTries`). A try is counted, with its retry time, *before* the run starts:
   a run that takes the process down is a failed try, not one more run on every restart.
 - A failed try is tried again 15 min after it began, then hourly (`RETRY_FIRST_MS`,
-  `RETRY_LATER_MS`), while its window is open; since 0.3.104 a try that does not fit is made in
+  `RETRY_LATER_MS`), while its window is open; since 0.3.105 a try that does not fit is made in
   the retry window, and one that fails there waits for the next day's volume window ("Windows").
   The heavy-job hours still hold.
 - The emergency stop, and a failure because the cluster turned busy, give the try back; a
@@ -904,12 +904,12 @@ what ElasticPro may ask one cluster for, and when its heavy jobs may run. One de
   stack's `TZ`); `from` is the first hour in, `to` the first hour out, so `22–06` runs 22:00–05:59 and
   crosses midnight. Outside them the heavy jobs send nothing — by the timer, by a person's *Run now*
   (skipped with "not now — heavy jobs only …") or for a volume or hosts report (the file has what the
-  record already held, and says why). A timer waits: since 0.3.104 a cluster's heavy-job hours
+  record already held, and says why). A timer waits: since 0.3.105 a cluster's heavy-job hours
   only narrow the job's own windows ("Windows" above) — the run goes at the first moment both
   allow, and when they do not meet the cluster is not collected in that window (one `deferred`
   run: "\<cluster\> is not collected in this window (03:00–05:00): heavy jobs only 22:00–02:00 for
   this cluster"). Nothing moves the run outside its windows.
-- **Before 0.3.104** a window that left the usual place out (00–06 with `collectAt` 06:00) moved
+- **Before 0.3.105** a window that left the usual place out (00–06 with `collectAt` 06:00) moved
   the run into the cluster's window (`volume::schedule::Shift`, keeping a margin after UTC midnight).
   The collection windows replace that: a day is final only 24 h after it ends
   (`FINAL_AFTER_MS`), whenever the run goes, so no margin is needed. The scheduled log delay
@@ -945,13 +945,13 @@ Each cluster's quietest hour of the day, learned from what the core already sees
     cluster to the next start of its quietest hour — the deferred run says "\<cluster\> is busy: …;
     waits for 03:00, this cluster's quietest hour", and Jobs shows those words. The tick leaves the
     cluster alone until then, and starts it then only when that hour falls inside the hosts window
-    (0.3.104). Busy at the quiet hour too: it waits for it to ease, as before. The waits and moves are in memory.
+    (0.3.105). Busy at the quiet hour too: it waits for it to ease, as before. The waits and moves are in memory.
   - The volume backfill: a timer run whose backfill paused for query pressure is run again at the
     cluster's quietest hour (once a day; the run's note says "backfill tried again at 03:00, this
     cluster's quietest hour"), instead of waiting for the next day's run — only when that hour falls
     inside the same window session, after the session's own run (never on the next day's window,
     ahead of that day's own run), and it stops at that window's close ("window closed") like the
-    session's own run (0.3.104). It is one pass with what is left of that run's budget
+    session's own run (0.3.105). It is one pass with what is left of that run's budget
     (`backfillPerRun` less the days the run searched), never a second budget, and it searches no
     own day; its run record's note begins "the backfill's run at this cluster's quietest hour, the
     rest of the window's budget … (up to N days)". A session that ends before its quiet hour comes
@@ -970,10 +970,10 @@ Each cluster's quietest hour of the day, learned from what the core already sees
   history store and Zabbix Low; every other Medium] — the defaults are the registry's;
 - overall: `mostAtOnce` — most jobs at once [4]; `workerTotal` — the worker's total requests [16];
   `cpuPct` / `memoryPct` — hold new runs above them [85 / 85]; `retryLimit` [3]; `retryWaitMinutes` [5].
-- overall, the collection windows (0.3.104, "Windows" above): `windows: {volume, hosts, retry}`,
+- overall, the collection windows (0.3.105, "Windows" above): `windows: {volume, hosts, retry}`,
   each `{from, to}` "HH:MM" server time [03:00–05:00, 05:00–07:00, 08:00–09:00]; a window left out
   is kept, `null` puts it back to the default. The retry window may not overlap the others. A
-  `controls.json` from before 0.3.104 reads with the defaults.
+  `controls.json` from before 0.3.105 reads with the defaults.
 
 - overall, the governor: `auto` — the governor moves the worker's total [on; off, the total is
   `workerTotal`];

@@ -1,5 +1,5 @@
 /**
- * "Final" means complete (docs/VOLUME.md "Final means complete", 0.3.104): the Day by day status
+ * "Final" means complete (docs/VOLUME.md "Final means complete", 0.3.105): the Day by day status
  * and the Reports CSV's `status` never call a day final whose figures leave indices out, never
  * call one "incomplete" for documents that carry no event_logsize (what the data holds; the sum
  * over the others is exact), and say what keeps a day from being final and how to fix it.
@@ -41,7 +41,7 @@ test('indices deleted before the final read: not final, with when it was last re
   assert.equal(V.readAtText(READ, 'UTC'), '21 Nov 06:00');
   const some = status({ final: false, live: true, goneBeforeFinal: 1, error: 'not final: indices deleted before the final read: 1 of its 2 indices; …' });
   assert.match(some.text, /^not final · indices deleted before the final read/);
-  // A record of before 0.3.104 says it in its own words.
+  // A record of before 0.3.105 says it in its own words.
   const old = status({ final: false, live: false, error: 'its indices went before the day was aggregated as final: the figures are the last ones measured' });
   assert.match(old.text, /^not final · indices deleted before the final read/);
 });

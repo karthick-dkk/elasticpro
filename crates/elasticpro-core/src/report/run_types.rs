@@ -491,7 +491,7 @@ impl Core {
             taken += 1;
             let resumed = match existing {
                 // A checkpoint resumes only on the reach it began with: a read that began with an
-                // index closed, or before the daily record saw indices deleted (or before 0.3.104,
+                // index closed, or before the daily record saw indices deleted (or before 0.3.105,
                 // which kept no reach), is not the same read. The day begins again.
                 Some(cp) if cp.header.fields == header.fields && cp.header.resolved == header.resolved && cp.header.reach == header.reach
                     && (!refreshing || hosts::header_final(&cp.header)) => {

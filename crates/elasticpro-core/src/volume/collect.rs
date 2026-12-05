@@ -619,7 +619,7 @@ pub fn read_cat(rows: &Value, ind: &Indices) -> Listing {
 }
 
 /// How the indices dated on a day compare with what the record has of them, by identity: by name
-/// when the record has the names (0.3.104), else source by source — never by the day's count
+/// when the record has the names (0.3.105), else source by source — never by the day's count
 /// alone, where one deleted and one that appeared cancel out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Diff {
@@ -648,7 +648,7 @@ impl Diff {
                 appeared: g.index_source.keys().filter(|n| !day.index_names.contains(*n)).count() as u64,
             }
         } else {
-            // A record of before 0.3.104: source by source, when its sources add up to the day.
+            // A record of before 0.3.105: source by source, when its sources add up to the day.
             let dated = |s: &SourceTotals| s.indices.saturating_sub(s.unmeasured_size_indices);
             if day.sources.values().map(dated).sum::<u64>() != recorded {
                 return out;
@@ -1359,7 +1359,7 @@ mod tests {
             { "index": "logstash-win-dc-2026.10.20", "status": "close", "pri.store.size": null, "store.size": null }]), &legacy());
         apply_totals(&mut days, "2026-10", &shut, &Split::None, 10);
         assert_eq!((days["2026-10-20"].sizes(), days["2026-10-20"].gone_indices), ((Some(1500), Some(3000)), 1));
-        // A final day made final by a version before 0.3.104 (no `read_whole`): whatever is closed
+        // A final day made final by a version before 0.3.105 (no `read_whole`): whatever is closed
         // or deleted since, it stays final with the figures it has — never read again in their
         // place, never dropped to not final — and says that whether every index was read is not
         // recorded. Its listing's `sized_whole` changes nothing: it is the listing's, not the read's.
@@ -1584,7 +1584,7 @@ mod tests {
         assert_eq!(day.sources["linux"].event_bytes, None);
     }
 
-    /* ------------------------- final means complete (0.3.104) ------------------------- */
+    /* ------------------------- final means complete (0.3.105) ------------------------- */
 
     fn late(day: &str) -> i64 {
         super::super::schedule::final_from(d(day)) + 1
@@ -1835,7 +1835,7 @@ mod tests {
         assert_eq!((days["2026-10-20"].deleted_indices, days["2026-10-20"].indices), (1, 2));
     }
 
-    /// A record of before 0.3.104 has no index names: compared source by source, so one deleted in
+    /// A record of before 0.3.105 has no index names: compared source by source, so one deleted in
     /// one source and one new in another still do not cancel out.
     #[test]
     fn a_record_without_names_is_compared_source_by_source() {
