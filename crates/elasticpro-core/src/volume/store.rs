@@ -27,6 +27,11 @@ pub struct MonthFile {
     pub version: u32,
     #[serde(default)]
     pub days: BTreeMap<String, Day>,
+    /// Days this read re-labelled by the rule in force (`Day::settle`): kept as final by an
+    /// older version although their figures leave indices out. Not written; the collector
+    /// writes the month again and sends them to the history store.
+    #[serde(skip)]
+    pub settled: Vec<String>,
 }
 
 /// One cluster's run status and month summaries. Small on purpose: the all-cluster
@@ -156,7 +161,19 @@ impl Store {
 
     /// One month of one cluster; empty when there is none or it cannot be read. A file
     /// that does not parse is not deleted: it is evidence, and the next write replaces it.
+    /// Every day is read by the rule in force (`Day::settle`): what an older version kept as
+    /// final with indices left out of its figures is not final here (`MonthFile::settled`).
     pub fn read_month(&self, cluster: &str, month: &str) -> MonthFile {
+        let mut f = self.read_month_raw(cluster, month);
+        for (k, d) in f.days.iter_mut() {
+            if d.settle() {
+                f.settled.push(k.clone());
+            }
+        }
+        f
+    }
+
+    fn read_month_raw(&self, cluster: &str, month: &str) -> MonthFile {
         let Some(p) = self.month_path(cluster, month) else { return MonthFile::default() };
         let Ok(f) = std::fs::File::open(&p) else { return MonthFile::default() };
         let mut text = Vec::new();
@@ -181,7 +198,7 @@ impl Store {
 
     pub fn write_month(&self, cluster: &str, month: &str, file: &MonthFile) -> Result<(), String> {
         let p = self.month_path(cluster, month).ok_or("not a month")?;
-        let body = serde_json::to_vec(&MonthFile { version: 1, days: file.days.clone() }).map_err(|e| e.to_string())?;
+        let body = serde_json::to_vec(&MonthFile { version: 1, days: file.days.clone(), settled: vec![] }).map_err(|e| e.to_string())?;
         use std::io::Write as _;
         let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         enc.write_all(&body).map_err(|e| e.to_string())?;
@@ -273,6 +290,55 @@ mod tests {
         assert_eq!(s.months("a/../b"), vec!["2026-10"]);
         assert_eq!(s.read_state("a/../b").months.keys().collect::<Vec<_>>(), vec!["2026-10"]);
         assert!(s.read_month("x", "../etc").days.is_empty(), "a month that is not YYYY-MM is no file");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Records as collectors wrote them, read by the rule in force. A day 0.3.103 made final did not
+    /// record whether that read had every index (its `sizedWhole` is the last listing's): final with
+    /// its figures, said so, never taken for whole nor dropped — whatever its listing said, whole,
+    /// red, never sized, gone since. A day 0.3.103 left not final when its indices all went gets
+    /// the words of now and is written again. A day 0.3.104 made final by a whole read is plain
+    /// final; one it left not final stays as it is.
+    #[test]
+    fn records_of_an_older_version_are_read_by_the_rule_in_force() {
+        let root = tmp("settle");
+        let s = Store::new(root.join("volume"));
+        let day = |k: &str, f: &dyn Fn(&mut Day)| {
+            let mut d = Day { day: k.into(), is_final: true, live: true, indices: 2, pri_bytes: Some(10), total_bytes: Some(20),
+                              docs: Some(5), event_bytes: Some(50), aggregated_at: Some(1), totals_at: 1, sized_whole: true, ..Day::default() };
+            f(&mut d);
+            (k.to_string(), d)
+        };
+        let mut f = MonthFile::default();
+        f.days.extend([
+            // 0.3.103, final.
+            day("2026-10-01", &|_| {}),
+            day("2026-10-02", &|d| { d.unreadable_indices = 1; d.sized_whole = false; }),
+            day("2026-10-03", &|d| { d.pri_bytes = Some(0); d.total_bytes = Some(0); d.sized_whole = false; }),
+            day("2026-10-04", &|d| d.live = false),
+            day("2026-10-06", &|d| d.gone_indices = 1),
+            day("2026-10-08", &|d| d.event_missing_docs = Some(3)),
+            // 0.3.103, its indices all went before its final read.
+            day("2026-10-05", &|d| { d.is_final = false; d.live = false; d.error = Some("its indices went before the day was aggregated as final: the figures are the last ones measured".into()); }),
+            // 0.3.104.
+            day("2026-10-09", &|d| d.read_whole = true),
+            day("2026-10-10", &|d| { d.is_final = false; d.gone_before_final = 1; d.error = Some(super::super::deleted_before_final_note(Some((1, 2)))); }),
+        ]);
+        s.write_month("c", "2026-10", &f).unwrap();
+        let got = s.read_month("c", "2026-10");
+        let fin = |k: &str| got.days[k].is_final;
+        for k in ["2026-10-01", "2026-10-02", "2026-10-03", "2026-10-04", "2026-10-06", "2026-10-08"] {
+            assert!(fin(k) && got.days[k].read_by_older() && got.days[k].docs == Some(5), "{k} stays as it was: {:?}", got.days[k]);
+            assert!(super::super::derive::day_notes(&got.days[k]).contains(&super::super::READ_BY_OLDER.to_string()), "{k} says so");
+        }
+        assert!(got.days["2026-10-05"].error.as_deref().unwrap().starts_with(super::super::DELETED_BEFORE_FINAL), "the words of now");
+        assert!(fin("2026-10-09") && !got.days["2026-10-09"].read_by_older());
+        assert!(!super::super::derive::day_notes(&got.days["2026-10-09"]).contains(&super::super::READ_BY_OLDER.to_string()));
+        assert_eq!(got.days["2026-10-10"], f.days["2026-10-10"]);
+        assert_eq!(got.settled, vec!["2026-10-05"]);
+        // Written again, the record says it; a second read changes nothing.
+        s.write_month("c", "2026-10", &got).unwrap();
+        assert!(s.read_month("c", "2026-10").settled.is_empty());
         std::fs::remove_dir_all(&root).ok();
     }
 }

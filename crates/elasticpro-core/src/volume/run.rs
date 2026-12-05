@@ -514,12 +514,16 @@ impl Core {
         let kept: Vec<_> = st.months.values().filter(|m| m.month.as_str() <= current.as_str()).collect();
         let skip = kept.len().saturating_sub(months);
         kept.into_iter().skip(skip).map(|m| {
-            if m.month != current {
+            // A summary made under an older rule of "final" is worked out again from its file.
+            if m.month != current && m.rule >= derive::SUMMARY_RULE {
                 return derive::month_row(m, s.size_basis, &current);
             }
-            let mut days = store.read_month(id, &current).days;
+            let mut days = store.read_month(id, &m.month).days;
             days.remove(&day_key(today));
-            derive::month_row(&derive::month_summary(&current, &days), s.size_basis, &current)
+            if days.is_empty() && m.month != current {
+                return derive::month_row(m, s.size_basis, &current);
+            }
+            derive::month_row(&derive::month_summary(&m.month, &days), s.size_basis, &current)
         }).collect()
     }
 
@@ -1265,7 +1269,11 @@ impl Core {
         for m in &months {
             let mut file = store.read_month(id, m);
             let was_live: std::collections::BTreeSet<String> = file.days.iter().filter(|(_, d)| d.live).map(|(k, _)| k.clone()).collect();
-            let mut changed = collect::apply_totals(&mut file.days, m, &listing, &split, started);
+            // Days an older version kept as final with indices left out: written again, and to
+            // the history store, as not final (`Day::settle`).
+            let mut changed = !file.settled.is_empty();
+            out.changed_days.extend(file.settled.iter().cloned());
+            changed |= collect::apply_totals(&mut file.days, m, &listing, &split, started);
             for (k, d) in &file.days {
                 if d.totals_at == started || (was_live.contains(k) && !d.live) {
                     out.changed_days.insert(k.clone());
@@ -1276,7 +1284,10 @@ impl Core {
                 if !in_period(date) {
                     continue;
                 }
-                let group = listing.days.get(&date);
+                // What the day's search would cover, the time split included (as `apply_search`
+                // is given it): whether a final day's read could be kept is judged on that.
+                let full = listing.days.get(&date).map(|_| listing.group_for(date, &split));
+                let group = full.as_ref();
                 if in_window(date) {
                     let kind = backfill::classify(Some(d), group, split.has(date));
                     kinds.insert(date, kind);
@@ -1287,13 +1298,10 @@ impl Core {
                 }
                 if collect::needs_search(d, group, split.has(date)) {
                     to_search.push(date);
-                } else if let Some(e) = collect::not_searched_why(d, group, &split, today) {
+                } else if collect::note_not_searched(d, group, &split, today) {
                     // A past day that stays unfinished says why (docs/VOLUME.md "Store").
-                    if d.error.as_deref() != Some(e.as_str()) {
-                        d.error = Some(e);
-                        out.changed_days.insert(k.clone());
-                        changed = true;
-                    }
+                    out.changed_days.insert(k.clone());
+                    changed = true;
                 }
             }
             if changed && !file.days.is_empty() {
@@ -1344,7 +1352,9 @@ impl Core {
                 out.interrupted = Some(reason);
                 None
             } else {
-                // The days stay unfinished and say why; the next run asks again.
+                // The days stay unfinished and say why; the next run asks again. A final day read
+                // again (an index appeared, or the backfill proving an older version's read) keeps
+                // its final read's figures and words: its error comes only from a whole re-read.
                 let e = fc_failed.clone().unwrap_or_else(|| format!("_field_caps: {}", why(&fc)));
                 let note = format!("not aggregated: {e}; asked again on the next run");
                 let mut by_month: BTreeMap<String, Vec<NaiveDate>> = BTreeMap::new();
@@ -1354,7 +1364,7 @@ impl Core {
                 for (m, dates) in by_month {
                     let mut file = store.read_month(id, &m);
                     for date in dates {
-                        if let Some(day) = file.days.get_mut(&day_key(date)) {
+                        if let Some(day) = file.days.get_mut(&day_key(date)).filter(|d| !d.is_final) {
                             day.error = Some(note.clone());
                             out.changed_days.insert(day_key(date));
                         }
@@ -1420,11 +1430,15 @@ impl Core {
                     } else {
                         let e = format!("the search failed: {}; asked again on the next run", why(&res));
                         out.error.get_or_insert_with(|| format!("{}: {e}", day_key(date)));
-                        day.error = Some(e);
+                        // A final day read again (an index appeared) keeps its final read's
+                        // figures and words: the failure is the run's, said in its result.
+                        if !day.is_final {
+                            day.error = Some(e);
+                        }
                     }
                     if is_back {
                         bf_searched += 1;
-                        bf_filled += !backfill::wanted(day) as u64;
+                        bf_filled += (!backfill::wanted(day) && !day.read_by_older()) as u64;
                     }
                 }
                 done += 1;
@@ -1874,5 +1888,37 @@ mod tests {
         assert_eq!(l["labels"], json!({ "docs": "Events" }));
         assert_eq!(Core::layout_whole("monthly", None)["hidden"], json!(crate::volume::MONTHLY_HIDDEN));
         assert_eq!(Core::layout_whole("daily", None)["hidden"], json!(DAILY_HIDDEN));
+    }
+
+    /// A month summary made under an older rule of "final" is not read as kept: the Monthly views
+    /// work that month out again from its file, by the rule in force, until the next run writes
+    /// the summary again. The days are as collectors wrote them — one final by a whole read
+    /// (0.3.104), one 0.3.103 left not final in its words when its indices all went — and the old
+    /// summary's count is set apart from the file's, to show which of the two is read.
+    #[test]
+    fn a_month_summed_under_the_old_rule_of_final_is_worked_out_again() {
+        let d = |s: &str| parse_day(s).unwrap();
+        let root = std::env::temp_dir().join(format!("ep-volume-rule-{}-{}", std::process::id(), now_ms()));
+        let store = Store::new(root.clone());
+        let mut f = super::super::store::MonthFile::default();
+        f.days.insert("2026-10-20".into(), super::super::Day { day: "2026-10-20".into(), is_final: true, live: true, indices: 2,
+            pri_bytes: Some(10), total_bytes: Some(20), docs: Some(5), totals_at: 1, aggregated_at: Some(1), sized_whole: true,
+            read_whole: true, ..Default::default() });
+        f.days.insert("2026-10-21".into(), super::super::Day { day: "2026-10-21".into(), is_final: false, live: false, indices: 2,
+            pri_bytes: Some(10), total_bytes: Some(20), docs: Some(5), totals_at: 1, aggregated_at: Some(1), sized_whole: true,
+            error: Some("its indices went before the day was aggregated as final: the figures are the last ones measured".into()),
+            ..Default::default() });
+        store.write_month("prod", "2026-10", &f).unwrap();
+        let mut old = derive::month_summary("2026-10", &f.days);
+        (old.rule, old.final_days) = (0, Some(2));
+        let st = ClusterState { months: [("2026-10".to_string(), old.clone())].into(), ..ClusterState::default() };
+        let rows = Core::month_rows(&store, "prod", &st, &VolumeSettings::default(), 36, d("2026-11-15"));
+        assert_eq!(rows[0]["finalDays"], 1, "the short day is not final: {}", rows[0]);
+        old.rule = derive::SUMMARY_RULE;
+        let st = ClusterState { months: [("2026-10".to_string(), old)].into(), ..ClusterState::default() };
+        assert_eq!(Core::month_rows(&store, "prod", &st, &VolumeSettings::default(), 36, d("2026-11-15"))[0]["finalDays"], 2,
+                   "a summary of this rule is read as kept");
+        assert_eq!(derive::month_summary("2026-10", &store.read_month("prod", "2026-10").days).final_days, Some(1));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

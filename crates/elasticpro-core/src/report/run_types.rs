@@ -38,6 +38,8 @@ pub(crate) type Stop = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 /// How long the timer waits before it takes a failed day or cluster up again.
 const RETRY_WAIT_MS: i64 = 15 * 60_000;
+/// A held day not final for a cause that can clear (`hosts_waiting`) is not read once more before.
+const REFRESH_WAIT_MS: i64 = 6 * 3_600_000;
 /// Attempts the timer makes per cluster per local day.
 const TICK_ATTEMPTS: u32 = 3;
 /// Times a red cluster is put back to the end of a job before it is named not collected.
@@ -420,7 +422,28 @@ impl Core {
             if !opts.again && dir.held(&k) && !refreshing {
                 continue;
             }
-            let header = DayHeader { v: 1, day: k.clone(), fields: cfg.fields.clone(), resolved: resolved.clone(), started_at: now };
+            // What this read reaches of the day, judged by the daily record's rule (`header_final`):
+            // closed or red indices now, and indices the daily record saw deleted before the final
+            // read — some of them, or all (the record has the day not final and none left).
+            //
+            // Compared with the daily record by the indices' names, as the daily record compares
+            // (`collect::Diff`): indices its final read had and the listing no longer has are not in
+            // this read, which is then short for good (a record not yet final says that itself:
+            // `gone_before_final`); and a record with figures beside a listing with no index
+            // of the day is not an empty day — its indices went.
+            let g = listing.days.get(&d);
+            let rec = self.volume.store.as_ref().and_then(|st| st.read_month(&id, &vsched::month_key(d)).days.get(&k).cloned());
+            let rr = rec.as_ref().map(|x| x.reach());
+            let missing = rec.as_ref().filter(|x| x.totals_at > 0 && x.is_final).map_or(0, |x| crate::volume::collect::Diff::of(x, g).missing);
+            let had = rec.as_ref().is_some_and(|x| x.indices.saturating_sub(x.unmeasured_size_indices) > 0);
+            let reach = crate::volume::Reach {
+                dated: g.map_or(0, |g| g.indices), closed: g.map_or(0, |g| g.indices - g.open), unreadable: g.map_or(0, |g| g.unreadable),
+                gone_before_final: rr.map_or(0, |r| r.gone_before_final).max(missing),
+                all_gone: rr.is_some_and(|r| r.all_gone) || (had && g.is_none_or(|g| g.indices == 0)),
+                split_red: if split_names.is_empty() { 0 } else { listing.split_red() as u64 },
+                split_closed: listing.split_closed() as u64,
+            };
+            let header = DayHeader { v: 1, day: k.clone(), fields: cfg.fields.clone(), resolved: resolved.clone(), started_at: now, reach: Some(reach) };
             let existing = if opts.again { None } else { dir.checkpoint(&k) };
             if opts.from_tick && existing.as_ref().is_some_and(|c| !c.resumable(now, RETRY_WAIT_MS)) {
                 continue;
@@ -433,16 +456,40 @@ impl Core {
                 let names: HashSet<String> = all.iter().map(|(n, _)| n.clone()).collect();
                 let (d2, k2) = (dir.clone(), k.clone());
                 // A closed index is in the listing and answers a wildcard search with nothing.
-                let whole = listing.split_closed() == 0 && listing.days.get(&d).is_none_or(|g| g.open == g.indices && g.unreadable == 0);
-                if !whole || !self.report_cpu(move || d2.held_within(&k2, &names)).await.unwrap_or(false) {
-                    self.reports.hosts_settled.lock().insert((id.clone(), k.clone()));
-                    tracing::info!(cluster = %id, day = %k, "volume by host: not read again, some of its indices are gone or closed; the collected day stays, not final");
+                let whole = listing.split_closed() == 0 && listing.split_red() == 0 && reach.short_of().is_none()
+                    && listing.days.get(&d).is_none_or(|g| g.open == g.indices && g.unreadable == 0);
+                // Settled for good only for what never clears: indices deleted before the final read,
+                // or gone from what the held day has. A closed or red index can be opened or
+                // healed: the day waits a while (the older days get their turn), then is tried again.
+                let never = hosts::header_not_final(&header).is_some_and(|n| n.never_clears());
+                let again = whole && !never && self.report_cpu(move || d2.held_within(&k2, &names)).await.unwrap_or(false);
+                if !again {
+                    if never || whole {
+                        self.reports.hosts_settled.lock().insert((id.clone(), k.clone()));
+                        tracing::info!(cluster = %id, day = %k, "volume by host: not read again, some of its indices are gone; the collected day stays, not final");
+                    } else {
+                        self.reports.hosts_waiting.lock().insert((id.clone(), k.clone()), now + REFRESH_WAIT_MS);
+                        tracing::info!(cluster = %id, day = %k, "volume by host: not read again yet, some of its indices are closed or red; the collected day stays, not final");
+                    }
+                    continue;
+                }
+            }
+            // A held day file with rows is never replaced by an empty one (Collect again on a day
+            // whose indices went since): what was read stays, as the daily record's figures do.
+            if all.is_empty() && dir.held(&k) {
+                let (d2, k2) = (dir.clone(), k.clone());
+                if self.report_cpu(move || d2.read(&k2).and_then(hosts::DayReader::finish).is_some_and(|e| e.rows > 0)).await.unwrap_or(true) {
+                    tracing::info!(cluster = %id, day = %k, "volume by host: no index of the day is left; the collected day stays");
                     continue;
                 }
             }
             taken += 1;
             let resumed = match existing {
-                Some(cp) if cp.header.fields == header.fields && cp.header.resolved == header.resolved && (!refreshing || hosts::header_final(&cp.header)) => {
+                // A checkpoint resumes only on the reach it began with: a read that began with an
+                // index closed, or before the daily record saw indices deleted (or before 0.3.104,
+                // which kept no reach), is not the same read. The day begins again.
+                Some(cp) if cp.header.fields == header.fields && cp.header.resolved == header.resolved && cp.header.reach == header.reach
+                    && (!refreshing || hosts::header_final(&cp.header)) => {
                     let (d2, c2) = (dir.clone(), cp.clone());
                     match self.report_cpu(move || d2.resume(&c2)).await {
                         Ok(Ok(())) => Some(cp),
@@ -761,7 +808,8 @@ impl Core {
         let dir = HostsDir::new(store.root(), id);
         days.iter().copied().filter(|d| vsched::final_from(*d) <= now).rev().find(|d| {
             let key = (id.to_string(), day_key(*d));
-            if !dir.held(&key.1) || self.reports.hosts_settled.lock().contains(&key) {
+            if !dir.held(&key.1) || self.reports.hosts_settled.lock().contains(&key)
+                || self.reports.hosts_waiting.lock().get(&key).is_some_and(|until| now < *until) {
                 return false;
             }
             if dir.held_final(&key.1) {
@@ -1623,13 +1671,17 @@ mod tests {
         let now = vsched::final_from(today - chrono::Duration::days(2)) + 30 * 60_000; // 21 Nov 00:30 UTC
         let files = HostsDir::new(core.volume.store.as_ref().unwrap().root(), "c");
         let ago = |n: i64| today - chrono::Duration::days(n);
-        let hold = |n: i64, started_at: i64| files.write_empty(hosts::DayHeader { v: 1, day: day_key(ago(n)), fields: vec![], resolved: Default::default(), started_at }, vec![], 1).unwrap();
+        let hold = |n: i64, started_at: i64| files.write_empty(hosts::DayHeader { v: 1, day: day_key(ago(n)), fields: vec![], resolved: Default::default(), started_at, reach: Some(Default::default()) }, vec![], 1).unwrap();
         hold(1, now); // yesterday, just collected: not yet
         hold(2, vsched::final_from(ago(2)) - 1); // read too soon, settled now
         hold(3, vsched::final_from(ago(3)) - 1);
         hold(4, vsched::final_from(ago(4)) + 1); // final
         let days = Core::hosts_refresh_days(today);
         assert_eq!(core.hosts_refresh("c", &days, now), Some(ago(2)), "the newest, and only one");
+        // An index of it closed or red: it waits, and the older days have their turn meanwhile.
+        core.reports.hosts_waiting.lock().insert(("c".into(), day_key(ago(2))), now + 1);
+        assert_eq!(core.hosts_refresh("c", &days, now), Some(ago(3)));
+        assert_eq!(core.hosts_refresh("c", &days, now + 1), Some(ago(2)), "then tried again");
         hold(2, now);
         assert_eq!(core.hosts_refresh("c", &days, now), Some(ago(3)));
         core.reports.hosts_settled.lock().insert(("c".into(), day_key(ago(3)))); // its indices went

@@ -62,6 +62,8 @@ struct Plan {
     no_composite: bool,
     /// Composite pages answer 429 Too Many Requests this many times.
     throttle_pages: u32,
+    /// `_cat/indices` also lists a closed index without a date (split by time).
+    closed_undated: bool,
 }
 
 type Fixture = Arc<Mutex<Vec<(String, Vec<Row>)>>>;
@@ -125,6 +127,9 @@ async fn cluster(fx: Fixture, plan: Arc<Mutex<Plan>>) -> GaugedServer {
                         "pri.store.size": (docs * 1000).to_string(), "store.size": (docs * 2000).to_string(), "creation.date": "1793577600000" })
             }).collect();
             rows.push(json!({ "index": "logstash-gone-2020.01.01", "status": "close" }));
+            if plan.closed_undated {
+                rows.push(json!({ "index": "logstash-shut", "status": "close" }));
+            }
             if !plan.no_undated {
                 rows.push(json!({ "index": "logstash-nodate", "status": "open", "docs.count": "9", "pri.store.size": "90", "creation.date": "1793577600000" }));
             }
@@ -153,6 +158,15 @@ async fn cluster(fx: Fixture, plan: Arc<Mutex<Plan>>) -> GaugedServer {
                 return (500, r#"{"error":{"type":"search_phase_execution_exception"},"status":500}"#.into(), delay);
             }
             return (200, composite(&fx, hit).to_string(), delay);
+        }
+        // The daily volume run's day search: whole, every dated index it names counted.
+        if let Some(s) = support::day_search(hit) {
+            let mine: Vec<(&String, u64)> = fx.iter().filter(|(n, _)| s.dated.contains(n)).map(|(n, rs)| (n, rs.iter().map(|r| r.docs).sum())).collect();
+            let docs: u64 = mine.iter().map(|m| m.1).sum();
+            let buckets: Vec<Value> = mine.iter().map(|(n, d)| json!({ "key": n, "doc_count": d })).collect();
+            return (200, json!({ "_shards": { "total": 1, "successful": 1, "skipped": 0, "failed": 0 },
+                "hits": { "total": { "value": docs, "relation": "eq" } },
+                "aggregations": { "by_index": { "sum_other_doc_count": 0, "buckets": buckets } } }).to_string(), 0);
         }
         (404, r#"{"error":"not here"}"#.into(), 0)
     })
@@ -380,6 +394,73 @@ async fn the_watchdog_stops_between_pages_keeps_the_checkpoint_and_the_next_run_
     assert!(hosts_dir.join(format!("{}.json.gz", key(d1))).is_file());
     let v = c.handle(json!({ "type": "HOSTS_QUERY", "clusterId": "prod", "period": period(d1, d1), "limit": 1 })).await;
     assert_eq!(v["total"], 2500);
+}
+
+/// A checkpoint resumes only on the reach it began with (`DayHeader::reach`). One begun by
+/// 0.3.103, which kept no reach, or before an index of the day closed or was deleted, is not the
+/// same read: the day begins again, and its file says what this read reached.
+#[tokio::test]
+async fn a_checkpoint_begun_on_another_reach_begins_the_day_again() {
+    let d1 = today() - Duration::days(3);
+    let fx: Fixture = Arc::new(Mutex::new(vec![(format!("logstash-linux-{}", dot(d1)), rows(2500, Some("C1"), None))]));
+    // The second page fails on every try, the cluster's try at the end of the job too: the job
+    // ends with the day's checkpoint kept after page one.
+    let plan = Arc::new(Mutex::new(Plan { fail_after_pages: 8, no_undated: true, ..Plan::default() }));
+    let es = cluster(fx, plan.clone()).await;
+    let dir = TempDir::new("report-hosts-reach");
+    let c = Core::new_with_rounds(Some(dir.0.clone()), Edition::Portable, 1);
+    c.set_report_backoff_for_tests([0, 0, 0]);
+    let p = c.handle(json!({ "type": "PRIME", "readOnly": true, "clusters": [{ "id": "prod", "url": es.url() }] })).await;
+    assert_eq!(p["ok"], true, "{p}");
+    run(&c, json!({ "type": "REPORT_RUN", "kind": "hosts", "clusterIds": ["prod"], "period": period(d1, d1) })).await;
+    let hosts_dir = dir.join("volume").join("prod").join("hosts");
+    let at = hosts_dir.join(format!("{}.partial.json", key(d1)));
+    let mut cp: Value = serde_json::from_slice(&std::fs::read(&at).expect("the checkpoint is kept")).unwrap();
+    assert_eq!(cp["header"]["reach"]["dated"], json!(1), "{cp}");
+    // As 0.3.103 wrote it: no reach.
+    cp["header"].as_object_mut().unwrap().remove("reach");
+    std::fs::write(&at, cp.to_string()).unwrap();
+    let first = |es: &GaugedServer| composites(es).iter().filter(|h| h.body.contains("logstash-linux") && !h.body.contains("\"after\"")).count();
+    let before = first(&es);
+
+    plan.lock().unwrap().fail_after_pages = 0;
+    let again = run(&c, json!({ "type": "REPORT_RUN", "kind": "hosts", "clusterIds": ["prod"], "period": period(d1, d1) })).await;
+    assert_eq!(again["status"], "done", "{again}");
+    assert_eq!(first(&es), before + 1, "begun again, not resumed");
+    let v = c.handle(json!({ "type": "HOSTS_QUERY", "clusterId": "prod", "period": period(d1, d1), "limit": 1 })).await;
+    assert_eq!(v["total"], 2500, "no row kept twice: {v}");
+    let day = v["days"].as_array().unwrap().iter().find(|x| x["day"] == json!(key(d1))).cloned().unwrap();
+    assert_eq!(day["final"], json!(true), "{day}");
+}
+
+/// A day the daily record has as not final with none of its indices left (they all went before
+/// its final read) is no empty final day: the hosts file says it is not final and why, never
+/// "no index counts on this day" as if it were measured as nothing.
+#[tokio::test]
+async fn a_day_whose_indices_all_went_before_its_final_read_is_not_an_empty_final_day() {
+    let d1 = today() - Duration::days(3);
+    let gone = today() - Duration::days(4);
+    let fx: Fixture = Arc::new(Mutex::new(vec![(format!("logstash-linux-{}", dot(d1)), rows(3, Some("C1"), None))]));
+    let es = cluster(fx, Arc::new(Mutex::new(Plan { no_undated: true, ..Plan::default() }))).await;
+    let dir = TempDir::new("report-hosts-allgone");
+    // The daily record: the day measured once, then its indices all deleted before a final read.
+    let store = elasticpro_core::volume::store::Store::new(dir.join("volume"));
+    let mut f = elasticpro_core::volume::store::MonthFile::default();
+    f.days.insert(key(gone), elasticpro_core::volume::Day { day: key(gone), live: false, is_final: false, indices: 1, docs: Some(40),
+        totals_at: 1, aggregated_at: Some(1), error: Some(elasticpro_core::volume::deleted_before_final_note(None)), ..Default::default() });
+    store.write_month("prod", &gone.format("%Y-%m").to_string(), &f).unwrap();
+    let c = Core::new_with_rounds(Some(dir.0.clone()), Edition::Portable, 1);
+    let p = c.handle(json!({ "type": "PRIME", "readOnly": true, "clusters": [{ "id": "prod", "url": es.url() }] })).await;
+    assert_eq!(p["ok"], true, "{p}");
+    let job = run(&c, json!({ "type": "REPORT_RUN", "kind": "hosts", "clusterIds": ["prod"], "period": period(gone, d1) })).await;
+    assert_eq!(job["status"], "done", "{job}");
+    let v = c.handle(json!({ "type": "HOSTS_QUERY", "clusterId": "prod", "period": period(gone, d1), "limit": 10 })).await;
+    let days = v["days"].as_array().unwrap();
+    let g = days.iter().find(|x| x["day"] == json!(key(gone))).cloned().unwrap_or_else(|| panic!("{v}"));
+    assert_eq!((g["held"].clone(), g["final"].clone(), g["notFinalCause"].clone()), (json!(true), json!(false), json!("gone")), "{g}");
+    assert!(g["notFinalWhy"].as_str().unwrap().starts_with("not final: indices deleted before the final read: all of them"), "{g}");
+    let d = days.iter().find(|x| x["day"] == json!(key(d1))).cloned().unwrap();
+    assert_eq!(d["final"], json!(true), "a day read whole stays final: {d}");
 }
 
 #[tokio::test]
@@ -679,4 +760,125 @@ async fn the_hosts_collection_uses_the_list_and_mapping_the_daily_volume_run_jus
     assert_eq!(cats(&es), 1, "the hosts collection did not ask the list again");
     assert_eq!(caps(&es).len(), 1, "nor the mapping");
     assert!(!composites(&es).is_empty(), "its own pages it asked");
+}
+
+/* ---------------- round 3: a day file follows the daily record's rule, through the real runs ---------------- */
+
+/// The daily volume run, through Refresh now, to its end: the daily record of each day.
+async fn daily_record(c: &Arc<Core>) -> Value {
+    let r = c.handle(json!({ "type": "VOLUME_RUN" })).await;
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..400 {
+        let r = c.handle(json!({ "type": "VOLUME_DAILY", "clusterId": "prod", "days": 14, "avgDays": 3 })).await;
+        if r["status"]["running"] == json!(false) {
+            return r;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("the daily run did not end");
+}
+
+fn daily_final(daily: &Value, d: NaiveDate) -> Option<bool> {
+    daily["days"].as_array().unwrap().iter().find(|r| r["day"] == json!(key(d))).and_then(|r| r["final"].as_bool())
+}
+
+async fn hosts_day(c: &Arc<Core>, d: NaiveDate, again: bool) -> Value {
+    let job = run(c, json!({ "type": "REPORT_RUN", "kind": "hosts", "clusterIds": ["prod"], "period": period(d, d), "collectAgain": again })).await;
+    assert_eq!(job["status"], "done", "{job}");
+    let v = c.handle(json!({ "type": "HOSTS_QUERY", "clusterId": "prod", "period": period(d, d), "limit": 10 })).await;
+    v["days"].as_array().unwrap().iter().find(|x| x["day"] == json!(key(d))).cloned().unwrap_or_else(|| panic!("{v}"))
+}
+
+async fn primed(dir: &TempDir, es: &GaugedServer) -> Arc<Core> {
+    let c = Core::new_with_rounds(Some(dir.0.clone()), Edition::Portable, 1);
+    c.set_report_backoff_for_tests([0, 0, 0]);
+    let p = c.handle(json!({ "type": "PRIME", "readOnly": true, "clusters": [{ "id": "prod", "url": es.url() }] })).await;
+    assert_eq!(p["ok"], true, "{p}");
+    c
+}
+
+/// The daily record read a day final on three indices; one is deleted; the day file collected
+/// now has two. It is not final, and says why — by the indices' names, as the daily record compares.
+#[tokio::test]
+async fn a_day_file_lacking_an_index_the_daily_record_read_is_not_final() {
+    let d3 = today() - Duration::days(3);
+    let names: Vec<String> = ["a", "b", "c"].iter().map(|s| format!("logstash-{s}-{}", dot(d3))).collect();
+    let fx: Fixture = Arc::new(Mutex::new(names.iter().map(|n| (n.clone(), rows(2, Some("C1"), None))).collect()));
+    let es = cluster(fx.clone(), Arc::new(Mutex::new(Plan { no_undated: true, ..Plan::default() }))).await;
+    let dir = TempDir::new("report-hosts-r3-gone");
+    let c = primed(&dir, &es).await;
+    assert_eq!(daily_final(&daily_record(&c).await, d3), Some(true));
+    fx.lock().unwrap().retain(|(n, _)| *n != names[2]);
+    // A restart: the daily run's listing is shared with the hosts collection for two hours.
+    drop(c);
+    let c = primed(&dir, &es).await;
+    let g = hosts_day(&c, d3, false).await;
+    assert_eq!((g["held"].clone(), g["final"].clone(), g["notFinalCause"].clone()), (json!(true), json!(false), json!("gone")), "{g}");
+}
+
+/// A day the daily record has figures for, whose indices are all deleted since: no empty final
+/// day file ("no index counts on this day") beside the record's figures; and a held day file with
+/// rows is never overwritten by an empty one (Collect again).
+#[tokio::test]
+async fn no_empty_final_day_file_beside_a_daily_record_with_figures() {
+    let (d4, d5) = (today() - Duration::days(4), today() - Duration::days(5));
+    let (n4, n5) = (format!("logstash-a-{}", dot(d4)), format!("logstash-a-{}", dot(d5)));
+    let fx: Fixture = Arc::new(Mutex::new(vec![(n4.clone(), rows(3, Some("C1"), None)), (n5.clone(), rows(3, Some("C1"), None))]));
+    let es = cluster(fx.clone(), Arc::new(Mutex::new(Plan { no_undated: true, ..Plan::default() }))).await;
+    let dir = TempDir::new("report-hosts-r3-empty");
+    let c = primed(&dir, &es).await;
+    let daily = daily_record(&c).await;
+    assert_eq!((daily_final(&daily, d4), daily_final(&daily, d5)), (Some(true), Some(true)), "{daily}");
+    let g5 = hosts_day(&c, d5, false).await;
+    assert_eq!((g5["final"].clone(), g5["rows"].clone()), (json!(true), json!(3)), "{g5}");
+    fx.lock().unwrap().clear();
+    drop(c);
+    let c = primed(&dir, &es).await;
+    let g4 = hosts_day(&c, d4, false).await;
+    assert_eq!((g4["held"].clone(), g4["final"].clone(), g4["notFinalCause"].clone()), (json!(true), json!(false), json!("gone")), "{g4}");
+    let g5 = hosts_day(&c, d5, true).await;
+    assert_eq!(g5["rows"], json!(3), "the held rows stay: {g5}");
+}
+
+/// A day file of 0.3.103 (no `reach` in its header) is final read by an older version, said in
+/// the core's words, as the daily record says it.
+#[tokio::test]
+async fn a_day_file_of_an_older_version_says_so() {
+    use std::io::{Read, Write};
+    let d3 = today() - Duration::days(3);
+    let fx: Fixture = Arc::new(Mutex::new(vec![(format!("logstash-a-{}", dot(d3)), rows(3, Some("C1"), None))]));
+    let es = cluster(fx, Arc::new(Mutex::new(Plan { no_undated: true, ..Plan::default() }))).await;
+    let dir = TempDir::new("report-hosts-r3-older");
+    let c = primed(&dir, &es).await;
+    let g = hosts_day(&c, d3, false).await;
+    assert_eq!((g["final"].clone(), g["readByOlder"].clone()), (json!(true), json!(false)), "{g}");
+    let p = dir.join("volume").join("prod").join("hosts").join(format!("{}.json.gz", key(d3)));
+    let mut s = String::new();
+    flate2::read::MultiGzDecoder::new(std::fs::File::open(&p).unwrap()).read_to_string(&mut s).unwrap();
+    let (first, rest) = s.split_once('\n').unwrap();
+    let mut h: Value = serde_json::from_str(first).unwrap();
+    let removed = h.as_object_mut().unwrap().remove("reach").or_else(|| h["header"].as_object_mut().and_then(|o| o.remove("reach")));
+    assert!(removed.is_some(), "the header carries a reach: {first}");
+    let mut gz = flate2::write::GzEncoder::new(std::fs::File::create(&p).unwrap(), flate2::Compression::default());
+    gz.write_all(format!("{h}\n{rest}").as_bytes()).unwrap();
+    gz.finish().unwrap();
+    let v = c.handle(json!({ "type": "HOSTS_QUERY", "clusterId": "prod", "period": period(d3, d3), "limit": 10 })).await;
+    let g = v["days"].as_array().unwrap().iter().find(|x| x["day"] == json!(key(d3))).cloned().unwrap();
+    assert_eq!((g["final"].clone(), g["readByOlder"].clone()), (json!(true), json!(true)), "{g}");
+    assert!(g["finalNote"].as_str().is_some_and(|t| t.contains("read by an older version")), "{g}");
+}
+
+/// A closed index split by time may hold documents of the day: the day file is not final, as the
+/// daily record's day is not.
+#[tokio::test]
+async fn a_closed_index_split_by_time_keeps_the_day_file_from_being_final() {
+    let d3 = today() - Duration::days(3);
+    let fx: Fixture = Arc::new(Mutex::new(vec![(format!("logstash-a-{}", dot(d3)), rows(3, Some("C1"), None))]));
+    let es = cluster(fx, Arc::new(Mutex::new(Plan { no_undated: true, closed_undated: true, ..Plan::default() }))).await;
+    let dir = TempDir::new("report-hosts-r3-split-closed");
+    let c = primed(&dir, &es).await;
+    assert_eq!(daily_final(&daily_record(&c).await, d3), Some(false));
+    let g = hosts_day(&c, d3, false).await;
+    assert_eq!((g["held"].clone(), g["final"].clone(), g["notFinalCause"].clone()), (json!(true), json!(false), json!("closed")), "{g}");
+    assert!(g["notFinalWhy"].as_str().is_some_and(|w| w.contains("split by time closed")), "{g}");
 }
