@@ -10710,6 +10710,13 @@ for (const id of ['snapshots', 'indices', 'shards', 'jobs', 'console']) {
     try {
       Date.now = () => boundary - 5_000;
       redraw(); await settleFor(800);
+      // The view's own live reading can land later than 800 ms on a busy runner and rebuild the view
+      // after this point. Wait until the view has stayed the same for two looks in a row (up to 6 s).
+      for (let i = 0, prev = null, same = 0; i < 15 && same < 2; i++) {
+        const cur = panel() && panel().querySelector('.cl-hv-body').firstElementChild;
+        same = cur && cur === prev ? same + 1 : 0; prev = cur;
+        await settleFor(400);
+      }
       pin = panel() && panel().querySelector('.cl-hv-pin');
       if (pin) pin.focus();
       was = panel() && panel().querySelector('.cl-hv-body').firstElementChild;
