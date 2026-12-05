@@ -1218,7 +1218,11 @@ function placeHover() {
   el.dataset.side = p.side;
 }
 
-/** The texts in the view that move with the clock alone ("read 2 min ago", "… · 3 h ago"). */
+/**
+ * The texts in the view that move with the clock alone ("read 2 min ago", "… · 3 h ago"), and the plain
+ * texts whose tooltip says an age (a backup size "measured 7 min ago", rates "between the last two
+ * readings, 57 s apart"): said in place, so a minute passing does not rebuild the view.
+ */
 const AGES = '.cl-hv-age, .cl-ago';
 const agesIn = (kids) => kids.flatMap((k) => (k && k.nodeType === 1 ? [...(k.matches(AGES) ? [k] : []), ...k.querySelectorAll(AGES)] : []));
 /**
@@ -1859,7 +1863,7 @@ function pressureCard(c, L, shown) {
   const link = pageLink('GET _tasks', 'console', { method: 'GET', path: '/_tasks?detailed=true&group_by=parents' }, c, { title: 'REST console with the request typed in, not sent' });
   return card4('pressure', '', cardHead('Query pressure', pill),
     h('div.cl-big-row', h('span.cl-big', big), h('span.muted.cl-when', 'per search')),
-    h('div.cl-card-note', { title: [L && L.rateError, L && L.tasksError].filter(Boolean).join(' · ') || (r.measured ? `between the last two readings, ${Math.round(r.sinceMs / 1000)} s apart` : null) }, bits.join(' · ')),
+    h('div.cl-card-note.cl-ago', { title: [L && L.rateError, L && L.tasksError].filter(Boolean).join(' · ') || (r.measured ? `between the last two readings, ${Math.round(r.sinceMs / 1000)} s apart` : null) }, bits.join(' · ')),
     link ? h('div.cl-card-links', link) : null);
 }
 
@@ -1926,7 +1930,7 @@ function repoSection(c, d) {
         : !sz.store ? h('span.muted', { title: `The measured size could not be read: ${sz.why}` }, 'not known')
         : size !== null ? h('span.mono', { title: `${REPO_SIZE_INFO}\n${sized.counted} finished snapshot(s)${sized.running ? `; ${sized.running} running, not counted` : ''}; ${repoMeasuredText(sized)}.` }, bytes(size))
         : sized.atLeast !== null
-          ? h('span.muted', { title: `${repoMeasureText(sized, bytes)}; ${repoMeasuredText(sized)}.${repoMeasureLeft(sized) ? ` ${MEASURE_HINT}` : ''}` }, `≥ ${bytes(sized.atLeast)}`)
+          ? h('span.muted.cl-ago', { title: `${repoMeasureText(sized, bytes)}; ${repoMeasuredText(sized)}.${repoMeasureLeft(sized) ? ` ${MEASURE_HINT}` : ''}` }, `≥ ${bytes(sized.atLeast)}`)
           : h('span.muted', { title: `${sized.measured ? `${repoMeasureText(sized, bytes)}; ${repoMeasuredText(sized)}.` : 'Not measured yet.'} ${MEASURE_HINT}` }, 'not measured')),
       actions: () => h('td.num', h('div.cl-acts',
         canOpenPage('snapshots')
