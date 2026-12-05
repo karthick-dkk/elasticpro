@@ -268,7 +268,8 @@ async function openRead() {
   catch (_) { /* the age on screen stays the true one */ }
   finally {
     refreshing = false;
-    if (onScreen()) { paintAge(); draw(); }
+    // The tick was set from the old reading: set it again from this one, past the core's gap.
+    if (onScreen()) { paintAge(); draw(); schedule(); }
   }
 }
 export function onData() {
@@ -387,6 +388,8 @@ export async function refreshNow(byHand = true) {
     refreshing = false;
     paintAge();
     if (onScreen()) draw();
+    // A ↻ by hand: the next tick counts from this reading, not from the one before it.
+    if (byHand && onScreen()) schedule();
   }
 }
 
