@@ -41,25 +41,68 @@ fn repo_size_by(caller: Option<&Caller>) -> String {
 /// The book and the file written, the book first (the file never says a snapshot's per-shard
 /// sizes are kept before they are), on the blocking pool. The book comes back, with why a file
 /// could not be written (`Err`): a run whose files were not kept does not end "completed".
-async fn save_off(store: &rs::Store, id: &str, f: &ClusterFile, book: ShardBook) -> (ShardBook, Result<(), String>) {
+/// What one save wrote: the sizes file (what every page shows) and the per-shard book (what the
+/// next Measure counts on), each with why it was not written. Kept apart: only the sizes file of
+/// the run's last save decides whether the run kept its figure (`Saved`).
+struct SaveRes {
+    file: Result<(), String>,
+    book: Result<(), String>,
+}
+
+async fn save_off(store: &rs::Store, id: &str, f: &ClusterFile, book: ShardBook) -> (ShardBook, SaveRes) {
     let (store, id, f) = (store.clone(), id.to_string(), f.clone());
     tokio::task::spawn_blocking(move || {
-        let mut res = Ok(());
-        if let Err(e) = store.write_book(&id, &book, &f) {
+        let book_res = store.write_book(&id, &book, &f).map_err(|e| {
             tracing::warn!(cluster = %id, error = %e, "repository sizes: the per-shard file could not be written");
-            res = Err(format!("the per-shard sizes could not be written: {e}"));
-        }
-        if let Err(e) = store.write(&id, &f) {
+            format!("the per-shard sizes could not be written: {e}")
+        });
+        let file = store.write(&id, &f).map_err(|e| {
             tracing::warn!(cluster = %id, error = %e, "repository sizes: the file could not be written");
-            res = Err(format!("the sizes file could not be written: {e}"));
-        }
-        (book, res)
+            format!("the sizes file could not be written: {e}")
+        });
+        (book, SaveRes { file, book: book_res })
     }).await.unwrap_or_else(|e| {
         // Lost with the task: the snapshots it held read "not yet measured per shard" (at least)
         // until a Measure asks them again — never a figure it no longer has.
         tracing::warn!(error = %e, "repository sizes: writing the files failed");
-        (ShardBook::default(), Err(format!("writing the files stopped: {e}")))
+        let why = format!("writing the files stopped: {e}");
+        (ShardBook::default(), SaveRes { file: Err(why.clone()), book: Err(why) })
     })
+}
+
+/// The saves of one run, as they went. The run ends Failed only when its LAST save could not
+/// write the sizes file: that is the file the pages read, so its figure is the one kept before.
+/// A save before it that failed, and a per-shard book not written at the end, leave the figure
+/// written — each is a note, not a failure: the earlier one was written over by the last save,
+/// and a book not written only means the next Measure asks those snapshots again.
+#[derive(Default)]
+struct Saved {
+    /// The first sizes file and the first book a save before the last could not write.
+    file: Option<String>,
+    book: Option<String>,
+}
+
+impl Saved {
+    /// A save before the last: what it could not write is kept, the first of each.
+    fn earlier(&mut self, r: SaveRes) {
+        self.file = self.file.take().or(r.file.err());
+        self.book = self.book.take().or(r.book.err());
+    }
+
+    /// The last save: the sizes file not written is the run's failure (Err). The notes: what an
+    /// earlier save could not write and the last one did, and a book the last could not write.
+    fn last(self, r: SaveRes) -> (Result<(), String>, Vec<String>) {
+        let mut notes = vec![];
+        if let (Some(why), true) = (self.file, r.file.is_ok()) {
+            notes.push(format!("an earlier save: {why} (the last save wrote it)"));
+        }
+        match (r.book, self.book) {
+            (Err(why), _) => notes.push(format!("{why}: the figure is kept; the next Measure asks those snapshots again")),
+            (Ok(()), Some(why)) => notes.push(format!("an earlier save: {why} (the last save wrote it)")),
+            (Ok(()), None) => {}
+        }
+        (r.file, notes)
+    }
 }
 
 /// The outcome of a run whose files could not all be written: failed, whatever it measured —
@@ -474,10 +517,11 @@ impl Core {
         }
         book.retain_listed(&f);
         f.measured_at = Some(now_ms() as i64);
-        // The first file that could not be written: the run cannot end "completed".
+        // What a save could not write before the last: said in the note (`Saved`).
+        let mut saved = Saved::default();
         let (b, res) = save_off(store, id, &f, book).await;
         book = b;
-        let mut unwritten: Option<String> = res.err();
+        saved.earlier(res);
         // The snapshots not yet measured, newest first, at most the cap.
         let cap = self.repo_size.cap.load(Ordering::Relaxed);
         let pace = self.repo_size.pace_ms.load(Ordering::Relaxed);
@@ -533,7 +577,7 @@ impl Core {
             if (asked as usize).is_multiple_of(rs::SAVE_EVERY) {
                 let (b, res) = save_off(store, id, &f, book).await;
                 book = b;
-                unwritten = unwritten.or(res.err());
+                saved.earlier(res);
                 part.records(measured);
             }
         }
@@ -571,13 +615,16 @@ impl Core {
             }
         };
         f.size = Some(size);
-        let text = rs::note(&c, summary.unlisted.len());
+        let mut text = rs::note(&c, summary.unlisted.len());
         f.last_run = Some(summary);
         let (_, res) = save_off(store, id, &f, back).await;
-        let unwritten = unwritten.or(res.err());
+        let (kept, notes) = saved.last(res);
+        for n in notes {
+            text.push_str(&format!(" · {n}"));
+        }
         tracing::info!(cluster = %id, asked, measured, pruned, of = c.of, counted = c.counted, "repository sizes: measured");
         let records = Some(measured);
-        if let Some(why) = unwritten {
+        if let Err(why) = kept {
             return not_kept(&why, records).with_note(Some(text));
         }
         let out = match stop {
@@ -609,5 +656,38 @@ impl Core {
     #[doc(hidden)]
     pub fn repo_size_clock_for_tests(&self, at: Option<NaiveDateTime>) {
         *self.repo_size.clock.lock() = at;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn res(file: Option<&str>, book: Option<&str>) -> SaveRes {
+        SaveRes { file: file.map_or(Ok(()), |e| Err(e.to_string())), book: book.map_or(Ok(()), |e| Err(e.to_string())) }
+    }
+
+    /// 0.3.108: only the last save's sizes file decides Failed; an earlier failure the last save
+    /// wrote over, and a book the last save could not write, are notes.
+    #[test]
+    fn only_the_last_sizes_file_fails_a_run() {
+        let mut s = Saved::default();
+        s.earlier(res(Some("file A"), None));
+        s.earlier(res(Some("file B"), Some("book A")));
+        let (kept, notes) = s.last(res(None, None));
+        assert!(kept.is_ok());
+        assert_eq!(notes, vec!["an earlier save: file A (the last save wrote it)", "an earlier save: book A (the last save wrote it)"]);
+
+        let mut s = Saved::default();
+        s.earlier(res(None, Some("book A")));
+        let (kept, notes) = s.last(res(None, Some("book B")));
+        assert!(kept.is_ok(), "a book not written is not a failed run");
+        assert_eq!(notes, vec!["book B: the figure is kept; the next Measure asks those snapshots again"]);
+
+        let mut s = Saved::default();
+        s.earlier(res(Some("file A"), None));
+        let (kept, notes) = s.last(res(Some("file B"), None));
+        assert_eq!(kept, Err("file B".to_string()), "the last sizes file not written: failed");
+        assert!(notes.is_empty(), "{notes:?}");
     }
 }

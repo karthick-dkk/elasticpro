@@ -52,6 +52,9 @@ const LATE_AFTER_MS: i64 = 60 * 60_000;
 /// A mail try still marked "sending" this long after it began was cut off (the process stopped):
 /// it may have gone, so it is not sent again.
 const MAIL_LEASE_MS: i64 = 15 * 60_000;
+/// When the send-once marker could not be written, the mail waits this long before it is tried
+/// again (nothing was sent): not every minute with the same words.
+const MARKER_RETRY_MS: i64 = 5 * 60_000;
 /// How long a trend answer may spend reading days it has no digest of yet.
 const TREND_BUDGET_MS: u64 = 8_000;
 /// Undigested days the timer reads per cluster per tick, so the trend's first look is quick.
@@ -680,13 +683,16 @@ pub(crate) fn trend(st: &Store, list: &[LdCluster], now: i64, step: Step, days: 
     let points_json: Vec<Value> = pts.iter().map(|(a, b, d, _)| json!({ "from": a, "to": b, "label": point_label(step, *a, *d) })).collect();
     let detail_v = detail.and_then(|id| list.iter().find(|c| c.id == id)).map(|c| {
         let row = table.iter().find(|r| r.0["id"] == json!(c.id)).map(|r| r.0.clone()).unwrap_or(Value::Null);
-        let d = late_io::load(st, &c.id, today, c.levels, now, false, &mut budget).map(|d| d.digest).unwrap_or_default();
+        // Today's late devices are known only when today's devices are (the row's `devices`, one
+        // definition): not read yet (the budget spent) or no reading today is null — never 0.
+        let known = !row["devices"].is_null();
+        let d = if known { late_io::load(st, &c.id, today, c.levels, now, false, &mut budget).map(|d| d.digest) } else { None };
         let fields: Vec<&str> = c.event_fields.iter().map(String::as_str).collect();
-        let mut top: Vec<late::Row> = d.late.iter().map(|a| late::Row::of(today, &c.id, &c.name, a, &c.levels, &fields)).collect();
+        let mut top: Vec<late::Row> = d.as_ref().map(|d| d.late.iter().map(|a| late::Row::of(today, &c.id, &c.name, a, &c.levels, &fields)).collect()).unwrap_or_default();
         top.sort_by(|a, b| b.delay_min.partial_cmp(&a.delay_min).unwrap_or(std::cmp::Ordering::Equal));
         // Devices, as the tiles count them (`late::tiles_of`): a device late in two log types is one.
-        let n = late::tiles_of(&top).devices_late;
-        let rows = top.len();
+        let n = d.is_some().then(|| late::tiles_of(&top).devices_late);
+        let rows = d.is_some().then_some(top.len());
         top.truncate(50);
         json!({ "id": c.id, "name": c.name, "row": row, "topToday": top, "lateToday": n, "lateRowsToday": rows })
     });
@@ -765,11 +771,31 @@ fn late_headline(none: bool, devices_late: u64) -> String {
     if none { "nothing measured".to_string() } else { format!("{devices_late} devices late") }
 }
 
+/// Whether a kept report's mail is due a try at `now`: pending (once its wait, if it has one, is
+/// over — a try given back when its marker could not be written), or failed with its wait over.
+/// One definition: the claim and the timer's list of mails due both read it.
+fn mail_due(m: &MailState, now: i64) -> bool {
+    match m.status {
+        MailStatus::Pending => m.next_at.is_none_or(|n| n <= now),
+        MailStatus::Failed => m.next_at.is_some_and(|n| n <= now),
+        _ => false,
+    }
+}
+
+/// A pending mail that was not tried, with why (`ldr_send`: the marker could not be written).
+fn mail_held(m: &MailState) -> bool {
+    m.status == MailStatus::Pending && m.error.is_some()
+}
+
 /// What the schedule's job says when a mail is off, failed or sent.
 fn mail_words(m: &MailState) -> String {
     match m.status {
         MailStatus::Sent => format!("mailed to {}", m.to),
         MailStatus::Off => format!("not mailed: {}", m.error.as_deref().unwrap_or("")),
+        MailStatus::Pending if m.error.is_some() => match m.next_at {
+            Some(n) => format!("mail not tried: {} — tried again at {} IST", m.error.as_deref().unwrap_or(""), hhmm(n)),
+            None => format!("mail not tried: {}", m.error.as_deref().unwrap_or("")),
+        },
         MailStatus::Pending | MailStatus::Sending => "mail pending".into(),
         MailStatus::Failed => match m.next_at {
             Some(n) => format!("the mail failed (try {}): {} — tried again at {} IST", m.attempts, m.error.as_deref().unwrap_or(""), hhmm(n)),
@@ -907,12 +933,7 @@ impl Core {
         let claim = with_index(&data, |i| {
             let k = i.kept.iter_mut().find(|k| k.id == id)?;
             let m = k.mail.as_mut()?;
-            let due = match m.status {
-                MailStatus::Pending => true,
-                MailStatus::Failed => m.next_at.is_some_and(|n| n <= now),
-                _ => false,
-            };
-            if !due {
+            if !mail_due(m, now) {
                 return None;
             }
             if let Some(why) = off {
@@ -941,19 +962,25 @@ impl Core {
             // Another process has this try.
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return None,
             // The marker could not be written (a disk that refuses): nothing was sent — the try is
-            // given back, pending, never left "sending" to be called "may have gone" later.
+            // given back, pending, never left "sending" to be called "may have gone" later. It
+            // waits MARKER_RETRY_MS, and the caller is handed that state with why, to say it.
             Err(e) => {
-                let why = format!("the send-once marker could not be written ({e}): not sent, tried again next minute");
+                let next = now + MARKER_RETRY_MS;
+                let why = format!("the send-once marker could not be written ({e}): nothing was sent");
                 tracing::warn!(report = %k.id, error = %why, "log delay reports: mail not tried");
-                let _ = with_index(&data, |i| {
-                    if let Some(m) = i.kept.iter_mut().find(|x| x.id == id).and_then(|x| x.mail.as_mut()).filter(|m| m.status == MailStatus::Sending && m.attempts == attempt) {
-                        m.status = MailStatus::Pending;
-                        m.attempts -= 1;
-                        m.at = None;
-                        m.error = Some(why.clone());
-                    }
-                });
-                return None;
+                let back = with_index(&data, |i| {
+                    let m = i.kept.iter_mut().find(|x| x.id == id).and_then(|x| x.mail.as_mut())
+                        .filter(|m| m.status == MailStatus::Sending && m.attempts == attempt)?;
+                    m.status = MailStatus::Pending;
+                    m.attempts -= 1;
+                    m.at = None;
+                    m.next_at = Some(next);
+                    m.error = Some(why.clone());
+                    Some(m.clone())
+                }).ok().flatten();
+                // The list could not take it back either: said all the same, as it stands.
+                let m = back.unwrap_or(MailState { status: MailStatus::Pending, attempts: attempt - 1, next_at: Some(next), at: None, to: 0, error: Some(why) });
+                return Some((k, m));
             }
         }
         let which = k.kind;
@@ -978,7 +1005,8 @@ impl Core {
                 Err(e) => {
                     m.status = MailStatus::Failed;
                     m.error = Some(e.why.clone());
-                    // No answer to the send: it may have gone, so it is not sent again (as a try
+                    // The message had begun to go and the server never said whether it took it
+                    // (out of time, the connection ended): it may have gone, so it is not sent again (as a try
                     // cut off by a stop, `ldr_mail_due`) — nobody gets it twice.
                     // Else the waits after the first try, the second, …; after the last, no more.
                     m.next_at = if e.may_have_gone { None } else { waits.get(m.attempts as usize - 1).map(|w| now + w) };
@@ -1108,7 +1136,8 @@ impl Core {
                 if let Some(o) = older {
                     note.push_str(&format!(" · {o}"));
                 }
-                let failed = mail.as_ref().is_some_and(|m| m.status == MailStatus::Failed);
+                // A mail not tried (its marker could not be written) is not a run that went well.
+                let failed = mail.as_ref().is_some_and(|m| m.status == MailStatus::Failed || mail_held(m));
                 run.end(if failed {
                     Outcome::failed(format!("the report was built and kept; {}", mail.as_ref().map(mail_words).unwrap_or_default()), Some(k.rows)).with_note(Some(note))
                 } else {
@@ -1148,11 +1177,8 @@ impl Core {
                 }
             });
         }
-        let due: Vec<(String, Which)> = idx.kept.iter().filter(|k| k.mail.as_ref().is_some_and(|m| match m.status {
-            MailStatus::Pending => true,
-            MailStatus::Failed => m.next_at.is_some_and(|n| n <= now),
-            _ => false,
-        })).map(|k| (k.id.clone(), k.kind)).collect();
+        let due: Vec<(String, Which)> = idx.kept.iter().filter(|k| k.mail.as_ref().is_some_and(|m| mail_due(m, now)))
+            .map(|k| (k.id.clone(), k.kind)).collect();
         for (id, which) in due {
             if self.jobs.held(which.job()).is_some() {
                 continue;
@@ -1325,6 +1351,9 @@ impl Core {
                     v["mayDownload"] = json!(true);
                     v["builtAtText"] = json!(late::ist_text(k.built_at));
                     v["untilText"] = json!(k.until.map(hhmm));
+                    // Nothing measured in the period (the one definition, `kept_none_measured`): its
+                    // rows are not 0, they are "not measured". Rebuilt from a file's name: not known.
+                    v["nothingMeasured"] = if k.rebuilt { Value::Null } else { json!(kept_none_measured(k)) };
                     if k.rebuilt {
                         // Not known from a file's name: never shown as 0.
                         for f in ["clusters", "clustersMeasured", "clustersPartly", "devicesLate", "devicesMeasured", "rows"] {
@@ -1425,6 +1454,19 @@ mod tests {
         Kept { id: id.into(), kind: Which::Datewise, period: "2026-12-03".into(), label: "03-12-2026".into(), built_at: at, by: "ann".into(),
                scheduled: false, clusters: vec!["a".into()], clusters_measured: 1, clusters_partly: 0, devices_late: 2, devices_measured: Some(9), rows: 2,
                file: file.into(), bytes: 3, mail: None, partial: false, until: None, late: false, rebuilt: false, levels: String::new() }
+    }
+
+    /// 0.3.108: a cluster with no reading today has no count of late devices today: null (the
+    /// page says "not measured"), never 0, and no top list that reads "none late".
+    #[test]
+    fn details_of_a_cluster_not_measured_today_say_null_not_zero() {
+        let d = tmp();
+        let st = Store::new(&d);
+        let list = vec![LdCluster { id: "a".into(), name: "A".into(), levels: Levels::default(), off: false, target: true, event_fields: vec![] }];
+        let v = trend(&st, &list, now_ms(), Step::Day, 8, &[], Some("a"));
+        let det = &v["detail"];
+        assert!(det["row"]["devices"].is_null(), "{v}");
+        assert_eq!((det["lateToday"].clone(), det["lateRowsToday"].clone(), det["topToday"].clone()), (Value::Null, Value::Null, json!([])), "{v}");
     }
 
     /// 0.3.107: an index kept by 0.3.106 (no devicesMeasured) still reads — an unreadable one

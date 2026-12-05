@@ -815,7 +815,10 @@ await go('overview');
     ok(/None \(direct\)/.test(txt(strip || det)), 'expanded row: a directly reached cluster does not say "None (direct)" as its Jump host');
     const cards = [...det.querySelectorAll('.cl-card')].map((c) => c.getAttribute('data-tile'));
     ok(JSON.stringify(cards) === JSON.stringify(['shards', 'disk', 'pressure', 'ilm', 'slm']), `hover view: the cards are ${cards.join(', ')}`);
-    ok(!!det.querySelector('.cl-card[data-tile="disk"] svg.cl-donut') || /not reported/.test(txt(det.querySelector('.cl-card[data-tile="disk"]') || det)), 'hover view: the Cluster disk card is neither a ring nor says why not');
+    ok(!!det.querySelector('.cl-card[data-tile="disk"] .ring-gauge svg') || /not reported/.test(txt(det.querySelector('.cl-card[data-tile="disk"]') || det)), 'hover view: the Cluster disk card is neither a ring nor says why not');
+    // 0.3.108: the share in use sits in the ring's middle, as on Nodes & shards.
+    { const rc = det.querySelector('.cl-card[data-tile="disk"] .ring-gauge .ring-centre');
+      ok(!det.querySelector('.cl-card[data-tile="disk"] .ring-gauge') || (rc && /^(\d+|<\d|>\d|–)/.test(txt(rc))), `hover view: the disk ring has no share in its middle (${rc ? txt(rc) : 'none'})`); }
     ok(/Cluster disk/.test(txt(det.querySelector('.cl-card[data-tile="disk"]') || det)) && /per search/.test(txt(det.querySelector('.cl-card[data-tile="pressure"]') || det)), 'hover view: the Cluster disk / Query pressure cards are not named as drawn');
     ok(det.querySelectorAll('.cl-strip .cl-box').length === 4 && [...det.querySelectorAll('.cl-strip .cl-box')].every((b) => b.scrollWidth <= b.clientWidth + 1 || getComputedStyle(b).overflow === 'hidden'), 'hover view: the four boxes do not hold their content');
     ok(!det.querySelector('.cl-tile'), 'expanded row: the old tiles are still drawn');
@@ -3726,7 +3729,7 @@ await go('log-delay');
     }
     if (b.type === 'LOGDELAY_REPORT_WEEK') {
       const week = b.week || '2026-11-26';
-      const days = Array.from({ length: 7 }, (_, i) => ({ day: `d${i}`, date: '', label: `D${i}`, devicesLate: i, delay: i, critical: i % 2, clustersMeasured: i === 3 ? 0 : 1, devicesMeasured: i === 3 ? 0 : 40, nothingMeasured: i === 3, notMeasured: i === 3 ? ['Beta'] : [] }));
+      const days = Array.from({ length: 7 }, (_, i) => ({ day: new Date(Date.UTC(2026, 10, 26 + i)).toISOString().slice(0, 10), date: '', label: `D${i}`, devicesLate: i, delay: i, critical: i % 2, clustersMeasured: i === 3 ? 0 : 1, devicesMeasured: i === 3 ? 0 : 40, nothingMeasured: i === 3, notMeasured: i === 3 ? ['Beta'] : [] }));
       return { ok: true, week, label: '26 Nov – 2 Dec', from: '', to: '', tiles, days, byDay: rows, byDevice: [{ ...rows[0], daysLate: 7, weekAvg: 329.9, highest: 330.059, highestOn: 'Thu 26 Nov', highestDate: '26-11-2026' }],
         rowsTotal: 2, devicesTotal: 3, notMeasured: nm, perCluster: per, linesBeforeFields: 0, built: null, builtPeriods: [], today: '2026-12-04', settled: true };
     }
@@ -3819,6 +3822,11 @@ await go('log-delay');
     ok(lines.some((l) => l.getAttribute('stroke') === '#3fae5a') && lines.some((l) => l.getAttribute('stroke') === '#2f7fd6'), 'reports: Delay is not #3fae5a or Critical not #2f7fd6');
     ok(lines.filter((l) => l.getAttribute('stroke') === '#3fae5a').length === 2, 'reports: a day with no reading was drawn as zero, not a gap');
     ok(/7 of 7/.test(q('[data-ldr="by-device"]').textContent), 'reports: By device has no days late');
+    // 0.3.108: a day nothing was measured (29 Nov here) has a "not measured" line of its own in By day, before the later days' rows.
+    const nmDay = q('[data-ldr="by-day"] [data-ldr="day-not-measured"]');
+    ok(nmDay && nmDay.dataset.day === '2026-11-29' && /not measured/.test(nmDay.textContent) && /Beta/.test(nmDay.textContent)
+      && nmDay.compareDocumentPosition(q('[data-ldr="by-day"] tbody tr[data-cluster]')) === 4,
+    `reports: a day with nothing measured has no "not measured" line in By day (${nmDay ? nmDay.textContent : 'none'})`);
     ok(/1 of 3 devices shown here/.test(q('[data-ldr="by-device"]').textContent) && !q('[data-ldr="by-day"] [data-ldr="shown"]'),
       'reports: the weekly cut is not said ("N of M shown") where it applies, or said where nothing was cut');
     // ⤢ on the weekly graph opens the bigger view.

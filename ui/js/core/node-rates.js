@@ -181,16 +181,23 @@ const readings = new Map();
 /**
  * Keep one `_nodes/stats` answer for `clusterId`, read at `at`. Only the two most recent
  * readings are kept; a reading older than the one already held is ignored (answers can land
- * out of order). Returns the reading, or null when the answer was not one.
+ * out of order), and one under a second after it replaces it. Returns the reading, or null when the answer was not one.
  */
 export function recordReading(clusterId, answer, at = Date.now()) {
   const r = readingOf(answer, at);
   if (!r) return null;
   const kept = readings.get(clusterId) || [];
-  if (kept.length && r.at <= kept[kept.length - 1].at) return r;
-  readings.set(clusterId, [...kept, r].slice(-2));
+  const last = kept[kept.length - 1];
+  if (last && r.at <= last.at) return r;
+  // Under a second after the last (the page's opening read and a ↻ landing together): not a second
+  // poll — no rate can be read from it (ratesBetween) — so it takes the last one's place. Kept as
+  // two, the card stayed "measuring" while the second poll, seeing two readings, never went (0.3.108).
+  const next = last && r.at - last.at < MIN_APART_MS ? [...kept.slice(0, -1), r] : [...kept, r];
+  readings.set(clusterId, next.slice(-2));
   return r;
 }
+/** Two readings closer than this are one poll (ratesBetween needs a second between them). */
+const MIN_APART_MS = 1000;
 
 /** When the latest reading of a cluster was taken (ms), or 0 when there is none. */
 export function latestReadingAt(clusterId) {

@@ -26,7 +26,7 @@ import { saveReportFile } from '../ui/report-jobs.js';
 import { ldHash } from '../core/logdelay-report.js';
 import {
   istDay, dmy, addDays, weekOf, weekText, monthTitle, monthStep, calendarGrid, canPick, pctText, ofText, minutesText, trendText,
-  COLUMNS, cellText, findRows, findClusters, niceMax, countMax, loneIndexes, lineRuns, tickIndexes, lineStyle, DELAY_COLOUR, CRITICAL_COLOUR,
+  COLUMNS, cellText, findRows, withDaysNotMeasured, findClusters, niceMax, countMax, loneIndexes, lineRuns, xAt, labelsThatFit, tickIndexes, lineStyle, DELAY_COLOUR, CRITICAL_COLOUR,
   STEPS, RANGES, MAX_LINES, ldrDay, ldrWeek, ldrTrend, ldrList, ldrFile, ldrGenerate, ldrXlsx, ldrReindex,
   mayGenerate, mayReindex, mailText, noneMeasured, clustersText, soFarText,
 } from '../core/logdelay-late.js';
@@ -109,8 +109,16 @@ function th(label) {
 function lateTable(rows) {
   return h('table.tbl.ldr-table',
     h('thead', h('tr', ...COLUMNS.map(([label]) => th(label)))),
-    h('tbody', ...rows.map((r) => h('tr', { dataset: { level: r.level || '', cluster: r.cluster || '' }, title: `Cluster: ${r.clusterName || r.cluster}` },
-      ...COLUMNS.map(([label, key]) => (key === 'delayMin' ? minCell(r.delayMin, r.level, label, r.otherTz) : h('td', { dataset: { label } }, cellText(r, key))))))));
+    h('tbody', ...rows.map((r) => (r.notMeasuredDay ? notMeasuredDayRow(r) : h('tr', { dataset: { level: r.level || '', cluster: r.cluster || '' }, title: `Cluster: ${r.clusterName || r.cluster}` },
+      ...COLUMNS.map(([label, key]) => (key === 'delayMin' ? minCell(r.delayMin, r.level, label, r.otherTz) : h('td', { dataset: { label } }, cellText(r, key)))))))));
+}
+
+/** A day of the week with nothing measured: one line saying so, never a missing day or 0. */
+function notMeasuredDayRow(d) {
+  const who = d.clusters.length ? `no reading from ${d.clusters.join(', ')}` : 'no device was measured';
+  return h('tr.ldr-day-nm', { dataset: { ldr: 'day-not-measured', day: d.day } },
+    h('td', { dataset: { label: COLUMNS[0][0] } }, d.date),
+    h('td.muted', { colspan: COLUMNS.length - 1, dataset: { label: 'Late' } }, `not measured — ${who}: whether any device was late is not known, never 0`));
 }
 
 /** delay_min as a pill: yellow at the delay level, red at critical (the .xlsx's colours). */
@@ -308,25 +316,53 @@ function lineGraph(series, labels, o = {}) {
     axis.push(h('span.ldr-ax.ldr-ax-y', { style: at(2, y) }, `${o.counts ? Math.round(v) : +v.toFixed(1)}${o.unit || ''}`));
   }
   for (const i of tickIndexes(labels.length, o.ticks || 8)) {
-    const x = labels.length <= 1 ? W / 2 : (i * W) / (labels.length - 1);
+    const x = xAt(i, labels.length, W, PAD_X);
     axis.push(h(`span.ldr-ax.ldr-ax-x${i === 0 ? '.start' : i === labels.length - 1 ? '.end' : ''}`, { style: at(x, H + 3) }, labels[i]));
   }
   series.forEach((s) => {
-    for (const pts of lineRuns(s.values, W, H, max)) {
+    for (const pts of lineRuns(s.values, W, H, max, PAD_X)) {
       g.append(svg('polyline', { points: pts, fill: 'none', stroke: s.colour, 'stroke-width': s.width || 4, 'stroke-linejoin': 'round', 'stroke-linecap': 'round',
         'stroke-dasharray': s.dashed ? '10 7' : null, 'vector-effect': 'non-scaling-stroke' }));
     }
     const lone = new Set(loneIndexes(s.values));
     s.values.forEach((v, i) => {
       if (typeof v !== 'number') return;
-      const x = s.values.length <= 1 ? W / 2 : (i * W) / (s.values.length - 1);
+      const x = xAt(i, s.values.length, W, PAD_X);
       const c = svg('circle', { cx: x, cy: H - (Math.max(0, v) / max) * H, r: lone.has(i) ? (s.width || 4) / 2 + 3 : 5, fill: s.colour, class: lone.has(i) ? 'ldr-pt lone' : 'ldr-pt' });
       c.append(svg('title', {}, o.hover ? o.hover(s, i) : `${labels[i]} · ${s.name} · ${v}`));
       g.append(c);
     });
   });
   const legend = h('div.ldr-legend', ...series.map((s) => h('span', h('i', { style: { color: s.colour, borderTopStyle: s.dashed ? 'dashed' : 'solid' } }), s.legend || s.name)));
-  return h('div.ldr-graph-wrap', h('div.ldr-plot', g, h('div.ldr-axes', { 'aria-hidden': 'true' }, ...axis)), legend);
+  const plot = h('div.ldr-plot', g, h('div.ldr-axes', { 'aria-hidden': 'true' }, ...axis));
+  fitLabels(plot);
+  return h('div.ldr-graph-wrap', plot, legend);
+}
+
+/**
+ * 2.5 % of the width in from each side: the first and last points (a lone day's dot, 0.3.108, was
+ * cut in half by the card's edge) and their labels sit whole inside the card.
+ */
+const PAD_X = 16;
+
+/**
+ * The x labels that fit, at the width the graph has now and again whenever it changes
+ * (`labelsThatFit`); the rest are hidden, never laid over each other. Labels are centred on their
+ * point; the first starts at its point and the last ends at its own, inside the plot.
+ */
+function fitLabels(plot) {
+  const run = () => {
+    if (!plot.isConnected) return;
+    const xs = [...plot.querySelectorAll('.ldr-ax-x')];
+    for (const x of xs) x.style.visibility = '';
+    const box = plot.getBoundingClientRect();
+    if (!box.width) return;
+    const spans = xs.map((x) => { const b = x.getBoundingClientRect(); return [b.left, b.right]; });
+    const keep = labelsThatFit(spans);
+    xs.forEach((x, i) => { if (!keep.has(i)) x.style.visibility = 'hidden'; });
+  };
+  if (typeof ResizeObserver === 'function') new ResizeObserver(run).observe(plot);
+  else if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
 }
 
 function bigButton(open) {
@@ -439,12 +475,13 @@ function weekly() {
     tile('Delay', none ? null : tl.delay, none ? 'not measured' : 'devices whose highest level in the week was Delay', '.ldr-tile-delay'),
     tile('Critical', none ? null : tl.critical, none ? 'not measured' : tl.criticalOtherTz ? `devices critical at least once · incl. ${tl.criticalOtherTz} in another time zone (raw minutes)` : 'devices critical at least once in the week', '.ldr-tile-crit'));
   const graph = h('section.card.ldr-graph-card', h('div.card-h', h('h3', 'Day by day'), h('span.muted', 'devices late each IST day'), bigButton(() => bigWeek(r))), weekGraph(r, 180));
-  const rows = findRows(r.byDay, S.weekFind);
+  const allRows = withDaysNotMeasured(r.byDay, none ? [] : r.days);
+  const rows = findRows(allRows, S.weekFind);
   const slice = pageSlice(rows, S.weekPage, PER_PAGE);
   const byDay = h('section.card.ldr-rows', { dataset: { ldr: 'by-day' } },
     h('div.card-h', h('h3', `By day · ${weekText(week)}`), h('span.muted', `${r.rowsTotal.toLocaleString()} rows · one per device, log type and day`),
       h('input.ldr-find#ldr-find-week', { type: 'search', placeholder: 'Find', 'aria-label': 'Find in the rows', value: S.weekFind, oninput: (e) => { S.weekFind = e.target.value; S.weekPage = 0; S.repaint(); } })),
-    rows.length ? lateTable(slice.rows) : h('p.muted.ldr-empty', r.byDay.length ? 'No row has that text.' : none ? 'Nothing was measured that week.' : 'No device was late that week.'),
+    rows.length ? lateTable(slice.rows) : h('p.muted.ldr-empty', allRows.length ? 'No row has that text.' : none ? 'Nothing was measured that week.' : 'No device was late that week.'),
     slice.pages > 1 ? pagerBar(slice, (p) => { S.weekPage = p; S.repaint(); }, { label: 'rows', dense: true }) : null,
     shownNote(r.byDay.length, r.rowsTotal, 'rows'));
   const ds = pageSlice(r.byDevice, S.devPage, PER_PAGE);
@@ -499,12 +536,22 @@ function trend() {
   return [controls, table, graph, detail(res)];
 }
 
-/** Today's devices of a trend row: null is "not measured" when the cluster had no reading today, "pending" when not read yet — never 0. */
+/**
+ * A figure of today for a trend row (`row`, its `coverage`): the number, or — when it is null —
+ * "not measured" (the cluster had no reading today) or "pending" (not read yet), never 0. The
+ * Devices cell and the details' "devices late today" both say it this way.
+ */
+function todayFigure(n, row) {
+  const known = n !== null && n !== undefined;
+  const dark = !known && !!row && row.coverage === 'not_measured';
+  return { known, text: known ? String(n) : dark ? 'not measured' : 'pending',
+    title: known ? '' : dark ? 'no reading today: not known, never 0' : 'not read yet: open again shortly' };
+}
+
+/** Today's devices of a trend row (`todayFigure`). */
 function devicesCell(c) {
-  const known = c.devices !== null && c.devices !== undefined;
-  const dark = !known && c.coverage === 'not_measured';
-  return h('td.num', { dataset: { label: 'Devices' }, title: known ? '' : dark ? 'no reading today: not known, never 0' : 'not read yet: open again shortly' },
-    known ? String(c.devices) : dark ? 'not measured' : 'pending');
+  const f = todayFigure(c.devices, c);
+  return h('td.num', { dataset: { label: 'Devices' }, title: f.title }, f.text);
 }
 
 function detail(res) {
@@ -514,8 +561,11 @@ function detail(res) {
   const w = (label, c, sub) => tile(label, pctText(c), [ofText(c), sub].filter(Boolean).join(' · '));
   const labels = Array.from({ length: 8 }, (_, i) => dmy(addDays(istDay(res.at), i - 7)).slice(0, 5));
   const top = d.topToday || [];
+  const devs = todayFigure(row.devices, row);
+  const late = todayFigure(d.lateToday, row);
   return h('section.card.ldr-detail', { dataset: { ldr: 'detail' } },
-    h('div.card-h', h('h3', `${d.name} · details`), h('span.muted', { title: typeof d.lateRowsToday === 'number' ? `${d.lateRowsToday} late rows (one per device and log type)` : null }, `${row.devices ?? '—'} devices · ${d.lateToday} devices late today (${pctText(row.today)})`),
+    h('div.card-h', h('h3', `${d.name} · details`), h('span.muted', { dataset: { ldr: 'late-today' }, title: typeof d.lateRowsToday === 'number' ? `${d.lateRowsToday} late rows (one per device and log type)` : late.title || null },
+      late.known ? `${devs.text} devices · ${late.text} devices late today (${pctText(row.today)})` : `devices today ${devs.text} · devices late today ${late.text}`),
       h('button.btn.ghost.sm', { type: 'button', 'aria-label': 'Close the details', onclick: () => { S.detail = null; S.repaint(); } }, '✕')),
     h('div.ldr-tiles', w('Last 2 h', row.h2), w('Last 6 h', row.h6), w('Last 12 h', row.h12), w('Today', row.today, `yesterday ${pctText(row.yesterday)}`), w('This week', row.week, `last week ${pctText(row.lastWeek)}`)),
     h('div.card-h', h('h4', 'Delay % per day'), bigButton(() => bigView({ step: 'day', days: 8, series: [d.id], scope: scope() }))),
@@ -527,7 +577,9 @@ function detail(res) {
         h('td', { dataset: { label: 'src_hostname' } }, r.srcHostname), h('td', { dataset: { label: 'log_type' } }, cellText(r, 'logType')),
         h('td', { dataset: { label: 'zone' } }, cellText(r, 'zone')), minCell(r.delayMin, r.level, 'Average', r.otherTz),
         h('td.num', { dataset: { label: 'Readings late' } }, `${r.readingsLate} of ${r.readings}`),
-        h('td.num', { dataset: { label: 'Late %' } }, r.readings ? `${Math.round((100 * r.readingsLate) / r.readings)} %` : '—'))))) : h('p.muted', 'No device of this cluster is late today.'),
+        h('td.num', { dataset: { label: 'Late %' } }, r.readings ? `${Math.round((100 * r.readingsLate) / r.readings)} %` : '—')))))
+      : late.known ? h('p.muted', 'No device of this cluster is late today.')
+      : h('p.muted', { dataset: { ldr: 'top-unknown' } }, late.text === 'pending' ? 'Today is still being read: open again shortly.' : 'Nothing measured today: no device can be said late or on time.'),
     h('p', h('a', { href: ldHash('reports', null, null, { seg: 'datewise' }), onclick: () => { S.day = istDay(res.at); bus.emit('select-cluster', d.id); } }, 'Date-wise report for this cluster ›')));
 }
 
@@ -566,7 +618,7 @@ function all() {
           h('td', { dataset: { label: 'State' } }, canOpenPage('reports') ? h('a', { href: '#', onclick: (e) => { e.preventDefault(); navigateTo('reports'); } }, 'Reports › Exports ›') : 'Reports › Exports')))));
   const kept = (res.reports || []).map((k) => ({ kind: k.kind, label: k.kind === 'weekly' ? 'Weekly late devices' : 'Date-wise late devices',
     covers: `${k.kind === 'weekly' ? weekText(k.period) : dmy(k.period)}${k.partial ? ` · ${soFarText(k.untilText || '?')}` : ''}${k.late ? ' · built late' : ''}`,
-    at: k.builtAt, by: k.scheduled ? 'schedule' : k.by, rows: k.rows, kept: k.fileKept && k.mayDownload, gone: !k.fileKept, id: k.id, mail: k.mail, src: 'ldr' }));
+    at: k.builtAt, by: k.scheduled ? 'schedule' : k.by, rows: k.rows, none: k.nothingMeasured === true, kept: k.fileKept && k.mayDownload, gone: !k.fileKept, id: k.id, mail: k.mail, src: 'ldr' }));
   const jobs = ((res.jobs && res.jobs.jobs) || []).filter((j) => j.report === 'log_delay' && j.status === 'done')
     .map((j) => ({ kind: 'log_delay', label: 'Log delay report', covers: (j.period && j.period.label) || '', at: j.endedAt || j.createdAt, by: j.by === '(schedule)' ? 'schedule' : j.by,
       rows: null, kept: !!j.file && j.fileKept !== false, gone: !j.file || j.fileKept === false, id: j.id, src: 'job' }));
@@ -587,7 +639,9 @@ function all() {
       h('tbody', ...listAll.map((x) => h('tr', { dataset: { kept: x.kept ? '1' : '0' } },
         h('td', { dataset: { label: 'Report' } }, x.label), h('td', { dataset: { label: 'Covers' } }, x.covers),
         h('td', { dataset: { label: 'Built' } }, x.at ? fmtDate(x.at) : '—'), h('td', { dataset: { label: 'By' } }, x.by || ''),
-        h('td.num', { dataset: { label: 'Late rows' } }, x.rows === null || x.rows === undefined ? '—' : String(x.rows)),
+        // A period with nothing measured has no late rows to count: "not measured", never 0.
+        x.none ? h('td.num.muted', { dataset: { label: 'Late rows', ldr: 'not-measured' }, title: 'Nothing was measured in this period: how many were late is not known, never 0' }, 'not measured')
+          : h('td.num', { dataset: { label: 'Late rows' } }, x.rows === null || x.rows === undefined ? '—' : String(x.rows)),
         h('td', { dataset: { label: 'Files' } },
           x.kept ? h('button.btn.sm', { type: 'button', dataset: { ldr: 'file' }, onclick: (e) => save(x, e.currentTarget) }, '.xlsx')
             : h('span.muted', { dataset: { ldr: 'gone' } }, x.gone ? 'file no longer kept' : 'covers clusters you do not see'),

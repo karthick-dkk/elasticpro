@@ -10,7 +10,7 @@ import { pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(import.meta.dirname, '../..');
 const { isHiddenIndex, wantsHidden, visibleShards, USAGE_THRESHOLDS, usageLevel, loadPercent, coresByNode,
-  diskUse, danglingAnswer, danglingProblem, fullestNode, diskRing, tickDelay } =
+  diskUse, danglingAnswer, danglingProblem, fullestNode, diskRing, tickDelay, tickDue } =
   await import(pathToFileURL(path.join(ROOT, 'ui/js/core/nodes-shards.js')).href);
 
 const rows = [
@@ -182,7 +182,17 @@ test('the cluster disk ring and the fullest node: one definition, unknown free i
 
 test('a refresh tick never lands just inside the core\'s minimum gap after the reading', () => {
   assert.equal(tickDelay(30000, 0, 5000), 30000, 'no reading: the interval');
-  assert.equal(tickDelay(30000, 1000, 1200), 31300, 'just read: the interval after the reading, and a little');
+  assert.equal(tickDelay(30000, 1000, 1200), 31300, 'no gap known to it: the interval after the reading, and a little');
   assert.equal(tickDelay(30000, 1000, 20000), 30000, 'an older reading: never sooner than the interval');
   assert.ok(tickDelay(30000, 1000, 0) <= 33000, 'at most 3 s past the interval');
+  // 0.3.108: the gap in force is 60 s by default (policy.rs GAP_DEFAULT_SEC), not 30 s.
+  assert.equal(tickDelay(30000, 1000, 1200, 60000), 61300, '30 s interval, 60 s gap: past the gap, not at 30 s');
+  assert.equal(tickDelay(10000, 1000, 1200, 60000), 61300, '10 s interval, 60 s gap: past the gap');
+  assert.equal(tickDelay(300000, 1000, 1200, 60000), 301300, '5 min interval: the interval, the gap is shorter');
+  assert.ok(tickDelay(10000, 1000, 0, 60000) <= 63000, 'at most 3 s past the longer of the two');
+  assert.equal(tickDelay(30000, 1000, 70000, 60000), 30000, 'a reading older than the gap: the interval from now');
+  // The nodes landed 4 s after the health: the tick waits out their gap too (L11).
+  assert.equal(tickDelay(30000, 1000, 5000, 60000, 5000), 61500, 'past the gap of the newest of the page\'s readings');
+  assert.equal(tickDue(30000, 1000, 60000, 5000), 66500);
+  assert.equal(tickDue(30000, 0, 60000, 0), null, 'no reading: nothing to wait for');
 });

@@ -124,9 +124,26 @@ export function findRows(rows, q) {
   const words = String(q || '').toLowerCase().split(/\s+/).filter(Boolean);
   if (!words.length) return rows || [];
   return (rows || []).filter((r) => {
-    const hay = [r.clusterName, r.cluster, ...COLUMNS.map(([, k]) => cellText(r, k))].join(' ').toLowerCase();
+    const hay = [r.clusterName, r.cluster, r.notMeasuredDay ? 'not measured' : '', ...COLUMNS.map(([, k]) => cellText(r, k))].join(' ').toLowerCase();
     return words.every((w) => hay.includes(w));
   });
+}
+/**
+ * A week's By day rows with a line of its own for each day nothing was measured, in its place
+ * among the days (0.3.108): such a day has no late row, and no row read as "none late".
+ * `days` is the week's WeekDay list (`day`, `date`, `nothingMeasured`, `notMeasured`).
+ */
+export function withDaysNotMeasured(rows, days) {
+  const out = [];
+  const marks = (days || []).filter((d) => d && d.nothingMeasured)
+    .map((d) => ({ notMeasuredDay: true, day: d.day, date: d.date, clusters: d.notMeasured || [] }));
+  let m = 0;
+  for (const r of rows || []) {
+    while (m < marks.length && marks[m].day < r.day) out.push(marks[m++]);
+    out.push(r);
+  }
+  while (m < marks.length) out.push(marks[m++]);
+  return out;
 }
 /** Clusters whose name or id holds `q`. */
 export const findClusters = (list, q) => {
@@ -162,12 +179,21 @@ export function loneIndexes(values) {
 }
 
 /**
- * A line's points in a `w`×`h` box: one `x,y` list per run of known values, so a gap ("no data",
- * still being read) breaks the line rather than drawing it at zero.
+ * Where point `i` of `n` sits across a graph `w` wide, `pad` in from each edge (0.3.108): a dot on
+ * the first or last point is drawn whole, not cut in half by the card's edge. One definition for
+ * the lines, the dots and the x labels.
  */
-export function lineRuns(values, w, h, top) {
+export function xAt(i, n, w, pad = 0) {
+  return n <= 1 ? w / 2 : pad + (i * (w - 2 * pad)) / (n - 1);
+}
+
+/**
+ * A line's points in a `w`×`h` box (`pad` in from each side, `xAt`): one `x,y` list per run of
+ * known values, so a gap ("no data", still being read) breaks the line rather than drawing it at zero.
+ */
+export function lineRuns(values, w, h, top, pad = 0) {
   const n = values.length;
-  const x = (i) => (n <= 1 ? w / 2 : (i * w) / (n - 1));
+  const x = (i) => xAt(i, n, w, pad);
   const y = (v) => h - (Math.max(0, v) / (top || 1)) * h;
   const runs = [];
   let cur = [];
@@ -177,6 +203,26 @@ export function lineRuns(values, w, h, top) {
   });
   if (cur.length) runs.push(cur.join(' '));
   return runs;
+}
+
+/**
+ * Which x labels to show so none runs into the next (0.3.108: 11 px labels collided on a phone —
+ * "Thu 26 Nov"/"Fri 27 Nov"). `spans` are the labels' [left, right] as laid out, left to right;
+ * kept from the left with at least `gap` between, and the last always kept (the one before it
+ * gives way). A set of the indexes kept.
+ */
+export function labelsThatFit(spans, gap = 6) {
+  const keep = [];
+  spans.forEach(([l, r], i) => {
+    const prev = keep.length ? spans[keep[keep.length - 1]] : null;
+    if (!prev || l >= prev[1] + gap) keep.push(i);
+  });
+  const last = spans.length - 1;
+  if (last >= 0 && keep[keep.length - 1] !== last) {
+    while (keep.length && spans[last][0] < spans[keep[keep.length - 1]][1] + gap) keep.pop();
+    keep.push(last);
+  }
+  return new Set(keep);
 }
 
 /** A graph's x labels: about `most` of them, evenly spaced, the last always shown. */
@@ -253,7 +299,9 @@ export function mailText(m) {
   switch (m.status) {
     case 'sent': return `mailed to ${m.to}`;
     case 'off': return `not mailed: ${m.error || 'its mailed schedule is off'}`;
-    case 'pending': case 'sending': return 'mail pending';
+    // A try given back (late_job.rs: the send-once marker could not be written): why, and when again.
+    case 'pending': if (m.error) return `mail not tried: ${m.error}${m.nextAt ? ` — tried again at ${istTime(m.nextAt)} IST` : ''}`; return 'mail pending';
+    case 'sending': return 'mail pending';
     case 'failed': return m.nextAt ? `mail failed (try ${m.attempts}): ${m.error || ''} — tried again at ${istTime(m.nextAt)} IST` : `mail failed: ${m.error || ''}`;
     default: return '';
   }

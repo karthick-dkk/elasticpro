@@ -54,6 +54,17 @@ test('Find matches every word in any column', () => {
   const rows = [{ clusterName: 'Cluster-1', srcHostname: 'fw-edge-01', logType: 'firewall', delayMin: 142.6 }, { clusterName: 'Cluster-2', srcHostname: 'pci-app', logType: 'syslog', delayMin: 330.059 }];
   assert.deepEqual(L.findRows(rows, 'cluster-2 syslog').map((r) => r.srcHostname), ['pci-app']);
   assert.equal(L.findRows(rows, '').length, 2);
+  // 0.3.108: a week's day with nothing measured has a line of its own, in its place among the days.
+  const late = [{ day: '2026-11-26', date: '26-11-2026' }, { day: '2026-12-02', date: '02-12-2026' }];
+  const days = [{ day: '2026-11-26', nothingMeasured: false }, { day: '2026-12-01', date: '01-12-2026', nothingMeasured: true, notMeasured: ['Beta'] },
+    { day: '2026-12-02', nothingMeasured: false }];
+  const all = L.withDaysNotMeasured(late, days);
+  assert.deepEqual(all.map((r) => r.day), ['2026-11-26', '2026-12-01', '2026-12-02']);
+  assert.deepEqual(all[1], { notMeasuredDay: true, day: '2026-12-01', date: '01-12-2026', clusters: ['Beta'] });
+  assert.deepEqual(L.findRows(all, '01-12-2026').map((r) => r.day), ['2026-12-01'], 'Find by the date finds the day');
+  assert.equal(L.findRows(all, 'not measured').length, 1);
+  assert.equal(L.withDaysNotMeasured([], [{ day: '2026-12-01', nothingMeasured: true }]).length, 1, 'no late row at all: the day still says so');
+  assert.equal(L.withDaysNotMeasured(late, null).length, 2);
   assert.deepEqual(L.findClusters([{ id: 'a', name: 'acme-prod' }, { id: 'b', name: 'retail' }], 'ACME').map((c) => c.id), ['a']);
 });
 
@@ -75,6 +86,16 @@ test('a gap breaks the line rather than drawing it at zero', () => {
   assert.equal(L.niceMax(0), 1);
   assert.deepEqual(L.tickIndexes(3), [0, 1, 2]);
   assert.equal(L.tickIndexes(90, 8).at(-1), 89);
+  // 0.3.108: the edge points sit `pad` in, so a lone dot on the last day is whole.
+  assert.equal(L.lineRuns([1, 2], 300, 100, 4, 10)[0], '10.0,75.0 290.0,50.0');
+  assert.equal(L.xAt(6, 7, 640, 16), 624);
+  assert.equal(L.xAt(0, 1, 640, 16), 320);
+  // Labels that would run into each other give way; the last is always shown.
+  assert.deepEqual([...L.labelsThatFit([[0, 60], [50, 110], [100, 160], [150, 210]])], [0, 3], 'the one before the last gives way');
+  assert.deepEqual([...L.labelsThatFit([[0, 60], [50, 110], [100, 160], [170, 230]])], [0, 2, 3]);
+  assert.deepEqual([...L.labelsThatFit([[0, 60], [80, 140], [160, 220]])], [0, 1, 2], 'room for all: all shown');
+  assert.deepEqual([...L.labelsThatFit([[0, 60], [50, 110], [120, 180], [170, 230]])], [0, 3]);
+  assert.deepEqual([...L.labelsThatFit([])], []);
   assert.deepEqual(L.lineStyle(4), { colour: '#1f7a3a', dashed: true }, 'lines 5–8 dashed');
   assert.equal(L.DELAY_COLOUR, '#3fae5a');
   assert.equal(L.CRITICAL_COLOUR, '#2f7fd6');
@@ -102,6 +123,9 @@ test('a mail is said as it stands; no cluster measured is not known, never 0', (
   assert.equal(L.mailText({ status: 'sent', to: 3 }), 'mailed to 3');
   assert.match(L.mailText({ status: 'failed', attempts: 1, error: 'refused', nextAt: Date.parse('2026-12-04T19:35:00Z') }), /try 1\): refused — tried again at 01:05 IST/);
   assert.equal(L.mailText({ status: 'failed', attempts: 4, error: 'refused', nextAt: null }), 'mail failed: refused');
+  assert.equal(L.mailText({ status: 'pending' }), 'mail pending');
+  assert.match(L.mailText({ status: 'pending', error: 'the send-once marker could not be written (disk full): nothing was sent', nextAt: Date.parse('2026-12-04T19:35:00Z') }),
+    /^mail not tried: the send-once marker .* — tried again at 01:05 IST$/, 'a try given back says why and when again');
   assert.match(L.mailText({ status: 'off', error: 'no recipients' }), /^not mailed: no recipients/);
   assert.equal(L.noneMeasured({ clustersMeasured: 0, clustersPartly: 0, clusters: 2, nothingMeasured: true }), true);
   assert.equal(L.noneMeasured({ clustersMeasured: 0, clustersPartly: 1, clusters: 2, nothingMeasured: false }), false, 'partly measured: its late devices are known');

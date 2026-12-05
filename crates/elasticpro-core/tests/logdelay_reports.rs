@@ -391,6 +391,9 @@ async fn the_schedule_builds_each_period_once_when_final_and_mails_it_once() {
     assert!(!none.contains("Devices late: 0"), "{none}");
     assert_eq!(l["reports"][0]["devicesLate"], json!(0));
     assert_eq!(l["reports"][0]["clustersMeasured"], json!(0));
+    // 0.3.108: the list says so, so the page prints "not measured" in place of 0 late rows.
+    assert_eq!(l["reports"][0]["nothingMeasured"], json!(true), "{l}");
+    assert_eq!(l["reports"][1]["nothingMeasured"], json!(false), "{l}");
 
     // A restart between keeping a file and mailing it: the mail still pending goes on the next
     // minute, once.
@@ -409,6 +412,37 @@ async fn the_schedule_builds_each_period_once_when_final_and_mails_it_once() {
     c3.ldr_tick_at(t2 + 3 * 60_000).await;
     assert_eq!(mails().len(), 5, "the pending mail, once");
 
+    // 0.3.108: the send-once marker cannot be written (its folder is a file here): nothing is
+    // sent, the mail is pending with why and waits five minutes — not tried every minute.
+    let mail_dir = dir.join("logdelay-reports").join("mail");
+    let kept_dir = dir.join("logdelay-reports").join("mail.kept");
+    std::fs::rename(&mail_dir, &kept_dir).unwrap();
+    std::fs::write(&mail_dir, b"not a folder").unwrap();
+    let mut idx: Value = serde_json::from_slice(&std::fs::read(&ip).unwrap()).unwrap();
+    let k = idx["kept"].as_array_mut().unwrap().iter_mut().find(|k| k["period"] == json!(newest)).unwrap();
+    k["mail"] = json!({ "status": "pending", "attempts": 0, "nextAt": null, "at": null, "to": 1, "error": null });
+    std::fs::write(&ip, serde_json::to_vec(&idx).unwrap()).unwrap();
+    let t3 = t2 + 4 * 60_000;
+    let held = |l: &Value| l["reports"].as_array().unwrap().iter().find(|r| r["period"] == json!(newest)).cloned().unwrap();
+    c.ldr_tick_at(t3).await;
+    assert_eq!(mails().len(), 5, "nothing sent without its marker");
+    let h = held(&reports(&c, &s).await);
+    assert_eq!((h["mail"]["status"].clone(), h["mail"]["attempts"].clone(), h["mail"]["nextAt"].clone()), (json!("pending"), json!(0), json!(t3 + 5 * 60_000)), "{h}");
+    assert!(h["mail"]["error"].as_str().unwrap().contains("send-once marker could not be written"), "{h}");
+    c.ldr_tick_at(t3 + 60_000).await;
+    assert_eq!(held(&reports(&c, &s).await)["mail"]["nextAt"], json!(t3 + 5 * 60_000), "not tried again before its wait");
+    std::fs::remove_file(&mail_dir).unwrap();
+    std::fs::rename(&kept_dir, &mail_dir).unwrap();
+    for e in std::fs::read_dir(&mail_dir).unwrap().flatten() {
+        if e.file_name().to_string_lossy().starts_with(&format!("datewise-{newest}.")) {
+            std::fs::remove_file(e.path()).unwrap();
+        }
+    }
+    c.ldr_tick_at(t3 + 5 * 60_000).await;
+    assert_eq!(mails().len(), 6, "its wait over, the marker written: sent, once");
+    let h = held(&reports(&c, &s).await);
+    assert_eq!((h["mail"]["status"].clone(), h["mail"]["error"].clone()), (json!("sent"), Value::Null), "{h}");
+
     // 0.3.107: the mailed schedule switched off since the build — a pending mail is not sent; it
     // is off, said why.
     let sc = c.handle(json!({ "type": "REPORT_SCHEDULE_SET", "session": &s, "kind": "log_delay", "enabled": false, "to": ["noc@example.com"] })).await;
@@ -417,8 +451,8 @@ async fn the_schedule_builds_each_period_once_when_final_and_mails_it_once() {
     let k = idx["kept"].as_array_mut().unwrap().iter_mut().find(|k| k["period"] == json!(newest)).unwrap();
     k["mail"] = json!({ "status": "pending", "attempts": 1, "nextAt": null, "at": null, "to": 1, "error": null });
     std::fs::write(&ip, serde_json::to_vec(&idx).unwrap()).unwrap();
-    c.ldr_tick_at(t2 + 4 * 60_000).await;
-    assert_eq!(mails().len(), 5, "not sent with its schedule off");
+    c.ldr_tick_at(t2 + 20 * 60_000).await;
+    assert_eq!(mails().len(), 6, "not sent with its schedule off");
     let l = reports(&c, &s).await;
     let off = l["reports"].as_array().unwrap().iter().find(|r| r["period"] == json!(newest)).cloned().unwrap();
     assert_eq!(off["mail"]["status"], json!("off"), "{off}");

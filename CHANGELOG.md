@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.3.108
+
+Fixes from the code review of 0.3.107. Same theme: **unknown is not zero**, and a mail is never sent twice nor called sent when it may not have gone.
+
+- **Nodes & shards: the refresh waits out the server's minimum gap.** 0.3.107 said the tick waits for a 30 s gap; the gap in force is Config › Requests' "Duplicate requests — minimum gap", **60 s by default** (30–600 s), so a 10 s or 30 s tick still landed inside it and every other tick read nothing new. The page now refreshes at the interval or at the gap, whichever is longer ("10s" and "30s" refresh about every 61 s under the default gap; the interval's tooltip says so). The tick also waits until the nodes, shard listing and index list — which land after the health — can be read again, not only the health.
+- **Log Delay › Reports: a scheduled mail is called "may have gone" whenever it may have.**
+  - The send now goes stage by stage. A failure before the message began to go (MAIL FROM, RCPT TO, DATA) is "not sent", and the mail is tried again after its wait. Once the message began, only the mail server's own refusal (a 4xx or 5xx reply) is "not sent".
+  - A connection that ends or breaks after the message began, before the server said it took it, now counts like a time-out: "the mail may have gone … ElasticPro cannot tell whether it did, so it is not sent again". Before, only a time-out did, and such a mail could be sent twice. ElasticPro knows the message had begun to go, not whether all of it reached the server; the words say that plainly.
+  - A time-out before the message began (no answer to DATA) is no longer called "may have gone": it was not sent, and is tried again.
+  - When the send-once marker cannot be written, nothing is sent: the mail stays pending, says why ("mail not tried: … — tried again at HH:MM IST") and waits 5 minutes. Before, it was tried every minute and the run's note said only "mail pending". The run that met it ends Failed.
+- **Log Delay › Reports › Trend details:** a cluster with no reading today reads "devices late today not measured" (or "pending" while it is still being read), like its Devices cell, and its top list says "Nothing measured today" — not "0 devices late today" and "No device of this cluster is late today".
+- **Log Delay › Reports › All reports:** a report of a period in which nothing was measured shows "not measured" under Late rows, not 0. The list says so per report (`nothingMeasured`); a report rebuilt from its file name says neither.
+- **Nodes & shards: a node list that was not asked yet reads "not read yet"**, not "0 nodes" or "The cluster did not return a node list" (the fleet had never fetched it, or the cluster did not answer so it was not asked). "could not be read" is kept for a read that failed.
+- **Clusters hover view:** a pinned view is no longer rebuilt every minute by a backup size's tooltip ("measured N min ago") — exact or "not measured" — nor at midnight by the Backups card's run time. They are said in place, as 0.3.107 did for "≥" sizes and the rates.
+- **Backup disk (Snapshots, Reports › Capacity):** following a Measure stops at an answer that will not change — no access, an older server, not a hosted server, a session that ended — and the card says why. Only no answer (the server not reached, nginx with no core, a full queue) is asked again every 3 s.
+- **Nodes & shards › Query pressure no longer stays on "measuring":** when the page's opening read and a ↻ landed within a second of each other, the two readings were too close to give a rate, and the second poll, seeing two readings, never went. A reading under a second after the last now takes its place, so the second poll still goes ten seconds later.
+- **Backup disk: Measure ends Failed only when the sizes file of its last save could not be written** (that is the file the pages read). An earlier save that failed and was written over, or a per-shard file that could not be written, is said in the run's note and the run keeps its outcome; the next Measure asks those snapshots again.
+
+Fixes from the browser review of 0.3.107 (Chromium and WebKit, 1440 and 390 px wide):
+
+- **Log Delay › Reports › Weekly › By day:** a day of the week with nothing measured (1 Dec in the week 26 Nov – 2 Dec, for one) now has a line of its own — "not measured — no reading from …: whether any device was late is not known, never 0" — in its place among the days. 0.3.107 said it would and did not: the day had no row at all. The workbook's By day sheet has the same line.
+- **Log Delay › Reports graphs:** the day labels under the line no longer run into each other on a phone; those that do not fit give way and the last day is always named. The first and last points sit a little in from the card's edge, so a lone point on the last day is drawn whole.
+- **Log Delay › Reports › All reports on a phone:** Built and Sent no longer write over each other in the Schedules table, and in "Clusters with no reading that week" the reason stays inside the card instead of covering Fix.
+- **Phone (390 px) top bar:** ▶ Play no longer covers the cluster chooser on Nodes & shards, and the Alerts link is no longer cut in half; the bar wraps to a second line instead.
+- **Top bar cluster chooser:** sized for its longest name, so WebKit no longer cuts "Local-ES-Cluster" to "Local-ES-Cl…".
+- **Log Delay dashboard on a phone:** the "Devices in this cluster" header wraps, and the Filter devices box stays on the screen.
+- **Reports › Overview on a phone:** "7 d", "30 d" and "Open daily ›" stay on one line, and Top 10 shows the whole cluster name on a line of its own.
+- **Clusters hover view › Cluster disk:** the share in use sits in the middle of the ring, drawn the same way as on Nodes & shards; beside it, the bytes in use of the total.
+- **Snapshots › Backup disk after a Measure that read none of the snapshots:** the card, the repository's Size, the Clusters hover view and Play's backups slide all say "measured: nothing could be read" (with "0 of 23 snapshots measured (23 could not be read)"). Before, the header said "measured 1 min ago" while the line said "not measured" and the repository row "not known".
+
 ## 0.3.107
 
 Fixes from the code review and the browser review of 0.3.106. One theme: **unknown is not zero** — a day, a window or a figure that was not measured or could not be read now says so, and never shows 0, "no data" or a figure without its age.

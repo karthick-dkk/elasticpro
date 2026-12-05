@@ -33,7 +33,7 @@ import { nodeCache, objId } from '../lib/keyed.js';
 import { bytes, num, compact, pct, sharePct, ago, dur, dt } from '../lib/fmt.js';
 import { state, clusters, client, refreshAll, fetchIndices, fetchShards, fetchedAt, healthState, openAlertsNow,
          datasetFreshness, askForPage, fleetPolicy, setDangling, danglingFor, bus } from '../core/state.js';
-import { pauseFor } from '../core/policy.js';
+import { pauseFor, GAP } from '../core/policy.js';
 import { freshnessText } from '../lib/freshness.js';
 import { card, table, empty, pill, edgeTile, connectionBanner, usageBar, HEAP_TITLE } from './common.js';
 import { navigateTo, canOpenPage } from '../core/intent.js';
@@ -46,7 +46,7 @@ import { splitGauge, ringGauge, STATUS } from '../lib/charts.js';
 import { takeFocus, revealFocus } from '../core/focus.js';
 import { visibleShards, loadPercent, coresByNode, queueSizes,
          unassignedByReason, allocationSetting, ALLOCATION_VALUES, ALLOCATION_MEANING,
-         diskRing, danglingAnswer, danglingProblem, tickDelay } from '../core/nodes-shards.js';
+         diskRing, danglingAnswer, danglingProblem, tickDelay, tickDue } from '../core/nodes-shards.js';
 import { nodeRates, pressureState, recordReading, readingCount, PERPETUAL } from '../core/node-rates.js';
 import { explainInWords, explainBody } from '../core/shard-fixes.js';
 import { withFreshReads } from '../core/es.js';
@@ -276,6 +276,7 @@ export function onData() {
   if (!onScreen()) return;
   draw();
   refresh();
+  rescheduleForLateReadings();
 }
 export function onLeave() {
   document.documentElement.classList.remove('ov-fit');
@@ -351,9 +352,43 @@ function stopTimers() {
   if (ageTimer) clearInterval(ageTimer);
   tickTimer = null; ageTimer = null; refreshing = false;
 }
+/**
+ * The core's minimum gap between two reads of the same thing, as it runs (FLEET_STATE `minGapSec`,
+ * Config › Requests). It holds a page's own reads too, so when the policy is not known yet the
+ * shipped default is assumed, never none.
+ */
+function gapMs() {
+  const p = fleetPolicy();
+  const s = Number(p && p.minGapSec);
+  return (Number.isFinite(s) && s > 0 ? s : GAP.def) * 1000;
+}
+/** The newest of the readings a tick renews besides the health (they land after it). */
+const PAGE_READS = ['health', 'nodes', 'shards', 'indices'];
+const lastReadAt = (c) => (c ? Math.max(0, ...PAGE_READS.map((k) => datasetFreshness(c.id, k).ts || 0)) : 0);
+let tickAt = 0;
 function schedule() {
   if (tickTimer) clearTimeout(tickTimer);
-  tickTimer = setTimeout(tick, tickDelay((every || REFRESH_DEFAULT) * 1000, figuresAt(pick())));
+  const c = pick();
+  const ms = tickDelay((every || REFRESH_DEFAULT) * 1000, figuresAt(c), Date.now(), gapMs(), lastReadAt(c));
+  tickAt = Date.now() + ms;
+  tickTimer = setTimeout(tick, ms);
+}
+/**
+ * A reading that landed after the tick was set (the nodes after the health, in the fleet): the
+ * tick moves to past its gap too, or it would be handed that reading back. Only ever later, and
+ * only by what the readings say — never pushed on by a push that brought nothing new.
+ */
+function rescheduleForLateReadings() {
+  if (!tickTimer || refreshing) return;
+  const c = pick();
+  const due = tickDue((every || REFRESH_DEFAULT) * 1000, figuresAt(c), gapMs(), lastReadAt(c));
+  if (due === null || due <= tickAt + 500) return;
+  const ms = Math.min(Math.max(0, due - Date.now()), Math.max((every || REFRESH_DEFAULT) * 1000, gapMs()) + 3000);
+  clearTimeout(tickTimer);
+  // The target is kept even when capped (a reading stamped ahead of this clock): the next push
+  // compares against it and does not move the tick again.
+  tickAt = due;
+  tickTimer = setTimeout(tick, ms);
 }
 
 async function tick() {
@@ -414,6 +449,15 @@ function paintAge() {
   if (el && el.textContent !== t) el.textContent = t;
   const b = document.getElementById('ns-refresh');
   if (b) { const tt = `Refresh the whole page now · ${t}`; if (b.title !== tt) b.title = tt; b.disabled = refreshing; }
+  const sel = document.getElementById('ns-every');
+  if (sel) { const st = everyTitle((every || REFRESH_DEFAULT) * 1000, gapMs()); if (sel.title !== st) sel.title = st; }
+}
+/** The interval's tooltip: when the core's minimum gap is longer, the page refreshes at the gap, and says so. */
+function everyTitle(everyMs, gap) {
+  const base = 'How often this page refreshes itself while it is on screen';
+  return gap > everyMs
+    ? `${base} · the server reads a cluster again only after ${Math.round(gap / 1000)} s (Config › Requests, minimum gap), so it refreshes every ${Math.round(gap / 1000)} s`
+    : base;
 }
 
 /**
@@ -711,9 +755,16 @@ function headCard(c, d, alerts) {
 function factCard(id, title, line, lineTitle = null) {
   return h('section.card.ns-fact', { dataset: { card: id } }, h('b.ns-fact-t', title), h('span.muted.ns-fact-s', { title: lineTitle }, line));
 }
+/**
+ * Whether the node list on screen was read (state.js buildClusterData `nodesRead`): true, false
+ * (the read failed) or null (not asked yet). Data from before the flag: read when it lists nodes.
+ */
+const nodesReadOf = (d) => (d.nodesRead === true || d.nodesRead === false ? d.nodesRead
+  : d.nodesRead === undefined && Array.isArray(d.nodes) && d.nodes.length ? true : null);
 function nodesFact(d) {
-  const n = d.nodesRead === false ? null : nodeCounts(d.nodes);
-  if (!n) return factCard('nodes', 'Nodes', d.nodesRead === false ? 'node list could not be read' : 'node list not read yet');
+  const read = nodesReadOf(d);
+  const n = read === true ? nodeCounts(d.nodes) : null;
+  if (!n) return factCard('nodes', 'Nodes', read === false ? 'node list could not be read' : read ? 'the cluster returned no node list' : 'node list not read yet');
   return factCard('nodes', `${num(n.total)} node${n.total === 1 ? '' : 's'}`,
     [`${num(n.data)} data`, `${num(n.masterEligible)} master-eligible`, n.masterName ? `master ${n.masterName}` : 'no master', n.uptime ? `up ${n.uptime}` : 'uptime not reported'].join(' · '));
 }
@@ -840,7 +891,8 @@ function ilmCardEl(c, d, idx) {
 function panel(c, d, all, raw, idx) {
   const nodes = d.nodes || [];
   // A node list that was not read (or could not be) is not "0": the tab says '–'.
-  const nodesKnown = Array.isArray(d.nodes) && d.nodesRead !== false;
+  const nodesRead = nodesReadOf(d);
+  const nodesKnown = Array.isArray(d.nodes) && nodesRead === true;
   const mix = shardMix(all, d);
   const tasksBody = loadBody(c);
   const counts = {
@@ -862,7 +914,7 @@ function panel(c, d, all, raw, idx) {
       },
     }, t.label, h(`span.ns-tab-n${t.id === 'shards' && mix.unassigned ? '.bad' : ''}`, counts[t.id])))));
   // The Nodes tab's body is the place a link to the nodes lands (data-focus="nodes"), drawn or not yet.
-  const body = tab === 'nodes' ? (nodesKnown && nodes.length ? nodesBody(c, d) : focusable(h('div.ns-nodes', empty(d.nodesRead === false ? 'The node list could not be read: the cluster did not answer _cat/nodes.' : d.nodes ? 'The cluster did not return a node list.' : 'The node list has not been read yet')), 'nodes'))
+  const body = tab === 'nodes' ? (nodesKnown && nodes.length ? nodesBody(c, d) : focusable(h('div.ns-nodes', empty(nodesRead === false ? 'The node list could not be read: the cluster did not answer _cat/nodes.' : nodesKnown ? 'The cluster did not return a node list.' : 'The node list has not been read yet')), 'nodes'))
     : tab === 'shards' ? shardsCard(c, d, all, raw)
     : tab === 'indices' ? indicesBody(c, idx)
     : tasksBody ? tasksBody.node : empty('No tasks, thread pools or pending cluster tasks were reported.', { detail: loading.has(c.id) ? 'Loading…' : null });

@@ -78,7 +78,7 @@ function row(ctx, r, strip) {
       ? h('span.pl-bksize', { title: when }, bytes(repo.bytes), sizeAge)
       : repo && typeof repo.atLeast === 'number'
         ? h('span.pl-bksize', { title: `At least: ${repo.why || 'not every figure the size needs is known'}; Snapshots › Backup disk says why.${when ? ` ${when}.` : ''}` }, `≥ ${bytes(repo.atLeast)}`, sizeAge)
-        : unknown('not measured', 'Measured only when somebody presses Measure: Snapshots › Backup disk or Reports › Capacity');
+        : unknown(repo && repo.noFigure ? repo.noFigure : 'not measured', `Measured only when somebody presses Measure: Snapshots › Backup disk or Reports › Capacity${when ? `. ${when}` : ''}`);
   if (state === 'ulm') {
     const k = clusterKind(c);
     return h('div.pl-bkrow', { dataset: { cluster: c.id } }, h('b', c.name), h('span.pl-bkwide', h('span.pl-pill.blue', `ULM${k.ulm.bucket ? ` · s3 ${k.ulm.bucket}` : ''}`),
