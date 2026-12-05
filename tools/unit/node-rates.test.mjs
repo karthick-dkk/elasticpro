@@ -171,6 +171,11 @@ test('an old pair, or a pair read from different nodes, is not a measurement', (
   const old = R.ratesBetween(a, b, 10000 + R.READING_MAX_AGE_MS + 1);
   assert.deepEqual([old.measured, old.searchQueue], [false, null]);
   assert.match(old.why, /the last reading is .* old/);
+  // Two polls further apart than READING_MAX_AGE_MS: an average over the gap, not a rate now.
+  const far = R.readingOf(answer({ q: 400, sq: 2 }), 10000 + R.READING_MAX_AGE_MS + 1);
+  const gap = R.ratesBetween(a, far, far.at + 1000);
+  assert.deepEqual([gap.measured, gap.searchPerSec, gap.searchQueue], [false, null, 6], 'no rate across the gap; the queue read now is still shown');
+  assert.match(gap.why, /the two polls are .* apart/);
   const one = { nodes: { a: answer({ q: 40 }).nodes.a } };
   assert.match(R.ratesBetween(R.readingOf(one, 0), b, 20000).why, /nodes that answered changed/);
 });

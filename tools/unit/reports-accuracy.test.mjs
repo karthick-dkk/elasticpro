@@ -108,9 +108,11 @@ test('top changes: rises and falls together by GB a day, biggest first, ten at m
   assert.ok(!t.top.some((x) => x.name === 'y' || x.name === 'z'), 'not ranked is never shown as 0');
 });
 
-test('the change texts: ▲/▼ GB a day, the per cent, a dash without a base', () => {
-  assert.equal(O.changePerDayText(18.4e9), '\u25b2 +18.4 GB');
-  assert.equal(O.changePerDayText(-9.2e9), '\u25bc \u22129.2 GB');
+test('the change texts: ▲/▼ a day in the page’s byte unit (1024-based), the per cent, a dash without a base', () => {
+  assert.equal(O.changePerDayText(18.4 * 1024 ** 3), '\u25b2 +18.4 GB');
+  assert.equal(O.changePerDayText(-9.2 * 1024 ** 3), '\u25bc \u22129.20 GB');
+  assert.equal(O.changePerDayText(-7.3 * 1024 ** 2), '\u25bc \u22127.30 MB', 'a small change is never "0.00 GB"');
+  assert.equal(O.changePerDayText(0), '0 B');
   assert.equal(O.changePctText(22.2), '+22 %');
   assert.equal(O.changePctText(-9.5), '\u22129.5 %');
   assert.equal(O.changePctText(null), '\u2013');

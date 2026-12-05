@@ -194,6 +194,19 @@ export function operationPill(mode) {
 }
 
 /**
+ * The ILM or SLM pill of a card: the mode as Elasticsearch reports it, coloured by the ONE
+ * definition every other ILM/SLM pill uses (lifecycle-errors.js lifecycleView): Running is green
+ * only when it looks after the log indices, red when nothing of the logs is in its care; not read
+ * stays "not read" (operationPill). `why` is the pill's tooltip.
+ */
+export function lifecyclePill(kind, d, pattern, c) {
+  const mode = kind === 'ILM' ? d && d.ilm && d.ilm.operation_mode : d && d.slmStatus && d.slmStatus.operation_mode;
+  if (!mode) return operationPill(mode);
+  const v = lifecycleView(kind, d, pattern, c);
+  return { tone: v.tone, word: String(v.word).toLowerCase(), why: v.why || null };
+}
+
+/**
  * The SLM card's one line, from what the Clusters page's expanded row already has (cluster-boxes.js
  * slmCard — the one definition of "no policy" / "not used" / "not known"): the operation pill, the
  * policy that takes the log indices, and its last run — result, when, how long, how many indices
@@ -204,7 +217,7 @@ export function slmSummary(d, c, defaults) {
   const pattern = logPatternOf(c, defaults);
   const view = lifecycleView('SLM', d, pattern, c);
   const card = slmCard(d, view, pattern, clusterKind(c).ulm);
-  const out = { pill: operationPill(d && d.slmStatus && d.slmStatus.operation_mode), kind: card.kind, policy: card.policy || null,
+  const out = { pill: lifecyclePill('SLM', d, pattern, c), kind: card.kind, policy: card.policy || null,
     status: card.status || null, headline: card.headline || null, takes: card.takes || null, part: !!card.part, failed: card.failed || [],
     at: card.at || null, durationMs: null, indices: null, why: card.why || null, note: card.note || null };
   if (card.kind === 'unused') out.pill = { tone: 'grey', word: 'not used' };
@@ -234,7 +247,7 @@ export function ilmSummary(d, c, defaults, indices, now = Date.now()) {
   const errs = ilmErrorsOf(d, pattern);
   const st = staleIndices(c && c.liveRetention, indices, now);
   return {
-    pill: operationPill(d && d.ilm && d.ilm.operation_mode),
+    pill: lifecyclePill('ILM', d, pattern, c),
     known: card.known, state: card.state,
     managed: card.known ? card.managed : null, total: card.known ? card.total : null,
     stale: { count: st.list.length, bytes: st.bytes, policy: st.policy, known: Array.isArray(indices) && !!st.policy },

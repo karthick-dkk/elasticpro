@@ -42,7 +42,7 @@ import { leftOutShort, repoSizeOf, repoMeasureText, repoMeasureLeft, repoMeasure
 import { logMapButton } from '../ui/log-map.js';
 import { repoListing, cutText, spanText, reposRead, noRepository } from '../core/snapshot-restorable.js';
 import { nodeRates, pressureState, recordReading, readingCount } from '../core/node-rates.js';
-import { diskUse, usageLevel } from '../core/nodes-shards.js';
+import { diskRing, usageLevel } from '../core/nodes-shards.js';
 import { rateText as rateFig, busiestFirst } from '../core/cluster-overview.js';
 
 /** Where a repository size not measured yet gets measured. */
@@ -257,6 +257,8 @@ export function onData() {
 /** The page's own timers stop with it: the badge tick, the hover view and its live readings. */
 export function onLeave() {
   unwireHover();
+  // The page's element is gone: nothing late (a reading, a timer, a hover refill) draws into it.
+  host = null;
   hvClosed = null;
   wantedRow = null;
   if (ageTimer) { clearInterval(ageTimer); ageTimer = null; }
@@ -446,6 +448,7 @@ function revealFocused() {
 }
 
 function draw() {
+  if (!host) return;
   alertCounts = alertsByCluster();
   currentPrefs();
   const list = activeClusters();
@@ -1215,7 +1218,11 @@ function placeHover() {
   el.dataset.side = p.side;
 }
 
-/** The texts in the view that move with the clock alone ("read 2 min ago", "… · 3 h ago"). */
+/**
+ * The texts in the view that move with the clock alone ("read 2 min ago", "… · 3 h ago"), and the plain
+ * texts whose tooltip says an age (a backup size "measured 7 min ago", rates "between the last two
+ * readings, 57 s apart"): said in place, so a minute passing does not rebuild the view.
+ */
 const AGES = '.cl-hv-age, .cl-ago';
 const agesIn = (kids) => kids.flatMap((k) => (k && k.nodeType === 1 ? [...(k.matches(AGES) ? [k] : []), ...k.querySelectorAll(AGES)] : []));
 /**
@@ -1813,13 +1820,8 @@ export function backupsCard(r) {
  * the cluster's own watermarks (the pill). Two different figures, each with its name.
  */
 function diskCard(d) {
-  const u = diskUse(d.disk && d.disk.nodes);
-  const known = !!u.total && u.used !== null;
-  let fullest = null;
-  for (const x of (d.disk && d.disk.nodes) || []) {
-    const p = x && x['disk.percent'] !== '' && x['disk.percent'] != null ? Number(x['disk.percent']) : NaN;
-    if (Number.isFinite(p) && (!fullest || p > fullest.percent)) fullest = { name: x.node, percent: p };
-  }
+  // The ring and the fullest node: core/nodes-shards.js diskRing, the one definition Nodes & shards draws too.
+  const { u, known, drawn, inUse, fullest } = diskRing(d.disk && d.disk.nodes);
   const lvl = fullest ? diskAgainstWatermarks({ percent: fullest.percent }, d.clusterSettings) : null;
   const pill = !fullest ? { tone: 'grey', text: 'Unknown' }
     : { tone: lvl.level === 'high' ? 'red' : lvl.level === 'low' ? 'yellow' : lvl.level === 'ok' ? 'green' : 'grey',
@@ -1831,9 +1833,9 @@ function diskCard(d) {
     { key: 'other', label: 'Other', n: u.notIndices === null ? 0 : u.notIndices, v: u.notIndices },
     { key: 'free', label: 'Free', n: u.free === null ? 0 : u.free, v: u.free },
   ];
-  const share = Math.round((u.used / u.total) * 100);
+  const share = Math.round(inUse);
   return card4('disk', '', cardHead('Cluster disk', pill),
-    h('div.cl-dwrap', donut(u.notIndices === null ? [] : parts, `Cluster disk: ${parts.map((p) => `${p.label} ${p.v === null ? 'not known' : bytes(p.v)}`).join(', ')}`),
+    h('div.cl-dwrap', donut(drawn ? parts : [], `Cluster disk: ${parts.map((p) => `${p.label} ${p.v === null ? 'not known' : bytes(p.v)}`).join(', ')}`),
       h('div.cl-dleg', h('div.cl-dhead', h('b', `${share} %`), h('span.muted', 'in use')),
         ...parts.slice(0, 2).map((p) => h('div.cl-dl', h('i.cl-dot', { style: { background: SEG_COLOR[p.key] } }), h('span.cl-dn', p.label),
           h('span.mono.cl-dc', p.v === null ? '–' : bytes(p.v)))))));
@@ -1861,7 +1863,7 @@ function pressureCard(c, L, shown) {
   const link = pageLink('GET _tasks', 'console', { method: 'GET', path: '/_tasks?detailed=true&group_by=parents' }, c, { title: 'REST console with the request typed in, not sent' });
   return card4('pressure', '', cardHead('Query pressure', pill),
     h('div.cl-big-row', h('span.cl-big', big), h('span.muted.cl-when', 'per search')),
-    h('div.cl-card-note', { title: [L && L.rateError, L && L.tasksError].filter(Boolean).join(' · ') || (r.measured ? `between the last two readings, ${Math.round(r.sinceMs / 1000)} s apart` : null) }, bits.join(' · ')),
+    h('div.cl-card-note.cl-ago', { title: [L && L.rateError, L && L.tasksError].filter(Boolean).join(' · ') || (r.measured ? `between the last two readings, ${Math.round(r.sinceMs / 1000)} s apart` : null) }, bits.join(' · ')),
     link ? h('div.cl-card-links', link) : null);
 }
 
@@ -1928,7 +1930,7 @@ function repoSection(c, d) {
         : !sz.store ? h('span.muted', { title: `The measured size could not be read: ${sz.why}` }, 'not known')
         : size !== null ? h('span.mono', { title: `${REPO_SIZE_INFO}\n${sized.counted} finished snapshot(s)${sized.running ? `; ${sized.running} running, not counted` : ''}; ${repoMeasuredText(sized)}.` }, bytes(size))
         : sized.atLeast !== null
-          ? h('span.muted', { title: `${repoMeasureText(sized, bytes)}; ${repoMeasuredText(sized)}.${repoMeasureLeft(sized) ? ` ${MEASURE_HINT}` : ''}` }, `≥ ${bytes(sized.atLeast)}`)
+          ? h('span.muted.cl-ago', { title: `${repoMeasureText(sized, bytes)}; ${repoMeasuredText(sized)}.${repoMeasureLeft(sized) ? ` ${MEASURE_HINT}` : ''}` }, `≥ ${bytes(sized.atLeast)}`)
           : h('span.muted', { title: `${sized.measured ? `${repoMeasureText(sized, bytes)}; ${repoMeasuredText(sized)}.` : 'Not measured yet.'} ${MEASURE_HINT}` }, 'not measured')),
       actions: () => h('td.num', h('div.cl-acts',
         canOpenPage('snapshots')

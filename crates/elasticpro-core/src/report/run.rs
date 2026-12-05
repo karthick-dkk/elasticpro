@@ -12,7 +12,7 @@
 
 use super::build::{self, ClusterData};
 use super::jobs::{FileRef, Format, Job, Kind, ReportKind, Status, Which, MAX_CONCURRENCY, MIN_CONCURRENCY};
-use super::mail::{self, Auth, MailFile, PasswordFrom, Ready};
+use super::mail::{self, Auth, MailFailure, MailFile, PasswordFrom, Ready};
 use super::period::{self, Period};
 use super::schedule::{self as rsched, Cadence, Clock, LastSent, ReportSchedule, Retry, ScheduleFile};
 use super::{xlsx, zip, MAX_DOWNLOAD_BYTES, SCHEDULE_BY, SCHEDULED_SENDS_HELD};
@@ -804,6 +804,15 @@ impl Core {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn report_mail_parts(&self, kind: ReportKind, by: &str, subject: &str, text: &str, html: Option<&str>,
                                           files: Vec<(String, String, Vec<u8>)>, kept_at: Option<&str>) -> Result<usize, String> {
+        self.report_mail_parts_why(kind, by, subject, text, html, files, kept_at).await.map_err(|f| f.why)
+    }
+
+    /// `report_mail_parts`, its failure typed: `may_have_gone` when the send got no answer (the
+    /// mail may be out), for a caller that must never send it twice.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn report_mail_parts_why(&self, kind: ReportKind, by: &str, subject: &str, text: &str, html: Option<&str>,
+                                              files: Vec<(String, String, Vec<u8>)>, kept_at: Option<&str>) -> Result<usize, MailFailure> {
+        let plain = |why: String| MailFailure { why, may_have_gone: false };
         let cap_mb = crate::settings::get().text("UI_REPORT_MAIL_MAX_MB").and_then(|v| v.parse::<u64>().ok()).unwrap_or(MAIL_MAX_MB_DEFAULT);
         let total: u64 = files.iter().map(|(_, _, b)| b.len() as u64).sum();
         let (files, text) = if total > cap_mb * 1024 * 1024 {
@@ -818,17 +827,17 @@ The files {} ({}) are larger than the {cap_mb} MB a mail may carry (UI_REPORT_MA
         };
         let (sched, _) = self.report_schedule_effective(kind);
         if sched.to.is_empty() {
-            return Err(format!("no recipients: set them under the {} report's schedule", kind.as_str()));
+            return Err(plain(format!("no recipients: set them under the {} report's schedule", kind.as_str())));
         }
-        let ready = self.mail_ready()?;
-        let out = mail::message_parts(&ready.from, &sched.to, &sched.cc, &sched.bcc, subject, &text, html, files)?;
+        let ready = self.mail_ready().map_err(plain)?;
+        let out = mail::message_parts(&ready.from, &sched.to, &sched.cc, &sched.bcc, subject, &text, html, files).map_err(plain)?;
         let steps = mail::session(&ready, Some(&out)).await;
-        let failed = steps.iter().find(|s| !s.ok).map(|s| format!("{}: {}", s.step, s.detail));
+        let failed = steps.iter().find(|s| !s.ok).map(|s| MailFailure { why: format!("{}: {}", s.step, s.detail), may_have_gone: s.may_have_gone });
         let ok = failed.is_none() && steps.iter().any(|s| s.step == "send");
         tracing::info!(target: "audit", user = %by, recipients = out.recipients, ok, report = kind.as_str(), "volume report mailed");
         match failed {
             None if ok => Ok(out.recipients),
-            None => Err("the mail was not sent".into()),
+            None => Err(plain("the mail was not sent".into())),
             Some(e) => Err(e),
         }
     }

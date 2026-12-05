@@ -46,7 +46,7 @@ import { splitGauge, ringGauge, STATUS } from '../lib/charts.js';
 import { takeFocus, revealFocus } from '../core/focus.js';
 import { visibleShards, loadPercent, coresByNode, queueSizes,
          unassignedByReason, allocationSetting, ALLOCATION_VALUES, ALLOCATION_MEANING,
-         diskUse, danglingAnswer, danglingProblem } from '../core/nodes-shards.js';
+         diskRing, danglingAnswer, danglingProblem, tickDelay } from '../core/nodes-shards.js';
 import { nodeRates, pressureState, recordReading, readingCount, PERPETUAL } from '../core/node-rates.js';
 import { explainInWords, explainBody } from '../core/shard-fixes.js';
 import { withFreshReads } from '../core/es.js';
@@ -247,6 +247,30 @@ export function render(el) {
   draw();
   refresh();
   startTimers();
+  // Opened on a reading older than the interval (the background poll's, minutes old): read now,
+  // not at the first tick. With no reading at all, refresh() has just asked for one.
+  const c = pick();
+  const at = figuresAt(c);
+  const d = c ? state.data.get(c.id) : null;
+  if (arriving && c && d && !d.healthUnknown && state.mode !== 'snapshot' && at > 0 && Date.now() - at > (every || REFRESH_DEFAULT) * 1000) openRead();
+}
+/**
+ * The health and nodes on opening (what "read N s ago" is about), not the whole ↻: refresh() has
+ * just asked the page's own reads, and the rate readings keep their own first/second pair
+ * (firstRates) — a third reading now would land within a second of the first and leave the
+ * Query pressure card measuring until the first tick.
+ */
+async function openRead() {
+  if (refreshing) return;
+  refreshing = true;
+  paintAge();
+  try { await refreshAll({ force: true, selected: true }); }
+  catch (_) { /* the age on screen stays the true one */ }
+  finally {
+    refreshing = false;
+    // The tick was set from the old reading: set it again from this one, past the core's gap.
+    if (onScreen()) { paintAge(); draw(); schedule(); }
+  }
 }
 export function onData() {
   if (!onScreen()) return;
@@ -329,8 +353,9 @@ function stopTimers() {
 }
 function schedule() {
   if (tickTimer) clearTimeout(tickTimer);
-  tickTimer = setTimeout(tick, (every || REFRESH_DEFAULT) * 1000);
+  tickTimer = setTimeout(tick, tickDelay((every || REFRESH_DEFAULT) * 1000, figuresAt(pick())));
 }
+
 async function tick() {
   tickTimer = null;
   if (!onScreen()) return;
@@ -363,6 +388,8 @@ export async function refreshNow(byHand = true) {
     refreshing = false;
     paintAge();
     if (onScreen()) draw();
+    // A ↻ by hand: the next tick counts from this reading, not from the one before it.
+    if (byHand && onScreen()) schedule();
   }
 }
 
@@ -685,8 +712,8 @@ function factCard(id, title, line, lineTitle = null) {
   return h('section.card.ns-fact', { dataset: { card: id } }, h('b.ns-fact-t', title), h('span.muted.ns-fact-s', { title: lineTitle }, line));
 }
 function nodesFact(d) {
-  const n = nodeCounts(d.nodes);
-  if (!n) return factCard('nodes', 'Nodes', 'node list not read yet');
+  const n = d.nodesRead === false ? null : nodeCounts(d.nodes);
+  if (!n) return factCard('nodes', 'Nodes', d.nodesRead === false ? 'node list could not be read' : 'node list not read yet');
   return factCard('nodes', `${num(n.total)} node${n.total === 1 ? '' : 's'}`,
     [`${num(n.data)} data`, `${num(n.masterEligible)} master-eligible`, n.masterName ? `master ${n.masterName}` : 'no master', n.uptime ? `up ${n.uptime}` : 'uptime not reported'].join(' · '));
 }
@@ -777,7 +804,7 @@ const statusDot = (tone, text) => h(`span.q.${tone}.dotted`, h('i.qdot', { 'aria
 function slmCardEl(c, d) {
   const s = slmSummary(d, c, state.defaults);
   const link = h('span.ns-links', logMapButton(c), pageLink('Snapshots', 'snapshots', c, { view: 'summary' }));
-  const pillEl = pagePill(s.pill.tone, s.pill.word);
+  const pillEl = pagePill(s.pill.tone, s.pill.word, s.pill.why || null);
   let figure, detail;
   if (s.kind === 'unused') { figure = h('span.muted', 'not used'); detail = s.note || 'Logs archived by ULM'; }
   else if (s.kind === 'unknown' || s.kind === 'unread') { figure = h('span.muted', 'not known'); detail = s.kind === 'unread' ? 'policies not readable' : (s.why || 'not readable'); }
@@ -796,7 +823,7 @@ function slmCardEl(c, d) {
 function ilmCardEl(c, d, idx) {
   const s = ilmSummary(d, c, state.defaults, idx);
   const link = pageLink('Indices', 'indices', c);
-  const pillEl = pagePill(s.pill.tone, s.pill.word);
+  const pillEl = pagePill(s.pill.tone, s.pill.word, s.pill.why || null);
   if (!s.known) return smallCard('ilm', 'ILM', pillEl, link, h('span.muted', 'not known'), s.why || 'not readable');
   if (s.state === 'none') return smallCard('ilm', 'ILM', pillEl, link, statusDot('bad', 'no policy'), 'for the log indices');
   const stale = !s.stale.known ? (s.stale.policy ? 'past retention: index list not read' : 'no retention set')
@@ -812,10 +839,12 @@ function ilmCardEl(c, d, idx) {
 /** The tab strip and the one table it shows (board 2A): the rest of the height, scrolling inside. */
 function panel(c, d, all, raw, idx) {
   const nodes = d.nodes || [];
+  // A node list that was not read (or could not be) is not "0": the tab says '–'.
+  const nodesKnown = Array.isArray(d.nodes) && d.nodesRead !== false;
   const mix = shardMix(all, d);
   const tasksBody = loadBody(c);
   const counts = {
-    nodes: num(nodes.length),
+    nodes: nodesKnown ? num(nodes.length) : '–',
     // The tab counts the rows its table lists; the unassigned figure is the one split's.
     shards: Array.isArray(raw) ? `${num(all.length)}${mix.unassigned ? ` · ${num(mix.unassigned)} unassigned` : ''}` : '–',
     indices: idx ? num(idx.length) : '–',
@@ -833,7 +862,7 @@ function panel(c, d, all, raw, idx) {
       },
     }, t.label, h(`span.ns-tab-n${t.id === 'shards' && mix.unassigned ? '.bad' : ''}`, counts[t.id])))));
   // The Nodes tab's body is the place a link to the nodes lands (data-focus="nodes"), drawn or not yet.
-  const body = tab === 'nodes' ? (nodes.length ? nodesBody(c, d) : focusable(h('div.ns-nodes', empty(d.nodes ? 'The cluster did not return a node list.' : 'The node list has not been read yet')), 'nodes'))
+  const body = tab === 'nodes' ? (nodesKnown && nodes.length ? nodesBody(c, d) : focusable(h('div.ns-nodes', empty(d.nodesRead === false ? 'The node list could not be read: the cluster did not answer _cat/nodes.' : d.nodes ? 'The cluster did not return a node list.' : 'The node list has not been read yet')), 'nodes'))
     : tab === 'shards' ? shardsCard(c, d, all, raw)
     : tab === 'indices' ? indicesBody(c, idx)
     : tasksBody ? tasksBody.node : empty('No tasks, thread pools or pending cluster tasks were reported.', { detail: loading.has(c.id) ? 'Loading…' : null });
@@ -1270,16 +1299,6 @@ function pressureCard(c) {
 }
 
 
-/** The node whose disk is fullest (_cat/allocation disk.percent), or null when no node reported one. */
-function fullestNode(rows) {
-  let best = null;
-  for (const r of rows || []) {
-    const p = r && r['disk.percent'] !== '' && r['disk.percent'] !== null && r['disk.percent'] !== undefined ? Number(r['disk.percent']) : NaN;
-    if (Number.isFinite(p) && (!best || p > best.percent)) best = { name: r.node, percent: p };
-  }
-  return best;
-}
-
 /* ------------------------------- disk and dangling ------------------------------- */
 
 /**
@@ -1289,23 +1308,22 @@ function fullestNode(rows) {
  */
 function diskCard(c, d) {
   const io = diskInfo.get(c.id) || null;
-  const u = diskUse(d.disk && d.disk.nodes);
+  // The ring and the fullest node: core/nodes-shards.js diskRing, the one definition the Clusters hover view draws too.
+  const { u, known, drawn: ringDrawn, inUse, fullest } = diskRing(d.disk && d.disk.nodes);
   const share = (v) => (u.total && v !== null ? sharePct(v, u.total, 1, ' ') : '');
-  const known = u.total && u.used !== null && u.free !== null;
   const parts = [
     { label: 'Index data', value: u.indices, color: 'var(--chart-info)' },
     { label: 'Not index data', value: u.notIndices, color: 'var(--series-2)' },
     { label: 'Free', value: u.free, color: 'var(--surface-3)' },
   ];
-  const drawn = known && u.notIndices !== null ? parts : [];
+  const drawn = ringDrawn ? parts : [];
   // Two figures, each named (they differ): the cluster's disk (every node's data path summed, the
   // ring) and the fullest node (the Nodes tab's Disk column, highest).
-  const fullest = fullestNode(d.disk && d.disk.nodes);
   const sub = [known ? `cluster disk ${bytes(u.used)} of ${bytes(u.total)} in use` : 'cluster disk not known',
     fullest ? `fullest node ${fullest.name} ${pct(fullest.percent, 0, ' ')}` : null].filter(Boolean).join(' · ');
   return focusable(snug(card('Disk & dangling indices', sub,
     h('div.ns-disk',
-      ringGauge(drawn, { total: u.total || 0, size: 92, stroke: 16, centre: known ? sharePct(u.used, u.total) : '–',
+      ringGauge(drawn, { total: u.total || 0, size: 92, stroke: 16, centre: known ? pct(inUse, 0, '') : '–',
         label: parts.map((p) => `${p.label} ${p.value === null ? 'not known' : bytes(p.value)}`).join(', ') }),
       h('div.ns-disk-legend', ...parts.map((p) => h('div',
         h('i', { style: { background: p.color } }), h('span', p.label),

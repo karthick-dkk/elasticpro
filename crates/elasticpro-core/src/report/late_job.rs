@@ -179,6 +179,10 @@ pub struct Kept {
     #[serde(default)]
     pub clusters_partly: u64,
     pub devices_late: u64,
+    /// Devices measured in the period (0.3.107; `None` in an entry kept before): 0 is "nothing
+    /// measured" (`late::nothing_measured`), never "0 devices late".
+    #[serde(default)]
+    pub devices_measured: Option<u64>,
     pub rows: u64,
     pub file: String,
     pub bytes: u64,
@@ -313,7 +317,7 @@ fn parse_file_name(file: &str) -> Option<Kept> {
         label: match kind { Which::Datewise => late::dmy(period), Which::Weekly => late::week_label(period) },
         built_at, by: "not known (list rebuilt from the file)".into(), scheduled: false,
         // Not known: only a person who sees every cluster may download it.
-        clusters: vec![REBUILT_CLUSTERS.into()], clusters_measured: 0, clusters_partly: 0, devices_late: 0, rows: 0,
+        clusters: vec![REBUILT_CLUSTERS.into()], clusters_measured: 0, clusters_partly: 0, devices_late: 0, devices_measured: None, rows: 0,
         file: file.to_string(), bytes: 0, mail: None, partial, until: None, late: false, rebuilt: true, levels: String::new(),
     })
 }
@@ -589,8 +593,11 @@ fn trend_row(st: &Store, c: &LdCluster, now: i64, budget: &mut Budget) -> (Value
     // The graph's default clusters are the highest on the last day with data (early in the day,
     // before today's first run, that is yesterday — never an empty graph for want of today).
     let rank = today_c.and_then(|c| c.pct()).or_else(|| days.iter().rev().find_map(|p| *p));
+    // Today's devices: null both when not read yet (coverage null: pending) and when there is no
+    // reading today (coverage "not_measured": not measured) — never 0.
+    let devices = today_c.filter(|_| cov != Some(late::Coverage::NotMeasured)).map(|c| c.measured);
     (json!({
-        "id": c.id, "name": c.name, "devices": today_c.map(|c| c.measured), "coverage": cov, "runs": runs_today,
+        "id": c.id, "name": c.name, "devices": devices, "coverage": cov, "runs": runs_today,
         "h2": opt_json(window(2)), "h6": opt_json(window(6)), "h12": opt_json(window(12)),
         "today": opt_json(today_c), "yesterday": opt_json(yday_c), "week": opt_json(week), "lastWeek": opt_json(last_week),
         "trend": late::trend_word(&days), "days": days.iter().map(|p| p.map(|p| (p * 10.0).round() / 10.0)).collect::<Vec<_>>(),
@@ -677,9 +684,11 @@ pub(crate) fn trend(st: &Store, list: &[LdCluster], now: i64, step: Step, days: 
         let fields: Vec<&str> = c.event_fields.iter().map(String::as_str).collect();
         let mut top: Vec<late::Row> = d.late.iter().map(|a| late::Row::of(today, &c.id, &c.name, a, &c.levels, &fields)).collect();
         top.sort_by(|a, b| b.delay_min.partial_cmp(&a.delay_min).unwrap_or(std::cmp::Ordering::Equal));
-        let n = top.len();
+        // Devices, as the tiles count them (`late::tiles_of`): a device late in two log types is one.
+        let n = late::tiles_of(&top).devices_late;
+        let rows = top.len();
         top.truncate(50);
-        json!({ "id": c.id, "name": c.name, "row": row, "topToday": top, "lateToday": n })
+        json!({ "id": c.id, "name": c.name, "row": row, "topToday": top, "lateToday": n, "lateRowsToday": rows })
     });
     let levels: Vec<(&str, Levels)> = list.iter().map(|c| (c.name.as_str(), c.levels)).collect();
     json!({
@@ -728,6 +737,7 @@ fn scope_text(why: &str, list: &[LdCluster]) -> String {
 struct Figures {
     label: String,
     devices_late: u64,
+    devices_measured: u64,
     rows: u64,
     clusters_measured: u64,
     clusters_partly: u64,
@@ -735,10 +745,24 @@ struct Figures {
 }
 
 impl Figures {
-    /// No cluster had a reading: "devices late" is not known, never 0.
-    fn none_measured(&self) -> bool {
-        self.clusters_measured + self.clusters_partly == 0
+    fn of(label: &str, t: &late::Tiles, rows: usize, levels: &str) -> Figures {
+        Figures { label: label.to_string(), devices_late: t.devices_late, devices_measured: t.devices_measured, rows: rows as u64,
+                  clusters_measured: t.clusters_measured, clusters_partly: t.clusters_partly, levels: levels.to_string() }
     }
+    /// Nothing measured (`late::nothing_measured`): "devices late" is not known, never 0.
+    fn none_measured(&self) -> bool {
+        late::nothing_measured(self.clusters_measured, self.clusters_partly, Some(self.devices_measured))
+    }
+}
+
+/// A kept entry's "nothing measured", by the one definition (`late::nothing_measured`).
+fn kept_none_measured(k: &Kept) -> bool {
+    late::nothing_measured(k.clusters_measured, k.clusters_partly, k.devices_measured)
+}
+
+/// "nothing measured", or "N devices late": the job's note and the mail's subject.
+fn late_headline(none: bool, devices_late: u64) -> String {
+    if none { "nothing measured".to_string() } else { format!("{devices_late} devices late") }
 }
 
 /// What the schedule's job says when a mail is off, failed or sent.
@@ -785,18 +809,12 @@ impl Core {
                 Which::Datewise => {
                     let r = assemble_day(&st, &list, armed, period, now);
                     let bytes = late_xlsx::datewise(&r, &b)?;
-                    Ok((bytes, Figures {
-                        label: r.date.clone(), devices_late: r.tiles.devices_late, rows: r.rows.len() as u64, clusters_measured: r.tiles.clusters_measured,
-                        clusters_partly: r.tiles.clusters_partly, levels: r.levels_text.clone(),
-                    }))
+                    Ok((bytes, Figures::of(&r.date, &r.tiles, r.rows.len(), &r.levels_text)))
                 }
                 Which::Weekly => {
                     let r = assemble_week(&st, &list, armed, period, now);
                     let bytes = late_xlsx::weekly(&r, &b)?;
-                    Ok((bytes, Figures {
-                        label: r.label.clone(), devices_late: r.tiles.devices_late, rows: r.by_day.len() as u64, clusters_measured: r.tiles.clusters_measured,
-                        clusters_partly: r.tiles.clusters_partly, levels: r.levels_text.clone(),
-                    }))
+                    Ok((bytes, Figures::of(&r.label, &r.tiles, r.by_day.len(), &r.levels_text)))
                 }
             }
         }).await.map_err(|e| format!("the build stopped: {e}"))?
@@ -843,7 +861,7 @@ impl Core {
             id, kind: which, period: period.format("%Y-%m-%d").to_string(), label: fig.label.clone(),
             built_at: now, by: by.to_string(), scheduled, clusters: ids,
             clusters_measured: fig.clusters_measured, clusters_partly: fig.clusters_partly, devices_late: fig.devices_late,
-            rows: fig.rows, file: file.clone(), bytes: bytes.len() as u64, mail, partial: until.is_some(), until, late: late_build, rebuilt: false,
+            devices_measured: Some(fig.devices_measured), rows: fig.rows, file: file.clone(), bytes: bytes.len() as u64, mail, partial: until.is_some(), until, late: late_build, rebuilt: false,
             levels: fig.levels.clone(),
         };
         let k = kept.clone();
@@ -880,6 +898,11 @@ impl Core {
     async fn ldr_send(&self, id: &str, now: i64) -> Option<(Kept, MailState)> {
         let data = self.data_dir()?.to_path_buf();
         let waits = crate::delay_sink::cluster_retry_waits_ms().to_vec();
+        // The mailed schedule as it is now: switched off (or its recipients taken away) since the
+        // build, a pending or failed mail is not sent — it is off, said why.
+        let (sched, _) = self.report_schedule_effective(ReportKind::LogDelay);
+        let off = if !sched.enabled { Some("the log delay report's mailed schedule was switched off since (Reports › Exports & schedules)") }
+                  else if sched.recipients() == 0 { Some("the log delay report has no recipients now (Reports › Exports & schedules)") } else { None };
         // Claim the try: due, and marked sending in the list first.
         let claim = with_index(&data, |i| {
             let k = i.kept.iter_mut().find(|k| k.id == id)?;
@@ -892,29 +915,56 @@ impl Core {
             if !due {
                 return None;
             }
+            if let Some(why) = off {
+                m.status = MailStatus::Off;
+                m.next_at = None;
+                m.error = Some(why.to_string());
+                return Some((k.clone(), None));
+            }
             m.status = MailStatus::Sending;
             m.attempts += 1;
             m.at = Some(now);
             m.next_at = None;
             let attempts = m.attempts;
-            Some((k.clone(), attempts))
+            Some((k.clone(), Some(attempts)))
         }).ok().flatten()?;
         let (k, attempt) = claim;
+        let Some(attempt) = attempt else {
+            let m = k.mail.clone()?;
+            return Some((k, m));
+        };
         let marks = dir_of(&data).join("mail");
         let _ = std::fs::create_dir_all(&marks);
         // Keyed by the report and period, not the build: two builds of one period never mail twice.
-        if std::fs::OpenOptions::new().write(true).create_new(true).open(marks.join(format!("{}-{}.{attempt}", k.kind.key(), k.period))).is_err() {
-            return None;
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(marks.join(format!("{}-{}.{attempt}", k.kind.key(), k.period))) {
+            Ok(_) => {}
+            // Another process has this try.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return None,
+            // The marker could not be written (a disk that refuses): nothing was sent — the try is
+            // given back, pending, never left "sending" to be called "may have gone" later.
+            Err(e) => {
+                let why = format!("the send-once marker could not be written ({e}): not sent, tried again next minute");
+                tracing::warn!(report = %k.id, error = %why, "log delay reports: mail not tried");
+                let _ = with_index(&data, |i| {
+                    if let Some(m) = i.kept.iter_mut().find(|x| x.id == id).and_then(|x| x.mail.as_mut()).filter(|m| m.status == MailStatus::Sending && m.attempts == attempt) {
+                        m.status = MailStatus::Pending;
+                        m.attempts -= 1;
+                        m.at = None;
+                        m.error = Some(why.clone());
+                    }
+                });
+                return None;
+            }
         }
         let which = k.kind;
         let period = NaiveDate::parse_from_str(&k.period, "%Y-%m-%d").unwrap_or_default();
         let result = match std::fs::read(dir_of(&data).join(&k.file)) {
-            Err(e) => Err(format!("the kept file could not be read: {e}")),
+            Err(e) => Err(super::mail::MailFailure { why: format!("the kept file could not be read: {e}"), may_have_gone: false }),
             Ok(bytes) => {
                 let (subject, text) = self.ldr_mail_text(&k);
-                self.report_mail_parts(ReportKind::LogDelay, super::SCHEDULE_BY, &subject, &text, None,
-                                       vec![(name_for(which, period, k.until), xlsx::MIME.to_string(), bytes)],
-                                       Some(&format!("{WHERE_KEPT} (kept {KEEP_DAYS} days)"))).await
+                self.report_mail_parts_why(ReportKind::LogDelay, super::SCHEDULE_BY, &subject, &text, None,
+                                           vec![(name_for(which, period, k.until), xlsx::MIME.to_string(), bytes)],
+                                           Some(&format!("{WHERE_KEPT} (kept {KEEP_DAYS} days)"))).await
             }
         };
         let after = with_index(&data, |i| {
@@ -927,9 +977,11 @@ impl Core {
                 }
                 Err(e) => {
                     m.status = MailStatus::Failed;
-                    m.error = Some(e.clone());
-                    // The waits after the first try, the second, …; after the last, no more.
-                    m.next_at = waits.get(m.attempts as usize - 1).map(|w| now + w);
+                    m.error = Some(e.why.clone());
+                    // No answer to the send: it may have gone, so it is not sent again (as a try
+                    // cut off by a stop, `ldr_mail_due`) — nobody gets it twice.
+                    // Else the waits after the first try, the second, …; after the last, no more.
+                    m.next_at = if e.may_have_gone { None } else { waits.get(m.attempts as usize - 1).map(|w| now + w) };
                 }
             }
             Some(m.clone())
@@ -937,11 +989,11 @@ impl Core {
         Some((k, after))
     }
 
-    /// The scheduled mail's subject and text. No cluster measured: said so, never "0 devices late".
+    /// The scheduled mail's subject and text. Nothing measured: said so, never "0 devices late".
     fn ldr_mail_text(&self, k: &Kept) -> (String, String) {
         let what = k.kind.what();
-        let none = k.clusters_measured + k.clusters_partly == 0;
-        let headline = if none { "no cluster measured".to_string() } else { format!("{} devices late", k.devices_late) };
+        let none = kept_none_measured(k);
+        let headline = late_headline(none, k.devices_late);
         let subject = format!("ElasticPro log delay · {what} · {} · {headline}", k.label);
         let late = if k.late {
             format!("\nBuilt late, at {} IST (its time was {} IST): the server was not running then.\n", hhmm(k.built_at),
@@ -949,9 +1001,12 @@ impl Core {
         } else {
             String::new()
         };
-        let figures = if none {
+        let figures = if none && k.clusters_measured + k.clusters_partly == 0 {
             format!("No cluster was measured in this period ({} in the report): how many devices were late is not known — the workbook's \
                      Not measured list says why for each.", k.clusters.len())
+        } else if none {
+            format!("Nothing was measured in this period: the clusters read ({} of {}) measured no device, so how many devices were late \
+                     is not known — not 0.", k.clusters_measured + k.clusters_partly, k.clusters.len())
         } else {
             format!("Devices late: {} (one row per device and log type: {} rows).\nClusters measured: {} of {}, partly measured: {} \
                      (the workbook lists the rest and why).", k.devices_late, k.rows, k.clusters_measured, k.clusters.len(), k.clusters_partly)
@@ -1039,7 +1094,7 @@ impl Core {
         let older = (too_old > 0).then(|| format!("{too_old} older period(s) missed more than {CATCH_UP_DAYS} days ago are not built by the schedule: build them with + Generate new report"));
         match self.ldr_make(which, period, super::SCHEDULE_BY, true, now).await {
             Ok((k, fig)) => {
-                let measured = if fig.none_measured() { "no cluster measured".to_string() } else { format!("{} devices late", fig.devices_late) };
+                let measured = late_headline(fig.none_measured(), fig.devices_late);
                 let late_words = if k.late { " · built late" } else { "" };
                 let mut note = format!("{} · {measured}{late_words}", k.label);
                 // The mail now; a failure is the run's (the file is kept, the mail tried again later).
@@ -1106,8 +1161,11 @@ impl Core {
             match self.ldr_send(&id, now).await {
                 Some((k, m)) => {
                     let note = Some(format!("{} · the mail again · {}", k.label, mail_words(&m)));
-                    run.end(if m.status == MailStatus::Sent { Outcome::completed(None).with_note(note) }
-                            else { Outcome::failed(mail_words(&m), None).with_note(note) });
+                    run.end(match m.status {
+                        MailStatus::Sent => Outcome::completed(None).with_note(note),
+                        MailStatus::Off => Outcome::skipped(mail_words(&m)).with_note(note),
+                        _ => Outcome::failed(mail_words(&m), None).with_note(note),
+                    });
                 }
                 None => run.end(Outcome::skipped("the mail was not due, or another process has it")),
             }
@@ -1269,7 +1327,7 @@ impl Core {
                     v["untilText"] = json!(k.until.map(hhmm));
                     if k.rebuilt {
                         // Not known from a file's name: never shown as 0.
-                        for f in ["clusters", "clustersMeasured", "clustersPartly", "devicesLate", "rows"] {
+                        for f in ["clusters", "clustersMeasured", "clustersPartly", "devicesLate", "devicesMeasured", "rows"] {
                             v[f] = Value::Null;
                         }
                     }
@@ -1365,8 +1423,30 @@ mod tests {
 
     fn kept(id: &str, at: i64, file: &str) -> Kept {
         Kept { id: id.into(), kind: Which::Datewise, period: "2026-12-03".into(), label: "03-12-2026".into(), built_at: at, by: "ann".into(),
-               scheduled: false, clusters: vec!["a".into()], clusters_measured: 1, clusters_partly: 0, devices_late: 2, rows: 2, file: file.into(), bytes: 3,
-               mail: None, partial: false, until: None, late: false, rebuilt: false, levels: String::new() }
+               scheduled: false, clusters: vec!["a".into()], clusters_measured: 1, clusters_partly: 0, devices_late: 2, devices_measured: Some(9), rows: 2,
+               file: file.into(), bytes: 3, mail: None, partial: false, until: None, late: false, rebuilt: false, levels: String::new() }
+    }
+
+    /// 0.3.107: an index kept by 0.3.106 (no devicesMeasured) still reads — an unreadable one
+    /// stops every build and mail — and its entries are judged by their clusters only; one whose
+    /// readings measured no device is nothing measured, never "0 devices late".
+    #[test]
+    fn an_older_index_still_reads_and_nothing_measured_is_one_definition() {
+        let d = tmp();
+        std::fs::create_dir_all(dir_of(&d)).unwrap();
+        let old = r#"{"kept":[{"id":"1","kind":"datewise","period":"2026-12-03","label":"03-12-2026","builtAt":5,"by":"(schedule)","scheduled":true,
+            "clusters":["a"],"clustersMeasured":1,"clustersPartly":0,"devicesLate":0,"rows":0,"file":"1-x.xlsx","bytes":3,
+            "mail":{"status":"failed","attempts":1,"nextAt":null,"at":5,"to":1,"error":"x"}}],"last":{"datewise":"2026-12-03"},"failing":{}}"#;
+        std::fs::write(dir_of(&d).join(INDEX), old).unwrap();
+        let i = read_index(&d).expect("a 0.3.106 index reads");
+        assert_eq!(i.kept[0].devices_measured, None);
+        assert!(!kept_none_measured(&i.kept[0]), "measured clusters, devices not recorded: the figure stands");
+        let mut k = kept("2", 5, "2-y.xlsx");
+        k.devices_measured = Some(0);
+        assert!(kept_none_measured(&k));
+        assert_eq!(late_headline(true, 0), "nothing measured");
+        k.clusters_measured = 0;
+        assert!(kept_none_measured(&k));
     }
 
     #[test]

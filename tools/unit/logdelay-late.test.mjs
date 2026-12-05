@@ -42,7 +42,8 @@ test('the calendar: Monday first, the last 90 days pickable, a dot on built days
 
 test('a percentage nothing was measured for is "no data", never 0 %', () => {
   assert.equal(L.pctText({ late: 0, measured: 0, pct: null }), 'no data');
-  assert.equal(L.pctText(null), 'no data');
+  assert.equal(L.pctText(null), 'still being read', 'a count not read yet is not "no data"');
+  assert.equal(L.pctText(undefined), 'still being read');
   assert.equal(L.pctText({ late: 0, measured: 12, pct: 0 }), '0.0 %');
   assert.equal(L.ofText({ late: 3, measured: 40, pct: 7.5 }), '3 of 40');
   assert.equal(L.minutesText(330.0594), '330.059', 'raw minutes, three places');
@@ -102,8 +103,21 @@ test('a mail is said as it stands; no cluster measured is not known, never 0', (
   assert.match(L.mailText({ status: 'failed', attempts: 1, error: 'refused', nextAt: Date.parse('2026-12-04T19:35:00Z') }), /try 1\): refused — tried again at 01:05 IST/);
   assert.equal(L.mailText({ status: 'failed', attempts: 4, error: 'refused', nextAt: null }), 'mail failed: refused');
   assert.match(L.mailText({ status: 'off', error: 'no recipients' }), /^not mailed: no recipients/);
-  assert.equal(L.noneMeasured({ clustersMeasured: 0, clustersPartly: 0, clusters: 2 }), true);
-  assert.equal(L.noneMeasured({ clustersMeasured: 0, clustersPartly: 1, clusters: 2 }), false, 'partly measured: its late devices are known');
+  assert.equal(L.noneMeasured({ clustersMeasured: 0, clustersPartly: 0, clusters: 2, nothingMeasured: true }), true);
+  assert.equal(L.noneMeasured({ clustersMeasured: 0, clustersPartly: 1, clusters: 2, nothingMeasured: false }), false, 'partly measured: its late devices are known');
+  assert.equal(L.noneMeasured({ clustersMeasured: 2, clustersPartly: 0, clusters: 2, devicesMeasured: 0, nothingMeasured: true }), true, 'clusters read, no device measured: not known');
+  assert.equal(L.noneMeasured({ clustersMeasured: 2, clusters: 2 }), true, 'the core’s flag missing: not taken as measured');
+  assert.equal(L.noneMeasured(null), true);
   assert.equal(L.clustersText({ clustersMeasured: 3, clustersPartly: 1, clusters: 5 }), '3 of 5 clusters measured, 1 partly');
   assert.equal(L.soFarText('14:05'), 'so far, until 14:05 IST — not final');
+});
+
+test('a graph of devices steps in whole devices; a lone day with data is a dot, not invisible', () => {
+  assert.equal(L.countMax(0), 4);
+  assert.equal(L.countMax(5), 8, 'four whole steps of 2');
+  assert.equal(L.countMax(13), 16);
+  for (const m of [3, 5, 9, 13, 22]) assert.ok(Number.isInteger(L.countMax(m) / 4), `${m}: every tick a whole number`);
+  assert.deepEqual(L.loneIndexes([null, 3, null, 1, 2, null, 5]), [1, 6], 'no known neighbour on either side');
+  assert.deepEqual(L.loneIndexes([4]), [0]);
+  assert.deepEqual(L.loneIndexes([1, 2]), []);
 });

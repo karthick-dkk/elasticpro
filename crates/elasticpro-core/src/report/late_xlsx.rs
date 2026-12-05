@@ -21,7 +21,12 @@ document with each measurement. — = the device's logs carry no such field.";
 pub const FIELDS_BEFORE_TEXT: &str = "Readings stored before ElasticPro 0.3.106 did not read company, branch, device_ip, device and device_status: \
 on those rows — means not collected, not absent from the logs.";
 pub const SOURCE_TEXT: &str = "ElasticPro's stored measurements (kept 90 days). Building this report asks no cluster.";
-pub const COVERAGE_TEXT: &str = "Measured: readings that day and fewer than 20 % of its scheduled tries failed. Partly measured: readings, \
+/// What a figure of a period with nothing measured is (`late::nothing_measured`): said, never 0.
+pub const NOTHING_MEASURED_TEXT: &str = "Nothing was measured (no cluster gave a reading, or no reading measured a device): \
+how many devices were late is not known — not 0.";
+/// A cell whose period had nothing measured.
+pub const NOT_MEASURED: &str = "not measured";
+pub const COVERAGE_TEXT: &str ="Measured: readings that day and fewer than 20 % of its scheduled tries failed. Partly measured: readings, \
 but 20 % or more of the tries failed — its late devices are listed, its count may be short. Not measured: no reading — unknown, never on time.";
 
 fn text(v: &Option<String>) -> Cell {
@@ -147,9 +152,13 @@ pub fn datewise(r: &DayReport, b: &Built<'_>) -> Result<Vec<u8>, String> {
         ("Not measured".into(), format!("{} Their devices are not in this report and are not counted as on time. Also listed below the table.", not_measured_text(&r.not_measured))),
         ("Partly measured".into(), partly_text(&r.partly)),
         ("Measured, partly, not".into(), COVERAGE_TEXT.into()),
-        ("Rows".into(), format!("Devices late that day: one row per device and log type, longest delay first. {} rows; {} devices late of {} measured \
+        ("Rows".into(), if r.tiles.nothing_measured {
+            format!("Devices late that day: one row per device and log type, longest delay first. {} rows. {NOTHING_MEASURED_TEXT}", r.rows.len())
+        } else {
+            format!("Devices late that day: one row per device and log type, longest delay first. {} rows; {} devices late of {} measured \
 (Delay {}, Critical {}). A device late in two log types is one device; its level is its higher one.",
-            r.rows.len(), r.tiles.devices_late, r.tiles.devices_measured, r.tiles.delay, r.tiles.critical)),
+                r.rows.len(), r.tiles.devices_late, r.tiles.devices_measured, r.tiles.delay, r.tiles.critical)
+        }),
         ("Levels".into(), r.levels_text.clone()),
         ("delay_min".into(), DELAY_MIN_TEXT.into()),
         ("event_created".into(), EVENT_TEXT.into()),
@@ -185,7 +194,9 @@ pub fn weekly(w: &WeekReport, b: &Built<'_>) -> Result<Vec<u8>, String> {
     let mut day_by_day = vec![header(&["Date (IST)", "devices late", "Delay", "Critical", "clusters measured", "clusters partly measured", "clusters not measured"])];
     for d in &w.days {
         let named = |l: &[String]| if l.is_empty() { "0".to_string() } else { format!("{} ({})", l.len(), l.join(", ")) };
-        day_by_day.push(vec![date_cell(&d.day), Cell::Int(d.devices_late as f64), Cell::Int(d.delay as f64), Cell::Int(d.critical as f64),
+        // A day with nothing measured: its counts are not known, never 0.
+        let count = |n: u64| if d.nothing_measured { Cell::text(NOT_MEASURED) } else { Cell::Int(n as f64) };
+        day_by_day.push(vec![date_cell(&d.day), count(d.devices_late), count(d.delay), count(d.critical),
                              Cell::Int(d.clusters_measured as f64), Cell::text(named(&d.partly)), Cell::text(named(&d.not_measured))]);
     }
     let thu = late::parse_day(&w.week);
@@ -203,8 +214,10 @@ pub fn weekly(w: &WeekReport, b: &Built<'_>) -> Result<Vec<u8>, String> {
         ("Measured, partly, not".into(), COVERAGE_TEXT.into()),
         ("By day".into(), format!("The owner's 11 columns for every day of the week: one row per device, log type and day it was late, by day then longest delay first. {} rows.", w.by_day.len())),
         ("By device".into(), format!("One row per device and log type late at least once in the week: days late, the average delay_min over the week's late readings, \
-its highest day and when. {} rows. {} devices late of {} measured in the week.", w.by_device.len(), w.tiles.devices_late, w.tiles.devices_measured)),
-        ("Day by day".into(), "Late devices per day by level, and the clusters partly measured or with no reading that day (unknown for them, not on time).".into()),
+its highest day and when. {} rows. {}", w.by_device.len(),
+            if w.tiles.nothing_measured { NOTHING_MEASURED_TEXT.to_string() } else { format!("{} devices late of {} measured in the week.", w.tiles.devices_late, w.tiles.devices_measured) })),
+        ("Day by day".into(), format!("Late devices per day by level, and the clusters partly measured or with no reading that day (unknown for them, not on time). \
+A day with nothing measured reads \"{NOT_MEASURED}\": its counts are not known, not 0.")),
         ("Levels".into(), w.levels_text.clone()),
         ("delay_min".into(), DELAY_MIN_TEXT.into()),
         ("event_created".into(), EVENT_TEXT.into()),
@@ -250,9 +263,18 @@ pub fn trend(answer: &Value, b: &Built<'_>) -> Result<Vec<u8>, String> {
     }
     let mut table = vec![header(&["Cluster", "Devices (today)", "Last 2 h %", "Last 6 h %", "Last 12 h %", "Today %", "This week %", "Trend (8 days)"])];
     for c in answer["table"].as_array().cloned().unwrap_or_default() {
-        let pct = |k: &str| match c[k]["pct"].as_f64() { Some(p) => Cell::Styled(p, Fmt::OneDec), None => Cell::text("no data") };
-        // Today's devices not read yet within the answer's time: pending, never 0.
-        let devices = c["devices"].as_f64().map(Cell::Int).unwrap_or_else(|| Cell::text("pending"));
+        // null: not read yet within the answer's time (pending); a count with no pct: nothing measured.
+        let pct = |k: &str| match (&c[k], c[k]["pct"].as_f64()) {
+            (Value::Null, _) => Cell::text("still being read"),
+            (_, Some(p)) => Cell::Styled(p, Fmt::OneDec),
+            (_, None) => Cell::text("no data"),
+        };
+        // Today's devices: not measured today (no reading) is said so; not read yet is pending — never 0.
+        let devices = match c["devices"].as_f64() {
+            Some(n) => Cell::Int(n),
+            None if c["coverage"] == "not_measured" => Cell::text(NOT_MEASURED),
+            None => Cell::text("pending"),
+        };
         let name = c["name"].as_str().unwrap_or("");
         let name = if c["coverage"] == "partly" { format!("{name} (partly measured today: {})", c["runs"].as_str().unwrap_or("some tries failed")) } else { name.to_string() };
         table.push(vec![Cell::text(name), devices, pct("h2"), pct("h6"), pct("h12"),
@@ -265,7 +287,8 @@ pub fn trend(answer: &Value, b: &Built<'_>) -> Result<Vec<u8>, String> {
         ("Clusters".into(), b.scope.clone()),
         ("delay %".into(), "Devices late (a late reading in the window, as in the date-wise report: corrected minutes at or over the cluster's delay line; \
 raw minutes only for a device in another zone) ÷ devices measured in that window. \"no data\" = nothing was measured in the window — never 0 %. \
-\"still being read\" and \"pending\" = not read yet within the time the answer may take: export again shortly.".into()),
+\"still being read\" and \"pending\" = not read yet within the time the answer may take: export again shortly. \
+Devices (today) \"not measured\" = the cluster has no reading today.".into()),
         ("Levels".into(), answer["levelsText"].as_str().unwrap_or("each cluster's own levels (Settings › Log delay)").to_string()),
         ("Trend".into(), "The last 4 days' average delay % against the 4 days before: half a point or more up is rising, down is falling, else steady; — with fewer than two known days in either half.".into()),
         ("Source".into(), SOURCE_TEXT.into()),
@@ -336,6 +359,19 @@ mod tests {
         assert!(about.iter().any(|l| l.starts_with("Clusters") && l.contains("1 of 2 measured") && l.contains("The log delay report's clusters")), "{about:?}");
         assert!(about.iter().any(|l| l.starts_with("Levels") && l.contains("Delay from 30 min, Critical over 60 min")), "{about:?}");
         assert!(about.iter().any(|l| l.starts_with("Day") && l.contains("00:00 – 24:00 IST")));
+        assert!(about.iter().any(|l| l.starts_with("Levels") && l.contains("by the levels in force then")), "{about:?}");
+    }
+
+    /// 0.3.107: a day nobody measured says so in About, never "0 devices late of 0 measured".
+    #[test]
+    fn a_day_with_nothing_measured_is_not_zero_late_in_about() {
+        let day = late::parse_day("2026-12-03").unwrap();
+        let empty = DayDigest::default();
+        let facts = DayFacts { tries: 3, failed: 3, last_error: Some("refused".into()), ..DayFacts::default() };
+        let r = late::day_report(day, &[ClusterDay { id: "edge", name: "edge", levels: Levels::default(), digest: &empty, facts, event_fields: &[] }]);
+        let book = open(&datewise(&r, &built(false, "Every cluster: edge.", None)).unwrap());
+        let rows = book[1].1.iter().map(|r| r.join(" | ")).find(|l| l.starts_with("Rows")).unwrap();
+        assert!(rows.contains("not known") && !rows.contains("0 devices late"), "{rows}");
     }
 
     #[test]
@@ -369,6 +405,9 @@ mod tests {
         assert_eq!(book[1].1[1][10], "142.604", "highest day");
         assert_eq!(book[2].1.len(), 8, "seven days and the header");
         assert!(book[2].1[2][6].contains("Cluster-1"), "Fri: not measured, named: {:?}", book[2].1[2]);
+        // 0.3.107: a day with nothing measured is "not measured" in its counts, never 0.
+        assert_eq!(&book[2].1[2][1..4], ["not measured", "not measured", "not measured"], "{:?}", book[2].1[2]);
+        assert_eq!(&book[2].1[1][1..4], ["1", "0", "1"], "Thu: measured, one critical device");
     }
 
     /// The trend's devices not read yet are "pending", never 0.
@@ -377,10 +416,16 @@ mod tests {
         let answer = json!({ "days": 8, "levelsText": "Delay from 30 min, Critical over 60 min (every cluster in the report)",
             "series": { "step": "day", "points": [], "clusters": [] },
             "table": [{ "name": "slow", "devices": null, "h2": null, "h6": null, "h12": null, "today": null, "week": null, "trend": null },
-                      { "name": "flaky", "devices": 4, "coverage": "partly", "runs": "measured in 3 of 24 runs", "h2": null, "h6": null, "h12": null, "today": null, "week": null, "trend": null }] });
+                      { "name": "flaky", "devices": 4, "coverage": "partly", "runs": "measured in 3 of 24 runs", "h2": null, "h6": null, "h12": null, "today": null, "week": null, "trend": null },
+                      { "name": "dark", "devices": null, "coverage": "not_measured", "h2": { "late": 0, "measured": 0, "pct": null }, "h6": null, "h12": null,
+                        "today": { "late": 0, "measured": 0, "pct": null }, "week": { "late": 1, "measured": 4, "pct": 25.0 }, "trend": null }] });
         let book = open(&trend(&answer, &built(false, "Every cluster you see: slow.", None)).unwrap());
         assert_eq!(book[1].1[1][1], "pending");
+        assert_eq!(book[1].1[1][2], "still being read", "a window not read yet is not \"no data\"");
         assert_eq!(book[1].1[2][0], "flaky (partly measured today: measured in 3 of 24 runs)");
+        assert_eq!(&book[1].1[3][1..6], ["not measured", "no data", "still being read", "still being read", "no data"],
+                   "no reading today: not measured, not pending; nothing measured in a window: no data");
+        assert_eq!(book[1].1[3][6].parse::<f64>().ok(), Some(25.0));
         let about: Vec<String> = book[2].1.iter().map(|r| r.join(" ")).collect();
         assert!(about.iter().any(|l| l.contains("pending") && l.contains("not read yet")), "{about:?}");
     }

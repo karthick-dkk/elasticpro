@@ -489,6 +489,8 @@ export function buildClusterData(id, prev, raw) {
     };
   }
   out.nodes = nodes.ok ? nodes.value : [];
+  // Whether the node list was read: an empty list from a failed read is not "0 nodes".
+  out.nodesRead = !!nodes.ok;
 
   // Total disk CAPACITY, and whether it changed since the last look.
   //
@@ -1066,7 +1068,10 @@ async function refreshAllFleet({ force, selected }) {
   if (force) {
     const ids = targets.filter((c) => fleetKnows(c.id)).map((c) => c.id);
     const r = await refreshFleet({ clusterIds: ids, datasets: backgroundNames() });
-    if (r && r.ok && ids.length === 1) await fetchFleetDataset(ids[0], 'health', {});
+    // The one cluster's health, waited for as it lands (maxAgeSec 0: not the answer this page was
+    // handed a few seconds ago) — unless the core read it within its minimum gap, which it then
+    // hands back as it is. What is on screen is then the newest reading there is, its age true.
+    if (r && r.ok && ids.length === 1) await fetchFleetDataset(ids[0], 'health', { maxAgeSec: 0 });
   }
   const res = await syncFleet({ full: !fleet.seq });
   if (!res || !res.ok) {

@@ -25,6 +25,8 @@ import { layoutOf, setLocalLayout, layoutNote, canShare, shareWhy, shareLayout }
 import { layoutTable, layoutCsv, layoutSortCols } from './table.js';
 import { tableSort, sortTh } from '../lib/table-sort.js';
 import { amber, muted, tag, loading, diskBar, gbCell } from './cells.js';
+import { backupLevel } from '../core/backup-disk.js';
+import { diskLines } from '../core/alert-tuning.js';
 import { logMapButton } from '../ui/log-map.js';
 
 const TABLE = 'capacity';
@@ -219,7 +221,9 @@ function backupDiskCell(r) {
   if (r.plan.ulm) return tag('in S3', 'grey', 'Archived to S3 by ULM: nothing here measures S3');
   if (r.plan.backupCapacity === null) return amber('not measured · set backupCapacity', 'Elasticsearch cannot say how big a repository is: set backupCapacity on the cluster, e.g. "8TB"');
   const kept = repoMeasured.get(r.cluster.id);
-  if (r.plan.repoBytes !== null) return h('span', { title: `${REPO_SIZE_INFO}\n${repoMeasuredText(kept)}.` }, diskBar(r.plan.repoBytes, r.plan.backupCapacity, { what: 'Backup repository' }));
+  if (r.plan.repoBytes !== null) return h('span', { title: `${REPO_SIZE_INFO}\n${repoMeasuredText(kept)}.` }, diskBar(r.plan.repoBytes, r.plan.backupCapacity, { what: 'Backup repository',
+    // The used % coloured as Snapshots › Backup disk colours it (backupLevel, the node disk's levels).
+    level: backupLevel(r.plan.backupCapacity > 0 ? (r.plan.repoBytes / r.plan.backupCapacity) * 100 : null, diskLines(state.defaults)) }));
   const repos = (r.data && r.data.repos) || [];
   const measuring = ui.measuring.has(r.cluster.id);
   const of = ` · of ${bytes(r.plan.backupCapacity)}`;

@@ -97,6 +97,11 @@ async fn jobs_list_names_every_job_and_needs_a_user() {
     // Not armed: no time, and why — never a guessed time.
     assert_eq!(ld["state"]["nextRunAt"], Value::Null);
     assert!(ld["state"]["nextRunNote"].as_str().unwrap().contains("not armed"), "{ld}");
+    // 0.3.107: the schedule names the value in force, never the setting's name in its place.
+    let lds = ld["schedule"].as_str().unwrap();
+    assert!(lds.starts_with("every ") && lds[6..].starts_with(|ch: char| ch.is_ascii_digit()) && lds.contains(" h while armed"), "{lds}");
+    let hk = job(&list, "housekeeping")["schedule"].as_str().unwrap().to_string();
+    assert!(!hk.starts_with("every ELASTICPRO") && (hk.starts_with("off:") || hk.contains(" min (ELASTICPRO_HOUSEKEEPING_MINUTES)")), "{hk}");
     assert_eq!(job(&list, "report.run")["state"]["nextRunNote"], json!("runs when a person asks"));
     // 0.3.106: the log delay reports' fixed IST times (hosted only: not here).
     let dw = job(&list, "logdelay.report.datewise");

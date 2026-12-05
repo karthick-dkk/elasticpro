@@ -399,11 +399,25 @@ pub struct Step {
     pub step: &'static str,
     pub ok: bool,
     pub detail: String,
+    /// The send failed without the server's answer to it (no answer in time): the mail may have
+    /// gone. A scheduled mail is then not sent again — nobody gets it twice.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub may_have_gone: bool,
 }
+
+/// Why a mail failed, and whether it may have gone all the same (`Step::may_have_gone`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MailFailure {
+    pub why: String,
+    pub may_have_gone: bool,
+}
+
+/// The words a send that may have gone ends with.
+pub const MAY_HAVE_GONE: &str = "the mail may have gone (the server did not answer the send), so it is not sent again — nobody gets it twice";
 
 fn step(steps: &mut Vec<Step>, name: &'static str, r: Result<String, String>) -> bool {
     let ok = r.is_ok();
-    steps.push(Step { step: name, ok, detail: r.unwrap_or_else(|e| e) });
+    steps.push(Step { step: name, ok, detail: r.unwrap_or_else(|e| e), may_have_gone: false });
     ok
 }
 
@@ -414,7 +428,9 @@ pub async fn session(r: &Ready, mail: Option<&Outgoing>) -> Vec<Step> {
 }
 
 /// `session` with its time limit given. Out of time, the step that was under way fails —
-/// a server that never answers fails at "connect", not at "send".
+/// a server that never answers fails at "connect", not at "send". Out of time during the send,
+/// the mail may have gone (`may_have_gone`); out of time after the send was answered (the
+/// goodbye), it went and nothing failed.
 pub async fn session_within(r: &Ready, mail: Option<&Outgoing>, limit: Duration) -> Vec<Step> {
     let mut steps = vec![];
     let run = session_steps(r, mail, &mut steps);
@@ -423,10 +439,15 @@ pub async fn session_within(r: &Ready, mail: Option<&Outgoing>, limit: Duration)
             None => "connect",
             Some("connect") => "tls",
             Some("tls") => "auth",
+            // The send was answered: only the goodbye was cut off.
+            Some("send") => return steps,
             _ => "send",
         };
         let secs = limit.as_secs_f64();
-        steps.push(Step { step: under_way, ok: false, detail: format!("no answer: the session took longer than {secs} s") });
+        let gone = under_way == "send" && mail.is_some();
+        let detail = if gone { format!("no answer: the session took longer than {secs} s while sending; {MAY_HAVE_GONE}") }
+                     else { format!("no answer: the session took longer than {secs} s") };
+        steps.push(Step { step: under_way, ok: false, detail, may_have_gone: gone });
     }
     steps
 }
@@ -508,12 +529,18 @@ async fn session_steps(r: &Ready, mail: Option<&Outgoing>, steps: &mut Vec<Step>
         }
     }
     if let Some(m) = mail {
-        let res = conn.send(&m.envelope, &m.bytes).await
-            .map(|resp| format!("accepted for {} recipient(s): {}", m.recipients, resp.message().collect::<Vec<_>>().join(" ")))
-            .map_err(|e| format!("send: {e}"));
-        if !step(steps, "send", res) {
-            conn.abort().await;
-            return;
+        match conn.send(&m.envelope, &m.bytes).await {
+            Ok(resp) => {
+                step(steps, "send", Ok(format!("accepted for {} recipient(s): {}", m.recipients, resp.message().collect::<Vec<_>>().join(" "))));
+            }
+            Err(e) => {
+                // A command that got no answer in time: the server may have taken the mail.
+                let gone = e.is_timeout();
+                let detail = if gone { format!("send: {e}; {MAY_HAVE_GONE}") } else { format!("send: {e}") };
+                steps.push(Step { step: "send", ok: false, detail, may_have_gone: gone });
+                conn.abort().await;
+                return;
+            }
         }
     }
     let _ = conn.quit().await;
@@ -612,6 +639,57 @@ mod tests {
         assert_eq!(steps.len(), 1, "{steps:?}");
         assert_eq!((steps[0].step, steps[0].ok), ("connect", false), "{steps:?}");
         hold.abort();
+    }
+
+    /// A server that takes the mail's data and then says nothing (`answer_data` false), or answers
+    /// it and says nothing to the goodbye (`answer_data` true).
+    async fn silent_smtp(answer_data: bool) -> (u16, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let l = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let h = tokio::spawn(async move {
+            let Ok((s, _)) = l.accept().await else { return };
+            let (r, mut w) = s.into_split();
+            let mut lines = BufReader::new(r).lines();
+            let _ = w.write_all(b"220 fake\r\n").await;
+            let mut data = false;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let up = line.to_uppercase();
+                let say: Option<&[u8]> = if data {
+                    if line == "." { data = false; answer_data.then_some(b"250 queued\r\n".as_slice()) } else { None }
+                } else if up.starts_with("EHLO") || up.starts_with("HELO") || up.starts_with("MAIL") || up.starts_with("RCPT") {
+                    Some(b"250 ok\r\n")
+                } else if up.starts_with("DATA") {
+                    data = true;
+                    Some(b"354 go on\r\n")
+                } else {
+                    None // QUIT and anything else: no answer
+                };
+                if let Some(b) = say {
+                    let _ = w.write_all(b).await;
+                }
+            }
+        });
+        (port, h)
+    }
+
+    /// 0.3.107: out of time while the mail is being sent, it may have gone (never sent again);
+    /// out of time at the goodbye after the send was answered, it went — nothing failed.
+    #[tokio::test]
+    async fn a_send_without_an_answer_may_have_gone_and_a_lost_goodbye_is_sent() {
+        let mail = message("ep@x.org", &["a@x.org".into()], &[], &[], "s", "b", None).unwrap();
+        let (port, h) = silent_smtp(false).await;
+        let r = Ready { host: "127.0.0.1".into(), port, security: Security::None, credentials: None, from: "ep@x.org".into() };
+        let steps = session_within(&r, Some(&mail), Duration::from_millis(800)).await;
+        let last = steps.last().unwrap();
+        assert_eq!((last.step, last.ok, last.may_have_gone), ("send", false, true), "{steps:?}");
+        assert!(last.detail.contains("may have gone"), "{steps:?}");
+        h.abort();
+        let (port, h) = silent_smtp(true).await;
+        let r = Ready { port, ..r };
+        let steps = session_within(&r, Some(&mail), Duration::from_millis(800)).await;
+        assert!(steps.iter().all(|s| s.ok) && steps.iter().any(|s| s.step == "send"), "the send was answered: {steps:?}");
+        h.abort();
     }
 
     #[test]

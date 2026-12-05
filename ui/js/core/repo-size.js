@@ -52,15 +52,18 @@ export const MEASURE_WAIT_MS = 25 * 60000;
 /**
  * Wait for a cluster's Measure to end: the light status form every MEASURE_POLL_MS, at most
  * MEASURE_WAIT_MS, or until `going()` says to stop (the page closed). `onQueued(queued)` hears
- * when it moves between queued and measuring.
+ * when it moves between queued and measuring. A poll that gets no answer is not the end of the
+ * Measure: it is asked again at the next poll (until the deadline), so the card does not read the
+ * figure while the Measure is still going and stay on "Measuring…".
  */
-export async function waitMeasured(clusterId, { going = () => true, onQueued = () => {} } = {}) {
-  const until = Date.now() + MEASURE_WAIT_MS;
+export async function waitMeasured(clusterId, { going = () => true, onQueued = () => {}, sleepFn = sleep, poll = getRepoSizes, now = Date.now } = {}) {
+  const until = now() + MEASURE_WAIT_MS;
   let queued = null;
-  while (Date.now() < until && going()) {
-    await sleep(MEASURE_POLL_MS);
-    const g = await getRepoSizes(clusterId, { statusOnly: true });
-    if (!g.ok || !(g.store.running || g.store.queued)) return;
+  while (now() < until && going()) {
+    await sleepFn(MEASURE_POLL_MS);
+    const g = await poll(clusterId, { statusOnly: true });
+    if (!g.ok) continue;
+    if (!(g.store.running || g.store.queued)) return;
     if (queued !== !!g.store.queued) { queued = !!g.store.queued; onQueued(queued); }
   }
 }

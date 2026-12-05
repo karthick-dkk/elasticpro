@@ -3715,7 +3715,7 @@ await go('log-delay');
   const rows = [row({}), row({ srcHostname: 'fw-edge-01', delayMin: 42.5, level: 'delay', otherTz: false, zone: '5.30 IST', company: 'Acme' })];
   const nm = [{ cluster: cl[1].id, name: 'Beta', when: 'all day', days: ['2026-12-03'], tries: 3, failed: 3, reason: 'connection refused', code: 'unreachable', todo: { label: 'Edit cluster', text: 'check its address', page: 'settings' } }];
   const per = [{ cluster: cl[0].id, name: 'Alpha', measured: true, lateRows: 2, devicesLate: 2 }, { cluster: cl[1].id, name: 'Beta', measured: false, lateRows: 0, devicesLate: 0 }];
-  const tiles = { devicesLate: 2, devicesMeasured: 40, delay: 1, critical: 1, criticalOtherTz: 1, clustersMeasured: 1, clusters: 2 };
+  const tiles = { devicesLate: 2, devicesMeasured: 40, delay: 1, critical: 1, criticalOtherTz: 1, clustersMeasured: 1, clusters: 2, nothingMeasured: false };
   const pctOf = (late, measured) => ({ late, measured, pct: measured ? Math.round((1000 * late) / measured) / 10 : null });
   const tableRow = (id, name, today) => ({ id, name, devices: today.measured || null, h2: pctOf(0, 0), h6: today, h12: today, today, yesterday: pctOf(1, 40), week: today, lastWeek: pctOf(0, 0), trend: 'rising', days: [null, 1, 2, 2, 3, 3, 4, today.pct] });
   const answer = (b) => {
@@ -3726,17 +3726,18 @@ await go('log-delay');
     }
     if (b.type === 'LOGDELAY_REPORT_WEEK') {
       const week = b.week || '2026-11-26';
-      const days = Array.from({ length: 7 }, (_, i) => ({ day: `d${i}`, date: '', label: `D${i}`, devicesLate: i, delay: i, critical: i % 2, clustersMeasured: i === 3 ? 0 : 1, notMeasured: i === 3 ? ['Beta'] : [] }));
+      const days = Array.from({ length: 7 }, (_, i) => ({ day: `d${i}`, date: '', label: `D${i}`, devicesLate: i, delay: i, critical: i % 2, clustersMeasured: i === 3 ? 0 : 1, devicesMeasured: i === 3 ? 0 : 40, nothingMeasured: i === 3, notMeasured: i === 3 ? ['Beta'] : [] }));
       return { ok: true, week, label: '26 Nov – 2 Dec', from: '', to: '', tiles, days, byDay: rows, byDevice: [{ ...rows[0], daysLate: 7, weekAvg: 329.9, highest: 330.059, highestOn: 'Thu 26 Nov', highestDate: '26-11-2026' }],
-        rowsTotal: 2, devicesTotal: 1, notMeasured: nm, perCluster: per, linesBeforeFields: 0, built: null, builtPeriods: [], today: '2026-12-04', settled: true };
+        rowsTotal: 2, devicesTotal: 3, notMeasured: nm, perCluster: per, linesBeforeFields: 0, built: null, builtPeriods: [], today: '2026-12-04', settled: true };
     }
     if (b.type === 'LOGDELAY_TREND') {
-      const table = [tableRow(cl[0].id, 'Alpha', pctOf(3, 40)), tableRow(cl[1].id, 'Beta', pctOf(0, 0))];
+      // Beta: no reading today (coverage not_measured: Devices "not measured"), its last 2 h not read yet (null: "still being read").
+      const table = [tableRow(cl[0].id, 'Alpha', pctOf(3, 40)), { ...tableRow(cl[1].id, 'Beta', pctOf(0, 0)), coverage: 'not_measured', h2: null }];
       const points = [{ from: 1, to: 2, label: 'P1' }, { from: 2, to: 3, label: 'P2' }, { from: 3, to: 4, label: 'P3' }];
       const ids = b.series && b.series.length ? b.series : [cl[0].id];
       return { ok: true, at: Date.parse('2026-12-04T10:00:00Z'), step: b.step, days: b.days, table, pending: 0,
         series: { step: b.step, points, clusters: ids.map((id) => ({ id, name: id === cl[0].id ? 'Alpha' : 'Beta', values: [pctOf(1, 10), null, pctOf(2, 10)] })) },
-        detail: b.detail ? { id: b.detail, name: 'Alpha', row: table[0], topToday: rows, lateToday: 2 } : null };
+        detail: b.detail ? { id: b.detail, name: 'Alpha', row: table[0], topToday: rows, lateToday: 2, lateRowsToday: 2 } : null };
     }
     if (b.type === 'LOGDELAY_REPORT_LIST') {
       return { ok: true, keepDays: 90, schedules: { datewise: { hosted: true, paused: false, nextAt: Date.parse('2026-12-04T19:30:00Z'), mail: 'to the log delay report’s 2 recipients' }, weekly: { hosted: true, paused: false, nextAt: null, mail: 'x' } },
@@ -3811,10 +3812,15 @@ await go('log-delay');
     location.hash = '#/log-delay/reports/weekly';
     await waitFor(() => q('.ldr [data-ldr="by-device"]'), 'reports: Weekly did not draw');
     const lines = [...pane.querySelectorAll('.ldr-graph polyline')];
-    ok(lines.length >= 2 && lines.every((l) => l.getAttribute('stroke-width') === '4' && l.getAttribute('stroke-linejoin') === 'round'), 'reports: the lines are not bold with round joins');
+    ok(lines.length >= 2 && lines.every((l) => Number(l.getAttribute('stroke-width')) >= 4 && l.getAttribute('stroke-linejoin') === 'round'), 'reports: the lines are not bold with round joins');
+    ok(Number(lines.find((l) => l.getAttribute('stroke') === '#3fae5a').getAttribute('stroke-width')) > Number(lines.find((l) => l.getAttribute('stroke') === '#2f7fd6').getAttribute('stroke-width')),
+      'reports: Delay is not drawn wider than Critical, so a day both share hides Delay');
+    ok([...pane.querySelectorAll('.ldr-graph-card .ldr-ax-y')].every((a) => /^\d+$/.test(a.textContent)), 'reports: the devices-late axis has fractions');
     ok(lines.some((l) => l.getAttribute('stroke') === '#3fae5a') && lines.some((l) => l.getAttribute('stroke') === '#2f7fd6'), 'reports: Delay is not #3fae5a or Critical not #2f7fd6');
     ok(lines.filter((l) => l.getAttribute('stroke') === '#3fae5a').length === 2, 'reports: a day with no reading was drawn as zero, not a gap');
     ok(/7 of 7/.test(q('[data-ldr="by-device"]').textContent), 'reports: By device has no days late');
+    ok(/1 of 3 devices shown here/.test(q('[data-ldr="by-device"]').textContent) && !q('[data-ldr="by-day"] [data-ldr="shown"]'),
+      'reports: the weekly cut is not said ("N of M shown") where it applies, or said where nothing was cut');
     // ⤢ on the weekly graph opens the bigger view.
     press(q('.ldr-graph-card [data-ldr="big"]'));
     await waitFor(() => doc.querySelector('.ldr-bigview'), 'reports: ⤢ did not open the bigger view');
@@ -3822,7 +3828,10 @@ await go('log-delay');
     // Trend: steps asked as pressed; no data is never 0 %; a cluster's details; the big view's tick limit.
     location.hash = '#/log-delay/reports/trend';
     await waitFor(() => q('[data-ldr="trend-table"] tbody tr'), 'reports: Trend did not draw');
-    ok(/no data/.test(q('[data-ldr="trend-table"] tbody tr[data-cluster="' + cl[1].id + '"]').textContent), 'reports: a window with nothing measured is not "no data"');
+    const beta = q('[data-ldr="trend-table"] tbody tr[data-cluster="' + cl[1].id + '"]');
+    ok(/no data/.test(beta.textContent), 'reports: a window with nothing measured is not "no data"');
+    ok(/still being read/.test(beta.querySelector('[data-label="Last 2 h"]').textContent), 'reports: a window not read yet says "no data", not "still being read"');
+    ok(beta.querySelector('[data-label="Devices"]').textContent === 'not measured', 'reports: a cluster with no reading today shows its devices as pending, not "not measured"');
     press(q('.ldr-steps [data-step="6h"]'));
     await waitFor(() => last('LOGDELAY_TREND') && last('LOGDELAY_TREND').step === '6h', 'reports: the 6 h step was not asked for');
     press(q(`[data-ldr="trend-table"] tbody tr[data-cluster="${cl[0].id}"]`));

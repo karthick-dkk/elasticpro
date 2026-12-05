@@ -1080,8 +1080,9 @@ impl Core {
                         if st.last_scheduled_day.as_deref().is_none_or(|l| l < sch.day.as_str()) {
                             st.last_scheduled_day = Some(sch.day.clone());
                         }
-                        // The retry window's run went through: not read again for this session.
-                        if sch.retry && ok {
+                        // The retry window's run went through, or a person cancelled it: not read
+                        // again for this session (a cancelled retry is not started again each minute).
+                        if sch.retry && (ok || cancelled.is_some()) {
                             st.retried = Some(sch.day.clone());
                         }
                         // "2026-12-03" and "2026-12-03 retry" both end here (`windows::Phase::key`).

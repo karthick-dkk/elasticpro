@@ -97,6 +97,9 @@ test('the SLM line: the policy taking the logs, its last run with the snapshot\'
   assert.deepEqual([unread.pill.word, unread.kind], ['not read', 'unknown'], 'SLM status not read is not "no policy"');
   const stopped = O.slmSummary({ slmStatus: { operation_mode: 'STOPPED' }, slm: SLM_D.slm }, CLUSTER, DEFAULTS);
   assert.deepEqual([stopped.pill.tone, stopped.kind], ['red', 'stopped']);
+  // One colour for Running everywhere (lifecycleView): running with no policy for the logs is red, as on Clusters and Snapshots.
+  assert.deepEqual([none.pill.word, none.pill.tone], ['running', 'red'], 'running but nothing of the logs in its care is not green');
+  assert.equal(s.pill.tone, 'green');
 });
 
 test('the ILM line: managed count, the past-retention figure from the index dates, the errors; unread is unknown', () => {

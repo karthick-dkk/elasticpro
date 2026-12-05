@@ -339,8 +339,14 @@ function dailyVolume(rows) {
   ...slicePaths, svg('g', { class: 'rp-dv-leads' }, ...leaders), ...hits, centreBig, centreSmall);
   const days = d.of;
   const partial = d.slices.filter((s) => s.measured < s.of).length;
+  // Days in the period that are not final yet (they may still grow): said, with the clusters they are in.
+  const unsettled = d.slices.filter((s) => s.notFinal > 0);
+  const unsettledDays = unsettled.reduce((n, s) => n + s.notFinal, 0);
   return h('div.rp-dvw',
-    h('div.rp-dv-total', h('b', bytes(d.total)), ` from ${shortDay(d.from)} to ${shortDay(d.to)} (${plural(days, 'day')}) · today is not final, so it is left out · every cluster is its own slice, none merged into “others”`),
+    h('div.rp-dv-total', h('b', bytes(d.total)), ` from ${shortDay(d.from)} to ${shortDay(d.to)} (${plural(days, 'day')}) · today is not final, so it is left out`,
+      unsettled.length ? h('span', { dataset: { notFinal: String(unsettledDays) }, title: unsettled.map((s) => `${s.name}: ${notFinalText(s.notFinal)}`).join('\n') },
+        ` · ${notFinalText(unsettledDays)} in ${plural(unsettled.length, 'cluster')}, still counted as they stand`) : null,
+      ' · every cluster is its own slice, none merged into “others”'),
     ring,
     phoneList(d),
     h('div.muted.rp-dv-notes',
@@ -401,13 +407,16 @@ function periodSeg(ctx) {
 /** Every ranked cluster instead of the ten (the ⤢), for the visit. */
 let changesAll = false;
 const TOP_CHANGES = 10;
-const GB = 1e9;
-/** "▲ +18.4 GB" / "▼ −9.2 GB": a change a day, in GB, with its direction. */
+/**
+ * "▲ +18.4 GB" / "▼ −7.30 MB": a change a day with its direction, in the page's one byte unit
+ * (`bytes`: 1024-based, the unit chosen by size) — the same figures as the average beside it, and
+ * a small change is never written as "0.00 GB".
+ */
 export function changePerDayText(bytesPerDay) {
-  const gb = bytesPerDay / GB;
-  const abs = Math.abs(gb);
-  const fig = abs >= 100 ? Math.round(abs).toString() : abs >= 10 ? abs.toFixed(1) : abs.toFixed(abs >= 1 ? 1 : 2);
-  return gb > 0 ? `▲ +${fig} GB` : gb < 0 ? `▼ −${fig} GB` : '0 GB';
+  const n = Number(bytesPerDay);
+  if (!Number.isFinite(n)) return '–';
+  const fig = bytes(Math.abs(n));
+  return n > 0 ? `▲ +${fig}` : n < 0 ? `▼ −${fig}` : '0 B';
 }
 /** "+22 %" / "−9.5 %" / "–" when the earlier week averaged 0. */
 export function changePctText(p) {

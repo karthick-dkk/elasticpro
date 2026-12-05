@@ -65,6 +65,19 @@ impl Core {
                 v["schedule"] = json!(win.schedule_text(job));
                 v["windows"] = json!({ "main": win.main(job), "retry": win.retry });
             }
+            // The two timers set outside the Jobs page: their schedule with the value in force, not the setting's name.
+            if id == jobs::LOGDELAY_MEASURE {
+                let hours = self.delay_sink.read().config.every_hours;
+                v["schedule"] = json!(format!("every {hours} h while armed (Config-Management › Data › Scheduled log delay); a failing run backs off; \
+                    the timer's run spreads its clusters over the first quarter of the interval (at most 10 min)"));
+            } else if id == jobs::HOUSEKEEPING {
+                let minutes = self.housekeeping.config().minutes;
+                v["schedule"] = json!(if minutes == 0 {
+                    "off: the timer is switched off (ELASTICPRO_HOUSEKEEPING_MINUTES=0); Run now still works".to_string()
+                } else {
+                    format!("every {minutes} min (ELASTICPRO_HOUSEKEEPING_MINUTES)")
+                });
+            }
             let set = controls.job(&id);
             // Paused or off: no time — the note says why, and who paused it.
             let (next, why) = match controls.held(&id) {

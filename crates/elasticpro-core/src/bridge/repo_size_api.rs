@@ -39,23 +39,33 @@ fn repo_size_by(caller: Option<&Caller>) -> String {
 }
 
 /// The book and the file written, the book first (the file never says a snapshot's per-shard
-/// sizes are kept before they are), on the blocking pool. The book comes back.
-async fn save_off(store: &rs::Store, id: &str, f: &ClusterFile, book: ShardBook) -> ShardBook {
+/// sizes are kept before they are), on the blocking pool. The book comes back, with why a file
+/// could not be written (`Err`): a run whose files were not kept does not end "completed".
+async fn save_off(store: &rs::Store, id: &str, f: &ClusterFile, book: ShardBook) -> (ShardBook, Result<(), String>) {
     let (store, id, f) = (store.clone(), id.to_string(), f.clone());
     tokio::task::spawn_blocking(move || {
+        let mut res = Ok(());
         if let Err(e) = store.write_book(&id, &book, &f) {
             tracing::warn!(cluster = %id, error = %e, "repository sizes: the per-shard file could not be written");
+            res = Err(format!("the per-shard sizes could not be written: {e}"));
         }
         if let Err(e) = store.write(&id, &f) {
             tracing::warn!(cluster = %id, error = %e, "repository sizes: the file could not be written");
+            res = Err(format!("the sizes file could not be written: {e}"));
         }
-        book
+        (book, res)
     }).await.unwrap_or_else(|e| {
         // Lost with the task: the snapshots it held read "not yet measured per shard" (at least)
         // until a Measure asks them again — never a figure it no longer has.
         tracing::warn!(error = %e, "repository sizes: writing the files failed");
-        ShardBook::default()
+        (ShardBook::default(), Err(format!("writing the files stopped: {e}")))
     })
+}
+
+/// The outcome of a run whose files could not all be written: failed, whatever it measured —
+/// the figure the pages show is the one kept before.
+fn not_kept(why: &str, records: Option<u64>) -> Outcome {
+    Outcome::failed(format!("{why}: the figure the pages show is the one kept before; Measure again once the server's disk takes writes"), records)
 }
 
 /// Why a measurement stopped before it asked everything.
@@ -403,7 +413,8 @@ impl Core {
                 summary.ended_at = now_ms() as i64;
                 summary.error = Some(why.clone());
                 f.last_run = Some(summary);
-                save_off(store, id, &f, book).await;
+                // Failed (or deferred) either way; a file not written is said in the log.
+                let _ = save_off(store, id, &f, book).await;
                 if fail.kind == rs::FailKind::Busy {
                     return Outcome::deferred(format!("{id} is busy: it answered {}; press Measure again when it eases", fail.why), Some(0));
                 }
@@ -463,7 +474,10 @@ impl Core {
         }
         book.retain_listed(&f);
         f.measured_at = Some(now_ms() as i64);
-        book = save_off(store, id, &f, book).await;
+        // The first file that could not be written: the run cannot end "completed".
+        let (b, res) = save_off(store, id, &f, book).await;
+        book = b;
+        let mut unwritten: Option<String> = res.err();
         // The snapshots not yet measured, newest first, at most the cap.
         let cap = self.repo_size.cap.load(Ordering::Relaxed);
         let pace = self.repo_size.pace_ms.load(Ordering::Relaxed);
@@ -517,7 +531,9 @@ impl Core {
                 }
             }
             if (asked as usize).is_multiple_of(rs::SAVE_EVERY) {
-                book = save_off(store, id, &f, book).await;
+                let (b, res) = save_off(store, id, &f, book).await;
+                book = b;
+                unwritten = unwritten.or(res.err());
                 part.records(measured);
             }
         }
@@ -557,9 +573,13 @@ impl Core {
         f.size = Some(size);
         let text = rs::note(&c, summary.unlisted.len());
         f.last_run = Some(summary);
-        save_off(store, id, &f, back).await;
+        let (_, res) = save_off(store, id, &f, back).await;
+        let unwritten = unwritten.or(res.err());
         tracing::info!(cluster = %id, asked, measured, pruned, of = c.of, counted = c.counted, "repository sizes: measured");
         let records = Some(measured);
+        if let Some(why) = unwritten {
+            return not_kept(&why, records).with_note(Some(text));
+        }
         let out = match stop {
             Some(Stop::Cancelled(by)) => Outcome::cancelled(&by, records),
             Some(Stop::Busy(why)) => Outcome::deferred(format!("{id} is busy: {why}; press Measure again when it eases"), records),
