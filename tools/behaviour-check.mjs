@@ -5381,7 +5381,9 @@ restoreConsole();
       'volume fields: an older core was not told apart from a broken page');
     ok(!view.textContent.includes('[object Object]'), 'volume fields: the page prints [object Object]');
     ok(['vf-index', 'vf-tag', 'vf-forwarder', 'vf-sourceHost', 'vf-sourceIp', 'vf-eventSize', 'vf-subSize', 'vf-extra', 'vf-extra-name',
-      'vf-basis', 'vf-top', 'vf-keep', 'vf-at'].every((id) => doc.getElementById(id)), 'volume fields: a field of the form is missing');
+      'vf-basis', 'vf-top', 'vf-keep', 'vf-window'].every((id) => doc.getElementById(id)), 'volume fields: a field of the form is missing');
+    // 0.3.105: no once-a-day time box; the windows set on Jobs › Settings are said, not edited here.
+    ok(!doc.getElementById('vf-at'), 'volume fields: the old "Collect once a day at" box is still drawn');
     ok(doc.getElementById('vf-tag').value === 'tag1, labels.tag1, tags', `volume fields: Tag shows "${doc.getElementById('vf-tag').value}", expected the built-in list`);
     ok(doc.getElementById('vf-day').disabled && doc.getElementById('vf-boundary').disabled, 'volume fields: Day of an index and Day boundary must be fixed');
     ok(/\d+ of \d+ clusters override these fields/.test(view.textContent), 'volume fields: the override count is missing');
