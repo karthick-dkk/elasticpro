@@ -80,12 +80,17 @@ pub struct Overall {
     pub es_per_jump_host: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub es_background_reserve: Option<u32>,
+    /// When the daily collections run by themselves (`jobs::windows`, docs/JOBS.md "Windows"):
+    /// volume [03:00–05:00], hosts [05:00–07:00] and the retry window [08:00–09:00]. A file from
+    /// before 0.3.104 has none: the defaults.
+    pub windows: super::windows::Windows,
 }
 
 impl Default for Overall {
     fn default() -> Overall {
         Overall { most_at_once: 4, worker_total: 16, cpu_pct: 85, memory_pct: 85, retry_limit: RETRY_LIMIT, retry_wait_minutes: RETRY_WAIT_MINUTES,
-                  auto: true, es_concurrency: None, es_per_cluster: None, es_per_jump_host: None, es_background_reserve: None }
+                  auto: true, es_concurrency: None, es_per_cluster: None, es_per_jump_host: None, es_background_reserve: None,
+                  windows: super::windows::Windows::default() }
     }
 }
 
@@ -311,9 +316,12 @@ impl Controls {
                     *f = n;
                 }
             }
+            if let Some(w) = o.get("windows") {
+                ov.windows = windows_from(w, ov.windows)?;
+            }
             for k in o.keys() {
                 let gate = GATE_FIELDS.iter().any(|(n, ..)| n == k);
-                if !gate && !["mostAtOnce", "workerTotal", "cpuPct", "memoryPct", "retryLimit", "retryWaitMinutes", "auto"].contains(&k.as_str()) {
+                if !gate && !["mostAtOnce", "workerTotal", "cpuPct", "memoryPct", "retryLimit", "retryWaitMinutes", "auto", "windows"].contains(&k.as_str()) {
                     return Err(format!("overall.{k} is not a setting"));
                 }
             }
@@ -324,9 +332,65 @@ impl Controls {
     }
 }
 
+/// `overall.windows: {volume?, hosts?, retry?}`, each `{from: "HH:MM", to: "HH:MM"}` (or `null`
+/// for the default): what is not named keeps what it was. The retry window must not overlap
+/// either collection's own window — a moment is one or the other.
+fn windows_from(v: &Value, cur: super::windows::Windows) -> Result<super::windows::Windows, String> {
+    use super::windows::{Window, Windows};
+    let o = v.as_object().ok_or("overall.windows must be an object: {volume?, hosts?, retry?}, each {from, to}")?;
+    let mut w = cur;
+    for (k, x) in o {
+        let slot = match k.as_str() {
+            "volume" => &mut w.volume,
+            "hosts" => &mut w.hosts,
+            "retry" => &mut w.retry,
+            _ => return Err(format!("overall.windows.{k} is not a window (volume, hosts or retry)")),
+        };
+        *slot = match x {
+            Value::Null => match k.as_str() {
+                "volume" => Windows::default().volume,
+                "hosts" => Windows::default().hosts,
+                _ => Windows::default().retry,
+            },
+            x => {
+                let t = |f: &str| x.get(f).and_then(Value::as_str).ok_or_else(|| format!("overall.windows.{k}.{f} must be a time, HH:MM"));
+                Window::parse(t("from")?, t("to")?).map_err(|e| format!("overall.windows.{k}: {e}"))?
+            }
+        };
+    }
+    let overlap = |a: Window, b: Window| a.contains(b.from) || b.contains(a.from);
+    for (name, main) in [("volume", w.volume), ("hosts", w.hosts)] {
+        if overlap(main, w.retry) {
+            return Err(format!("overall.windows: the retry window ({}) overlaps the {name} window ({}): a moment is one or the other", w.retry.text(), main.text()));
+        }
+    }
+    Ok(w)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_windows_are_settings_with_the_owners_defaults() {
+        let known = |id: &str| descriptor(id).is_some();
+        // A controls.json from before 0.3.104 reads with the defaults.
+        let old: Controls = serde_json::from_value(json!({ "version": 1, "overall": { "mostAtOnce": 3 } })).unwrap();
+        assert_eq!((old.overall.windows, old.overall.most_at_once), (super::super::windows::Windows::default(), 3));
+        let mut c = Controls::default();
+        c.apply(&json!({ "overall": { "windows": { "retry": { "from": "08:30", "to": "09:30" } } } }), known).unwrap();
+        assert_eq!((c.overall.windows.retry.text(), c.overall.windows.volume.text()), ("08:30–09:30".to_string(), "03:00–05:00".to_string()));
+        let back: Controls = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back, c, "kept through the file");
+        let before = c.clone();
+        for bad in [json!({ "retry": { "from": "04:00", "to": "06:00" } }), json!({ "volume": { "from": "3:00", "to": "05:00" } }),
+                    json!({ "hosts": { "from": "05:00", "to": "05:00" } }), json!({ "nightly": { "from": "01:00", "to": "02:00" } }), json!("03:00-05:00")] {
+            assert!(c.apply(&json!({ "overall": { "windows": bad } }), known).is_err(), "{bad}");
+        }
+        assert_eq!(c, before, "a refused window changes nothing");
+        c.apply(&json!({ "overall": { "windows": { "retry": null } } }), known).unwrap();
+        assert_eq!(c.overall.windows.retry.text(), "08:00–09:00", "null is the default again");
+    }
 
     #[test]
     fn settings_default_to_the_registry_and_a_refusal_changes_nothing() {

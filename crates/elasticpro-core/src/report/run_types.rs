@@ -24,7 +24,7 @@ use super::{xlsx, zip};
 use crate::auth::Caller;
 use crate::bridge::Core;
 use crate::volume::collect::{self, Indices};
-use crate::jobs::spread;
+use crate::jobs::windows;
 use crate::volume::schedule::{self as vsched, day_key};
 use crate::volume::VolumeSettings;
 use chrono::{NaiveDate, NaiveDateTime};
@@ -292,6 +292,11 @@ impl Core {
                 return out;
             }
         };
+        // Its window closed (or a person stopped it) while it waited for the claim: nothing is sent.
+        if let Some(r) = (opts.stop)() {
+            out.interrupted = Some(r);
+            return out;
+        }
         let cfg = self.hosts_config();
         let conc = concurrency_for(self.gate.limits().per_cluster, self.role);
         let mut ctl = Controller::new(conc.start, conc.max, conc.target_ms);
@@ -827,10 +832,15 @@ impl Core {
     }
 
     /// The hosts schedule's clusters have their days (or are unreachable), and none is being
-    /// collected: what a daily hosts mail waits for.
+    /// collected: what a daily hosts mail waits for — never past the close of today's hosts window
+    /// (docs/JOBS.md "Windows": after it nothing collects by itself until the retry window, and the
+    /// mail keeps its own schedule; it says which days it lacks).
     pub(super) fn hosts_collected(&self, s: &ReportSchedule, local: NaiveDateTime) -> bool {
         if vsched::parse_hhmm(&s.at).is_some_and(|at| local.time() < at) {
             return false;
+        }
+        if self.job_windows().main_over_today(windows::Job::Hosts, local) {
+            return true;
         }
         let today = vsched::utc_day(now_ms());
         let days = period::month_so_far(today).days();
@@ -843,49 +853,177 @@ impl Core {
         })
     }
 
-    /// When the daily hosts collection starts: the hosts schedule's `at` (`UI_REPORT_HOSTS_AT`),
-    /// 06:00 when it says nothing readable.
-    fn hosts_at(&self) -> chrono::NaiveTime {
-        let (sched, _) = self.report_schedule_effective(ReportKind::Hosts);
-        vsched::parse_hhmm(&sched.at).unwrap_or_else(|| chrono::NaiveTime::from_hms_opt(6, 0, 0).unwrap_or_default())
+    /// The days `id` would collect now, as the timer sees them: the month's missing days, and one
+    /// held day to settle (`hosts_refresh`) — the newest by the session's first try, the oldest by
+    /// its second (the days held from before 0.3.89), none by its third.
+    fn hosts_wanted(&self, id: &str, today: NaiveDate, days: &[NaiveDate], tries: u32, now: i64) -> Vec<NaiveDate> {
+        let mut missing = self.hosts_missing(id, days, now);
+        let mut settle = Self::hosts_refresh_days(today);
+        if tries == 1 {
+            settle.reverse();
+        }
+        if tries < 2 {
+            missing.extend(self.hosts_refresh(id, &settle, now));
+        }
+        missing.sort();
+        missing.dedup();
+        missing
     }
 
-    /// When the daily hosts collection next starts, epoch ms: today's `at` if it has not come
-    /// yet, else tomorrow's (after it, a cluster still missing days is tried each minute, at
-    /// most three times a day). `None` off hosted.
-    pub(crate) fn hosts_next_at(&self) -> Option<i64> {
+    /// The UTC day before which the hosts window's run of `session` gave `id` its days, as that run
+    /// recorded it when it started (`ClusterState::hosts_given`); `None` when the hosts window never
+    /// started it this session.
+    fn hosts_given_before(&self, session: NaiveDate, id: &str) -> Option<NaiveDate> {
+        let st = self.volume.store.as_ref()?.read_state(id);
+        st.hosts_given.filter(|g| g.session == day_key(session))
+            .and_then(|g| NaiveDate::parse_from_str(&g.before, "%Y-%m-%d").ok())
+    }
+
+    /// The hosts window's run of `session` starts `id` with the days before `today`: recorded, the
+    /// latest try's day kept (`hosts_given_before`).
+    fn hosts_mark_given(&self, session: NaiveDate, id: &str, today: NaiveDate) {
+        let Some(store) = self.volume.store.as_ref() else { return };
+        let (session, before) = (day_key(session), day_key(today));
+        let r = store.update_state(id, |st| match &mut st.hosts_given {
+            Some(g) if g.session == session => {
+                if g.before < before {
+                    g.before = before.clone();
+                }
+            }
+            _ => st.hosts_given = Some(crate::volume::store::HostsGiven { session: session.clone(), before: before.clone() }),
+        });
+        if let Err(e) = r {
+            tracing::warn!(cluster = %id, error = %e, "volume by host: the days given could not be recorded");
+        }
+    }
+
+    /// What the retry window fetches for `id` (owner's rule, review 2026-12-04: 08:00–09:00 fetches
+    /// only what failed): the days the session's hosts-window run was given (before
+    /// `given_before`, `hosts_given_before`) and did not finish, and the one held day to settle,
+    /// final since 05:30 IST — never another missing day of the month; those wait for the next
+    /// hosts window. A cluster the hosts window never started this session (its heavy-job hours,
+    /// unreachable, busy) is given its own days as that window would have: the month so far
+    /// (`given_before` = today).
+    fn hosts_retry_wanted(&self, id: &str, today: NaiveDate, days: &[NaiveDate], tries: u32, now: i64, given_before: NaiveDate) -> Vec<NaiveDate> {
+        let mut out: Vec<NaiveDate> = self.hosts_missing(id, days, now).into_iter().filter(|d| *d < given_before).collect();
+        if tries < 2 {
+            let mut settle = Self::hosts_refresh_days(today);
+            if tries == 1 {
+                settle.reverse();
+            }
+            out.extend(self.hosts_refresh(id, &settle, now));
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// When the daily hosts collection next starts, epoch ms: the next cluster's place in the hosts
+    /// window still to come, else the retry window when a cluster still lacks days, else the next
+    /// hosts window (`jobs::windows`). Never a time outside them. `None` off hosted.
+    /// Only the clusters the caller sees (`sees`) count (security review 2026-12-04).
+    /// `Err` with the note when every cluster the caller sees has the hosts collection switched off
+    /// (review round 4): no run will happen for them, so no window's time is given — "for the
+    /// clusters you see" to a caller limited to some (`limited`), never a claim about the rest.
+    pub(crate) fn hosts_next_at(&self, sees: impl Fn(&str) -> bool, limited: bool) -> Result<Option<i64>, String> {
         if !self.edition().schedules() {
+            return Ok(None);
+        }
+        if self.hosts_off_for_all(&sees) {
+            return Err(if limited { "hosts collection is switched off for the clusters you see (Edit cluster › Collection)".into() }
+                       else { "hosts collection is switched off for every cluster (Edit cluster › Collection)".into() });
+        }
+        Ok(self.hosts_next_local(vsched::local_now(), &sees).and_then(vsched::local_to_ms))
+    }
+
+    /// Every cluster `sees` lets through has the hosts collection switched off (and there is one).
+    fn hosts_off_for_all(&self, sees: &dyn Fn(&str) -> bool) -> bool {
+        let seen: Vec<String> = self.spread_members().into_iter().filter(|m| sees(&m.id)).map(|m| m.id).collect();
+        !seen.is_empty() && seen.iter().all(|id| !self.collection_for(id).on(crate::collection::Switch::Hosts))
+    }
+
+    /// `hosts_next_at` at local time `local`, whatever the edition. Tests.
+    #[doc(hidden)]
+    pub fn hosts_next_at_for_tests(&self, local: NaiveDateTime) -> Option<NaiveDateTime> {
+        self.hosts_next_local(local, &|_| true)
+    }
+
+    /// As `hosts_next_at_for_tests`, for a caller who sees only `seen`. Tests.
+    #[doc(hidden)]
+    pub fn hosts_next_at_seen_for_tests(&self, local: NaiveDateTime, seen: &[&str]) -> Option<NaiveDateTime> {
+        self.hosts_next_local(local, &|id| seen.contains(&id))
+    }
+
+    /// Per cluster, as its own tick would judge it: a cluster switched off is never run; one that
+    /// lacks nothing (`hosts_wanted` empty) is done for the session whether or not this process
+    /// tried it (the tries are the worker's, `hosts_attempts`, and another role reads none); one
+    /// tried this session is done too. The earliest of them; with nothing anywhere to fetch, the
+    /// next hosts window's opening — never "now" for a run that will not happen. None when every
+    /// cluster seen is switched off: no window runs them (`hosts_next_at` says why).
+    fn hosts_next_local(&self, local: NaiveDateTime, sees: &dyn Fn(&str) -> bool) -> Option<NaiveDateTime> {
+        if self.hosts_off_for_all(sees) {
             return None;
         }
-        let at = self.hosts_at();
-        let local = vsched::local_now();
-        // The next cluster's own start (jobs::spread::scheduled_at, what the tick waits for):
-        // inside the two hours, the next one still to come; after them, tomorrow's first.
-        let Some((t, tomorrow)) = spread::next_start(&self.spread_members(), at, spread::HOSTS_WINDOW_MS, local.time()) else {
-            let begun_today = (local.time() >= at).then_some(local.date());
-            return vsched::local_to_ms(vsched::next_run(local, at, begun_today));
-        };
-        let day = if tomorrow { local.date() + chrono::Duration::days(1) } else { local.date() };
-        vsched::local_to_ms(day.and_time(t))
+        let win = self.job_windows();
+        let members = self.spread_members();
+        let today = vsched::utc_day(now_ms());
+        let days = period::month_so_far(today).days();
+        let now = now_ms();
+        let attempts = self.reports.hosts_attempts.lock().clone();
+        let key_now = win.phase(windows::Job::Hosts, local).key();
+        let next = members.iter().filter(|m| sees(&m.id) && self.collection_for(&m.id).on(crate::collection::Switch::Hosts)).map(|m| {
+            let att = attempts.get(&m.id).cloned();
+            // The window's tries, as the tick counts them: three a window, 15 min apart.
+            let tries = |key: &str| att.as_ref().filter(|(k, _, _)| k == key).map_or(0, |(_, n, _)| *n);
+            let lacks = !self.hosts_wanted(&m.id, today, &days, 0, now).is_empty();
+            let done = |session: NaiveDate| !lacks || tries(&day_key(session)) >= TICK_ATTEMPTS;
+            let wants = |session: NaiveDate, _: NaiveDateTime| tries(&format!("{} retry", day_key(session))) < TICK_ATTEMPTS
+                && !self.hosts_retry_wanted(&m.id, today, &days, 0, now, self.hosts_given_before(session, &m.id).unwrap_or(today)).is_empty();
+            // A failed try's next one, in the window it is in: 15 min after it.
+            let retry_at = att.as_ref().filter(|(k, n, _)| Some(k) == key_now.as_ref() && *n > 0)
+                .and_then(|(_, _, at)| windows::local_in(&chrono::Local, at + RETRY_WAIT_MS));
+            windows::next_run(&win, windows::Job::Hosts, local, &members, &m.id, &done, &wants, retry_at)
+        }).min();
+        next.or_else(|| Some(win.hosts.next_open(local + chrono::Duration::seconds(1))))
     }
 
-    /// One tick of the daily hosts collection at the given server local time: from the hosts
-    /// schedule's `at` (`UI_REPORT_HOSTS_AT`, 06:00) on, every cluster that is missing days
-    /// of the month so far — never held, interrupted, or failed fewer than three times — is
-    /// collected, unless it is unreachable, red, already collecting, or was tried in the
-    /// last 15 minutes (three tries a day at most). Whether or not the hosts mail is on.
+    /// One tick of the daily hosts collection at the given server local time (docs/JOBS.md
+    /// "Windows"): in the hosts window, every cluster that is missing days of the month so far —
+    /// never held, interrupted, or failed fewer than three times this window — is collected at its
+    /// place in the window, unless it is unreachable (one skipped part says since when), red,
+    /// already collecting, or was tried in the last 15 minutes. In the retry window only a cluster
+    /// that still lacks days, or holds a day to settle, is collected — that cluster and those days.
+    /// Outside both, nothing. Whether or not the hosts mail is on.
     ///
     /// Per cluster (docs/JOBS.md "Per-cluster switches", "Quiet hours"): switched off (Edit
     /// cluster › Collection), it is never asked — one `skipped` run a day says so; its heavy-job
-    /// hours are a hard rule — outside them it waits (one `deferred` run says until when), and a
-    /// window that leaves its place out runs it whenever the window is open; a cluster moved to
-    /// its quietest hour waits for that hour, and may start then even before `at`.
+    /// hours are a hard rule that narrows the window — outside them it waits (one `deferred` run
+    /// says until when); a cluster moved to its quietest hour (only ever inside the window) waits
+    /// for that hour, and may start then even before its place.
     /// Returns the clusters started. Public for the tests.
     #[doc(hidden)]
     pub async fn hosts_tick_at(self: &Arc<Self>, local: NaiveDateTime) -> Vec<String> {
+        let tick = vsched::local_to_ms(local).unwrap_or_else(now_ms);
+        self.hosts_tick(local, tick).await
+    }
+
+    /// One tick at instant `tick` (epoch ms), whose server-local time is `local`, read from the
+    /// instant (`windows::local_in`): the hour a fall-back change repeats is told apart.
+    pub(crate) async fn hosts_tick(self: &Arc<Self>, local: NaiveDateTime, tick: i64) -> Vec<String> {
         if self.volume.store.is_none() || self.reports.data_dir().is_none() || self.volume_stopped()
             || self.jobs.held(crate::jobs::HOSTS_COLLECT).is_some()
         {
+            return vec![];
+        }
+        let win = self.job_windows();
+        let phase = win.phase(windows::Job::Hosts, local);
+        let (session, open, closes, retry) = match phase {
+            windows::Phase::Main { session, open, closes } => (session, open, closes, false),
+            windows::Phase::Retry { session, open, closes } => (session, open, closes, true),
+            windows::Phase::Closed => return vec![],
+        };
+        // Too little of the window left to do anything: nothing starts (docs/JOBS.md "Windows").
+        if windows::left_in(&chrono::Local, tick, closes) < self.volume.min_left_ms.load(std::sync::atomic::Ordering::SeqCst) {
             return vec![];
         }
         // Most jobs at once (docs/JOBS.md "Governor"): no new run while the worker runs as many
@@ -893,26 +1031,30 @@ impl Core {
         if !self.governor_room(crate::jobs::HOSTS_COLLECT) {
             return vec![];
         }
-        let at = self.hosts_at();
         let raw = match self.volume_config().await {
             Ok(raw) => raw,
             Err(_) => return vec![],
         };
+        let w = if retry { win.retry } else { win.hosts };
+        // The window's tries are its own: three in the hosts window, three in the retry window.
+        let tries_key = phase.key().unwrap_or_default();
+        // The window's close on the process clock: what is left of it from this tick (the tick's
+        // `local` is the clock in production; a test's ticks name their own time).
+        let until = Some(windows::close_on_clock(tick, closes));
         let today = vsched::utc_day(now_ms());
         let days = period::month_so_far(today).days();
         let local_day = day_key(local.date());
         let now = now_ms();
         let mut specs = self.all_specs();
         specs.sort_by(|a, b| a.id.cmp(&b.id));
-        // Each cluster at its own place in the two hours from `at` (jobs::spread, docs/JOBS.md
+        // Each cluster at its own place in the first half of the window (jobs::spread, docs/JOBS.md
         // "Spread"), so the fleet does not start, and retry, in the same minute.
         let members = self.spread_members();
         let mut started = vec![];
         for spec in specs {
             let id = spec.id;
             let coll = spec.collection;
-            let planned = spread::scheduled_at(&members, &id, at, spread::HOSTS_WINDOW_MS);
-            let reached = local.time() >= planned;
+            let reached = local >= windows::place(open, &w, &members, &id);
             // Moved to its quietest hour: nothing until then; from then on it may start.
             let quiet = self.reports.hosts_quiet.lock().get(&id).copied();
             if quiet.is_some_and(|t| local < t) {
@@ -927,32 +1069,39 @@ impl Core {
                 }
                 continue;
             }
-            // Its heavy-job hours: a hard rule. A window that holds its place starts it there; one
-            // that leaves its place out starts it whenever the window is open.
-            let place_allowed = coll.heavy_hours.is_none_or(|h| h.contains(chrono::Timelike::hour(&planned)));
+            if !(reached || quiet_due) {
+                continue;
+            }
+            // Its heavy-job hours: a hard rule that narrows the window.
             if let Some(why) = coll.heavy_closed_why(local) {
-                if (reached || !place_allowed) && !self.hosts_missing(&id, &days, now).is_empty() {
-                    self.hosts_wait_hours(&id, &coll, &why, local);
+                if !self.hosts_missing(&id, &days, now).is_empty() {
+                    self.hosts_wait_hours(&id, &coll, &why, local, closes, &w);
                 }
                 continue;
             }
             self.jobs.ease_signal(crate::jobs::HOSTS_COLLECT, &id, "hours");
-            if !(reached || !place_allowed || quiet_due) {
+            if self.reports.hosts_running.lock().contains(&id) {
                 continue;
             }
-            // Moved into a window that leaves its place out: never closer to UTC midnight than its
-            // place is (schedule::Shift, as the daily volume run) — a later moment of the window
-            // that is far enough is waited for; with none, a day that ended within the margin is
-            // not collected yet (a day file is written once).
-            let mut margin_ms = 0u64;
-            if let Some(h) = coll.heavy_hours.filter(|_| !place_allowed) {
-                match vsched::Shift::of(local, planned, h, None, &vsched::local_to_ms).0 {
-                    vsched::Shift::Hold => continue,
-                    vsched::Shift::Run { margin_ms: m } => margin_ms = m,
-                    vsched::Shift::NotDue | vsched::Shift::Closed => {}
-                }
+            let tries = self.reports.hosts_attempts.lock().get(&id).filter(|(k, _, _)| *k == tries_key).map_or(0, |(_, n, _)| *n);
+            // Only what is missing or not settled: a cluster with nothing to fetch is not touched.
+            // The retry window only what the hosts window's run was given and did not finish, and
+            // the day to settle (`hosts_retry_wanted`) — never another missing day of the month.
+            let missing = match retry {
+                false => self.hosts_wanted(&id, today, &days, tries, now),
+                true => self.hosts_retry_wanted(&id, today, &days, tries, now, self.hosts_given_before(session, &id).unwrap_or(today)),
+            };
+            if missing.is_empty() {
+                self.reports.hosts_quiet.lock().remove(&id);
+                continue;
             }
-            if self.reports.hosts_running.lock().contains(&id) || self.volume_unreachable(&id) || self.report_cluster_red(&id) {
+            // Unreachable: not tried — one skipped part a window says since when, never a failure
+            // (docs/JOBS.md "Unreachable clusters"). Back inside the retry window, it is tried there.
+            if let Some(since) = self.cluster_unreachable_since(&id) {
+                self.jobs.skip_unreachable(crate::jobs::HOSTS_COLLECT, crate::jobs::Trigger::Timer, &id, since, &tries_key, crate::fleet::now_ms());
+                continue;
+            }
+            if self.report_cluster_red(&id) {
                 continue;
             }
             // Busy (docs/JOBS.md "Busy clusters"): no try is spent; one deferred run says why,
@@ -968,54 +1117,38 @@ impl Core {
             self.jobs.eased(crate::jobs::HOSTS_COLLECT, &id);
             {
                 let attempts = self.reports.hosts_attempts.lock();
-                if let Some((day, n, last)) = attempts.get(&id) {
-                    if *day == local_day && (*n >= TICK_ATTEMPTS || now - *last < RETRY_WAIT_MS) {
+                if let Some((key, n, last)) = attempts.get(&id) {
+                    if *key == tries_key && (*n >= TICK_ATTEMPTS || now - *last < RETRY_WAIT_MS) {
                         continue;
                     }
                 }
             }
-            let mut missing = self.hosts_missing(&id, &days, now);
-            if margin_ms > 0 {
-                let ended = |d: &NaiveDate| (*d + chrono::Duration::days(1)).and_hms_opt(0, 0, 0).map(|t| t.and_utc().timestamp_millis()).unwrap_or(i64::MAX);
-                missing.retain(|d| ended(d) + margin_ms as i64 <= now);
-            }
-            // One held day is settled by a run: the newest by the day's first, the oldest by its
-            // second (the days held from before 0.3.89), none by its third.
-            let tries = self.reports.hosts_attempts.lock().get(&id).filter(|(day, _, _)| *day == local_day).map_or(0, |(_, n, _)| *n);
-            let mut settle = Self::hosts_refresh_days(today);
-            if tries == 1 {
-                settle.reverse();
-            }
-            if tries < 2 {
-                missing.extend(self.hosts_refresh(&id, &settle, now));
-            }
-            missing.sort();
-            if missing.is_empty() {
-                self.reports.hosts_quiet.lock().remove(&id);
-                continue;
-            }
             {
                 let mut attempts = self.reports.hosts_attempts.lock();
-                let e = attempts.entry(id.clone()).or_insert((local_day.clone(), 0, now));
-                if e.0 != local_day {
-                    *e = (local_day.clone(), 0, now);
+                let e = attempts.entry(id.clone()).or_insert((tries_key.clone(), 0, now));
+                if e.0 != tries_key {
+                    *e = (tries_key.clone(), 0, now);
                 }
                 e.1 += 1;
                 e.2 = now;
-                // On disk too, so a restart does not hand the cluster three more tries today.
+                // On disk too, so a restart does not hand the cluster three more tries this window.
                 if let Some(d) = self.reports.data_dir() {
-                    if let Err(err) = crate::jobs::save_hosts_tries(d, &attempts, &local_day) {
-                        tracing::warn!(error = %err, "volume by host: the day's tries could not be written");
+                    if let Err(err) = crate::jobs::save_hosts_tries(d, &attempts, &tries_key) {
+                        tracing::warn!(error = %err, "volume by host: the window's tries could not be written");
                     }
                 }
             }
             self.reports.hosts_quiet.lock().remove(&id);
+            // What the retry window may fetch again: the days this run is given (`hosts_given_before`).
+            if !retry {
+                self.hosts_mark_given(session, &id, today);
+            }
             let s = self.volume_resolve(raw.as_ref(), Some(&id), None).settings;
-            self.hosts_start(id.clone(), s, missing, true, crate::jobs::Trigger::Timer, crate::jobs::RunMeta::default());
+            self.hosts_start(id.clone(), s, missing, true, crate::jobs::Trigger::Timer, crate::jobs::RunMeta::default(), until);
             started.push(id);
         }
         if !started.is_empty() {
-            tracing::info!(clusters = started.len(), "volume by host: the daily collection started");
+            tracing::info!(clusters = started.len(), retry, "volume by host: the daily collection started");
         }
         started
     }
@@ -1040,6 +1173,11 @@ impl Core {
             return None;
         }
         let (hour, when) = self.quiet_next(id, local)?;
+        // Nothing runs by itself outside the hosts and retry windows (docs/JOBS.md "Windows"): a
+        // quiet hour outside them is not used; the cluster waits for it to ease, as before.
+        if !self.job_windows().open_for(windows::Job::Hosts, when) {
+            return None;
+        }
         self.reports.hosts_quiet.lock().insert(id.to_string(), when);
         tracing::info!(cluster = %id, hour, waits = n, "volume by host: busy again today; moved to the cluster's quietest hour");
         Some(format!("{id} is busy: {reason}; waits for {hour:02}:00, this cluster's quietest hour"))
@@ -1055,25 +1193,32 @@ impl Core {
         coll.heavy_closed_why(vsched::local_now()).map(|why| format!("not now — {why}"))
     }
 
-    /// Outside `id`'s heavy-job hours: one deferred run for the wait, saying until when.
-    fn hosts_wait_hours(&self, id: &str, coll: &crate::collection::Collection, why: &str, local: NaiveDateTime) {
+    /// Outside `id`'s heavy-job hours: one deferred run for the wait, saying until when — or that
+    /// they do not meet this window (`w`, closing at `closes`).
+    fn hosts_wait_hours(&self, id: &str, coll: &crate::collection::Collection, why: &str, local: NaiveDateTime, closes: NaiveDateTime, w: &windows::Window) {
         if self.jobs.waiting(crate::jobs::HOSTS_COLLECT, id) {
             return;
         }
-        let opens = coll.heavy_hours.map(|h| h.next_open(local).format("%H:%M").to_string()).unwrap_or_default();
+        let words = match coll.heavy_hours.map(|h| h.next_open(local)).filter(|t| *t < closes) {
+            Some(t) => format!("{id} waits for {}: {why}", t.format("%H:%M")),
+            None => format!("{id} is not collected in this window ({}): {why}", w.text()),
+        };
         let b = crate::jobs::load::Busy { cluster: id.to_string(), signal: "hours".into(), reason: why.to_string(), since: None };
-        self.jobs.defer_with(crate::jobs::HOSTS_COLLECT, crate::jobs::Trigger::Timer, &b, Some(format!("{id} waits for {opens}: {why}")), crate::fleet::now_ms());
+        self.jobs.defer_with(crate::jobs::HOSTS_COLLECT, crate::jobs::Trigger::Timer, &b, Some(words), crate::fleet::now_ms());
     }
 
     /// Collect one cluster's missing days in the background, as a part of the hosts
     /// collection's run (docs/JOBS.md): one run for the clusters started while some still
     /// collect. Stops at its safe points for the emergency stop and for `JOB_CANCEL`.
+    /// `until`: the timer's run stops at its window's close (epoch ms), `windows::WINDOW_CLOSED`.
+    #[allow(clippy::too_many_arguments)]
     fn hosts_start(self: &Arc<Self>, id: String, s: VolumeSettings, missing: Vec<NaiveDate>, from_tick: bool,
-                   trigger: crate::jobs::Trigger, meta: crate::jobs::RunMeta) -> String {
+                   trigger: crate::jobs::Trigger, meta: crate::jobs::RunMeta, until: Option<i64>) -> String {
         let core = self.clone();
         let stop_core = self.clone();
         let stop: Stop = Arc::new(move || stop_core.volume_stopped().then(|| "the emergency stop came on".to_string())
-            .or_else(|| stop_core.jobs.cancel_asked(crate::jobs::HOSTS_COLLECT).map(|by| format!("cancelled by {by}"))));
+            .or_else(|| stop_core.jobs.cancel_asked(crate::jobs::HOSTS_COLLECT).map(|by| format!("cancelled by {by}")))
+            .or_else(|| until.filter(|u| now_ms() >= *u).map(|_| windows::WINDOW_CLOSED.to_string())));
         let part = self.jobs.join_with(crate::jobs::HOSTS_COLLECT, trigger, &id, crate::fleet::now_ms(), meta);
         let run_id = part.id().to_string();
         tokio::spawn(async move {
@@ -1134,8 +1279,6 @@ impl Core {
                 skipped.push(json!({ "clusterId": id, "reason": "unknown" }));
             } else if self.reports.hosts_running.lock().contains(&id) {
                 already.push(id);
-            } else if self.volume_unreachable(&id) {
-                skipped.push(json!({ "clusterId": id, "reason": "unreachable" }));
             } else if let Some(why) = self.hosts_not_now(&id) {
                 // Switched off, or outside its heavy-job hours (a hard rule, a person's run too).
                 skipped.push(json!({ "clusterId": id, "reason": why }));
@@ -1148,7 +1291,7 @@ impl Core {
                     continue;
                 }
                 let s = self.volume_resolve(raw.as_ref(), Some(&id), None).settings;
-                run_id.get_or_insert(self.hosts_start(id.clone(), s, missing, false, trigger.clone(), meta.clone()));
+                run_id.get_or_insert(self.hosts_start(id.clone(), s, missing, false, trigger.clone(), meta.clone(), None));
                 started.push(id);
             }
         }
@@ -1391,11 +1534,50 @@ impl Core {
             Ok(raw) => raw,
             Err(e) => return JobEnd::failed(e),
         };
-        if self.volume_stopped() {
+        // A scheduled mail never asks a cluster (docs/REPORTS.md): it sends the listing the daily
+        // volume collection last read of each cluster, saying when; none held, it says so.
+        let scheduled = !super::may_collect(&job.by);
+        if self.volume_stopped() && !scheduled {
             return JobEnd::held("the emergency stop is on: nothing was sent to the cluster; run the report again when the stop is over");
         }
         let settings: HashMap<String, VolumeSettings> = job.cluster_ids.iter()
             .map(|id| (id.clone(), self.volume_resolve(raw.as_ref(), Some(id), None).settings)).collect();
+        if scheduled {
+            let Some(store) = self.volume.store.as_ref() else { return JobEnd::failed("no data directory") };
+            let (mut listed, mut failed, mut held, mut stale) = (HashMap::new(), vec![], vec![], vec![]);
+            let now = now_ms();
+            for id in &job.cluster_ids {
+                let Some(l) = store.read_listing(id) else {
+                    failed.push((id.clone(), indices::NOTHING_HELD.to_string()));
+                    continue;
+                };
+                let ind = match settings.get(id).map(Indices::from_settings) {
+                    Some(Ok(ind)) => ind,
+                    Some(Err(e)) => {
+                        failed.push((id.clone(), indices::pattern_unreadable(e)));
+                        continue;
+                    }
+                    None => {
+                        failed.push((id.clone(), indices::pattern_unreadable("no settings")));
+                        continue;
+                    }
+                };
+                // Read from this cluster's place as it is now, or not sent (review round 4).
+                if l.dest.as_deref() != Some(self.listing_dest(id).as_str()) || l.pattern.as_deref() != Some(ind.expr().as_str()) {
+                    failed.push((id.clone(), indices::LISTING_MOVED.to_string()));
+                    continue;
+                }
+                let at = l.at;
+                // The listing's time only: any volume collection writes it (the daily run, Collect
+                // now, a report's), so no source is named (review round 3).
+                held.push(format!("{}: indices as listed at {} (server time)", self.report_name(id), local_minute(at)));
+                if now - at > indices::LISTING_STALE_MS {
+                    stale.push(format!("{}: the listing held is from {} (server time), more than 24 h old", self.report_name(id), local_minute(at)));
+                }
+                listed.insert(id.clone(), (indices::read_rows(&l.rows, &ind), at));
+            }
+            return self.report_indices_build(job, listed, failed, Some((held, stale))).await;
+        }
         let stop = self.report_job_stop(job, None);
         let timeout = self.hosts_config().request_timeout_ms;
         self.job_state(&job.id, "collecting");
@@ -1440,6 +1622,13 @@ impl Core {
         }
         self.report_note_failed(job, &failed);
         self.report_progress(&job.id, total, total + 1);
+        self.report_indices_build(job, listed, failed, None).await
+    }
+
+    /// The indices file and mail from the listings read (`listed`: rows and when) and the clusters
+    /// not listed (`failed`). `held`: a scheduled mail's lines saying when each listing was read.
+    async fn report_indices_build(self: &Arc<Self>, job: &Job, listed: HashMap<String, (Vec<indices::IndexRow>, i64)>,
+                                  failed: Vec<(String, String)>, held: Option<(Vec<String>, Vec<String>)>) -> JobEnd {
         self.job_state(&job.id, "building");
         // Assembled and written on a report thread: the record's days for the deleted ones.
         let names: Vec<(String, String)> = job.cluster_ids.iter().map(|id| (id.clone(), self.report_name(id))).collect();
@@ -1475,9 +1664,18 @@ impl Core {
             Ok(f) => f,
             Err(e) => return JobEnd::failed(format!("the file could not be kept: {e}")),
         };
-        let warning = (!failed.is_empty()).then(|| failed.iter().map(|(c, r)| format!("{c}: {r}")).collect::<Vec<_>>().join("; "));
-        let end = JobEnd::done(file, warning);
-        let body = format!("ElasticPro indices report · {}\n\nIndex store size (pri.store.size), as listed when read.\n\n{text}", job.period.label);
+        // A scheduled mail's listings older than 24 h end the job with a warning naming their time.
+        let stale = held.as_ref().map(|(_, st)| st.clone()).unwrap_or_default();
+        let warnings: Vec<String> = failed.iter().map(|(c, r)| format!("{c}: {r}")).chain(stale.iter().cloned()).collect();
+        let end = JobEnd::done(file, (!warnings.is_empty()).then(|| warnings.join("; ")));
+        // On top of the mail, before anything a reader might take as current (review round 4).
+        let older = if stale.is_empty() { String::new() } else { format!("Warning: {}.\n\n", stale.join("; ")) };
+        let held = match held {
+            Some((lines, _)) if !lines.is_empty() => format!("A scheduled mail never asks a cluster: these are the listings already held.\n{}\n\n", lines.join("\n")),
+            Some(_) => "A scheduled mail never asks a cluster, and no listing is held yet.\n\n".to_string(),
+            None => String::new(),
+        };
+        let body = format!("ElasticPro indices report · {}\n\n{older}Index store size (pri.store.size), as listed when read.\n\n{held}{text}", job.period.label);
         self.report_mail_job(job, end, &name, body).await
     }
 
@@ -1502,10 +1700,41 @@ impl Core {
         let total = job.cluster_ids.len() as u64;
         self.report_progress(&job.id, 0, total + 1);
         // Switched off, or outside the heavy-job hours: not asked; the workbook has what the
-        // files already held and says why (a note, not a failure).
+        // files already held and says why (a note, not a failure). The schedule's own job asks no
+        // cluster at all (`super::may_collect`, docs/JOBS.md "Windows"): a cluster short of a day
+        // says so, and the notes name the days missing or not final.
+        let scheduled = !super::may_collect(&job.by);
+        let store_root = self.volume.store.as_ref().map(|s| s.root().to_path_buf());
+        // The days a cluster's files lack, and hold not final: what a scheduled mail says.
+        let short = |id: &str| -> (Vec<String>, Vec<String>) {
+            let Some(root) = store_root.as_ref() else { return (vec![], vec![]) };
+            let dir = HostsDir::new(root, id);
+            let keys: Vec<String> = days.iter().map(|d| day_key(*d)).collect();
+            let missing = keys.iter().filter(|k| !dir.held(k)).cloned().collect();
+            let open = keys.iter().filter(|k| dir.held(k) && !dir.held_final(k)).cloned().collect();
+            (missing, open)
+        };
+        let mut gaps: Vec<String> = vec![];
         let not_now: HashMap<String, String> = job.cluster_ids.iter()
-            .filter_map(|id| self.hosts_not_now(id).map(|why| (id.clone(), why))).collect();
-        let to_collect: Vec<String> = job.cluster_ids.iter().filter(|id| !not_now.contains_key(*id)).cloned().collect();
+            .filter_map(|id| match scheduled {
+                true => {
+                    let (missing, open) = short(id);
+                    let mut words = vec![];
+                    if !missing.is_empty() {
+                        words.push(format!("not collected: {}", missing.join(", ")));
+                    }
+                    if !open.is_empty() {
+                        words.push(format!("not final: {}", open.join(", ")));
+                    }
+                    (!words.is_empty()).then(|| {
+                        gaps.push(format!("{id}: {}; {}", super::SCHEDULED_SENDS_HELD, words.join("; ")));
+                        super::SCHEDULED_SENDS_HELD.to_string()
+                    })
+                }
+                false => self.hosts_not_now(id),
+            }.map(|why| (id.clone(), why)))
+            .collect();
+        let to_collect: Vec<String> = job.cluster_ids.iter().filter(|id| !scheduled && !not_now.contains_key(*id)).cloned().collect();
         let (core, st2, job_id, again, settings2) = (self.clone(), stop.clone(), job.id.clone(), job.collect_again, settings.clone());
         let (_, failed, stopped) = self.report_rounds(&job.id, &to_collect, &stop, move |id: String| {
             let (core, s, stop, job_id, days) = (core.clone(), settings2.get(&id).cloned().unwrap_or_default(), st2.clone(), job_id.clone(), days.clone());
@@ -1590,7 +1819,9 @@ impl Core {
             Err(e) => return JobEnd::failed(format!("the file could not be built: {e}")),
         };
         self.reports.prune_files(std::time::SystemTime::now());
-        let warning = (!failed.is_empty()).then(|| failed.iter().map(|(c, r)| format!("{c}: {r}")).collect::<Vec<_>>().join("; "));
+        // A scheduled mail's days missing or not final, per cluster, then any failure.
+        let said: Vec<String> = gaps.into_iter().chain(failed.iter().map(|(c, r)| format!("{c}: {r}"))).collect();
+        let warning = (!said.is_empty()).then(|| said.join("; "));
         let end = JobEnd::done(FileRef { name: name.clone(), bytes: size }, warning);
         let body = format!("ElasticPro volume by host · {}\n\nEvent size and forwarded size as the documents report them (GB = 1024³ bytes).\n\n{text}", job.period.label);
         self.report_mail_job(job, end, &name, body).await
@@ -1646,6 +1877,12 @@ impl Core {
     }
 }
 
+/// `YYYY-MM-DD HH:MM` in the server's zone.
+fn local_minute(ms: i64) -> String {
+    use chrono::TimeZone;
+    chrono::Local.timestamp_millis_opt(ms).earliest().map(|d| d.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_else(|| "—".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1697,18 +1934,24 @@ mod tests {
     async fn a_cluster_busy_twice_in_a_day_waits_for_its_quietest_hour() {
         let dir = std::env::temp_dir().join(format!("ep-quiet-{}-{}", std::process::id(), rand::random::<u32>()));
         let core = Core::new_with_rounds(Some(dir.clone()), Edition::Portable, 1);
-        core.quiet_learn_for_tests("c", 3);
+        // Its quietest hour, 06:00, falls inside the hosts window (05:00–07:00, docs/JOBS.md "Windows").
+        core.quiet_learn_for_tests("c", 6);
         let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 21).unwrap();
-        let at = |h: u32| day.and_hms_opt(h, 0, 0).unwrap();
-        assert_eq!(core.hosts_note_deferral("c", "an answer took 9.0 s", at(8)), None, "the first wait: as before");
-        let n = core.hosts_note_deferral("c", "an answer took 9.0 s", at(9)).unwrap_or_default();
-        assert_eq!(n, "c is busy: an answer took 9.0 s; waits for 03:00, this cluster's quietest hour");
-        assert_eq!(core.reports.hosts_quiet.lock().get("c").copied(), Some(day.succ_opt().unwrap().and_hms_opt(3, 0, 0).unwrap()));
+        let at = |h: u32, m: u32| day.and_hms_opt(h, m, 0).unwrap();
+        assert_eq!(core.hosts_note_deferral("c", "an answer took 9.0 s", at(5, 0)), None, "the first wait: as before");
+        let n = core.hosts_note_deferral("c", "an answer took 9.0 s", at(5, 30)).unwrap_or_default();
+        assert_eq!(n, "c is busy: an answer took 9.0 s; waits for 06:00, this cluster's quietest hour");
+        assert_eq!(core.reports.hosts_quiet.lock().get("c").copied(), Some(at(6, 0)));
         // A new day counts afresh.
-        assert_eq!(core.hosts_note_deferral("c", "slow", at(8) + chrono::Duration::days(1)), None);
+        assert_eq!(core.hosts_note_deferral("c", "slow", at(5, 0) + chrono::Duration::days(1)), None);
+        // A quietest hour outside the windows (03:00) is never used: nothing runs by itself there.
+        core.quiet_learn_for_tests("q", 3);
+        assert_eq!(core.hosts_note_deferral("q", "slow", at(5, 0)), None);
+        assert_eq!(core.hosts_note_deferral("q", "slow", at(5, 30)), None);
+        assert!(!core.reports.hosts_quiet.lock().contains_key("q"));
         // Nothing learned: today's behaviour, however many waits.
-        assert_eq!(core.hosts_note_deferral("u", "slow", at(8)), None);
-        assert_eq!(core.hosts_note_deferral("u", "slow", at(9)), None);
+        assert_eq!(core.hosts_note_deferral("u", "slow", at(5, 0)), None);
+        assert_eq!(core.hosts_note_deferral("u", "slow", at(5, 30)), None);
         assert!(!core.reports.hosts_quiet.lock().contains_key("u"));
         let _ = std::fs::remove_dir_all(dir);
     }

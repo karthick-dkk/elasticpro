@@ -11,7 +11,7 @@ is now the **Volume report** kind. These two are new kinds beside it:
 |---|---|---|---|
 | `volume` | the existing workbook (daily, monthly, breakdown) | event_logsize | as today (`UI_REPORT_*`) |
 | `indices` | one row per index per day, the script's `_cat/indices` listing | **index store size only** (`pri.store.size`) — the one export that is not event_logsize (user decision) | daily at **08:00**, month so far |
-| `hosts` | one row per day × index × source host, with metadata | event_logsize, forwarded size | collection daily at **06:00**; mail daily at 06:00, month so far |
+| `hosts` | one row per day × index × source host, with metadata | event_logsize, forwarded size | collection in the hosts window, **05:00–07:00** (retry 08:00–09:00, docs/JOBS.md "Windows"); mail daily at 06:00, month so far — the mail never collects |
 
 Nothing here writes to a cluster. Every request is a read, under the daily volume run's rules
 (Background class, the emergency stop, one collection per cluster at a time) — and, since the
@@ -31,10 +31,28 @@ and up to `UI_REPORT_CLUSTERS_AT_ONCE` clusters at once ("Concurrency", below).
 
 ## Indices report (`indices`)
 
-**Source:** at build time, per cluster, one fresh
-`_cat/indices/<indexPattern>?format=json&bytes=b&h=index,status,health,docs.count,pri.store.size,creation.date`.
+**Source:** a person's run (Run now, Send now): at build time, per cluster, one fresh
+`_cat/indices/<indexPattern>?format=json&bytes=b&h=index,status,health,docs.count,pri.store.size,store.size,creation.date`
+— the volume collection's column list, one definition (`volume::collect::CAT_INDICES_COLUMNS`).
 Fresh every run: a re-run replaces, it never keeps the first figures it saw (the script's
 `awk '!seen[$1]++'` over an appended file did).
+
+The schedule's own run (0.3.104) asks no cluster (docs/REPORTS.md "A scheduled mail never
+collects"): it reads the listing the volume collection kept of its last whole `_cat/indices`
+read (`<data>/volume/<cluster>/listing.json`, the same columns; any volume collection writes it —
+the daily run, Collect now, a report's), and the mail says, per cluster, "indices as listed at
+YYYY-MM-DD HH:MM (server time)", naming no source. A listing more than 24 h old
+(`report::indices::LISTING_STALE_MS`) ends the job with a warning and the mail with a line,
+"Warning: \<cluster\>: the listing held is from YYYY-MM-DD HH:MM (server time), more than 24 h
+old". A cluster with no listing held is a failed cluster in the file and the mail, "no listing
+held: no volume collection has read this cluster's indices yet, and a scheduled mail never asks
+the cluster". The listing records where it was read — the cluster's address and route, any login removed
+(`listing_dest`), and the index expression — and is sent only while both are still the cluster's
+(review round 4): after a change of address, route or pattern, or for a listing kept before they
+were recorded, the cluster is failed with "listing not sent: the cluster's address or index
+pattern changed after this listing was read, …" (`indices::LISTING_MOVED`); with a listing held
+but an index pattern that cannot be read now, "listing not sent: the cluster's index pattern
+cannot be read now (…)".
 
 - An index counts on the day in its name (the cluster's `indexPattern` naming, docs/VOLUME.md
   "Which indices count"). Rollover/ILM and data-stream backing indices count by the date in
@@ -65,7 +83,9 @@ every file (docs/VOLUME.md "About").
 
 ### Collection
 
-- Runs **every day at 06:00** server local time (`UI_REPORT_HOSTS_AT`, default `06:00`) for
+- Runs **every day in the hosts window**, 05:00–07:00 server local time, and again in the
+  retry window, 08:00–09:00, for the clusters that still lack a day (0.3.104, docs/JOBS.md
+  "Windows"; set on Jobs › Settings; `UI_REPORT_HOSTS_AT` is now the hosts mail's time only), for
   **every cluster** (user decision: all clusters, not opt-in), for each day of the month so far
   that is not yet held (normally just yesterday; a cluster added mid-month gets its month).
 - A day is collected after it is over (UTC). One read less than 24 hours after it ended
@@ -164,7 +184,10 @@ every file (docs/VOLUME.md "About").
   cadence, `at`, `period` (`yesterday` | `monthSoFar` | the cadence's own), clusters, subject,
   last sent. Defaults: `indices` daily 08:00 month so far; `hosts` daily 06:00 month so far;
   both **disabled until an admin turns them on with recipients** (a mail is a person's
-  decision). The 06:00 host collection runs whether or not its mail is on.
+  decision). The hosts collection runs in its window whether or not its mail is on. A
+  scheduled mail never collects (docs/REPORTS.md): a cluster short of a day says "not collected
+  this time — a scheduled mail never asks the cluster …", and its notes list the days not
+  collected and not final.
 - config.txt: `UI_REPORT_INDICES_TO`, `UI_REPORT_INDICES_AT`, `UI_REPORT_INDICES_SCHEDULE`,
   `UI_REPORT_HOSTS_TO`, `UI_REPORT_HOSTS_AT`, `UI_REPORT_HOSTS_SCHEDULE`, plus the
   `UI_REPORT_HOSTS_*`/`UI_REPORT_CLIENT_ID_FIELD`/`UI_REPORT_BRANCH_*` keys above; each locks
@@ -297,7 +320,7 @@ A report may push more than one request per cluster at a time, under control:
 - `REPORT_SCHEDULE_GET {kind?}` → `{ok, kind, enabled, to, cc, bcc, schedule, at, period:
   "cadence"|"yesterday"|"monthSoFar", clusters, subject, lastSent, managed, timer,
   nextSendAt, mailConfigured, nextPeriod}`, plus `sheets` for volume and, for hosts,
-  `config: {collectAt, fields, keepMonths, maxPages, clientIdField, branchField, branchDefault,
+  `config: {collectWindow, fields, keepMonths, maxPages, clientIdField, branchField, branchDefault,
   mailMaxMb, managed}` (`managed`: the `UI_REPORT_HOSTS_*` keys config.txt locks). In role `core`
   also `worker: {state, heartbeatAt, text, level}` (docs/WORKER.md). `lastSent` comes from
   `report-schedule-state.json` (docs/WORKER.md, "Who owns what").
@@ -312,7 +335,9 @@ A report may push more than one request per cluster at a time, under control:
   fields the held days' mappings did not have). `sort` is a column (`day`, `index`, `source`, `host`, `docs`,
   `eventBytes`, `subBytes`, `clientId`, `branch`), `-` first for descending; `limit` 1–200; a
   sorted view pages at most 100,000 rows deep.
-- The hosts collection's time is the hosts schedule's `at` (locked by `UI_REPORT_HOSTS_AT`).
+- The hosts collection's time is its window (`config.collectWindow`, "05:00–07:00 (retry
+  08:00–09:00)"; docs/JOBS.md "Windows"). The hosts schedule's `at` (locked by
+  `UI_REPORT_HOSTS_AT`) is the mail's time only, since 0.3.104.
 
 ## What the scripts did that is not carried over
 

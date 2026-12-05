@@ -285,9 +285,17 @@ fn req(cluster: &str, method: &str, path: String, body: Option<String>) -> EsReq
 }
 
 pub fn cat_request(cluster: &str, ind: &Indices) -> EsRequest {
-    req(cluster, "GET", format!(
-        "/_cat/indices/{}?format=json&bytes=b&h=index,status,health,docs.count,pri.store.size,store.size", ind.expr()
-    ), None)
+    req(cluster, "GET", cat_indices_path(ind), None)
+}
+
+/// The `_cat/indices` columns every listing of a pattern asks for (review round 3, one
+/// definition): the volume collection's, whose answer is the listing a scheduled indices mail
+/// sends (`Store::write_listing`), and the indices report's own fresh read (`report::indices`).
+pub const CAT_INDICES_COLUMNS: &str = "index,status,health,docs.count,pri.store.size,store.size,creation.date";
+
+/// The path of that listing for `ind`: sizes in bytes, JSON.
+pub fn cat_indices_path(ind: &Indices) -> String {
+    format!("/_cat/indices/{}?format=json&bytes=b&h={CAT_INDICES_COLUMNS}", ind.expr())
 }
 
 /// The pattern preview's one request: names only.
@@ -1976,7 +1984,7 @@ mod pattern_tests {
     #[test]
     fn the_legacy_requests_are_unchanged() {
         let f = Indices { naming: Naming::Format(IndexFormat::new("logstash-*-YYYY.MM.DD").unwrap()), day_from: DayFrom::Name, time_field: "@timestamp".into() };
-        assert_eq!(cat_request("c", &f).path, "/_cat/indices/logstash-*-*?format=json&bytes=b&h=index,status,health,docs.count,pri.store.size,store.size");
+        assert_eq!(cat_request("c", &f).path, "/_cat/indices/logstash-*-*?format=json&bytes=b&h=index,status,health,docs.count,pri.store.size,store.size,creation.date");
         let s = VolumeSettings::default();
         assert!(!field_caps_request("c", &f, &s, false).path.contains("@timestamp"));
         let l = read_cat(&cat(), &f);

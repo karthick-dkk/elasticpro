@@ -48,7 +48,7 @@ pub fn cat_request(cluster: &str, ind: &Indices, timeout_ms: u64) -> EsRequest {
     EsRequest {
         cluster_id: cluster.to_string(),
         method: "GET".into(),
-        path: format!("/_cat/indices/{}?format=json&bytes=b&h=index,status,health,docs.count,pri.store.size,creation.date", ind.expr()),
+        path: crate::volume::collect::cat_indices_path(ind),
         timeout_ms: Some(timeout_ms),
         allow_writes: false,
         origin: Some(ORIGIN.into()),
@@ -69,6 +69,28 @@ pub fn failure_reason(res: &Value) -> String {
         (Some(k), None) => format!("the request failed ({k})"),
         (None, None) => "the request failed".into(),
     }
+}
+
+/// A scheduled indices mail's cluster with no listing held (it never asks the cluster).
+pub const NOTHING_HELD: &str = "no listing held: no volume collection has read this cluster's indices yet, and a scheduled mail never asks the cluster";
+
+/// A scheduled indices mail's cluster whose held listing was read from another place (review
+/// round 4): its address, route or index pattern changed since; not sent as this cluster's.
+pub const LISTING_MOVED: &str = "listing not sent: the cluster's address or index pattern changed after this listing was read, and a scheduled mail never asks the cluster";
+
+/// A scheduled indices mail's cluster whose listing is held but whose index pattern cannot be
+/// read now: the listing cannot be laid out, and is not sent.
+pub fn pattern_unreadable(why: &str) -> String {
+    format!("listing not sent: the cluster's index pattern cannot be read now ({why})")
+}
+
+/// A held listing older than this is said in a scheduled indices mail's warning, with its time
+/// (review round 3, 2026-12-04): the mail never asks the cluster, so its figures are that old.
+pub const LISTING_STALE_MS: i64 = 24 * 3_600_000;
+
+/// Why a cluster has no listing, as the file and the mail say it.
+fn failure_text(f: &str) -> String {
+    if f == NOTHING_HELD || f.starts_with("listing not sent:") { f.to_string() } else { format!("_cat/indices did not answer: {f}") }
 }
 
 /// One index as listed.
@@ -282,7 +304,7 @@ pub fn about_of(clusters: &[ClusterIndices], p: &Period, built_at: i64) -> About
     for c in clusters {
         a.clusters.push((if c.name == c.id { c.id.clone() } else { format!("{} ({})", c.name, c.id) }, about::span(c.read_at.into_iter())));
         if let Some(f) = &c.failure {
-            a.warnings.push(format!("{}: _cat/indices did not answer: {f}; its days come from the daily record", c.name));
+            a.warnings.push(format!("{}: {}; its days come from the daily record", c.name, failure_text(f)));
         }
         let note = period_total(c, p).3;
         if !note.is_empty() {
@@ -304,7 +326,7 @@ pub fn sheets(clusters: &[ClusterIndices], p: &Period, built_at: i64) -> Vec<She
         }
         totals.push(vec![Cell::head(format!("{} · {} – {}", c.name, p.from, p.to))]);
         if let Some(f) = &c.failure {
-            totals.push(vec![Cell::text(format!("_cat/indices did not answer: {f} — the days below come from the daily record"))]);
+            totals.push(vec![Cell::text(format!("{} — the days below come from the daily record", failure_text(f)))]);
         }
         for (d, l) in &c.days {
             let (n, docs, pri, note) = day_cells(l);
@@ -319,7 +341,7 @@ pub fn sheets(clusters: &[ClusterIndices], p: &Period, built_at: i64) -> Vec<She
             ["Index", "Day", "Status", "Documents", "Primary size (bytes)", "Primary size (GB)"].into_iter().map(Cell::head).collect(),
         ];
         if let Some(f) = &c.failure {
-            rows.push(vec![Cell::text(format!("_cat/indices did not answer: {f}"))]);
+            rows.push(vec![Cell::text(failure_text(f))]);
         }
         let mut listed = c.rows.iter().peekable();
         for (d, l) in &c.days {
@@ -371,7 +393,7 @@ pub fn csv_files(clusters: &[ClusterIndices], p: &Period, built_at: i64) -> Vec<
     let mut used = std::collections::HashSet::new();
     for c in clusters {
         if let Some(f) = &c.failure {
-            totals.push(csv(&[c.id.clone(), String::new(), String::new(), String::new(), String::new(), format!("_cat/indices did not answer: {f}")]));
+            totals.push(csv(&[c.id.clone(), String::new(), String::new(), String::new(), String::new(), failure_text(f)]));
         }
         for (d, l) in &c.days {
             let (n, docs, pri, note) = day_cells(l);
@@ -427,7 +449,7 @@ pub fn mail_text(clusters: &[ClusterIndices], p: &Period) -> String {
             out.push_str(&format!("  Note: {note}\n"));
         }
         if let Some(f) = &c.failure {
-            out.push_str(&format!("  _cat/indices did not answer: {f}\n"));
+            out.push_str(&format!("  {}\n", failure_text(f)));
         }
     }
     out

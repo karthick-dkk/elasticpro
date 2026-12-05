@@ -72,13 +72,59 @@ export function resultOf(run) {
 }
 
 /**
+ * Whether a run's error about `cluster` is said on that cluster's own line in *Clusters not
+ * answering* (board 5) instead of under the job. The core decides it, by one rule for this and for
+ * the card's list of skips (`jobs::said_on_card`, review round 4): only while the cluster is down
+ * now and its outage began at or before the run met it — sent as `run.saidOnCard`. A cluster that
+ * answers again, or a run from before the outage, keeps its words on its row; a run without
+ * `saidOnCard` hides nothing.
+ */
+export function saidOnItsOwnLine(run, cluster) {
+  if (!run || !cluster) return false;
+  return Array.isArray(run.saidOnCard) && run.saidOnCard.includes(cluster);
+}
+
+/** What became of an outage the run recorded and the card no longer holds (`unreachable[].after`), or null. */
+function afterOf(run, cluster) {
+  const u = Array.isArray(run.unreachable) ? run.unreachable.find((x) => x && x.cluster === cluster && typeof x.after === 'string' && x.after) : null;
+  return u ? u.after : null;
+}
+
+/**
+ * A run's error as its row shows it, without what is said on an unreachable cluster's own line
+ * (`saidOnItsOwnLine`). Built from the core's per-cluster errors (`clusterErrors`: cluster, text) —
+ * never by splitting `error`, whose words can hold "; ". `error` itself is kept when it is about no
+ * cluster (a mail server's refusal, a full disk). A skip whose outage is over says so after its
+ * words ("unreachable since 03:12; answering now"). Null when nothing is left to say.
+ */
+export function errorShown(run, nameOf = (id) => id) {
+  if (!run || !run.error) return null;
+  const ce = Array.isArray(run.clusterErrors) ? run.clusterErrors.filter((e) => e && e.cluster) : [];
+  if (!ce.length) {
+    // An older record: only what the core holds on the card can hide it.
+    const ids = Array.isArray(run.clusters) ? run.clusters : [];
+    if (ids.length && ids.every((c) => saidOnItsOwnLine(run, c))) return null;
+    const afters = ids.map((c) => [c, afterOf(run, c)]).filter(([, a]) => a);
+    return [String(run.error), ...afters.map(([c, a]) => `${nameOf(c)}: ${a}`)].join(' · ');
+  }
+  const kept = ce.filter((e) => !saidOnItsOwnLine(run, e.cluster));
+  const told = (e) => { const a = afterOf(run, e.cluster); return a ? `${e.text}; ${a}` : e.text; };
+  if (kept.length === ce.length && kept.every((e) => told(e) === e.text)) return String(run.error);
+  const own = ce.some((e) => e.text === run.error) ? null : String(run.error);
+  const parts = [own, ...kept.map((e) => `${nameOf(e.cluster)}: ${told(e)}`)].filter(Boolean);
+  return parts.length ? parts.join(' · ') : null;
+}
+
+/**
  * The line under a job row about its last run's trouble: a deferral (a busy cluster) is a
  * warning in amber — "ussc deferred — …; retried automatically when it eases" — and never an
- * "Error:". Null when the run has nothing to say.
+ * "Error:". Null when the run has nothing to say. What is said on an unreachable cluster's own
+ * line is left out (`errorShown`); every other error stays.
  */
 export function troubleOf(run, nameOf = (id) => id) {
   if (!run || !run.error) return null;
-  const err = String(run.error);
+  const err = errorShown(run, nameOf);
+  if (err === null) return null;
   const one = Array.isArray(run.clusters) && run.clusters.length === 1 ? run.clusters[0] : null;
   // The core's words start with the cluster's id; shown, they start with its name.
   const named = (id) => (id && err.startsWith(id) ? `${nameOf(id)}${err.slice(id.length)}` : err);
@@ -94,7 +140,7 @@ export function troubleOf(run, nameOf = (id) => id) {
   }
   // Switched off for the cluster (Edit cluster › Collection): skipped on purpose, never an error.
   if (run.status === 'skipped' && /switched off for this cluster/.test(err)) return { level: 'warn', text: named(one), title: err };
-  return { level: 'err', text: `Error: ${run.error}`, title: String(run.error) };
+  return { level: 'err', text: `Error: ${err}`, title: err };
 }
 
 /* ---------------------------------- the expanded row ---------------------------------- */

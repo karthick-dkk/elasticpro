@@ -356,3 +356,61 @@ pub fn histogram_indices(hit: &Hit) -> Option<Vec<String>> {
     Some(body.pointer("/query/bool/filter/0/terms/_index").and_then(|a| a.as_array()).into_iter().flatten()
         .filter_map(|x| x.as_str().map(String::from)).collect())
 }
+
+/// An SMTP server that accepts everything, offers no STARTTLS and no AUTH, and keeps what
+/// it was sent.
+pub struct FakeSmtp {
+    pub port: u16,
+    pub mails: Arc<Mutex<Vec<String>>>,
+}
+
+pub async fn fake_smtp() -> FakeSmtp {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let l = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let mails: Arc<Mutex<Vec<String>>> = Arc::default();
+    let kept = mails.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = l.accept().await else { break };
+            let kept = kept.clone();
+            tokio::spawn(async move {
+                let (r, mut w) = sock.into_split();
+                let mut r = BufReader::new(r);
+                let _ = w.write_all(b"220 fake ESMTP\r\n").await;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if r.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let up = line.to_ascii_uppercase();
+                    let reply: &[u8] = if up.starts_with("EHLO") {
+                        b"250-fake\r\n250 8BITMIME\r\n"
+                    } else if up.starts_with("DATA") {
+                        let _ = w.write_all(b"354 go ahead\r\n").await;
+                        let mut body = String::new();
+                        loop {
+                            let mut l = String::new();
+                            if r.read_line(&mut l).await.unwrap_or(0) == 0 || l == ".\r\n" {
+                                break;
+                            }
+                            body.push_str(&l);
+                        }
+                        kept.lock().unwrap().push(body);
+                        b"250 queued\r\n"
+                    } else if up.starts_with("QUIT") {
+                        let _ = w.write_all(b"221 bye\r\n").await;
+                        break;
+                    } else if up.starts_with("MAIL") || up.starts_with("RCPT") || up.starts_with("RSET") || up.starts_with("NOOP") || up.starts_with("HELO") {
+                        b"250 ok\r\n"
+                    } else {
+                        b"502 not here\r\n"
+                    };
+                    let _ = w.write_all(reply).await;
+                }
+            });
+        }
+    });
+    FakeSmtp { port, mails }
+}

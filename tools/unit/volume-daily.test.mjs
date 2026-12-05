@@ -29,19 +29,23 @@ test('an older core is told apart from a real refusal', () => {
   assert.equal(V.isUnsupported({ ok: true }, 'VOLUME_DAILY'), false);
 });
 
-test('the desktop asks for a run when the last is older than the last collectAt that passed', () => {
+test('a run is asked for when the last is older than the volume window\'s last opening', () => {
   const at = (h, m, dayOffset = 0) => { const d = new Date(2026, 9, 29 + dayOffset, h, m, 0, 0); return d.getTime(); };
   const now = at(9, 0);
-  assert.equal(V.collectDue({ lastRunAt: null, collectAt: '06:00' }, now), true, 'never run');
-  assert.equal(V.collectDue({ lastRunAt: at(5, 59), collectAt: '06:00' }, now), true, 'before today\'s 06:00');
-  assert.equal(V.collectDue({ lastRunAt: at(6, 30), collectAt: '06:00' }, now), false, 'after it');
-  // Before today's collectAt, yesterday's is the one that counts.
-  const early = at(4, 0);
-  assert.equal(V.collectDue({ lastRunAt: at(7, 0, -1), collectAt: '06:00' }, early), false);
-  assert.equal(V.collectDue({ lastRunAt: at(5, 0, -1), collectAt: '06:00' }, early), true);
+  const w = (lastRunAt, extra = {}) => ({ lastRunAt, window: '03:00–05:00', ...extra });
+  assert.equal(V.collectDue(w(null), now), true, 'never run');
+  assert.equal(V.collectDue(w(at(2, 59)), now), true, 'before today\'s window opened');
+  assert.equal(V.collectDue(w(at(3, 30)), now), false, 'inside it');
+  // Before today's window, yesterday's is the one that counts.
+  const early = at(2, 0);
+  assert.equal(V.collectDue(w(at(4, 0, -1)), early), false);
+  assert.equal(V.collectDue(w(at(2, 0, -1)), early), true);
+  // A core older than the windows sends collectAt; none at all reads as the default 03:00.
+  assert.equal(V.collectDue({ lastRunAt: at(5, 59), collectAt: '06:00' }, now), true);
+  assert.equal(V.collectDue({ lastRunAt: at(3, 1) }, now), false);
   // A run under way is followed, not asked for again; an ISO time reads as well as ms.
   assert.equal(V.collectDue({ lastRunAt: null, running: true }, now), false);
-  assert.equal(V.collectDue({ lastRunAt: new Date(at(6, 30)).toISOString(), collectAt: '06:00' }, now), false);
+  assert.equal(V.collectDue(w(new Date(at(3, 30)).toISOString()), now), false);
 });
 
 test('where a month came from, in words', () => {

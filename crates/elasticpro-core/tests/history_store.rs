@@ -196,6 +196,77 @@ async fn a_prefix_change_does_not_strand_the_queue_and_a_refusal_does_not_stop_t
     assert_eq!(get(&c, &s).await["status"]["refused"], json!(1));
 }
 
+/// The day's capacity document comes from the session's scheduled run that went through
+/// (review, 2026-12-04): the volume window's failed, so the retry window's sends it — once.
+#[tokio::test]
+async fn the_retry_window_sends_the_capacity_the_volume_window_did_not() {
+    // The IST run (`…_in_ist`): the zone must really be +05:30, or it would pass as UTC (review round 4).
+    if std::env::var("EP_TZ_CHILD").is_ok() {
+        assert_eq!(chrono::Local::now().offset().local_minus_utc(), 19_800, "TZ=Asia/Kolkata did not take (no zoneinfo?): this would run as UTC");
+    }
+    let dir = TempDir::new("hist-capacity-retry");
+    let store = h::store(h::fake()).await;
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let prod = h::cluster_down_while(down.clone()).await;
+    let c = core(&dir);
+    let s = h::admin(&c).await;
+    h::prime(&c, &s, &prod.url(), true).await;
+    h::configure(&c, &s, &store.url()).await;
+    h::arm(&c, &s).await;
+    let capacity = |store: &TestServer| store.hits().iter().filter(|x| x.path == "/_bulk" && x.body.contains("-capacity-")).count();
+    let settled = |c: &Arc<Core>, s: &str| {
+        let (c, s) = (c.clone(), s.to_string());
+        async move {
+            for _ in 0..400 {
+                let d = c.handle(json!({ "type": "VOLUME_DAILY", "session": &s, "clusterId": "prod" })).await;
+                if d["status"]["running"] == json!(false) {
+                    return d;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            panic!("the run did not finish");
+        }
+    };
+
+    // The volume window's run fails: no capacity document.
+    assert_eq!(c.volume_tick_at(h::local_late()).await, vec!["prod".to_string()]);
+    let d = settled(&c, &s).await;
+    assert!(d["status"]["lastError"].is_string(), "{d}");
+    c.history_tick().await;
+    assert_eq!(capacity(&store), 0, "a failed run measures nothing");
+
+    // The retry window's run goes through: the session's capacity document, from it.
+    down.store(false, std::sync::atomic::Ordering::SeqCst);
+    let retry = h::local_late().date().and_hms_opt(8, 0, 0).expect("a time");
+    assert_eq!(c.volume_tick_at(retry).await, vec!["prod".to_string()]);
+    let d = settled(&c, &s).await;
+    assert_eq!(d["status"]["lastError"], Value::Null, "{d}");
+    c.history_tick().await;
+    assert_eq!(capacity(&store), 1, "the retry window's run sent it: {:?}", h::writes_of(&store.hits()));
+    // For the session's UTC day — the volume window's opening's — not the clock's: in IST the
+    // retry window is the next UTC day, and the day the failed run left would get none.
+    let opening = { use chrono::TimeZone;
+        chrono::Local.from_local_datetime(&h::local_late().date().and_hms_opt(3, 0, 0).unwrap()).earliest().unwrap().naive_utc().date() };
+    let bulk = store.hits().into_iter().find(|x| x.path == "/_bulk" && x.body.contains("-capacity-")).unwrap();
+    assert!(bulk.body.contains(&format!(r#""_id":"prod|{}""#, h::dash(opening))), "the session's day {opening}: {}", bulk.body);
+    assert!(h::writes(&prod).is_empty(), "the monitored cluster is never written");
+}
+
+/// `the_retry_window_sends_the_capacity_the_volume_window_did_not` once more in the hosted stack's
+/// zone, Asia/Kolkata, where the volume window opens on the UTC day before and the retry window
+/// does not (review round 3): the same binary, run again with `TZ` set.
+#[test]
+fn the_retry_window_sends_the_capacity_the_volume_window_did_not_in_ist() {
+    if std::env::var("EP_TZ_CHILD").is_ok() {
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["the_retry_window_sends_the_capacity_the_volume_window_did_not", "--exact", "--test-threads=1"])
+        .env("TZ", "Asia/Kolkata").env("EP_TZ_CHILD", "1").output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.contains("1 passed"), "{text}{}", String::from_utf8_lossy(&out.stderr));
+}
+
 /// F2 / F6: a new store with the same prefix gets its template; a template of that name that is
 /// not ElasticPro's is never replaced and nothing is written under it.
 #[tokio::test]

@@ -538,11 +538,27 @@ pub struct Volume {
     /// One tick at a time: a tick that is still deciding when the next fires does nothing.
     pub(crate) ticking: std::sync::atomic::AtomicBool,
     /// A backfill paused for query pressure, moved to its cluster's quietest hour (docs/JOBS.md
-    /// "Quiet hours"): when, server local time. In memory.
-    pub(crate) backfill_quiet: parking_lot::Mutex<std::collections::HashMap<String, chrono::NaiveDateTime>>,
+    /// "Quiet hours"): when, in which volume-window session, and what is left of the run's
+    /// backfill budget. In memory.
+    pub(crate) backfill_quiet: parking_lot::Mutex<std::collections::HashMap<String, QuietBackfill>>,
+    /// A scheduled run does not start with less than this left of its window (ms,
+    /// `jobs::windows::MIN_LEFT_MS`; the tests set it lower).
+    pub(crate) min_left_ms: std::sync::atomic::AtomicI64,
     /// The index list and field mapping the daily volume collection read, for the hosts
     /// collection of the same cluster to use (`shared`, docs/VOLUME.md "Shared reads").
     pub(crate) shared: shared::SharedReads,
+}
+
+/// A backfill moved to the cluster's quietest hour: the rest of the paused run's backfill, in the
+/// same volume window (docs/JOBS.md "Quiet hours").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct QuietBackfill {
+    /// When it runs, server local time.
+    pub at: chrono::NaiveDateTime,
+    /// The volume window's session it belongs to: never run in another.
+    pub session: chrono::NaiveDate,
+    /// Backfill days left of the run's budget (`backfillPerRun` less what it searched).
+    pub budget: u32,
 }
 
 /// Clusters collected at once, timer and Refresh now together.
@@ -558,6 +574,7 @@ impl Volume {
             permits: std::sync::Arc::new(tokio::sync::Semaphore::new(PARALLEL_CLUSTERS)),
             ticking: std::sync::atomic::AtomicBool::new(false),
             backfill_quiet: parking_lot::Mutex::new(Default::default()),
+            min_left_ms: std::sync::atomic::AtomicI64::new(crate::jobs::windows::MIN_LEFT_MS),
             shared: shared::SharedReads::default(),
         }
     }

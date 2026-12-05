@@ -221,17 +221,52 @@ pub struct Reach {
     pub next_probe_at: Option<u64>,
     pub failures: u32,
     pub seq: u64,
+    /// When the health check last failed (epoch ms); `None` once it answers.
+    #[serde(default)]
+    pub last_failed_at: Option<u64>,
 }
 
 impl Default for Reach {
     fn default() -> Self {
-        Reach { state: ReachState::Unknown, since: None, last_error: None, next_probe_at: None, failures: 0, seq: 0 }
+        Reach { state: ReachState::Unknown, since: None, last_error: None, next_probe_at: None, failures: 0, seq: 0, last_failed_at: None }
+    }
+}
+
+/// Health-check failures in a row before a timer treats a cluster as down (docs/JOBS.md
+/// "Unreachable clusters"): one lost answer is not enough.
+pub const CONFIRMED_FAILURES: u32 = 2;
+/// How fresh the last of them must be: an older one says nothing about now — the cluster is tried.
+pub const CONFIRMED_FRESH_MS: u64 = 10 * 60_000;
+
+impl Reach {
+    /// Since when the cluster has been down (epoch ms), only when that is confirmed at `now`:
+    /// unreachable, `CONFIRMED_FAILURES` failures in a row, the last within `CONFIRMED_FRESH_MS`.
+    /// Otherwise `None` — the timers try it (owner's decision 2026-12-04). The one rule the volume,
+    /// hosts and log delay timers, the worker's `busy.json` and JOBS_LIST all read.
+    pub fn confirmed_down(&self, now: u64) -> Option<u64> {
+        let fresh = self.last_failed_at.is_some_and(|t| now.saturating_sub(t) <= CONFIRMED_FRESH_MS);
+        (self.state == ReachState::Unreachable && self.failures >= CONFIRMED_FAILURES && fresh).then(|| self.since.unwrap_or(now))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Down only when confirmed (review finding, owner's decision 2026-12-04): two failures in a
+    /// row, the last within ten minutes.
+    #[test]
+    fn a_cluster_is_down_only_when_two_fresh_failures_say_so() {
+        let now = 100 * 60_000;
+        let down = |failures, last: Option<u64>| Reach { state: ReachState::Unreachable, since: Some(7), failures, last_failed_at: last, ..Reach::default() };
+        assert_eq!(down(2, Some(now - 60_000)).confirmed_down(now), Some(7));
+        assert_eq!(down(1, Some(now - 60_000)).confirmed_down(now), None, "one failure: tried");
+        assert_eq!(down(3, Some(now - 11 * 60_000)).confirmed_down(now), None, "a stale probe: tried");
+        assert_eq!(down(3, None).confirmed_down(now), None, "from a file without the field: tried");
+        assert_eq!(down(2, Some(now - CONFIRMED_FRESH_MS)).confirmed_down(now), Some(7), "ten minutes is still fresh");
+        let up = Reach { state: ReachState::Reachable, failures: 0, ..Reach::default() };
+        assert_eq!(up.confirmed_down(now), None);
+    }
 
     #[test]
     fn a_proxy_error_is_not_the_cluster_answering() {

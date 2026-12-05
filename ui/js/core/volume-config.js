@@ -24,7 +24,6 @@ export const VOLUME_DEFAULTS = {
   sizeBasis: 'primary',
   topValues: 25,
   keepMonths: 13,
-  collectAt: '06:00',
   backfillDays: 30,
   backfillPerRun: 7,
 };
@@ -61,7 +60,6 @@ export const VOLUME_KEYS = [
   { path: 'sizeBasis',    managed: 'volumeSizeBasis',    env: 'UI_VOLUME_SIZE_BASIS',       kind: 'enum' },
   { path: 'topValues',    managed: 'volumeTopValues',    env: 'UI_VOLUME_TOP_VALUES',       kind: 'int' },
   { path: 'keepMonths',   managed: 'volumeKeepMonths',   env: 'UI_VOLUME_KEEP_MONTHS',      kind: 'int' },
-  { path: 'collectAt',    managed: 'volumeCollectAt',    env: 'UI_VOLUME_COLLECT_AT',       kind: 'text' },
   // Missing days refilled a few a run while the cluster is calm (docs/VOLUME.md "Backfill").
   { path: 'backfillDays',   managed: 'volumeBackfillDays',   env: 'UI_VOLUME_BACKFILL_DAYS',    kind: 'int' },
   { path: 'backfillPerRun', managed: 'volumeBackfillPerRun', env: 'UI_VOLUME_BACKFILL_PER_RUN', kind: 'int' },
@@ -301,9 +299,6 @@ export function validateVolume(v, { partial = false } = {}) {
     const n = Number(v[key]); const [lo, hi] = BOUNDS[key];
     if (!Number.isInteger(n) || n < lo || n > hi) bad.push(`${label}: a whole number from ${lo} to ${hi}.`);
   }
-  if (has(v.collectAt) || !partial) {
-    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(String(v.collectAt || ''))) bad.push('Collect once a day at: use HH:MM, for example 06:00.');
-  }
   return bad;
 }
 
@@ -378,7 +373,6 @@ export function yamlBlock(v) {
     `    sizeBasis:   ${v.sizeBasis}`,
     `    topValues:   ${v.topValues}`,
     `    keepMonths:  ${v.keepMonths}`,
-    `    collectAt:   "${v.collectAt}"`,
     `    backfillDays:   ${v.backfillDays}`,
     `    backfillPerRun: ${v.backfillPerRun}`,
   ].join('\n');

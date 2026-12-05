@@ -626,6 +626,7 @@ impl State {
                 r.failures = 0;
                 r.last_error = None;
                 r.next_probe_at = None;
+                r.last_failed_at = None;
                 // Back from unreachable: everything it has is out of date, so all of it
                 // comes due now rather than one interval after it was last read.
                 if was == ReachState::Unreachable {
@@ -642,6 +643,7 @@ impl State {
                     r.since = Some(now);
                 }
                 r.failures += 1;
+                r.last_failed_at = Some(now);
                 r.last_error = err;
                 let probe = now + rand(catalogue::UNREACHABLE_PROBE_MS);
                 r.next_probe_at = Some(probe);
@@ -938,6 +940,7 @@ mod tests {
         assert!(changed);
         let r = &st.reach["c00"];
         assert_eq!(r.state, ReachState::Unreachable);
+        assert_eq!((r.last_failed_at, r.confirmed_down(1_000)), (Some(1_000), None), "one failure is not confirmed down");
         let probe = r.next_probe_at.unwrap();
         assert!((1_000 + 108_000..=1_000 + 132_000).contains(&probe), "{probe}");
         // Before the probe: nothing at all. At it: health and nothing else — even though

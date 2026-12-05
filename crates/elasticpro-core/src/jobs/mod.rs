@@ -24,6 +24,7 @@ pub mod governor;
 pub mod load;
 pub mod quiet;
 pub mod spread;
+pub mod windows;
 
 use crate::delay_sink::SinkView;
 use crate::report::jobs::{Job, Kind as ReportJobKind, ReportKind, Status as ReportStatus};
@@ -128,9 +129,9 @@ pub enum NextRun {
     Housekeeping,
     /// The backup schedule's next run (`backup::Schedule::next_run`).
     Backup,
-    /// The earliest of every cluster's next `collectAt` (`volume::schedule::next_run`).
+    /// The earliest of every cluster's place in the next window it runs in (`jobs::windows::next_run`).
     VolumeDaily,
-    /// The hosts schedule's `at` (`UI_REPORT_HOSTS_AT`), today or tomorrow.
+    /// The next place of a cluster in the hosts window, or the retry window when a cluster waits for it.
     HostsDaily,
     /// The mailed schedule's next send (`report::schedule::next_send`).
     MailedSchedule,
@@ -202,6 +203,39 @@ pub const ZABBIX_SYNC: &str = "zabbix.sync";
 pub const ZABBIX_PUSH: &str = "zabbix.push";
 pub const REPO_SIZE: &str = "repo.size";
 
+/// What a timer job's skip of an unreachable cluster costs — whether the next window (or the retry
+/// window, for the cluster's own days) makes the missed work up (`yes`: true, false, "partly", or null when not known), and how far — for `JOBS_LIST.unreachable[].catchUp` (Jobs, "Clusters not
+/// answering"; docs/JOBS.md "Unreachable clusters"). One definition, from what the runs really do:
+///
+///   * `volume.daily` reads every day it holds as not final whose indices the cluster still lists,
+///     within the months `keepMonths` keeps (`collect::needs_search`), older than the backfill
+///     range too; the days in the backfill range at most `backfillPerRun` a run (`backfill::plan`;
+///     tests/volume.rs `backfill_off_asks_every_unfinished_day_at_once`,
+///     `a_missed_day_older_than_the_backfill_range_is_read_at_once`). `volume` is the cluster's
+///     resolved settings, `Err` with why when they could not be read: then it is not known.
+///   * `hosts.collect` collects the month so far (`period::month_so_far`: on the 1st, the month
+///     before): a missed day of an earlier month is not collected again.
+///   * `logdelay.measure`: a slot not measured stays not measured.
+pub fn catch_up(job_id: &str, volume: Result<&crate::volume::settings::VolumeSettings, &str>) -> Value {
+    let (yes, text): (Value, String) = match job_id {
+        // When (review round 4, choice A): a cluster back inside the retry window gets only its own
+        // days there; the rest waits for the next main window.
+        VOLUME_DAILY => match volume {
+            Ok(s) if s.backfill_days == 0 => (json!(true), format!("yes: every missed day the cluster still holds ({} months kept), in the next \
+                                                                   volume window, or the retry window for its own three days", s.keep_months)),
+            Ok(s) => (json!(true), format!("yes: every missed day the cluster still holds ({} months kept); the last {} days' at most {} a run; \
+                                           in the next volume window, or the retry window for its own three days",
+                                         s.keep_months, s.backfill_days, s.backfill_per_run)),
+            Err(e) => (Value::Null, format!("not known: {e}")),
+        },
+        HOSTS_COLLECT => (json!("partly"), "this month only, in the next hosts window, or the retry window for the month so far: \
+                                            a missed day of an earlier month is not collected again".into()),
+        LOGDELAY_MEASURE => (json!(false), "no: that slot stays \"not measured\", never 0".into()),
+        _ => (Value::Null, "not known: it runs again on its next run".into()),
+    };
+    json!({ "yes": yes, "text": text })
+}
+
 /// The mailed schedule's job for a report kind.
 pub fn mailed_id(kind: ReportKind) -> &'static str {
     match kind {
@@ -233,12 +267,12 @@ pub static REGISTRY: [Descriptor; 14] = [
     },
     Descriptor {
         id: VOLUME_DAILY, name: "Daily volume collection", kind: JobKind::Automatic, owner: Owner::Worker,
-        schedule: "once a day in the 30 min after each cluster's collectAt (a fixed place per cluster, never before collectAt), server local time (volume settings)",
+        schedule: "daily in the volume window (03:00–05:00 by default), server time, each cluster at its fixed place in the window's first half; retry window (08:00–09:00) for a failed run or a day not final yet; nothing outside them (Jobs › Settings, overall.windows)",
         next_run: NextRun::VolumeDaily, priority: Priority::Medium, pausable: true, requests: req(1, 4), report: None, cluster_scoped: true, admin_details: false,
     },
     Descriptor {
         id: HOSTS_COLLECT, name: "Hosts collection", kind: JobKind::Automatic, owner: Owner::Worker,
-        schedule: "daily from UI_REPORT_HOSTS_AT (06:00), each cluster at its fixed place in the two hours after, for clusters missing days of the month, at most three tries a cluster a day",
+        schedule: "daily in the hosts window (05:00–07:00 by default), server time, for clusters missing days of the month, each at its fixed place in the window's first half, at most three tries a cluster a window; retry window (08:00–09:00); nothing outside them (Jobs › Settings, overall.windows)",
         next_run: NextRun::HostsDaily, priority: Priority::Medium, pausable: true, requests: req(1, 2), report: None, cluster_scoped: true, admin_details: false,
     },
     Descriptor {
@@ -432,6 +466,89 @@ pub struct RunRecord {
     /// are its detail (`JOB_RUN_DETAIL`), kept beside the log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parts: Option<detail::PartCounts>,
+    /// The clusters this run did not try because the health check could not reach them, each with
+    /// since when (docs/JOBS.md "Unreachable clusters"): their parts are `skipped`, code
+    /// `UNREACHABLE`. Empty otherwise (and for a run from before 0.3.104).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreachable: Vec<Unreachable>,
+    /// Each cluster's own error, as its part ended (review 2026-12-04): which cluster, its words,
+    /// and when. The page builds a job's error line from these — leaving out a cluster it shows on
+    /// a line of its own (board 5) — rather than splitting `error`, whose words may hold "; ".
+    /// `error` stays the first of them (or the run's own, about no cluster). Empty for a run about
+    /// no cluster, and for one from before 0.3.105.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cluster_errors: Vec<ClusterError>,
+}
+
+/// One cluster's error in a run: the cluster, the words, when (epoch ms).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterError {
+    pub cluster: String,
+    pub text: String,
+    pub at: u64,
+}
+
+/// A cluster a run skipped as unreachable, and since when (epoch ms).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Unreachable {
+    pub cluster: String,
+    pub unreachable_since: u64,
+}
+
+/// A skipped part's words for an unreachable cluster: "unreachable since 03:12" (the server's
+/// time; the date too when it is not today's). One definition for every job that skips one.
+pub fn unreachable_text(since: u64, now: u64) -> String {
+    use chrono::TimeZone;
+    let local = |ms: u64| chrono::Local.timestamp_millis_opt(ms as i64).earliest();
+    match (local(since), local(now)) {
+        (Some(s), Some(n)) if s.date_naive() == n.date_naive() => format!("unreachable since {}", s.format("%H:%M")),
+        (Some(s), _) => format!("unreachable since {}", s.format("%d %b %H:%M")),
+        _ => "unreachable".into(),
+    }
+}
+
+/// Whether a run's trouble with `cluster` is said on the cluster's own line in *Clusters not
+/// answering* (`JOBS_LIST.unreachable`) instead of under the job — the one rule for both (review
+/// round 4): only while the cluster is down now (`down_since`, the outage it is in) and that outage
+/// began at or before the run met it: the run recorded it unreachable in this outage
+/// (`entry_since` at or after its start), or the run began after it went down. A cluster that
+/// answers again, or a run from before the outage, keeps its words on its row.
+pub fn said_on_card(run_began: u64, entry_since: Option<u64>, down_since: Option<u64>) -> bool {
+    down_since.is_some_and(|s| entry_since.is_some_and(|e| e >= s) || run_began >= s)
+}
+
+/// A run as `JOBS_LIST` sends it, told which clusters are down now (id → since, epoch ms):
+/// `saidOnCard` lists the clusters whose trouble the page leaves to their own line
+/// (`said_on_card`), and each skip it recorded that is not on a card gets `after` — what became of
+/// that outage ("answering now", or "unreachable again since 10:05"), so a skip is said somewhere.
+pub fn mark_said_on_card(run: &mut Value, down: &HashMap<String, u64>, now: u64) {
+    let began = run["startedAt"].as_u64().or_else(|| run["createdAt"].as_u64()).unwrap_or(0);
+    let mut said: Vec<String> = vec![];
+    if let Some(list) = run.get_mut("unreachable").and_then(Value::as_array_mut) {
+        for u in list {
+            let Some(c) = u["cluster"].as_str().map(String::from) else { continue };
+            let d = down.get(&c).copied();
+            if said_on_card(began, u["unreachableSince"].as_u64(), d) {
+                said.push(c);
+            } else {
+                u["after"] = json!(match d {
+                    None => "answering now".to_string(),
+                    Some(s) => format!("{} again", unreachable_text(s, now)),
+                });
+            }
+        }
+    }
+    let errs: Vec<String> = run["clusterErrors"].as_array().map(|a| a.iter().filter_map(|e| e["cluster"].as_str().map(String::from)).collect()).unwrap_or_default();
+    for c in errs {
+        if !said.contains(&c) && said_on_card(began, None, down.get(&c).copied()) {
+            said.push(c);
+        }
+    }
+    said.sort();
+    said.dedup();
+    run["saidOnCard"] = json!(said);
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -592,6 +709,8 @@ struct Open {
     tally: BTreeMap<&'static str, u64>,
     records: Option<u64>,
     first_error: Option<String>,
+    /// Each part's error with its cluster (`RunRecord::cluster_errors`).
+    cluster_errors: Vec<ClusterError>,
     note: Option<String>,
     /// `Outcome::counts`, summed over the parts ended so far.
     counts: BTreeMap<&'static str, u64>,
@@ -631,6 +750,9 @@ struct Inner {
     /// Collection): the local day of its one `skipped` run, so a timer that looks every minute
     /// records one a day, not one a tick. In memory: a restart may add one more.
     skipped_on: HashMap<(String, String), String>,
+    /// A job's cluster skipped as unreachable: the key (window session, slot) of its one skipped
+    /// part, so a timer that looks every minute records one a window, not one a tick.
+    unreachable_on: HashMap<(String, String), String>,
 }
 
 /// Details kept in memory without a data directory.
@@ -679,7 +801,7 @@ impl Jobs {
         let jobs = Arc::new(Jobs {
             dir, role, writers, controls: parking_lot::Mutex::new(ControlsCache::default()),
             inner: parking_lot::Mutex::new(Inner { logs, open: HashMap::new(), waiting: HashMap::new(), next_at: HashMap::new(), mem_details: VecDeque::new(),
-                                                 skipped_on: HashMap::new() }),
+                                                 skipped_on: HashMap::new(), unreachable_on: HashMap::new() }),
         });
         let kept: Vec<(Owner, std::collections::HashSet<String>)> = {
             let inner = jobs.inner.lock();
@@ -823,7 +945,7 @@ impl Jobs {
     pub fn release(&self, job: &str, id: &str, why: &str) {
         let reserved = self.inner.lock().open.get(job).is_some_and(|o| o.run_id == id && o.reserved);
         if reserved {
-            self.end_part(job, id, Outcome::skipped(why), crate::fleet::now_ms());
+            self.end_part(job, id, None, Outcome::skipped(why), crate::fleet::now_ms());
         }
     }
 
@@ -884,7 +1006,7 @@ impl Jobs {
             ended_at: Some(now), done: None, total: None, records: None,
             error: Some(error.clone().unwrap_or_else(|| format!("{} is busy: {}; tried again when it eases", b.cluster, b.reason))),
             clusters: vec![b.cluster.clone()], note: None, cancel_asked: None, retry_of: None, attempt: 0, deferred: Some(b.clone()), scope: None,
-            parts: Some(detail::PartCounts { deferred: 1, ..Default::default() }),
+            parts: Some(detail::PartCounts { deferred: 1, ..Default::default() }), unreachable: vec![], cluster_errors: vec![],
         };
         let said = rec.error.clone().unwrap_or_default();
         // Its detail first — the one cluster, deferred (a warning, not a failure), and why.
@@ -922,7 +1044,7 @@ impl Jobs {
             id: id.clone(), job_id: job.to_string(), trigger, status: RunStatus::Skipped, created_at: now, started_at: None,
             ended_at: Some(now), done: None, total: None, records: None, error: Some(format!("{cluster}: {why}")),
             clusters: vec![cluster.to_string()], note: None, cancel_asked: None, retry_of: None, attempt: 0, deferred: None, scope: None,
-            parts: Some(detail::PartCounts { skipped: 1, ..Default::default() }),
+            parts: Some(detail::PartCounts { skipped: 1, ..Default::default() }), unreachable: vec![], cluster_errors: vec![],
         };
         let mut c = detail::Collecting::default();
         c.part(detail::Part::not_ok(job, cluster, detail::PartStatus::Skipped, why, None, None));
@@ -935,6 +1057,28 @@ impl Jobs {
         inner.skipped_on.insert(key, day.to_string());
         drop(guard);
         tracing::info!(job, cluster, "job: skipped, switched off for this cluster");
+        Some(id)
+    }
+
+    /// A cluster of `job` not tried because the health check cannot reach it (docs/JOBS.md
+    /// "Unreachable clusters"): one `skipped` part, code `UNREACHABLE`, "unreachable since HH:MM" —
+    /// joined to the job's open run, or a run of its own — once per `key` (a window's session, a
+    /// measurement's slot), never a failure with the job's own error text. The run record carries
+    /// the cluster and since when (`RunRecord::unreachable`). Returns the run's id when it added one.
+    pub fn skip_unreachable(self: &Arc<Self>, job: &str, trigger: Trigger, cluster: &str, since: u64, key: &str, now: u64) -> Option<String> {
+        {
+            let mut inner = self.inner.lock();
+            let k = (job.to_string(), cluster.to_string());
+            if inner.unreachable_on.get(&k).is_some_and(|d| d == key) {
+                return None;
+            }
+            inner.unreachable_on.insert(k, key.to_string());
+        }
+        let run = self.join(job, trigger, cluster, now);
+        let id = run.id().to_string();
+        run.unreachable(cluster, since);
+        run.end(Outcome::skipped(unreachable_text(since, now)));
+        tracing::info!(job, cluster, since, "job: skipped, the cluster is unreachable");
         Some(id)
     }
 
@@ -1064,7 +1208,7 @@ impl Jobs {
             let rec = RunRecord {
                 id: id.clone(), job_id: job.to_string(), trigger, status: RunStatus::Running, created_at: now, started_at: Some(now),
                 ended_at: None, done: counted.then_some(0), total: counted.then_some(1), records: None, error: None, clusters, note: None,
-                cancel_asked: None, retry_of: meta.retry_of, attempt: meta.attempt, deferred: None, scope: None, parts: None,
+                cancel_asked: None, retry_of: meta.retry_of, attempt: meta.attempt, deferred: None, scope: None, parts: None, unreachable: vec![], cluster_errors: vec![],
             };
             if let Some(f) = inner.logs.get_mut(&owner) {
                 f.push(rec);
@@ -1092,7 +1236,7 @@ impl Jobs {
     /// One part ended; the run ends with its last part. The run's status: any part failed is
     /// `failed`, else any deferred `deferred`, else any cancelled `cancelled`, else any
     /// completed `completed`, else `skipped`.
-    fn end_part(&self, job: &str, id: &str, out: Outcome, now: u64) {
+    fn end_part(&self, job: &str, id: &str, cluster: Option<&str>, out: Outcome, now: u64) {
         let mut guard = self.inner.lock();
         let inner = &mut *guard;
         let Some(o) = inner.open.get_mut(job).filter(|o| o.run_id == id) else { return };
@@ -1110,6 +1254,9 @@ impl Jobs {
         }
         if o.first_error.is_none() {
             o.first_error = out.error.clone();
+        }
+        if let (Some(c), Some(e)) = (cluster, &out.error) {
+            o.cluster_errors.push(ClusterError { cluster: c.to_string(), text: e.clone(), at: now });
         }
         if out.note.is_some() {
             o.note = out.note.clone();
@@ -1148,6 +1295,7 @@ impl Jobs {
                 r.ended_at = Some(now);
                 r.records = o.records;
                 r.error = o.first_error.clone();
+                r.cluster_errors = o.cluster_errors.clone();
                 r.note = if o.counted && o.parts > 1 {
                     let parts: Vec<String> = ["completed", "failed", "deferred", "cancelled", "skipped"].iter()
                         .filter(|k| n(k) > 0).map(|k| format!("{} {k}", n(k))).collect();
@@ -1308,6 +1456,15 @@ impl Run {
         capture::add_part(&self.id, p);
     }
 
+    /// A cluster this run did not try because it is unreachable, and since when (epoch ms): kept on
+    /// the run's record (`RunRecord::unreachable`).
+    pub fn unreachable(&self, cluster: &str, since: u64) {
+        self.jobs.update(&self.job, &self.id, |r| {
+            r.unreachable.retain(|u| u.cluster != cluster);
+            r.unreachable.push(Unreachable { cluster: cluster.to_string(), unreachable_since: since });
+        });
+    }
+
     /// The time window the run reads (unix ms), for its summary.
     pub fn window(&self, from: i64, to: i64) {
         capture::set_window(&self.id, from, to);
@@ -1337,7 +1494,7 @@ impl Run {
         self.ended = true;
         let now = crate::fleet::now_ms();
         self.own_part(&out, now);
-        self.jobs.end_part(&self.job, &self.id, out, now);
+        self.jobs.end_part(&self.job, &self.id, self.cluster.as_deref(), out, now);
     }
 }
 
@@ -1347,7 +1504,7 @@ impl Drop for Run {
             let now = crate::fleet::now_ms();
             let out = Outcome::failed(NO_RESULT, None);
             self.own_part(&out, now);
-            self.jobs.end_part(&self.job, &self.id, out, now);
+            self.jobs.end_part(&self.job, &self.id, self.cluster.as_deref(), out, now);
         }
     }
 }
@@ -1414,7 +1571,11 @@ pub fn from_report_job(j: &Job) -> RunRecord {
         // Exactly what REPORT_JOBS decides visibility on (`Job::covered`); not known is `*`.
         clusters: j.covered().unwrap_or_else(|| vec![crate::report::jobs::ALL_CLUSTERS.to_string()]), note,
         cancel_asked: j.stop_asked.clone(), retry_of: j.retry_of.as_ref().map(|r| format!("report-{r}")), attempt: j.attempt,
-        deferred: None, scope: None, parts: None,
+        deferred: None, scope: None, parts: None, unreachable: vec![],
+        // A report's clusters that were not read, each with why (its warning says them in words).
+        cluster_errors: j.failed_clusters.iter().map(|f| ClusterError {
+            cluster: f.cluster_id.clone(), text: f.reason.clone(), at: j.ended_at.map(ms).unwrap_or(0),
+        }).collect(),
     }
 }
 
@@ -1457,6 +1618,11 @@ pub fn run_view(owner: Owner, r: &RunRecord, who: Reader<'_>) -> Option<Value> {
         "clusters": r.clusters,
         "cancelAsked": r.cancel_asked.is_some(), "retryOf": r.retry_of, "attempt": r.attempt,
         "deferred": r.deferred, "scope": r.scope, "parts": r.parts,
+        // The clusters it skipped as unreachable, since when — only those the caller sees (a run
+        // about no cluster, the log delay measurement's, is everybody's).
+        "unreachable": r.unreachable.iter().filter(|u| who.view.sees(&u.cluster)).collect::<Vec<_>>(),
+        // Each cluster's own error (an admin-only job's to administrators only).
+        "clusterErrors": if hidden { vec![] } else { r.cluster_errors.iter().filter(|e| who.view.sees(&e.cluster)).collect::<Vec<_>>() },
     }))
 }
 
@@ -1604,6 +1770,72 @@ pub fn save_hosts_tries(data_dir: &Path, tries: &HostsTries, today: &str) -> Res
 mod tests {
     use super::*;
 
+    /// Review round 4: a recovered cluster's skip was hidden from its row while the card no longer
+    /// listed it — said nowhere. One rule now decides both.
+    #[test]
+    fn a_skip_is_said_on_the_card_only_while_that_outage_lasts() {
+        let h = 3_600_000u64;
+        let t0 = 1_793_944_800_000u64;
+        let skip = |began: u64, since: u64| json!({ "startedAt": began, "error": "unreachable since 09:00", "clusters": ["edge"],
+            "unreachable": [{ "cluster": "edge", "unreachableSince": since }],
+            "clusterErrors": [{ "cluster": "edge", "text": "unreachable since 09:00", "at": began }] });
+        // Down now, the run met this outage: on the card, nothing more on the row.
+        let mut r = skip(t0 + h, t0);
+        mark_said_on_card(&mut r, &HashMap::from([("edge".to_string(), t0)]), t0 + 2 * h);
+        assert_eq!(r["saidOnCard"], json!(["edge"]), "{r}");
+        assert!(r["unreachable"][0]["after"].is_null(), "{r}");
+        // Answering again: not on the card, so the row says it, and what became of it.
+        let mut r = skip(t0 + h, t0);
+        mark_said_on_card(&mut r, &HashMap::new(), t0 + 2 * h);
+        assert_eq!(r["saidOnCard"], json!([]), "{r}");
+        assert_eq!(r["unreachable"][0]["after"], json!("answering now"), "{r}");
+        // Down again in a later outage: that is not the one the run met.
+        let mut r = skip(t0 + h, t0);
+        mark_said_on_card(&mut r, &HashMap::from([("edge".to_string(), t0 + 5 * h)]), t0 + 6 * h);
+        assert_eq!(r["saidOnCard"], json!([]), "{r}");
+        assert!(r["unreachable"][0]["after"].as_str().unwrap().ends_with(" again"), "{r}");
+        // An error of a run from before the outage stays; one after it began is the card's.
+        let err = |began: u64| json!({ "startedAt": began, "error": "timed out", "clusters": ["edge"], "unreachable": [],
+            "clusterErrors": [{ "cluster": "edge", "text": "timed out", "at": began }] });
+        let down = HashMap::from([("edge".to_string(), t0)]);
+        let (mut before, mut after) = (err(t0 - h), err(t0 + h));
+        mark_said_on_card(&mut before, &down, t0 + 2 * h);
+        mark_said_on_card(&mut after, &down, t0 + 2 * h);
+        assert_eq!((&before["saidOnCard"], &after["saidOnCard"]), (&json!([]), &json!(["edge"])));
+        // The card's skip list uses the same rule.
+        assert!(said_on_card(t0 + h, Some(t0), Some(t0)) && !said_on_card(t0 + h, Some(t0), None) && !said_on_card(t0 + h, Some(t0), Some(t0 + 5 * h)));
+    }
+
+    #[test]
+    fn catch_up_says_how_far_from_the_settings() {
+        // From real settings (review round 4): a config layer and config.txt, through the resolver.
+        let resolved = |layer: Value, txt: &str| {
+            let layers = crate::volume::settings::layers_from_config(&json!({ "defaults": { "volume": layer } }), None);
+            crate::volume::settings::resolve(&layers, &crate::settings::Settings::parse(txt)).0
+        };
+        let v = resolved(json!({ "keepMonths": 13, "backfillDays": 30, "backfillPerRun": 7 }), "");
+        // yes: true — every missed day, how far from the settings, and when.
+        let on = catch_up(VOLUME_DAILY, Ok(&v));
+        assert_eq!((on["yes"].clone(), on["text"].as_str()),
+                   (json!(true), Some("yes: every missed day the cluster still holds (13 months kept); the last 30 days' at most 7 a run; \
+                                       in the next volume window, or the retry window for its own three days")));
+        let off = catch_up(VOLUME_DAILY, Ok(&resolved(json!({ "keepMonths": 13 }), "UI_VOLUME_BACKFILL_DAYS=0\n")));
+        assert_eq!((off["yes"].clone(), off["text"].as_str()), (json!(true), Some("yes: every missed day the cluster still holds (13 months kept), \
+                                                                in the next volume window, or the retry window for its own three days")));
+        // null — settings that cannot be read: not known, never a guess.
+        let unknown = catch_up(VOLUME_DAILY, Err("the volume settings could not be read"));
+        assert_eq!((unknown["yes"].clone(), unknown["text"].as_str()), (Value::Null, Some("not known: the volume settings could not be read")));
+        assert_eq!(catch_up("zabbix.push", Ok(&v))["yes"], Value::Null);
+        // "partly" — hosts: this month only, whatever the volume settings say.
+        let hosts = catch_up(HOSTS_COLLECT, Ok(&v));
+        assert_eq!((hosts["yes"].clone(), hosts["text"].as_str()),
+                   (json!("partly"), Some("this month only, in the next hosts window, or the retry window for the month so far: \
+                                           a missed day of an earlier month is not collected again")));
+        // false — a log delay slot not measured stays so.
+        let ld = catch_up(LOGDELAY_MEASURE, Ok(&v));
+        assert_eq!((ld["yes"].clone(), ld["text"].as_str()), (json!(false), Some("no: that slot stays \"not measured\", never 0")));
+    }
+
     fn tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("ep-jobs-{tag}-{}-{}", std::process::id(), crate::auth::random_hex(4)));
         std::fs::create_dir_all(&d).unwrap();
@@ -1615,7 +1847,7 @@ mod tests {
             id: id.into(), job_id: job.into(), trigger: Trigger::Timer, status, created_at: at, started_at: Some(at),
             ended_at: status.finished().then_some(at + 1), done: None, total: None, records: Some(7),
             error: Some("prod-b: search failed".into()), clusters: clusters.iter().map(|s| s.to_string()).collect(), note: Some("n".into()),
-            cancel_asked: None, retry_of: None, attempt: 0, deferred: None, scope: None, parts: None,
+            cancel_asked: None, retry_of: None, attempt: 0, deferred: None, scope: None, parts: None, unreachable: vec![], cluster_errors: vec![],
         }
     }
 
@@ -1719,6 +1951,29 @@ mod tests {
         assert_eq!(done.clusters, vec!["a", "b", "c"]);
         assert_eq!(done.error.as_deref(), Some("the emergency stop came on"));
         assert_eq!(done.note.as_deref(), Some("3 clusters: 2 completed, 1 deferred"));
+    }
+
+    /// Each cluster's error is kept apart, whole, with its cluster and when (review 2026-12-04):
+    /// words holding "; " are never split, and a run's own error about no cluster stays `error`.
+    #[test]
+    fn each_clusters_error_is_kept_whole_with_its_cluster() {
+        let jobs = Jobs::open(None, Role::All, 1);
+        let a = jobs.join(VOLUME_DAILY, Trigger::Timer, "a", 1);
+        let b = jobs.join(VOLUME_DAILY, Trigger::Timer, "b", 2);
+        a.end(Outcome::failed("2026-12-03: the search failed: timed out; asked again on the next run", None));
+        b.end(Outcome::completed(Some(1)));
+        let r = jobs.all_runs().0.into_iter().find(|(_, r)| r.job_id == VOLUME_DAILY).unwrap().1;
+        assert_eq!(r.cluster_errors.len(), 1, "{r:?}");
+        assert_eq!((r.cluster_errors[0].cluster.as_str(), r.cluster_errors[0].text.as_str()),
+                   ("a", "2026-12-03: the search failed: timed out; asked again on the next run"));
+        assert!(r.cluster_errors[0].at > 0);
+        let view = run_view(Owner::Worker, &r, Reader { view: &SinkView::default(), admin: true }).unwrap();
+        assert_eq!(view["clusterErrors"][0]["cluster"], json!("a"), "{view}");
+        // A plain run's error is about no cluster: none kept apart.
+        let p = jobs.begin(HOUSEKEEPING, Trigger::Timer, vec![], 3).unwrap();
+        p.end(Outcome::failed("the data directory is full", None));
+        let h = jobs.all_runs().0.into_iter().find(|(_, r)| r.job_id == HOUSEKEEPING).unwrap().1;
+        assert!(h.cluster_errors.is_empty());
     }
 
     #[test]

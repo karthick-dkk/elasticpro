@@ -3,6 +3,7 @@
 //! ```text
 //!   <data>/volume/<escaped cluster id>/YYYY-MM.json.gz   {version:1, days:{"2026-10-20": Day}}
 //!   <data>/volume/<escaped cluster id>/state.json        run status + month summaries
+//!   <data>/volume/<escaped cluster id>/listing.json      the last `_cat/indices` read, and when
 //!   <data>/volume/layouts.json                           the shared column layouts
 //! ```
 //!
@@ -70,6 +71,44 @@ pub struct ClusterState {
     /// while it is off, and on a record no run has backfilled yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backfill: Option<super::backfill::Status>,
+    /// The run's own days the last scheduled run left not final (`schedule::not_final_own`): what
+    /// the retry window reads again once they may be final (docs/JOBS.md "Windows").
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_final: Vec<String>,
+    /// The session (`YYYY-MM-DD`, the volume window's opening date) whose retry-window run went
+    /// through: the retry window does not read the cluster again for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retried: Option<String>,
+    /// The volume-window session (`YYYY-MM-DD`) whose capacity document was queued for this
+    /// cluster: one a session, from the volume window's run or, when that queued none, the retry
+    /// window's (docs/JOBS.md "Windows"). The document's id is the cluster and the UTC day, so a
+    /// second one for the same day replaces the first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_session: Option<String>,
+    /// The hosts window's run of this cluster (review round 3, 2026-12-04): its session
+    /// (`YYYY-MM-DD`) and the UTC day its days were given before — the run collects the month's days
+    /// that are over, `d < before`, as the clock stood when it started; the latest try's when it was
+    /// tried more than once. What the retry window may fetch (docs/JOBS.md "Windows"). `None`, or
+    /// another session: the hosts window never started it this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosts_given: Option<HostsGiven>,
+}
+
+/// `Store::read_listing`'s answer.
+#[derive(Clone, Debug)]
+pub struct HeldListing {
+    pub at: i64,
+    pub dest: Option<String>,
+    pub pattern: Option<String>,
+    pub rows: serde_json::Value,
+}
+
+/// `ClusterState::hosts_given`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostsGiven {
+    pub session: String,
+    pub before: String,
 }
 
 impl ClusterState {
@@ -217,6 +256,26 @@ impl Store {
     pub fn read_state(&self, cluster: &str) -> ClusterState {
         std::fs::read(self.dir(cluster).join("state.json")).ok()
             .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    /// The last `_cat/indices` listing the volume collection read of the cluster (`listing.json`:
+    /// when, where from and the answer as it came): what a scheduled indices mail sends, since a
+    /// scheduled mail never asks a cluster (docs/REPORTS.md). Written after every whole read of the
+    /// list, with the place it was read from — `dest`, the cluster's address and route with any
+    /// login removed, and `pattern`, the index expression asked for — so a listing of another
+    /// place is never sent as this cluster's (review round 4).
+    pub fn write_listing(&self, cluster: &str, at: i64, rows: &serde_json::Value, dest: &str, pattern: &str) -> Result<(), String> {
+        let body = serde_json::to_vec(&serde_json::json!({ "at": at, "dest": dest, "pattern": pattern, "rows": rows }))
+            .map_err(|e| e.to_string())?;
+        write_atomic(&self.dir(cluster).join("listing.json"), &body)
+    }
+
+    /// `write_listing`'s file, `None` when nothing was read yet. `dest` and `pattern` are `None`
+    /// in a listing kept before they were recorded.
+    pub fn read_listing(&self, cluster: &str) -> Option<HeldListing> {
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(self.dir(cluster).join("listing.json")).ok()?).ok()?;
+        let text = |k: &str| v.get(k).and_then(serde_json::Value::as_str).map(String::from);
+        Some(HeldListing { at: v.get("at")?.as_i64()?, dest: text("dest"), pattern: text("pattern"), rows: v.get("rows")?.clone() })
     }
 
     /// Change one cluster's state under the store's lock.

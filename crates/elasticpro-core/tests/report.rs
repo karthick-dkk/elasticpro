@@ -25,9 +25,8 @@ use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Utc};
 use elasticpro_core::auth::Edition;
 use elasticpro_core::Core;
 use serde_json::{json, Value};
-use std::sync::{Arc, Mutex};
-use support::{GaugedServer, Hit, TempDir};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use std::sync::Arc;
+use support::{fake_smtp, FakeSmtp, GaugedServer, Hit, TempDir};
 
 fn today() -> NaiveDate {
     Utc::now().date_naive()
@@ -96,62 +95,6 @@ fn answer(listing: &[(String, u64)], hit: &Hit) -> (u16, String) {
     }
 }
 
-/// An SMTP server that accepts everything, offers no STARTTLS and no AUTH, and keeps what
-/// it was sent.
-struct FakeSmtp {
-    port: u16,
-    mails: Arc<Mutex<Vec<String>>>,
-}
-
-async fn fake_smtp() -> FakeSmtp {
-    let l = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let port = l.local_addr().unwrap().port();
-    let mails: Arc<Mutex<Vec<String>>> = Arc::default();
-    let kept = mails.clone();
-    tokio::spawn(async move {
-        loop {
-            let Ok((sock, _)) = l.accept().await else { break };
-            let kept = kept.clone();
-            tokio::spawn(async move {
-                let (r, mut w) = sock.into_split();
-                let mut r = BufReader::new(r);
-                let _ = w.write_all(b"220 fake ESMTP\r\n").await;
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    if r.read_line(&mut line).await.unwrap_or(0) == 0 {
-                        break;
-                    }
-                    let up = line.to_ascii_uppercase();
-                    let reply: &[u8] = if up.starts_with("EHLO") {
-                        b"250-fake\r\n250 8BITMIME\r\n"
-                    } else if up.starts_with("DATA") {
-                        let _ = w.write_all(b"354 go ahead\r\n").await;
-                        let mut body = String::new();
-                        loop {
-                            let mut l = String::new();
-                            if r.read_line(&mut l).await.unwrap_or(0) == 0 || l == ".\r\n" {
-                                break;
-                            }
-                            body.push_str(&l);
-                        }
-                        kept.lock().unwrap().push(body);
-                        b"250 queued\r\n"
-                    } else if up.starts_with("QUIT") {
-                        let _ = w.write_all(b"221 bye\r\n").await;
-                        break;
-                    } else if up.starts_with("MAIL") || up.starts_with("RCPT") || up.starts_with("RSET") || up.starts_with("NOOP") || up.starts_with("HELO") {
-                        b"250 ok\r\n"
-                    } else {
-                        b"502 not here\r\n"
-                    };
-                    let _ = w.write_all(reply).await;
-                }
-            });
-        }
-    });
-    FakeSmtp { port, mails }
-}
 
 fn with_session(mut m: Value, s: Option<&str>) -> Value {
     if let Some(s) = s {
@@ -444,6 +387,7 @@ async fn on_hosted_roles_ownership_the_stored_password_and_the_schedule() {
     let (y, m) = if now.month() == 12 { (now.year() + 1, 1) } else { (now.year(), now.month() + 1) };
     let first_of_next = NaiveDateTime::parse_from_str(&format!("{y:04}-{m:02}-01 12:00"), "%Y-%m-%d %H:%M").unwrap();
     let before = smtp.mails.lock().unwrap().len();
+    let asked = collection_hits(&es);
     let job = c.report_tick_at(first_of_next).await.expect("due on the 1st");
     let j = ended(&c, Some(&admin), &job).await;
     assert_eq!(j["status"], "done", "{j}");
@@ -453,6 +397,12 @@ async fn on_hosted_roles_ownership_the_stored_password_and_the_schedule() {
     assert_eq!(smtp.mails.lock().unwrap().len(), before + 1);
     let mail = smtp.mails.lock().unwrap().last().unwrap().clone();
     assert!(mail.contains("ElasticPro volume report"), "{mail}");
+    // A scheduled mail never collects (review finding, owner's decision 2026-12-04): the cluster
+    // is not asked; the mail says so and what the record lacks.
+    assert_eq!(collection_hits(&es), asked, "a scheduled mail asks the cluster nothing");
+    // (The mail is quoted-printable: long lines wrap, so only short phrases are looked for.)
+    assert!(mail.contains("prod not collected"), "{mail}");
+    assert!(j["warning"].as_str().unwrap_or("").contains("a scheduled mail never asks the cluster"), "{j}");
     assert_eq!(c.report_tick_at(first_of_next + Duration::minutes(1)).await, None, "not again");
     let g = c.handle(json!({ "type": "REPORT_SCHEDULE_GET", "session": admin })).await;
     assert_eq!((g["lastSent"]["ok"].as_bool(), g["lastSent"]["to"].as_u64()), (Some(true), Some(1)), "{g}");
@@ -480,16 +430,24 @@ async fn hosted_admin(c: &Arc<Core>) -> String {
     login(c, "Admin").await
 }
 
+/// The requests a collection sends (the listing, the field caps, the day searches) — not the
+/// health poller's.
+fn collection_hits(es: &GaugedServer) -> usize {
+    es.hits().iter().filter(|h| h.path.starts_with("/_cat/indices") || h.path.contains("/_field_caps") || h.path.contains("/_search")).count()
+}
+
 fn first_of_next_month_noon() -> NaiveDateTime {
     let now = chrono::Local::now().naive_local();
     let (y, m) = if now.month() == 12 { (now.year() + 1, 1) } else { (now.year(), now.month() + 1) };
     NaiveDateTime::parse_from_str(&format!("{y:04}-{m:02}-01 12:00"), "%Y-%m-%d %H:%M").unwrap()
 }
 
+/// A scheduled mail never collects (review finding, owner's decision 2026-12-04): the emergency
+/// stop coming on does not hold it — it asks the cluster nothing and sends what the record holds,
+/// saying so. A person's Send now still collects, and is stopped like any job.
 #[tokio::test]
-async fn a_scheduled_report_the_emergency_stop_cuts_short_is_recorded_and_tried_again() {
+async fn a_scheduled_report_never_collects_and_the_stop_does_not_hold_it() {
     let t = today();
-    // _cat takes a while: the stop comes on while the job is asking.
     let es = cluster_of(vec![(format!("logstash-linux-{}", dot(t - Duration::days(1))), 200)], 600).await;
     let smtp = fake_smtp().await;
     let dir = TempDir::new("report-held");
@@ -508,21 +466,14 @@ async fn a_scheduled_report_the_emergency_stop_cuts_short_is_recorded_and_tried_
     let stop = c.handle(json!({ "type": "POLICY_PAUSE", "session": admin, "minutes": 30 })).await;
     assert_eq!(stop["ok"], true, "{stop}");
     let j = ended(&c, Some(&admin), &job).await;
-    assert_eq!(j["status"], "failed", "{j}");
-    assert!(j["error"].as_str().unwrap().contains("emergency stop"), "{j}");
-    let g = c.handle(json!({ "type": "REPORT_SCHEDULE_GET", "session": admin })).await;
-    assert_eq!(g["lastSent"]["ok"], false, "the failed send is recorded: {g}");
-    assert!(g["lastSent"]["error"].as_str().unwrap().contains("emergency stop"), "{g}");
-    assert_eq!(smtp.mails.lock().unwrap().len(), 0);
-
-    // Not while the stop holds; on the first tick after it, once.
-    assert_eq!(c.report_tick_at(first + Duration::minutes(1)).await, None, "the stop holds");
+    assert_eq!((j["status"].as_str(), j["mailError"].clone()), (Some("done"), Value::Null), "not held by the stop: {j}");
+    assert!(j["warning"].as_str().unwrap_or("").contains("prod not collected — a scheduled mail never asks the cluster"), "{j}");
+    assert_eq!(collection_hits(&es), 0, "the cluster was asked nothing");
+    assert_eq!(smtp.mails.lock().unwrap().len(), 1);
+    let mail = smtp.mails.lock().unwrap().last().unwrap().clone();
+    assert!(mail.contains("Not complete:") && mail.contains("prod not collected") && mail.contains("days not measured"), "{mail}");
     let lift = c.handle(json!({ "type": "POLICY_RESUME", "session": admin })).await;
     assert_eq!(lift["ok"], true, "{lift}");
-    let again = c.report_tick_at(first + Duration::minutes(2)).await.expect("the period was given back to the schedule");
-    let j = ended(&c, Some(&admin), &again).await;
-    assert_eq!((j["status"].as_str(), j["mailError"].clone()), (Some("done"), Value::Null), "{j}");
-    assert_eq!(smtp.mails.lock().unwrap().len(), 1);
     assert_eq!(c.report_tick_at(first + Duration::minutes(3)).await, None, "sent: not again");
     let g = c.handle(json!({ "type": "REPORT_SCHEDULE_GET", "session": admin })).await;
     assert_eq!((g["lastSent"]["ok"].as_bool(), g["lastSent"]["to"].as_u64()), (Some(true), Some(1)), "{g}");

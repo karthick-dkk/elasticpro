@@ -553,7 +553,7 @@ async fn the_indices_report_lists_a_fresh_listing_by_day_and_names_a_cluster_it_
     assert_eq!(job["report"], "indices");
     let cats: Vec<Hit> = es.hits().into_iter().filter(|h| h.path.starts_with("/_cat/indices")).collect();
     assert_eq!(cats.len(), 1, "one fresh listing per cluster");
-    assert!(cats[0].path.contains("h=index,status,health,docs.count,pri.store.size,creation.date"), "{}", cats[0].path);
+    assert!(cats[0].path.contains("h=index,status,health,docs.count,pri.store.size,store.size,creation.date"), "one column list with the volume collection's: {}", cats[0].path);
     assert!(cats[0].header("x-opaque-id").is_some_and(|v| v.contains("volume-indices")));
     let d = c.handle(json!({ "type": "REPORT_DOWNLOAD", "id": job["id"] })).await;
     let parts = unzip(d["base64"].as_str().unwrap());
@@ -583,7 +583,8 @@ async fn schedules_are_per_kind_and_the_daily_collection_runs_from_the_hosts_tim
     let h = c.handle(json!({ "type": "REPORT_SCHEDULE_GET", "kind": "hosts" })).await;
     assert_eq!((h["enabled"].as_bool(), h["schedule"].as_str(), h["at"].as_str(), h["period"].as_str()), (Some(false), Some("daily"), Some("06:00"), Some("monthSoFar")), "{h}");
     assert!(h["config"]["fields"].as_array().unwrap().iter().any(|f| f == "ClientID"));
-    assert_eq!((h["config"]["collectAt"].as_str(), h["config"]["mailMaxMb"].as_u64()), (Some("06:00"), Some(20)));
+    assert_eq!((h["config"]["collectWindow"].as_str(), h["config"]["mailMaxMb"].as_u64()), (Some("05:00–07:00 (retry 08:00–09:00)"), Some(20)));
+    assert!(h["config"].get("collectAt").is_none(), "the mail's `at` no longer times the collection: {h}");
     assert_eq!(h["nextPeriod"]["to"], ms.to.as_str());
     let i = c.handle(json!({ "type": "REPORT_SCHEDULE_GET", "kind": "indices" })).await;
     assert_eq!((i["at"].as_str(), i.get("sheets")), (Some("08:00"), None));
@@ -597,10 +598,12 @@ async fn schedules_are_per_kind_and_the_daily_collection_runs_from_the_hosts_tim
     assert_eq!(file["indices"]["to"], json!(["ops@example.com"]));
     assert_eq!(c.handle(json!({ "type": "REPORT_SCHEDULE_GET", "kind": "pie" })).await["kind"], "bad_request");
 
-    // The daily collection: not before 06:00 local; from then on, the month so far.
+    // The daily collection: in the hosts window, 05:00–07:00 local (docs/JOBS.md "Windows"),
+    // the month so far; never outside its windows.
     let local = |t: &str| chrono::NaiveDateTime::parse_from_str(&format!("{} {t}", chrono::Local::now().date_naive()), "%Y-%m-%d %H:%M").unwrap();
-    assert!(c.hosts_tick_at(local("05:59")).await.is_empty());
-    assert_eq!(c.hosts_tick_at(local("06:00")).await, vec!["prod".to_string()]);
+    assert!(c.hosts_tick_at(local("04:59")).await.is_empty());
+    assert!(c.hosts_tick_at(local("12:00")).await.is_empty(), "nothing between the windows");
+    assert_eq!(c.hosts_tick_at(local("05:00")).await, vec!["prod".to_string()]);
     for _ in 0..400 {
         let q = c.handle(json!({ "type": "HOSTS_QUERY", "clusterId": "prod", "period": "monthSoFar", "limit": 1 })).await;
         if q["days"].as_array().is_some_and(|d| d.iter().all(|x| x["held"] == true)) {
@@ -611,7 +614,270 @@ async fn schedules_are_per_kind_and_the_daily_collection_runs_from_the_hosts_tim
     let q = c.handle(json!({ "type": "HOSTS_QUERY", "clusterId": "prod", "period": "monthSoFar", "limit": 1 })).await;
     assert!(q["days"].as_array().unwrap().iter().all(|x| x["held"] == true), "{q}");
     assert_eq!(q["total"], (ms.days().len() * 2) as u64);
-    assert!(c.hosts_tick_at(local("06:30")).await.is_empty(), "nothing missing: nothing asked");
+    assert!(c.hosts_tick_at(local("05:30")).await.is_empty(), "nothing missing: nothing asked");
+
+    // nextRunAt (review finding): a process that tried nothing itself (the core role; here a new
+    // one without the worker's tries) and a fleet that lacks nothing — the next hosts window, not
+    // "now".
+    drop(c);
+    std::fs::remove_file(dir.join("job-runs").join("hosts-tries.json")).ok();
+    let c = Core::new_with_rounds(Some(dir.0.clone()), Edition::Portable, 1);
+    let p = c.handle(json!({ "type": "PRIME", "readOnly": true, "clusters": [{ "id": "prod", "url": es.url() }] })).await;
+    assert_eq!(p["ok"], true, "{p}");
+    let next = c.hosts_next_at_for_tests(local("05:30")).unwrap();
+    assert_eq!(next, local("05:00") + chrono::Duration::days(1), "nothing to fetch: tomorrow's hosts window");
+}
+
+/// A scheduled hosts mail never collects (review finding, owner's decision 2026-12-04): it asks no
+/// cluster, and builds from the day files already held.
+#[tokio::test]
+async fn a_scheduled_hosts_mail_asks_no_cluster() {
+    let (d1, d2) = (today() - Duration::days(1), today() - Duration::days(2));
+    let fx: Fixture = Arc::new(Mutex::new(vec![(format!("logstash-linux-{}", dot(d1)), rows(2, Some("C1"), None))]));
+    let es = cluster(fx, Arc::new(Mutex::new(Plan::default()))).await;
+    let dir = TempDir::new("report-hosts-scheduled");
+    let c = Core::new_with_rounds(Some(dir.0.clone()), Edition::Portable, 1);
+    let p = c.handle(json!({ "type": "PRIME", "readOnly": true, "clusters": [{ "id": "prod", "url": es.url() }] })).await;
+    assert_eq!(p["ok"], true, "{p}");
+    let id = c.report_queue_scheduled_for_tests("hosts", vec!["prod".into()], &key(d2), &key(d1)).unwrap();
+    let job = ended(&c, &id).await;
+    assert_eq!(job["by"], "(schedule)", "{job}");
+    assert_eq!(job["status"], "done", "it sends what is held: {job}");
+    assert!(composites(&es).is_empty(), "a scheduled mail asked the cluster: {job}");
+    assert!(!es.hits().iter().any(|h| h.path.starts_with("/_cat/indices")), "no listing either");
+    // The job's notes name the days it lacks, per cluster.
+    let w = job["warning"].as_str().unwrap_or_else(|| panic!("{job}"));
+    assert!(w.contains("prod: a scheduled mail never asks the cluster") && w.contains(&format!("not collected: {}, {}", key(d2), key(d1))), "{w}");
+}
+
+/// A scheduled indices mail never asks a cluster (review, 2026-12-04): it sends the listing the
+/// daily volume collection last read, saying when; with none held it says so. A person's run
+/// still reads fresh.
+#[tokio::test]
+async fn a_scheduled_indices_mail_sends_the_listing_held() {
+    let d1 = today() - Duration::days(1);
+    let fx: Fixture = Arc::new(Mutex::new(vec![(format!("logstash-linux-{}", dot(d1)), rows(3, None, None))]));
+    let es = cluster(fx, Arc::new(Mutex::new(Plan::default()))).await;
+    let dir = TempDir::new("report-indices-scheduled");
+    let c = Core::new_with_rounds(Some(dir.0.clone()), Edition::Portable, 1);
+    let p = c.handle(json!({ "type": "PRIME", "readOnly": true, "clusters": [{ "id": "prod", "name": "Production", "url": es.url() }] })).await;
+    assert_eq!(p["ok"], true, "{p}");
+    let smtp = support::fake_smtp().await;
+    let set = c.handle(json!({ "type": "MAIL_SETTINGS_SET", "host": "127.0.0.1", "port": smtp.port, "security": "none",
+                               "auth": "none", "from": "ElasticPro <ep@example.com>" })).await;
+    assert_eq!(set["ok"], true, "{set}");
+    let to = c.handle(json!({ "type": "REPORT_SCHEDULE_SET", "kind": "indices", "to": ["ops@example.com"] })).await;
+    assert_eq!(to["ok"], true, "{to}");
+    let cats = || es.hits().iter().filter(|h| h.path.starts_with("/_cat/indices")).count();
+    // Nothing held yet: the mail says so, and nothing is asked.
+    let id = c.report_queue_scheduled_for_tests("indices", vec!["prod".into()], &key(d1), &key(d1)).unwrap();
+    let job = ended(&c, &id).await;
+    assert_eq!(job["status"], "done", "{job}");
+    assert_eq!(cats(), 0, "a scheduled mail asks no cluster");
+    assert!(job["warning"].as_str().unwrap_or("").contains("no listing held"), "{job}");
+    // The daily collection reads the list (its own request): from then on the mail has it.
+    let r = c.handle(json!({ "type": "VOLUME_RUN" })).await;
+    assert_eq!(r["started"], json!(["prod"]), "{r}");
+    for _ in 0..400 {
+        let d = c.handle(json!({ "type": "VOLUME_DAILY", "clusterId": "prod" })).await;
+        if d["status"]["running"] == json!(false) && d["status"]["lastRunAt"].is_i64() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let read = cats();
+    let id = c.report_queue_scheduled_for_tests("indices", vec!["prod".into()], &key(d1), &key(d1)).unwrap();
+    let job = ended(&c, &id).await;
+    assert_eq!((job["status"].as_str(), job["warning"].clone()), (Some("done"), Value::Null), "{job}");
+    assert_eq!(cats(), read, "still nothing asked");
+    let d = c.handle(json!({ "type": "REPORT_DOWNLOAD", "id": job["id"] })).await;
+    let parts = unzip(d["base64"].as_str().unwrap());
+    let prod = part(&parts, "xl/worksheets/sheet2.xml");
+    assert!(prod.contains(&format!("logstash-linux-{}", dot(d1))), "the held listing's index: {prod}");
+    // The mail says when the list was read, and names no source it cannot vouch for (review round 3).
+    let mail = mail_text(smtp.mails.lock().unwrap().last().expect("the mail was sent"));
+    assert!(mail.contains("Production: indices as listed at ") && mail.contains("(server time)"), "{mail}");
+    assert!(!mail.contains("by the daily volume collection") && !mail.contains("Warning:"), "{mail}");
+
+    // A listing older than 24 h: the job ends with a warning naming its time, and the mail ends with it.
+    let file = find_file(&dir.0, "listing.json").expect("the listing is held");
+    let mut held: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let old = elasticpro_core::fleet::now_ms() as i64 - 25 * 3_600_000;
+    held["at"] = json!(old);
+    std::fs::write(&file, held.to_string()).unwrap();
+    let when = { use chrono::TimeZone; chrono::Local.timestamp_millis_opt(old).unwrap().format("%Y-%m-%d %H:%M").to_string() };
+    let id = c.report_queue_scheduled_for_tests("indices", vec!["prod".into()], &key(d1), &key(d1)).unwrap();
+    let job = ended(&c, &id).await;
+    let w = job["warning"].as_str().unwrap_or_else(|| panic!("a stale listing warns: {job}"));
+    assert!(w.contains(&format!("Production: the listing held is from {when} (server time), more than 24 h old")), "{w}");
+    let mail = mail_text(smtp.mails.lock().unwrap().last().unwrap());
+    assert!(mail.contains(&format!("Production: indices as listed at {when} (server time)")), "{mail}");
+    assert!(mail.contains(&format!("Warning: Production: the listing held is from {when} (server time), more than 24 h old.")), "{mail}");
+    // On top (review round 4): the warning comes before the listing a reader might take as current.
+    let warned = mail.find("Warning: Production: the listing held").unwrap();
+    assert!(warned < mail.find("Index store size").unwrap() && warned < mail.find("indices as listed at").unwrap(), "warning on top: {mail}");
+    assert_eq!(cats(), read, "still nothing asked");
+
+    // The cluster moved (review round 4): its listing was read from the old address, so it is not
+    // sent as this cluster's — the job says why, and the new place is not asked either.
+    let moved = cluster(Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(Plan::default()))).await;
+    let p = c.handle(json!({ "type": "PRIME", "readOnly": true, "clusters": [{ "id": "prod", "name": "Production", "url": moved.url() }] })).await;
+    assert_eq!(p["ok"], true, "{p}");
+    let id = c.report_queue_scheduled_for_tests("indices", vec!["prod".into()], &key(d1), &key(d1)).unwrap();
+    let job = ended(&c, &id).await;
+    let w = job["warning"].as_str().unwrap_or_else(|| panic!("a moved cluster's listing is not sent: {job}"));
+    assert!(w.contains("the cluster's address or index pattern changed after this listing was read"), "{w}");
+    assert!(!w.contains("no volume collection has read"), "a listing is held; that is not the reason: {w}");
+    let mail = mail_text(smtp.mails.lock().unwrap().last().unwrap());
+    assert!(!mail.contains("indices as listed at"), "nothing listed is sent as this cluster's: {mail}");
+    assert!(moved.hits().is_empty(), "the new place is not asked: a scheduled mail never asks");
+}
+
+/// A file named `name` under `dir`, at any depth.
+fn find_file(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    for e in std::fs::read_dir(dir).ok()?.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if let Some(f) = find_file(&p, name) {
+                return Some(f);
+            }
+        } else if p.file_name().is_some_and(|n| n == name) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// A mail as sent, its text parts readable: quoted-printable soft breaks joined and each
+/// base64 part decoded, after the raw message.
+fn mail_text(m: &str) -> String {
+    let mut out = m.replace("=\r\n", "");
+    let lines: Vec<&str> = m.split("\r\n").collect();
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].eq_ignore_ascii_case("Content-Transfer-Encoding: base64") {
+            while i < lines.len() && !lines[i].is_empty() {
+                i += 1;
+            }
+            let mut b64 = String::new();
+            while i < lines.len() && !lines[i].starts_with("--") {
+                b64.push_str(lines[i].trim());
+                i += 1;
+            }
+            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) {
+                out.push('\n');
+                out.push_str(&String::from_utf8_lossy(&bytes));
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Two finished days of the month (d2, d1), a cluster that lists both, and hosts/retry windows set
+/// the evening before and just after midnight, so the hosts window's place falls on UTC day d1
+/// while its run, on the real clock, is given the days before today. `None` when the month or the
+/// zone cannot give that.
+/// The two hosts retry tests' setup: a cluster with d1 and d2, and a hosts window whose place falls
+/// on UTC day d1 in this machine's zone, whatever it is — the window's local time is worked out
+/// from it (review round 4: never a silent return). `want`: those of d1, d2 in the month so far
+/// (on the 2nd, d2 is last month's and is not collected again).
+struct Midnight { c: Arc<Core>, es: GaugedServer, plan: Arc<Mutex<Plan>>, _dir: TempDir, t: NaiveDate, d1: NaiveDate, place: chrono::NaiveDateTime, want: Vec<NaiveDate> }
+
+async fn hosts_midnight_setup(tag: &str) -> Midnight {
+    use chrono::{Datelike, TimeZone, Timelike};
+    let t = today();
+    let (d1, d2) = (t - Duration::days(1), t - Duration::days(2));
+    let want: Vec<NaiveDate> = if t.day() == 2 { vec![d1] } else { vec![d1, d2] };
+    // A UTC hour on d1 whose local time is on d1 too, 08:00–20:59: away from the retry window
+    // (00:30–01:30) and the volume window, in any zone from UTC−12 to UTC+14.
+    let place = (0..24).filter_map(|h| {
+        let utc = d1.and_hms_opt(h, 0, 0).unwrap();
+        let local = chrono::Local.from_utc_datetime(&utc).naive_local();
+        (local.date() == d1 && (8..=20).contains(&local.hour())).then_some(local)
+    }).next().expect("a local hour on UTC day d1 in this zone");
+    let fx: Fixture = Arc::new(Mutex::new(vec![
+        (format!("logstash-linux-{}", dot(d1)), rows(2, Some("C1"), None)),
+        (format!("logstash-linux-{}", dot(d2)), rows(2, Some("C1"), None)),
+    ]));
+    let plan = Arc::new(Mutex::new(Plan { no_undated: true, ..Plan::default() }));
+    let es = cluster(fx, plan.clone()).await;
+    let dir = TempDir::new(tag);
+    let c = Core::new_with_rounds(Some(dir.0.clone()), Edition::Portable, 1);
+    c.set_report_backoff_for_tests([0, 0, 0]);
+    let p = c.handle(json!({ "type": "PRIME", "readOnly": true, "clusters": [{ "id": "prod", "url": es.url() }] })).await;
+    assert_eq!(p["ok"], true, "{p}");
+    let hm = |d: chrono::NaiveDateTime| d.format("%H:%M").to_string();
+    let w = c.handle(json!({ "type": "JOB_SETTINGS_SET", "overall": { "windows": {
+        "hosts": { "from": hm(place), "to": hm(place + Duration::minutes(90)) }, "retry": { "from": "00:30", "to": "01:30" } } } })).await;
+    assert_eq!(w["ok"], true, "{w}");
+    Midnight { c, es, plan, _dir: dir, t, d1, place, want }
+}
+
+fn at_on(d: NaiveDate, hm: &str) -> chrono::NaiveDateTime {
+    chrono::NaiveDateTime::parse_from_str(&format!("{} {hm}", key(d)), "%Y-%m-%d %H:%M").unwrap()
+}
+
+/// The hosts retry window fetches what the hosts window's run was really given (review round 3,
+/// 2026-12-04): the days before the UTC day on the clock when that run started, recorded then
+/// (`ClusterState.hostsGiven`) — not worked out again from the window's place, which may fall on
+/// the UTC day before. Here the run's place is on d1, it started (real clock) on today, so it was
+/// given d1 too; it failed, and the retry window fetches d1 and d2.
+#[tokio::test]
+async fn the_hosts_retry_window_fetches_the_days_the_hosts_window_run_was_given() {
+    let Midnight { c, es, plan, _dir, t, d1, place, want } = hosts_midnight_setup("report-hosts-retry-given").await;
+    plan.lock().unwrap().cat_401 = true;
+    assert_eq!(c.hosts_tick_at(place).await, vec!["prod".to_string()]);
+    for _ in 0..400 {
+        if hosts_runs(&c, "prod").await.iter().any(|r| r["endedAt"].is_u64()) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(hosts_runs(&c, "prod").await.iter().all(|r| r["status"] != json!("completed")), "the hosts window's run did not go through");
+    assert!(composites(&es).is_empty(), "nothing fetched in the hosts window");
+    plan.lock().unwrap().cat_401 = false;
+    assert_eq!(c.hosts_tick_at(at_on(t, "00:30")).await, vec!["prod".to_string()]);
+    all_held(&c, "prod").await;
+    let asked: Vec<String> = composites(&es).iter().map(|h| h.body.clone()).collect();
+    for d in &want {
+        assert!(asked.iter().any(|b| b.contains(&dot(*d))), "{d}: fetched in the retry");
+    }
+    assert!(want.contains(&d1) && asked.iter().any(|b| b.contains(&dot(d1))), "d1 was given to the hosts window's run (it started on UTC day {t}): fetched in the retry");
+}
+
+/// A cluster the hosts window never started this session (review round 3, item 8): the retry window
+/// gives it its own days, as the hosts window would have — the month so far — and nothing more.
+#[tokio::test]
+async fn a_cluster_the_hosts_window_never_started_gets_its_month_so_far_in_the_retry() {
+    let Midnight { c, es, t, want, _dir, .. } = hosts_midnight_setup("report-hosts-retry-never").await;
+    assert_eq!(c.hosts_tick_at(at_on(t, "00:30")).await, vec!["prod".to_string()]);
+    all_held(&c, "prod").await;
+    let asked: Vec<String> = composites(&es).iter().map(|h| h.body.clone()).collect();
+    assert!(want.iter().all(|d| asked.iter().any(|b| b.contains(&dot(*d)))), "the month so far: {want:?}");
+    assert!(!asked.iter().any(|b| b.contains(&dot(t))), "never today, which is not over");
+}
+
+/// The hosts collection's next run for a caller who sees one cluster of three (security review
+/// 2026-12-04): only that cluster counts. Here it is switched off and the two it does not see
+/// lack days and are due now: the caller is given no time at all — none of the others', and not
+/// the next hosts window's either, which would not run theirs (review round 4; JOBS_LIST says
+/// "switched off for the clusters you see", tests/volume.rs).
+#[tokio::test]
+async fn the_hosts_next_run_counts_only_the_clusters_the_caller_sees() {
+    let fx: Fixture = Arc::new(Mutex::new(vec![(format!("logstash-linux-{}", dot(today() - Duration::days(1))), rows(2, Some("C1"), None))]));
+    let es = cluster(fx, Arc::new(Mutex::new(Plan::default()))).await;
+    let dir = TempDir::new("report-hosts-next-seen");
+    let c = Core::new_with_rounds(Some(dir.0.clone()), Edition::Portable, 1);
+    let p = c.handle(json!({ "type": "PRIME", "readOnly": true, "clusters": [
+        { "id": "a", "url": es.url(), "collection": { "hosts": false } },
+        { "id": "b", "url": es.url() }, { "id": "c", "url": es.url() }] })).await;
+    assert_eq!(p["ok"], true, "{p}");
+    let at = local_at("06:55");
+    let all = c.hosts_next_at_for_tests(at).unwrap();
+    assert!(all < local_at("05:00") + chrono::Duration::days(1), "b and c run before tomorrow's window: {all}");
+    assert_eq!(c.hosts_next_at_seen_for_tests(at, &["a"]), None, "a alone, switched off: no time — not b's or c's, not the next window's");
+    assert!(c.hosts_next_at_seen_for_tests(at, &["a", "b"]).is_some_and(|t| t < local_at("05:00") + chrono::Duration::days(1)), "b seen: its time");
 }
 
 /// One cluster answering 429 among two: its own controller halves, the other's does not, and the
@@ -682,8 +948,9 @@ async fn all_held(c: &Arc<Core>, id: &str) -> Value {
 
 /// Per-cluster switches (docs/JOBS.md "Per-cluster switches"): a cluster whose hosts collection is
 /// switched off is never asked — one `skipped` run a day says so, never a failure, and a person's
-/// *Run now* skips it with the same words; a cluster with heavy-job hours 22–06 (across midnight)
-/// is not asked outside them — one `deferred` run says until when — and runs once they open.
+/// *Run now* skips it with the same words; a cluster with heavy-job hours 06–08 is not asked
+/// outside them — one `deferred` run says until when — and runs once they open inside the
+/// hosts window (the hours only narrow it, docs/JOBS.md "Windows").
 #[tokio::test]
 async fn a_switched_off_cluster_is_skipped_and_heavy_hours_across_midnight_hold_the_timer() {
     let ms = elasticpro_core::report::period::month_so_far(today());
@@ -694,11 +961,11 @@ async fn a_switched_off_cluster_is_skipped_and_heavy_hours_across_midnight_hold_
     let c = Core::new_with_rounds(Some(dir.0.clone()), Edition::Portable, 1);
     let p = c.handle(json!({ "type": "PRIME", "readOnly": true, "clusters": [
         { "id": "off", "url": off_es.url(), "collection": { "hosts": false } },
-        { "id": "night", "url": night_es.url(), "collection": { "heavyHours": { "from": 22, "to": 6 } } } ] })).await;
+        { "id": "night", "url": night_es.url(), "collection": { "heavyHours": { "from": 6, "to": 8 } } } ] })).await;
     assert_eq!(p["ok"], true, "{p}");
-    // 08:00 and 08:01: both past their places in 06:00–08:00.
-    assert!(c.hosts_tick_at(local_at("08:00")).await.is_empty());
-    assert!(c.hosts_tick_at(local_at("08:01")).await.is_empty());
+    // 05:30 and 05:31: both past their places in the hosts window's first half (05:00, 05:30).
+    assert!(c.hosts_tick_at(local_at("05:30")).await.is_empty());
+    assert!(c.hosts_tick_at(local_at("05:31")).await.is_empty());
     assert!(off_es.hits().is_empty() && night_es.hits().is_empty(), "nothing asked of either");
     let off = hosts_runs(&c, "off").await;
     assert_eq!(off.len(), 1, "one skipped run a day, not one a tick: {off:?}");
@@ -708,16 +975,16 @@ async fn a_switched_off_cluster_is_skipped_and_heavy_hours_across_midnight_hold_
         let night = hosts_runs(&c, "night").await;
         assert_eq!(night.len(), 1, "one wait, however many ticks: {night:?}");
         assert_eq!(night[0]["status"], "deferred");
-        assert!(night[0]["error"].as_str().unwrap_or("").contains("night waits for 22:00: heavy jobs only 22:00–06:00 for this cluster (Edit cluster › Collection)"), "{}", night[0]);
+        assert!(night[0]["error"].as_str().unwrap_or("").contains("night waits for 06:00: heavy jobs only 06:00–08:00 for this cluster (Edit cluster › Collection)"), "{}", night[0]);
     }
     // A person's Run now is held by the switch too.
     let r = c.handle(json!({ "type": "JOB_RUN", "jobId": "hosts.collect", "clusterIds": ["off"] })).await;
     let why = r["skipped"].as_array().and_then(|a| a.first()).map(|s| s["reason"].clone()).unwrap_or(Value::Null);
     assert!(why.as_str().unwrap_or("").contains("switched off for this cluster"), "{r}");
     assert!(off_es.hits().is_empty());
-    // 23:00, inside 22–06: the night cluster runs; the switched-off one still does not.
+    // 06:00, inside 06–08 and the hosts window: the night cluster runs; the switched-off one still does not.
     if !ms.days().is_empty() {
-        assert_eq!(c.hosts_tick_at(local_at("23:00")).await, vec!["night".to_string()]);
+        assert_eq!(c.hosts_tick_at(local_at("06:00")).await, vec!["night".to_string()]);
         let q = all_held(&c, "night").await;
         assert!(q["days"].as_array().unwrap().iter().all(|x| x["held"] == true), "{q}");
         assert!(off_es.hits().is_empty());
@@ -741,7 +1008,7 @@ async fn the_hosts_collection_uses_the_list_and_mapping_the_daily_volume_run_jus
     assert_eq!(p["ok"], true, "{p}");
     let cats = |es: &GaugedServer| es.hits().iter().filter(|h| h.path.starts_with("/_cat/indices/")).count();
     let caps = |es: &GaugedServer| es.hits().into_iter().filter(|h| h.path.contains("/_field_caps")).collect::<Vec<_>>();
-    assert_eq!(c.volume_tick_at(local_at("06:00")).await, vec!["prod".to_string()]);
+    assert_eq!(c.volume_tick_at(local_at("03:00")).await, vec!["prod".to_string()]);
     for _ in 0..400 {
         let r = c.handle(json!({ "type": "VOLUME_DAILY", "clusterId": "prod", "days": 14, "avgDays": 3 })).await;
         if r["status"]["running"] == json!(false) {
@@ -753,7 +1020,7 @@ async fn the_hosts_collection_uses_the_list_and_mapping_the_daily_volume_run_jus
     let fc = caps(&es);
     assert_eq!(fc.len(), 1, "and the mapping, once");
     assert!(fc[0].path.contains("ClientID"), "the hosts collection's wider question: {}", fc[0].path);
-    assert_eq!(c.hosts_tick_at(local_at("06:00")).await, vec!["prod".to_string()]);
+    assert_eq!(c.hosts_tick_at(local_at("05:00")).await, vec!["prod".to_string()]);
     let q = all_held(&c, "prod").await;
     assert!(q["days"].as_array().unwrap().iter().all(|x| x["held"] == true), "{q}");
     assert_eq!(q["total"], (ms.days().len() * 2) as u64, "the same rows as from its own reads");

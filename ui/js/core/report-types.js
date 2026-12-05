@@ -121,7 +121,7 @@ export function managedKeys(list) {
 
 /**
  * The global hosts settings of config.txt, from `config` in the hosts schedule reply:
- * {fields:[...], clientIdField, branchField, branchDefault, collectAt, keepMonths, maxPages, mailMaxMb,
+ * {fields:[...], clientIdField, branchField, branchDefault, collectWindow, keepMonths, maxPages, mailMaxMb,
  *  managed:[config.txt keys]}. Absent from a core that does not say: the rows read "not reported".
  */
 export const CONFIG_ROWS = [
@@ -129,7 +129,7 @@ export const CONFIG_ROWS = [
   ['clientIdField', 'ClientID field', 'UI_REPORT_CLIENT_ID_FIELD'],
   ['branchField', 'Branch field', 'UI_REPORT_BRANCH_FIELD'],
   ['branchDefault', 'Branch when missing', 'UI_REPORT_BRANCH_DEFAULT'],
-  ['collectAt', 'Collection time (server time)', 'UI_REPORT_HOSTS_AT'],
+  ['collectWindow', 'Collection window (server time)', null],
   ['keepMonths', 'Months kept', 'UI_REPORT_HOSTS_KEEP_MONTHS'],
   ['maxPages', 'Most pages per cluster-day', 'UI_REPORT_HOSTS_MAX_PAGES'],
   ['mailMaxMb', 'Largest mail attachment (MB)', 'UI_REPORT_MAIL_MAX_MB'],

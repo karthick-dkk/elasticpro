@@ -540,10 +540,51 @@ impl Core {
             let st = self.fleet.state.lock();
             load::busy(&st.slowed, &st.throttle, &own, now).into_values().collect()
         };
-        let body = serde_json::to_vec(&load::Published { at: now, busy }).unwrap_or_default();
+        // And the clusters the health check confirms down (`Reach::confirmed_down`), with since
+        // when: the worker has no poller of its own, and its timers must not try them either
+        // (docs/JOBS.md "Unreachable clusters").
+        let unreachable = self.fleet.state.lock().reach.iter()
+            .filter_map(|(id, r)| r.confirmed_down(now).map(|since| (id.clone(), since))).collect();
+        let body = serde_json::to_vec(&load::Published { at: now, busy, unreachable }).unwrap_or_default();
         if let Err(e) = crate::volume::store::write_atomic(&d.join(jobs::DIR).join(load::PUBLISHED), &body) {
             tracing::warn!(error = %e, "jobs: the busy clusters could not be published for the worker");
         }
+    }
+
+    /// Since when `cluster` has been unreachable (epoch ms), by the health check's last answers —
+    /// only when confirmed (`Reach::confirmed_down`: two failures in a row, the last within ten
+    /// minutes); `None` while it answers, when one failure or a stale one says so, or nobody knows. Role worker has no poller: it reads what the core
+    /// last published (`busy.json`, each minute), and nothing from a file that is not fresh.
+    pub(crate) fn cluster_unreachable_since(&self, cluster: &str) -> Option<u64> {
+        if self.role == ProcessRole::Worker {
+            let d = self.data_dir.as_deref()?;
+            let p = crate::worker::read_json_retry::<load::Published>(&d.join(jobs::DIR).join(load::PUBLISHED)).ok().flatten()?;
+            return (crate::fleet::now_ms().saturating_sub(p.at) <= load::PUBLISHED_FRESH_MS).then(|| p.unreachable.get(cluster).copied()).flatten();
+        }
+        let st = self.fleet.state.lock();
+        st.reach.get(cluster).and_then(|r| r.confirmed_down(crate::fleet::now_ms()))
+    }
+
+    /// What the Jobs page shows beside `cluster_unreachable_since` (board 5, "Clusters not
+    /// answering"): when its health check last failed and the reason it gave — the poller's own,
+    /// so `None` in the worker, which has none (JOBS_LIST is the core's).
+    pub(crate) fn cluster_unreachable_check(&self, cluster: &str) -> (Option<u64>, Option<String>) {
+        if self.role == ProcessRole::Worker {
+            return (None, None);
+        }
+        let st = self.fleet.state.lock();
+        st.reach.get(cluster).map_or((None, None), |r| {
+            let reason = r.last_error.as_ref().and_then(|e| e.get("message").and_then(Value::as_str).filter(|m| !m.is_empty()).map(String::from)
+                .or_else(|| e.get("kind").and_then(Value::as_str).map(|k| k.replace('_', " "))));
+            (r.last_failed_at, reason)
+        })
+    }
+
+    /// When the daily collections run by themselves (docs/JOBS.md "Windows"): `controls.json`'s
+    /// `overall.windows`, the defaults when it says nothing. The one place every timer, every
+    /// "next run" and every page reads them from.
+    pub(crate) fn job_windows(&self) -> crate::jobs::windows::Windows {
+        self.jobs.controls().overall.windows
     }
 
     /* ------------------------------------ collection switches ------------------------------------ */
@@ -558,6 +599,12 @@ impl Core {
     /// answer read before the cluster moved is never used for it.
     pub(crate) fn shared_dest(&self, cluster: &str) -> String {
         self.spec_for(cluster).map(|s| format!("{}|{}", s.url, s.via.unwrap_or_default())).unwrap_or_default()
+    }
+
+    /// `shared_dest` with any login removed (`config_diff::redact_url`): what a kept listing
+    /// records of where it was read, so it can be told apart from the cluster's place now.
+    pub(crate) fn listing_dest(&self, cluster: &str) -> String {
+        crate::config_diff::redact_url(&self.shared_dest(cluster))
     }
 
     /* ---------------------------------------- quiet hours ---------------------------------------- */
@@ -654,5 +701,24 @@ impl Core {
     #[doc(hidden)]
     pub fn load_clear_for_tests(&self, cluster: &str) {
         self.load.clear(cluster);
+    }
+
+    /// Hold a cluster unreachable since `since` (`Some`) — confirmed down, two failures in a row
+    /// the last just now — or reachable again (`None`), as the poller would. Tests only.
+    #[doc(hidden)]
+    pub fn reach_set_for_tests(&self, cluster: &str, since: Option<u64>) {
+        self.reach_probe_for_tests(cluster, since, crate::fleet::entry::CONFIRMED_FAILURES, Some(crate::fleet::now_ms()));
+    }
+
+    /// As `reach_set_for_tests`, with the failures in a row and when the last was. Tests only.
+    #[doc(hidden)]
+    pub fn reach_probe_for_tests(&self, cluster: &str, since: Option<u64>, failures: u32, last_failed_at: Option<u64>) {
+        use crate::fleet::entry::{Reach, ReachState};
+        let mut st = self.fleet.state.lock();
+        let r = match since {
+            Some(s) => Reach { state: ReachState::Unreachable, since: Some(s), next_probe_at: Some(u64::MAX), failures, last_failed_at, ..Reach::default() },
+            None => Reach { state: ReachState::Reachable, ..Reach::default() },
+        };
+        st.reach.insert(cluster.to_string(), r);
     }
 }

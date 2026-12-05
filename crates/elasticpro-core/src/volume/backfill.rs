@@ -20,15 +20,20 @@ use chrono::{Duration, NaiveDate};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// The days the backfill covers on `today`: from `backfill_days` days back to three days ago
-/// (yesterday and the day before are the daily run's own days), none before `first_kept` (the first day
-/// `keepMonths` keeps). `None` when off (`backfill_days` 0) or when that leaves no day.
+/// The daily run's own days: today and the days before it, this many in all (today, yesterday
+/// and the day before). Older days are the backfill's. The one definition the backfill window and
+/// the retry window's selection (`schedule::retry_days`) both use.
+pub const RUN_OWN_DAYS: i64 = 3;
+
+/// The days the backfill covers on `today`: from `backfill_days` days back to the day before the
+/// run's own (`RUN_OWN_DAYS`), none before `first_kept` (the first day `keepMonths` keeps). `None`
+/// when off (`backfill_days` 0) or when that leaves no day.
 pub fn window(today: NaiveDate, backfill_days: u32, first_kept: NaiveDate) -> Option<(NaiveDate, NaiveDate)> {
     if backfill_days == 0 {
         return None;
     }
     let from = (today - Duration::days(backfill_days as i64)).max(first_kept);
-    let to = today - Duration::days(3);
+    let to = today - Duration::days(RUN_OWN_DAYS);
     (from <= to).then_some((from, to))
 }
 

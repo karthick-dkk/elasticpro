@@ -146,17 +146,18 @@ export function hhmm(v, zone = serverZoneName()) {
 export function utcDay(now = Date.now()) { return new Date(now).toISOString().slice(0, 10); }
 
 /**
- * Whether the desktop should ask for a run on opening Summary: the last run is older than
- * the most recent `collectAt` that has passed (today's once it is past, else yesterday's),
- * or there has never been one. Local time, as the core's `collectAt` is.
+ * Whether the page should ask for a run on opening Summary: the last run is older than the
+ * most recent opening of the volume window that has passed (today's once it is past, else
+ * yesterday's), or there has never been one. Server local time, as the core's `window`
+ * ("03:00–05:00", docs/JOBS.md "Windows") is; a core older than the windows sends `collectAt`.
  */
 export function collectDue(status, now = Date.now()) {
   if (!status || status.running) return false;
   const last = toMs(status.lastRunAt);
   if (last === null) return true;
-  const m = /^(\d{1,2}):(\d{2})$/.exec(String(status.collectAt || '06:00').trim());
+  const m = /^(\d{1,2}):(\d{2})/.exec(String(status.window || status.collectAt || '03:00').trim());
   const d = new Date(now);
-  d.setHours(m ? Number(m[1]) : 6, m ? Number(m[2]) : 0, 0, 0);
+  d.setHours(m ? Number(m[1]) : 3, m ? Number(m[2]) : 0, 0, 0);
   if (d.getTime() > now) d.setDate(d.getDate() - 1);
   return last < d.getTime();
 }
@@ -396,7 +397,8 @@ export function recordEmptyWhy(reply, { source = '', event = false } = {}) {
   }
   if (st.lastRunAt === null || st.lastRunAt === undefined) {
     return { reason: 'This cluster has never been collected.', fix: 'collect',
-      detail: st.collectAt ? `The daily collection runs at ${st.collectAt}; Collect now asks for it at once.` : 'Collect now asks for it at once.' };
+      detail: st.window ? `The daily collection runs in its window, ${st.window} server time${st.retryWindow ? ` (retry ${st.retryWindow})` : ''}; Collect now asks for it at once.`
+        : st.collectAt ? `The daily collection runs at ${st.collectAt}; Collect now asks for it at once.` : 'Collect now asks for it at once.' };
   }
   const skipped = Math.max(Number(reply.skippedCount) || 0, (reply.skipped || []).length);
   if (st.lastError) {

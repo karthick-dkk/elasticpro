@@ -259,6 +259,28 @@ test('settings: the core\'s limits, and only what changed is sent', () => {
   assert.equal(J.lockedSettings({}).size, 0);
 });
 
+test('the collection windows: shown as text, checked like the core, only the changed one sent', () => {
+  const W = { volume: { from: '03:00', to: '05:00' }, hosts: { from: '05:00', to: '07:00' }, retry: { from: '08:00', to: '09:00' } };
+  const copy = () => JSON.parse(JSON.stringify(W));
+  assert.equal(J.windowText(W.retry), '08:00–09:00');
+  assert.equal(J.windowText(undefined), '');
+  assert.equal(J.windowsProblem(W), '');
+  assert.equal(J.windowsProblem({ ...copy(), retry: { from: '22:00', to: '02:00' } }), '', 'a window may cross midnight');
+  assert.match(J.windowsProblem({ ...copy(), retry: { from: '8:00', to: '09:00' } }), /use HH:MM/);
+  assert.match(J.windowsProblem({ ...copy(), hosts: { from: '06:00', to: '06:00' } }), /must not start and end at the same time/);
+  assert.match(J.windowsProblem({ ...copy(), retry: { from: '04:00', to: '06:00' } }), /overlaps the volume window \(03:00–05:00\)/);
+  assert.match(J.windowsProblem({ ...copy(), retry: { from: '02:00', to: '03:30' } }), /overlaps the volume window/, 'the main window opening inside the retry one');
+  assert.match(J.windowsProblem({ ...copy(), retry: { from: '06:30', to: '07:30' } }), /overlaps the hosts window/);
+  assert.equal(J.windowsProblem({ ...copy(), retry: { from: '07:00', to: '08:00' } }), '', 'touching is not overlapping: the hosts window has closed at 07:00');
+  assert.match(J.overallProblem({ mostAtOnce: 4, windows: { ...copy(), retry: { from: '04:00', to: '06:00' } } }), /overlaps/);
+  const saved = { overall: { mostAtOnce: 4, windows: copy() }, jobs: [] };
+  assert.deepEqual(J.settingsChanges(saved, { overall: { mostAtOnce: 4, windows: copy() }, jobs: {} }), []);
+  const typed = { overall: { mostAtOnce: 4, windows: { ...copy(), retry: { from: '08:30', to: '09:30' } } }, jobs: {} };
+  assert.deepEqual(J.settingsChanges(saved, typed), [{ type: 'JOB_SETTINGS_SET', overall: { windows: { retry: { from: '08:30', to: '09:30' } } } }]);
+  // A core older than the windows sends none: nothing about them is sent back.
+  assert.deepEqual(J.settingsChanges({ overall: { mostAtOnce: 4 }, jobs: [] }, typed), []);
+});
+
 test('history filter and truncation', () => {
   const runs = [run({ id: 'a', status: 'failed' }), run({ id: 'b', status: 'completed' })];
   assert.deepEqual(J.filterRuns(runs, 'failed').map((r) => r.id), ['a']);
@@ -266,4 +288,50 @@ test('history filter and truncation', () => {
   assert.equal(J.truncate('abcdefghij', 5), 'abcd…');
   assert.equal(J.truncate('abc', 5), 'abc');
   assert.equal(J.truncate(null), '');
+});
+
+/* ---- Clusters not answering (board 5, 0.3.105): one line per unreachable cluster ---- */
+
+test('an unreachable cluster is one line: since, its last failed check, the reason, the jobs that skipped it', () => {
+  // `saidOnCard`: the core's one rule (jobs::said_on_card) — the skips this outage's card holds.
+  const skippedRun = (id, jobId, at, cluster, since, card = true) => run({ id, jobId, status: 'completed', startedAt: at, endedAt: at + 1000,
+    unreachable: [{ cluster, unreachableSince: since }], saidOnCard: card ? [cluster] : [] });
+  const list = {
+    jobs: [
+      { id: 'volume.daily', name: 'Daily volume collection', state: { lastRun: skippedRun('v2', 'volume.daily', NOW - 60_000, 'edge', NOW - 3_600_000) } },
+      { id: 'logdelay.measure', name: 'Log delay measurement', state: { lastRun: run({ id: 'l1', jobId: 'logdelay.measure', status: 'completed' }) } },
+    ],
+    runs: [skippedRun('v1', 'volume.daily', NOW - 600_000, 'edge', NOW - 3_600_000),
+      skippedRun('l0', 'logdelay.measure', NOW - 1_200_000, 'edge', NOW - 3_600_000),
+      // Before this outage began: not counted as a skip of it.
+      skippedRun('old', 'logdelay.measure', NOW - 9_000_000, 'edge', NOW - 9_500_000, false)],
+    unreachable: [
+      { cluster: 'edge', unreachableSince: NOW - 3_600_000, checkedAt: NOW - 120_000, reason: 'connection refused', skipped: ['logdelay.measure', 'volume.daily'],
+        catchUp: { 'volume.daily': { yes: true, text: 'yes: every missed day the cluster still holds (13 months kept)' },
+          'logdelay.measure': { yes: false, text: 'no: that slot stays "not measured", never 0' } } },
+      { cluster: 'acme', unreachableSince: NOW - 7_200_000, skipped: [] },
+    ],
+  };
+  const lines = J.unreachableLines(list);
+  assert.deepEqual(lines.map((l) => l.cluster), ['acme', 'edge'], 'the oldest outage first');
+  const edge = lines[1];
+  assert.equal(edge.checkedAt, NOW - 120_000);
+  assert.equal(edge.reason, 'connection refused');
+  const byJob = Object.fromEntries(edge.skipped.map((s) => [s.jobId, s]));
+  assert.equal(byJob['volume.daily'].at, NOW - 60_000, 'the newest run that skipped it');
+  assert.equal(byJob['logdelay.measure'].at, NOW - 1_200_000, 'not the run from before the outage');
+  assert.deepEqual(byJob['volume.daily'].catchUp, { yes: true, text: 'yes: every missed day the cluster still holds (13 months kept)' }, 'the core\'s words, from its settings');
+  assert.equal(byJob['logdelay.measure'].catchUp.yes, false, 'a slot not measured stays not measured');
+  // Fields the core did not send stay null, never a time made up.
+  assert.equal(lines[0].checkedAt, null);
+  assert.equal(lines[0].reason, null);
+  assert.deepEqual([...J.downClusters(list).keys()].sort(), ['acme', 'edge']);
+  assert.equal(J.downClusters(list).get('edge'), NOW - 3_600_000, 'with since when');
+  assert.deepEqual(J.unreachableLines({ jobs: [] }), [], 'none down: no lines');
+  // What the core did not say is not known — never a "yes" the page made up (review round 3).
+  assert.deepEqual(J.catchUpOf({ catchUp: {} }, 'hosts.collect'), { yes: null, text: 'not known' });
+  assert.deepEqual(J.catchUpOf({}, 'volume.daily'), { yes: null, text: 'not known' });
+  assert.deepEqual(J.catchUpOf({ catchUp: { 'hosts.collect': { yes: 'partly', text: 'this month only' } } }, 'hosts.collect'), { yes: 'partly', text: 'this month only' });
+  assert.equal(J.downClusters(null).size, 0);
+  assert.equal(J.unreachableCount({ unreachable: [{ cluster: 'a' }, { cluster: 'a' }, { cluster: 'b' }] }), 2);
 });
