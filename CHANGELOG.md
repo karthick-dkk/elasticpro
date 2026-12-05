@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.3.106
+
+- **Log Delay › Reports (new tab).** The devices late, in your sheet's eleven columns (Date (IST), company, branch, log_type, zone, device_ip, src_hostname, device, device_status, delay_min, event_created (IST)), built from the measurements ElasticPro already keeps. No cluster is asked.
+  - **Date-wise:** one IST day (00:00–24:00). Only the devices late that day are listed, one row per device and log type. delay_min is the average of that day's late readings in minutes corrected for the device's time zone (what the Live tab shows), late by each cluster's own levels. A device in another zone that could not be corrected is a row of its own with its raw minutes (for example 330.059), never mixed with corrected ones; the page footnote and the file's About sheet say so. event_created is the event time of the day's newest late reading, shown only when it came from the event field (never the time the log was stored). Dates read dd-mm-yyyy.
+  - A Day button with a calendar for the last 90 days (a dot marks a day whose report is built), "+ Generate new report" (builds and keeps it; shown to operators and admins who see every cluster), ⤓ .xlsx and a green "built" pill. Tiles: devices late, Delay, Critical. delay_min cells are yellow (Delay) and red (Critical) pills.
+  - A day not over says "so far, until HH:MM IST — not final" on the page, in the workbook and in the file name, and gets no Built pill or calendar dot.
+  - Clusters: measured, partly measured (readings, but 20 % or more of the day's tries failed: "measured in 3 of 24 runs", and why) and not measured — one definition for the page, the workbook and the mail. Clusters with no reading are listed at the end (and below the table in the workbook) with the tries that failed, the reason as recorded that day and the fix. They are never counted as zero late; with no cluster measured the tile reads —, not 0.
+  - **Weekly:** Thu 00:00 → Thu 00:00 IST, with a day-by-day graph, By day (your format), By device (days late, week average, highest day) and the clusters with no reading.
+  - **Trend:** delay % per cluster (devices late ÷ devices measured) for the last 2 h, 6 h, 12 h, today and this week, with an 8-day rising/steady/falling word. Graphs by 2 h, 6 h, 12 h, day or week, and a cluster's details (top devices today). A window with nothing measured reads "no data", never 0 %.
+  - Every graph has ⤢, a bigger view: find and tick up to 8 clusters, the step, 8/30/90 days, full screen and .xlsx. Lines are bold: Delay is green (#3fae5a) and Critical is blue (#2f7fd6).
+  - **.xlsx only.** The export asks first whether you want the whole report or specific clusters (find, tick), then downloads one file whose About sheet names the clusters chosen.
+  - **All reports:** the schedules, and every report built, newest first. A file no longer kept gets no Download button.
+  - **Schedule (hosted):** the date-wise report of a day is built at 01:00 IST the day after, and the weekly one on the Friday after its week at 01:00 IST — once the period is final (no measurement run begun in it still writing). Both are kept 90 days.
+    - **Mail starts only if the log delay report's mailed schedule (Reports › Exports & schedules) is on and has recipients.** Otherwise each file is kept, marked "not mailed" with the reason.
+    - The first tick after the upgrade only marks where the schedule starts, so no surprise mail goes out.
+    - A period counts as done only once its file is kept. A failed build is tried again after the retry waits; a failed mail too (the run shows Failed until it goes). Each mail is sent at most once, across a restart or two processes.
+    - Periods missed while the server was down are built afterwards, back to 7 days, oldest first; their mail says "Built late, at HH:MM IST". Older ones are named in the run's note, to build by hand.
+    - With no cluster measured, the mail says "no cluster measured", never "0 devices late".
+    - A reports list (`index.json`) that cannot be read stops the schedule and is left as it is; an admin rebuilds it from the kept files (All reports › Rebuild the list).
+    - Both are new jobs on the Jobs page (`logdelay.report.datewise`, `logdelay.report.weekly`) and can be paused there.
+- **Log delay measurement keeps more.**
+  - It now stores company, branch, device_ip, device and device_status from the logs with each reading, for the reports. Readings stored before this version do not have them: those rows show "—" and the footnote counts them.
+  - It records each scheduled try per cluster (`<data>/logdelay/<cluster>/t/`), so the reports can say how many tries failed.
+  - Each log type's event time is kept too.
+- **Log delay: longer reads and one more retry by default, and both can be set in config.**
+  - `ELASTICPRO_LOGDELAY_PAGE_TIMEOUT_SECONDS` sets the time limit per page read: **default 300 s (was 120)**, 30–600. One request is still capped by `ELASTICPRO_ES_MAX_TIMEOUT_MS` (115 s by default): raise that too for longer reads.
+  - `ELASTICPRO_LOGDELAY_RETRY_MINUTES` sets when a cluster that failed is tried again: **default `5,30,90` (was `5,30`)**, up to 4 waits, each 1–120 minutes. An entry that cannot be used is named as a warning in each measurement run's note (Jobs), not dropped silently.
+
 ## 0.3.105
 
 Three themes. **Report files and guest reads**: Generated reports offers Download only for a file the server still has, Log Delay › Live keeps ranges up to 12h, the Indices From day / To day / Status boxes are gone, and a guest reads through the cluster proxy only what the allow-list names. **Daily volume: final means complete**: a day is final only when a read reached every index of it, and a final day keeps the figures of that read. **Job windows**: the daily collections run in fixed windows of server time (Asia/Kolkata), failed parts are tried again only in the retry window, and Jobs has a *Clusters not answering* card.

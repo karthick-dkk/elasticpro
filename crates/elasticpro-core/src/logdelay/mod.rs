@@ -25,6 +25,8 @@
 pub mod collect;
 pub mod docs;
 pub mod fixes;
+pub mod late;
+pub mod late_io;
 pub mod levels;
 pub mod measure;
 pub mod points;
@@ -236,7 +238,8 @@ impl Core {
                 }
             }
         }
-        Fields { pattern: shape.pattern.unwrap_or_else(|| "logstash-*".into()), device, arrival, event_time, extras: s.extras_for(id), log_type: None }
+        Fields { pattern: shape.pattern.unwrap_or_else(|| "logstash-*".into()), device, arrival, event_time, extras: s.extras_for(id), log_type: None,
+                 report_fields: late::REPORT_FIELDS.iter().map(|f| f.to_string()).collect() }
     }
 
     /// The cluster's `logTimeZone` setting: the config entry's (a config-file cluster) or the
@@ -323,6 +326,15 @@ impl Core {
         }
     }
 
+    /// One try of the scheduled measurement at a cluster, kept for the reports (store.rs
+    /// `append_try`): a cluster with no reading on a day is listed with its tries and why.
+    pub(crate) fn logdelay_try(&self, cluster: &str, at: i64, ok: bool, devices: u64, error: Option<&str>) {
+        let Some(st) = self.logdelay_store() else { return };
+        if let Err(e) = st.append_try(cluster, at, ok, devices, error) {
+            tracing::warn!(cluster = %cluster, error = %e, "log delay: the try could not be kept");
+        }
+    }
+
     /// The bulk of one run's documents for a destination under `prefix`, in requests of at
     /// most `BULK_DOCS` documents each: 25 000 devices are five requests of a few MB, not one
     /// of tens.
@@ -389,7 +401,7 @@ impl Core {
     }
 
     /// Clusters the caller sees, in id order, as `(id, name)`. `only` narrows them.
-    fn logdelay_visible(&self, caller: Option<&Caller>, only: Option<&[String]>) -> Vec<(String, String)> {
+    pub(crate) fn logdelay_visible(&self, caller: Option<&Caller>, only: Option<&[String]>) -> Vec<(String, String)> {
         let visible = self.visible_ids(caller);
         let mut specs = self.all_specs();
         specs.sort_by(|a, b| a.id.cmp(&b.id));
@@ -438,7 +450,7 @@ impl Core {
         Ok(Range::days(from, to))
     }
 
-    fn logdelay_ids(msg: &Value) -> Option<Vec<String>> {
+    pub(crate) fn logdelay_ids(msg: &Value) -> Option<Vec<String>> {
         let list = msg.get("clusterIds").and_then(Value::as_array)?;
         let ids: Vec<String> = list.iter().filter_map(Value::as_str).map(String::from).collect();
         (!ids.is_empty()).then_some(ids)

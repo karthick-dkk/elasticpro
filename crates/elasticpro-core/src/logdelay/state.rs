@@ -2081,4 +2081,63 @@ mod tests {
         assert_eq!(serde_json::from_str::<Tracker>(&s).unwrap(), t);
         assert!(s.contains("\"recent\":\"1763100000000:1n 7200000:1n\""), "a log type's points are one text: {s}");
     }
+
+    /// The rows as the store keeps them, read back by the reports' digest: the real path, not a
+    /// hand-made line.
+    fn digest_of(at: i64, rows: &[Row]) -> crate::logdelay::late::DayDigest {
+        use crate::logdelay::{docs, late};
+        let mut b = late::DigestBuilder::new(late::ist_date(at), Levels::default());
+        for r in rows {
+            b.feed(&docs::measurement_doc("c", r, "bucket", at));
+        }
+        b.finish(true).0
+    }
+
+    #[test]
+    fn the_reports_count_corrected_minutes_never_a_zone_as_a_delay() {
+        // An IST cluster: 40 min late on top of the zone is 40 late, not 370.
+        let l = Levels::default();
+        let mut t = Tracker::default();
+        for i in 0..3 {
+            t.apply(NOW + i * 2 * H, ist(NOW + i * 2 * H, &[]), &l, 2 * H);
+        }
+        let a4 = t.apply(NOW + 6 * H, ist(NOW + 6 * H, &[("slow", 40.0)]), &l, 2 * H);
+        let d = digest_of(NOW + 6 * H, &a4.rows);
+        let late: Vec<_> = d.late.iter().map(|a| (a.device.as_str(), a.late, a.sum, a.other_tz)).collect();
+        assert_eq!(late, [("slow", 1, 40.0, false)], "the ten on-time devices are not late at 330");
+        assert_eq!(d.measured, 11);
+        // A device in another zone on time there (Singapore, +08:00 on IST): Live says "other time
+        // zone", not late; the reports list it by its raw gap when that is at or over the delay
+        // line (late::late_minutes, "raw only for other_tz") — 481 raw minutes here.
+        t.apply(NOW + 8 * H, ist(NOW + 8 * H, &[("sg", 150.0)]), &l, 2 * H);
+        let a6 = t.apply(NOW + 10 * H, ist(NOW + 10 * H, &[("sg", 151.0)]), &l, 2 * H);
+        let sg = a6.rows.iter().find(|x| x.device == "sg").unwrap();
+        assert_eq!((sg.state, sg.delay_minutes), (State::OtherTz, Some(1.0)));
+        let d = digest_of(NOW + 10 * H, &a6.rows);
+        let late: Vec<_> = d.late.iter().map(|a| (a.device.as_str(), a.sum, a.other_tz)).collect();
+        assert_eq!(late, [("sg", 481.0, true)], "listed late by its raw gap, marked as another zone");
+
+        // A UTC cluster, an India device 45 min late (raw −285): 45 late; a device on time in its
+        // own zone (raw −345, other zone) is measured and never late by a negative gap.
+        let mut t = homed();
+        let a = run(&mut t, 4, &[("ind", -285.0), ("ktm", -345.0), ("own", 1.0)]);
+        let d = digest_of(NOW + 8 * H, &a.rows);
+        let late: Vec<_> = d.late.iter().map(|a| (a.device.as_str(), a.sum, a.other_tz)).collect();
+        assert_eq!(late, [("ind", 45.0, false)]);
+        assert_eq!(d.measured, 3);
+
+        // By log type: every type entry carries its corrected and raw minutes and its event field;
+        // only the late type is late.
+        let mut t = Tracker::default();
+        let a = fw(&mut t, 0, &[("traffic", Some(1.0)), ("threat", Some(46.0)), ("", Some(2.0))]);
+        let doc = crate::logdelay::docs::measurement_doc("c", &a.rows[0], "bucket", NOW);
+        for ty in doc["types"].as_array().unwrap() {
+            for k in ["delay_minutes", "raw_gap_minutes", "event_field"] {
+                assert!(ty.get(k).is_some(), "{k} in {ty}");
+            }
+        }
+        let d = digest_of(NOW, &a.rows);
+        let late: Vec<_> = d.late.iter().map(|a| (a.log_type.as_deref(), a.sum)).collect();
+        assert_eq!(late, [(Some("threat"), 46.0)]);
+    }
 }

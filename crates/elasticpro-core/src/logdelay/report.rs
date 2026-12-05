@@ -517,7 +517,7 @@ fn cell_text(c: &Cell) -> String {
         Cell::Text(s) | Cell::Head(s) => s.clone(),
         Cell::Int(n) => format!("{}", *n as i64),
         Cell::Dec(n) => format!("{n:.2}"),
-        Cell::Num(n) => n.to_string(),
+        Cell::Num(n) | Cell::Styled(n, _) => n.to_string(),
     }
 }
 

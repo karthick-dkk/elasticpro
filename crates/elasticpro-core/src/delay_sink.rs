@@ -654,9 +654,66 @@ pub fn month_and_hour_bucket(ms: i64) -> (i64, i64, String) {
 
 /// `<data>/delay-sink-state.json`, beside the config: the schedule's own state.
 pub const SCHEDULE_FILE: &str = "delay-sink-state.json";
-/// A cluster the scheduled run could not read is read again this long after it, then after the
-/// second wait; what still fails waits for the next slot.
-pub const CLUSTER_RETRY_WAITS_MS: [i64; 2] = [5 * 60_000, 30 * 60_000];
+/// A cluster the scheduled run could not read is read again this long after it, then after each
+/// next wait; what still fails waits for the next slot. 0.3.106: 5, 30 and 90 min (was 5, 30), so
+/// a cluster slow for an hour is still read the same day.
+pub const CLUSTER_RETRY_WAITS_MS: [i64; 3] = [5 * 60_000, 30 * 60_000, 90 * 60_000];
+
+/// The waits in force: `ELASTICPRO_LOGDELAY_RETRY_MINUTES` (`5,30,90`; each 1–120 min, at most
+/// four) when set, else `CLUSTER_RETRY_WAITS_MS`. With the slot's own run that is four tries a
+/// slot by default (Log Delay › Reports says how many of a day's tries worked).
+pub fn cluster_retry_waits_ms() -> &'static [i64] {
+    &retry_setting().0
+}
+
+/// What the setting had that could not be used, said in each measurement run's note (Jobs) so a
+/// typo is seen, not silently replaced. Empty when the setting is unset or all of it was used.
+pub fn cluster_retry_warnings() -> &'static [String] {
+    &retry_setting().1
+}
+
+fn retry_setting() -> &'static (Vec<i64>, Vec<String>) {
+    static W: std::sync::OnceLock<(Vec<i64>, Vec<String>)> = std::sync::OnceLock::new();
+    W.get_or_init(|| retry_waits_parse(std::env::var("ELASTICPRO_LOGDELAY_RETRY_MINUTES").ok().as_deref()))
+}
+
+/// `cluster_retry_waits_ms` from the setting's text; anything unusable is the default.
+pub fn retry_waits_from(v: Option<&str>) -> Vec<i64> {
+    retry_waits_parse(v).0
+}
+
+/// The waits, and a warning for each entry left out (not a number, outside 1–120, past the fourth).
+pub fn retry_waits_parse(v: Option<&str>) -> (Vec<i64>, Vec<String>) {
+    let Some(text) = v.filter(|t| !t.trim().is_empty()) else { return (CLUSTER_RETRY_WAITS_MS.to_vec(), vec![]) };
+    let mut out = vec![];
+    let mut warn = vec![];
+    for part in text.split(',').map(str::trim) {
+        match part.parse::<i64>() {
+            Ok(m) if (1..=120).contains(&m) && out.len() < 4 => out.push(m * 60_000),
+            Ok(m) if (1..=120).contains(&m) => warn.push(format!("{m} left out (at most four waits)")),
+            Ok(m) => warn.push(format!("{m} left out (each wait is 1–120 minutes)")),
+            Err(_) => warn.push(format!("{part:?} left out (not a number of minutes)")),
+        }
+    }
+    if out.is_empty() {
+        warn.push(format!("none usable: the default {} is used", CLUSTER_RETRY_WAITS_MS.iter().map(|w| (w / 60_000).to_string()).collect::<Vec<_>>().join(",")));
+        out = CLUSTER_RETRY_WAITS_MS.to_vec();
+    }
+    if !warn.is_empty() {
+        warn.insert(0, format!("ELASTICPRO_LOGDELAY_RETRY_MINUTES={text:?}:"));
+    }
+    (out, warn)
+}
+
+/// The waits in words: "5, 30 and 90 min".
+pub fn retry_waits_text(w: &[i64]) -> String {
+    let m: Vec<String> = w.iter().map(|x| (x / 60_000).to_string()).collect();
+    match m.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last} min", rest.join(", ")),
+        Some((last, _)) => format!("{last} min"),
+        None => "no wait".into(),
+    }
+}
 /// Destination write failures in a row before the schedule takes every other slot (2× the
 /// interval, never more).
 pub const WRITE_FAILURES_TO_SLOW: u32 = 2;
@@ -760,7 +817,7 @@ impl Schedule {
             _ => None,
         };
         self.retries = if may_retry {
-            unread.iter().map(|(id, why)| ClusterRetry { id: id.clone(), at: now + CLUSTER_RETRY_WAITS_MS[0], attempt: 1, reason: why.clone() }).collect()
+            unread.iter().map(|(id, why)| ClusterRetry { id: id.clone(), at: now + cluster_retry_waits_ms()[0], attempt: 1, reason: why.clone() }).collect()
         } else {
             vec![]
         };
@@ -772,16 +829,16 @@ impl Schedule {
     }
 
     /// A retry run of `tried` ended at `now`: what read is done; what failed again (`unread`) is
-    /// tried once more `CLUSTER_RETRY_WAITS_MS[1]` later after its first retry, and after its second
-    /// waits for the next slot.
+    /// tried again after the next wait (`cluster_retry_waits_ms`), and after the last one waits for
+    /// the next slot.
     pub fn after_retry(&mut self, tried: &[String], unread: &[(String, String)], now: i64) {
         self.retries.retain_mut(|r| {
             if !tried.contains(&r.id) {
                 return true;
             }
             match unread.iter().find(|(id, _)| *id == r.id) {
-                Some((_, why)) if (r.attempt as usize) < CLUSTER_RETRY_WAITS_MS.len() => {
-                    r.at = now + CLUSTER_RETRY_WAITS_MS[r.attempt as usize];
+                Some((_, why)) if (r.attempt as usize) < cluster_retry_waits_ms().len() => {
+                    r.at = now + cluster_retry_waits_ms()[r.attempt as usize];
                     r.attempt += 1;
                     r.reason = why.clone();
                     true
@@ -1070,8 +1127,25 @@ mod tests {
         assert_eq!(s.due(ms("2026-11-29 02:00")), None);
     }
 
-    /// A cluster that could not be read is read again on its own, +5 min then +30 min; the
+    /// A cluster that could not be read is read again on its own, +5, +30 then +90 min; the
     /// schedule itself is not moved.
+    #[test]
+    fn the_retry_waits_can_be_set_and_nonsense_is_the_default() {
+        assert_eq!(retry_waits_from(None), vec![5 * 60_000, 30 * 60_000, 90 * 60_000]);
+        assert_eq!(retry_waits_from(Some("10, 20,40")), vec![600_000, 1_200_000, 2_400_000]);
+        assert_eq!(retry_waits_from(Some("0,abc,999")), vec![5 * 60_000, 30 * 60_000, 90 * 60_000]);
+        assert!(retry_waits_parse(None).1.is_empty() && retry_waits_parse(Some("5,30,90")).1.is_empty());
+        // What is left out is said, not silently dropped.
+        let (w, warn) = retry_waits_parse(Some("5,200,x,10,20,30,40"));
+        assert_eq!(w, vec![300_000, 600_000, 1_200_000, 1_800_000]);
+        let said = warn.join(" ");
+        assert!(said.contains("200 left out (each wait is 1–120 minutes)") && said.contains("\"x\" left out") && said.contains("40 left out (at most four"), "{said}");
+        let (w, warn) = retry_waits_parse(Some("0,abc,999"));
+        assert_eq!(w.len(), 3);
+        assert!(warn.join(" ").contains("the default 5,30,90 is used"));
+        assert_eq!(retry_waits_text(&w), "5, 30 and 90 min");
+    }
+
     #[test]
     fn a_failed_cluster_is_retried_on_its_own() {
         let mut s = Schedule::default();
@@ -1087,8 +1161,12 @@ mod tests {
         let r1 = ended + 5 * 60_000;
         s.after_retry(&["slow".into()], &[("slow".into(), "the request timed out".into())], r1 + 60_000);
         assert_eq!(s.retries_due(r1 + 60_000 + 30 * 60_000), vec![("slow".to_string(), 2)]);
-        // The second fails too: it waits for the next slot.
-        s.after_retry(&["slow".into()], &[("slow".into(), "the request timed out".into())], r1 + 32 * 60_000);
+        // The second fails too: +90 min (0.3.106).
+        let r2 = r1 + 32 * 60_000;
+        s.after_retry(&["slow".into()], &[("slow".into(), "the request timed out".into())], r2);
+        assert_eq!(s.retries_due(r2 + 90 * 60_000), vec![("slow".to_string(), 3)]);
+        // The third fails too: it waits for the next slot.
+        s.after_retry(&["slow".into()], &[("slow".into(), "the request timed out".into())], r2 + 60_000);
         assert!(s.retries.is_empty());
         assert_eq!(s.next_due(local("2026-11-29 02:50"), ms("2026-11-29 02:50"), 2, &utc), ms("2026-11-29 04:00"));
         // A retry that reads is done.

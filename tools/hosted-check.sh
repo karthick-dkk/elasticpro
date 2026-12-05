@@ -44,7 +44,8 @@ check "no header is refused"        "$(post $B -d '{"type":"CONFIG_READ"}' | fie
 # user's on the clusters they see, the levels and fields an admin's — and every one needs a
 # caller. Roles (user reads, operator refused the settings, limited admin refused SET) are
 # proved in-process (tests/logdelay.rs).
-for t in LOGDELAY_SUMMARY LOGDELAY_CLUSTER LOGDELAY_DEVICE LOGDELAY_LOGTYPE LOGDELAY_SEARCH LOGDELAY_FIXES LOGDELAY_BOARD LOGDELAY_SETTINGS_GET LOGDELAY_SETTINGS_SET; do
+for t in LOGDELAY_SUMMARY LOGDELAY_CLUSTER LOGDELAY_DEVICE LOGDELAY_LOGTYPE LOGDELAY_SEARCH LOGDELAY_FIXES LOGDELAY_BOARD LOGDELAY_SETTINGS_GET LOGDELAY_SETTINGS_SET \
+         LOGDELAY_REPORT_DAY LOGDELAY_REPORT_WEEK LOGDELAY_REPORT_LIST LOGDELAY_REPORT_XLSX LOGDELAY_REPORT_FILE LOGDELAY_REPORT_GENERATE LOGDELAY_REPORT_REINDEX LOGDELAY_TREND; do
   check "$t needs a caller"              "$(post $B -d '{"type":"'"$t"'","clusterId":"x","device":"d","name":"d","settings":{"levels":{"delayFrom":30}}}' | field kind)" "unauthenticated"
 done
 check "the log delay report kind needs a caller" "$(post $B -d '{"type":"REPORT_RUN","kind":"log_delay","clusterIds":["x"]}' | field kind)" "unauthenticated"
@@ -515,8 +516,8 @@ check "the right one previews"                  "$(cookie --data-binary "@$BKF" 
 # Settings files only: the session store, the health samples and the activity log move on their own,
 # and so do the files the minute timers own (the history-store queue retrying the alert queued above,
 # its spool, the in-flight searches' clusters (instance.json), a cluster's volume state, the log delay store its run keeps, the job run log a timer's run
-# writes, the snapshot sizes the measurement asked for above writes as it goes). A slow sealed preview on CI is wide enough to catch a tick.
-PREVIEW_WROTE=$(find "$D5" -type f -newer "$MARK" \( -name '*.json' -o -path '*/backups/*' -o -path '*/config-history/*' \) ! -name sessions.json ! -name instance.json ! -name history-store-queue.json ! -path '*/history-store-spool/*' ! -path '*/volume/*/state.json' ! -path '*/logdelay/*' ! -path '*/repo-size/*' ! -path '*/health/*' ! -path '*/worker/*' ! -path '*/cache/*' ! -path '*/job-runs/*')
+# writes, the snapshot sizes the measurement asked for above writes as it goes, the log delay reports' index its first tick starts). A slow sealed preview on CI is wide enough to catch a tick.
+PREVIEW_WROTE=$(find "$D5" -type f -newer "$MARK" \( -name '*.json' -o -path '*/backups/*' -o -path '*/config-history/*' \) ! -name sessions.json ! -name instance.json ! -name history-store-queue.json ! -path '*/history-store-spool/*' ! -path '*/volume/*/state.json' ! -path '*/logdelay/*' ! -path '*/logdelay-reports/*' ! -path '*/repo-size/*' ! -path '*/health/*' ! -path '*/worker/*' ! -path '*/cache/*' ! -path '*/job-runs/*')
 # Named when it fails, so a timer's file caught in the window can be told from a real write.
 [ -n "$PREVIEW_WROTE" ] && echo "  written during the preview: $(echo "$PREVIEW_WROTE" | sed "s|$D5/||" | tr '\n' ' ')"
 check "and a preview writes nothing"            "$(printf '%s' "$PREVIEW_WROTE" | grep -c . || true)" "0"
@@ -579,7 +580,7 @@ check "and PING still answers" "$(post "http://127.0.0.1:$CP/bridge" -d '{"type"
 check "and the jobs are still read" "$(post "http://127.0.0.1:$CP/bridge" -d '{"type":"REPORT_JOBS"}' | field ok)" "True"
 # docs/JOBS.md: the core lists every job, the worker's from the files the worker writes; it writes
 # no file of the worker's.
-check "the core lists every job with the worker down" "$(post "http://127.0.0.1:$CP/bridge" -d '{"type":"JOBS_LIST"}' | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["ok"],len(d["jobs"]),d["process"]["worker"]["state"] in ("down","late","up"))')" "True 14 True"
+check "the core lists every job with the worker down" "$(post "http://127.0.0.1:$CP/bridge" -d '{"type":"JOBS_LIST"}' | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["ok"],len(d["jobs"]),d["process"]["worker"]["state"] in ("down","late","up"))')" "True 16 True"
 check "and never writes the worker's run file" "$( [ -e "$DW/job-runs/worker.json" ] && echo written || echo none)" "none"
 kill $PIDC; wait $PIDC 2>/dev/null || true
 

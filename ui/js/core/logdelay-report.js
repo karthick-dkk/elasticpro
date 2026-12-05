@@ -27,6 +27,8 @@ import { zonedParts } from './log-range.js';
 
 /** The page's id, and the Reports section id the mail's link still names. */
 export const LD_PAGE = 'log-delay';
+/** The Reports tab's segments, in their order (docs/LOGDELAY.md "Reports"). */
+export const LDR_SEGS = Object.freeze(['datewise', 'weekly', 'trend', 'all']);
 export const LD_SECTION = 'log-delay';
 
 /**
@@ -153,6 +155,8 @@ export function ldRoute(hash) {
   if (kind === 'devices' || kind === 'fixes') return { view: 'devices', clusterId: a ? dec(a) : null, device: null, tz };
   // `watch` is the old Live Watch address: Live Watch and Live logs are one tab, Live, since the merge.
   if (kind === 'watch') return { view: 'live', clusterId: null, device: null, tz };
+  // Log Delay › Reports (0.3.106): Date-wise, Weekly, Trend, All reports.
+  if (kind === 'reports') return { view: 'reports', clusterId: null, device: null, tz, seg: LDR_SEGS.includes(a) ? a : 'datewise' };
   if (kind === 'live') return { view: 'live', clusterId: a ? dec(a) : null, device: a && more.length ? dec(more.join('/')) : null, tz, ...type };
   return fleet;
 }
@@ -191,6 +195,7 @@ export function ldHash(view, clusterId, device, o) {
   if (view === 'device' && clusterId && device) return `${base}/device/${enc(clusterId)}/${enc(device)}${q}`;
   if (view === 'summary') return `${clusterId ? `${base}/summary/${enc(clusterId)}` : `${base}/summary`}${q}`;
   if (view === 'devices' || view === 'fixes') return `${clusterId ? `${base}/devices/${enc(clusterId)}` : `${base}/devices`}${q}`;
+  if (view === 'reports') return `${base}/reports${o && o.seg && o.seg !== 'datewise' ? `/${enc(o.seg)}` : ''}`;
   if (view === 'live' || view === 'watch') return `${clusterId ? `${base}/live/${enc(clusterId)}${device ? `/${enc(device)}` : ''}` : `${base}/live`}${q}`;
   return `${base}${q}`;
 }
@@ -198,7 +203,7 @@ export function ldHash(view, clusterId, device, o) {
 /** The tab a view is shown under: Dashboard (the fleet, a cluster), Summary, Devices (the list, one device), Live. */
 export function ldTab(view) {
   if (view === 'watch' || view === 'live') return 'live';
-  if (view === 'summary') return view;
+  if (view === 'summary' || view === 'reports') return view;
   if (view === 'devices' || view === 'device' || view === 'fixes') return 'devices';
   return 'fleet';
 }

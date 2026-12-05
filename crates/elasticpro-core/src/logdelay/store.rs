@@ -31,6 +31,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 pub const SETTINGS_FILE: &str = "logdelay.json";
+/// `<cluster>/t/`: the scheduled measurement's tries (0.3.106).
+pub const TRIES_DIR: &str = "t";
+/// `<cluster>/digest/`: the reports' day digests (late_io.rs).
+pub const DIGEST_DIR: &str = "digest";
 pub const DIR: &str = "logdelay";
 const INDEX: &str = "clusters.json";
 
@@ -266,16 +270,59 @@ impl Store {
         let mut n = 0;
         let Ok(rd) = std::fs::read_dir(&self.root) else { return 0 };
         for c in rd.flatten().filter(|e| e.path().is_dir()) {
-            let dir = c.path().join("m");
-            let Ok(files) = std::fs::read_dir(&dir) else { continue };
-            for e in files.flatten() {
-                let keep = e.file_name().to_str().and_then(|s| s.strip_suffix(".ndjson")).is_some_and(|d| d >= oldest.as_str());
-                if !keep && std::fs::remove_file(e.path()).is_ok() {
-                    n += 1;
+            // The day files, the tries (0.3.106) and the reports' digests (late_io.rs): each named
+            // by its day, `YYYY-MM-DD…`; the digests' own indexes (steps.json, weeks.json) are not.
+            for sub in ["m", TRIES_DIR, DIGEST_DIR] {
+                let Ok(files) = std::fs::read_dir(c.path().join(sub)) else { continue };
+                for e in files.flatten() {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    let day = name.get(..10).filter(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok());
+                    let keep = day.is_none_or(|d| d >= oldest.as_str());
+                    if !keep && std::fs::remove_file(e.path()).is_ok() {
+                        n += 1;
+                    }
                 }
             }
         }
         n
+    }
+
+    /// The cluster's directory, for the reports' digests (late_io.rs).
+    pub fn cluster_path(&self, cluster: &str) -> PathBuf {
+        self.cluster_dir(cluster)
+    }
+
+    /// The day files (`m/`) that can hold a measurement stamped in `[from_ms, to_ms)`: a day file
+    /// is the process's local day, which need not be IST's (late.rs reads IST days).
+    pub fn day_files_between(&self, cluster: &str, from_ms: i64, to_ms: i64) -> Vec<PathBuf> {
+        local_days_between(from_ms, to_ms).into_iter().map(|d| self.day_file(cluster, &d)).filter(|p| p.is_file()).collect()
+    }
+
+    /// One try of the scheduled measurement at a cluster (0.3.106): kept so the reports can say how
+    /// many tries a cluster with no reading had, and why they failed. `<cluster>/t/<day>.ndjson`.
+    pub fn append_try(&self, cluster: &str, at_ms: i64, ok: bool, devices: u64, error: Option<&str>) -> Result<(), String> {
+        use std::io::Write as _;
+        let dir = self.cluster_dir(cluster).join(TRIES_DIR);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let day = super::time::local_day_key(at_ms);
+        let line = serde_json::json!({ "at": at_ms, "ok": ok, "devices": devices, "error": error.map(|e| e.chars().take(300).collect::<String>()) });
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(format!("{day}.ndjson"))).map_err(|e| e.to_string())?;
+        writeln!(f, "{line}").map_err(|e| e.to_string())
+    }
+
+    /// The tries kept for `[from_ms, to_ms)`, oldest first: `(at, ok, error)`.
+    pub fn read_tries(&self, cluster: &str, from_ms: i64, to_ms: i64) -> Vec<(i64, bool, Option<String>)> {
+        let mut out = vec![];
+        for d in local_days_between(from_ms, to_ms) {
+            let Ok(text) = std::fs::read_to_string(self.cluster_dir(cluster).join(TRIES_DIR).join(format!("{d}.ndjson"))) else { continue };
+            for l in text.lines() {
+                let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
+                let Some(at) = v.get("at").and_then(Value::as_i64).filter(|a| *a >= from_ms && *a < to_ms) else { continue };
+                out.push((at, v.get("ok").and_then(Value::as_bool) == Some(true), v.get("error").and_then(Value::as_str).map(String::from)));
+            }
+        }
+        out.sort_by_key(|t| t.0);
+        out
     }
 
     pub fn read_findings(&self) -> Value {
@@ -319,6 +366,18 @@ impl Store {
 }
 
 /// The oldest local day the store keeps, as a key.
+/// The process-local days (`YYYY-MM-DD`) an instant in `[from_ms, to_ms)` can fall on.
+pub fn local_days_between(from_ms: i64, to_ms: i64) -> Vec<String> {
+    let (a, b) = (super::time::local_date(from_ms), super::time::local_date((to_ms - 1).max(from_ms)));
+    let mut out = vec![];
+    let mut d = a;
+    while d <= b && out.len() < 400 {
+        out.push(d.format("%Y-%m-%d").to_string());
+        d = d.succ_opt().unwrap_or(b + chrono::Duration::days(1));
+    }
+    out
+}
+
 pub fn oldest_kept_day(now_ms: i64) -> String {
     super::time::local_day_key(now_ms - KEEP_MS)
 }
