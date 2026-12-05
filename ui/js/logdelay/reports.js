@@ -28,7 +28,7 @@ import {
   istDay, dmy, addDays, weekOf, weekText, monthTitle, monthStep, calendarGrid, canPick, pctText, ofText, minutesText, trendText,
   COLUMNS, cellText, findRows, withDaysNotMeasured, findClusters, niceMax, countMax, loneIndexes, lineRuns, xAt, labelsThatFit, tickIndexes, lineStyle, DELAY_COLOUR, CRITICAL_COLOUR,
   STEPS, RANGES, MAX_LINES, ldrDay, ldrWeek, ldrTrend, ldrList, ldrFile, ldrGenerate, ldrXlsx, ldrReindex,
-  mayGenerate, mayReindex, mailText, noneMeasured, clustersText, soFarText,
+  mayGenerate, mayReindex, mailText, notListedText, noneMeasured, clustersText, soFarText,
 } from '../core/logdelay-late.js';
 import { pickId } from './boards.js';
 
@@ -62,6 +62,22 @@ function ask(key, sig, fn) {
   });
 }
 const forget = (key) => { delete S.asked[key]; };
+
+/**
+ * A card of rows with a Find box (Date-wise, Weekly By day). Typing refills the rows only: the box
+ * is the same element throughout, never rebuilt on a keystroke (0.3.109), and keeps the caret.
+ * `find.set(v)` keeps what was typed; `body()` draws the rows from it. Kept per `key`.
+ */
+const finds = {};
+function findCard(key, data, head, find, body) {
+  const box = P.get(`${key}:rows`, '', () => h('div.ldr-findrows'));
+  finds[key] = { set: find.set, fill: () => mount(box, ...body().filter(Boolean)) };
+  const input = P.get(`${key}:find`, '', () => h(`input.ldr-find#${find.id}`, { type: 'search', placeholder: 'Find', 'aria-label': 'Find in the rows',
+    oninput: (e) => { const f = finds[key]; f.set(e.target.value); f.fill(); } }));
+  if (input.value !== find.value) input.value = find.value;
+  finds[key].fill();
+  return h('section.card.ldr-rows', { dataset: data }, h('div.card-h', ...head, input), box);
+}
 
 export function reportsBusy() { return Object.values(S.loading).some(Boolean); }
 export function reportsLeave() { S.calOpen = false; S.asked = {}; }
@@ -280,14 +296,14 @@ function datewise() {
       none ? `nothing measured · not known, never 0 · ${clustersText(t)}` : `of ${t.devicesMeasured.toLocaleString()} measured that day · ${clustersText(t)}`),
     tile('Delay', none ? null : t.delay, none ? 'not measured' : 'from the delay level to critical · average of the day’s late readings', '.ldr-tile-delay'),
     tile('Critical', none ? null : t.critical, none ? 'not measured' : t.criticalOtherTz ? `incl. ${t.criticalOtherTz} in another time zone (raw minutes)` : 'over the critical level', '.ldr-tile-crit'));
-  const rows = findRows(r.rows, S.find);
-  const slice = pageSlice(rows, S.page, PER_PAGE);
   const capped = shownNote(r.rows.length, r.rowsTotal, 'rows');
-  const table = h('section.card.ldr-rows', { dataset: { ldr: 'rows' } },
-    h('div.card-h', h('h3', `Late devices · ${dmy(day)}`), h('span.muted', 'one row per device and log type · longest delay first'),
-      h('input.ldr-find#ldr-find-day', { type: 'search', placeholder: 'Find', 'aria-label': 'Find in the rows', value: S.find, oninput: (e) => { S.find = e.target.value; S.page = 0; S.repaint(); } })),
-    rows.length ? lateTable(slice.rows) : h('p.muted.ldr-empty', r.rows.length ? 'No row has that text.' : none ? 'Nothing was measured that day.' : 'No device was late that day.'),
-    slice.pages > 1 ? pagerBar(slice, (p) => { S.page = p; S.repaint(); }, { label: 'rows', dense: true }) : null, capped);
+  const table = findCard('day', { ldr: 'rows' }, [h('h3', `Late devices · ${dmy(day)}`), h('span.muted', 'one row per device and log type · longest delay first')],
+    { id: 'ldr-find-day', value: S.find, set: (v) => { S.find = v; S.page = 0; } }, () => {
+      const rows = findRows(r.rows, S.find);
+      const slice = pageSlice(rows, S.page, PER_PAGE);
+      return [rows.length ? lateTable(slice.rows) : h('p.muted.ldr-empty', r.rows.length ? 'No row has that text.' : none ? 'Nothing was measured that day.' : 'No device was late that day.'),
+        slice.pages > 1 ? pagerBar(slice, (p) => { S.page = p; S.repaint(); }, { label: 'rows', dense: true }) : null, capped];
+    });
   return [controls, h('div', { dataset: { ldr: 'index-error' } }, r.indexError ? failNote({ ok: false, message: r.indexError }) : null), tiles, table,
     partlyCard(r.partly, `on ${dmy(day)}`), notMeasuredCard(r.notMeasured, `on ${dmy(day)}`), footnote(r.linesBeforeFields, r.levelsText)];
 }
@@ -459,9 +475,12 @@ function weekly() {
   const step = (n) => { S.week = addDays(week, 7 * n); S.weekPage = 0; S.devPage = 0; S.repaint(); };
   const controls = h('div.ldr-controls',
     h('span.ldr-ctl-label', 'Week'),
-    h('button.btn.sm', { type: 'button', 'aria-label': 'The week before', disabled: !canPick(addDays(week, -7), t), onclick: () => step(-1) }, '‹'),
-    h('b.ldr-week', { dataset: { ldr: 'week' } }, `${weekText(week)} · Thu 00:00 → Thu 00:00 IST`),
-    h('button.btn.sm', { type: 'button', 'aria-label': 'The week after', disabled: addDays(week, 7) > t, onclick: () => step(1) }, '›'),
+    // ‹ week › kept together: on a phone the week's words wrap between the buttons, and › never
+    // wraps alone onto a line of its own (0.3.109).
+    h('span.ldr-weeknav',
+      h('button.btn.sm', { type: 'button', 'aria-label': 'The week before', disabled: !canPick(addDays(week, -7), t), onclick: () => step(-1) }, '‹'),
+      h('b.ldr-week', { dataset: { ldr: 'week' } }, `${weekText(week)} · Thu 00:00 → Thu 00:00 IST`),
+      h('button.btn.sm', { type: 'button', 'aria-label': 'The week after', disabled: addDays(week, 7) > t, onclick: () => step(1) }, '›')),
     pill(r && r.built, r && r.until),
     mayGenerate(state.caller) ? h('button.btn.sm', { type: 'button', dataset: { ldr: 'generate' }, onclick: (e) => { e.currentTarget.disabled = true; generate('weekly', week); } }, '+ Generate new report') : null,
     h('button.btn.sm', { type: 'button', dataset: { ldr: 'xlsx' }, disabled: !r, onclick: () => exportDialog({
@@ -476,14 +495,14 @@ function weekly() {
     tile('Critical', none ? null : tl.critical, none ? 'not measured' : tl.criticalOtherTz ? `devices critical at least once · incl. ${tl.criticalOtherTz} in another time zone (raw minutes)` : 'devices critical at least once in the week', '.ldr-tile-crit'));
   const graph = h('section.card.ldr-graph-card', h('div.card-h', h('h3', 'Day by day'), h('span.muted', 'devices late each IST day'), bigButton(() => bigWeek(r))), weekGraph(r, 180));
   const allRows = withDaysNotMeasured(r.byDay, none ? [] : r.days);
-  const rows = findRows(allRows, S.weekFind);
-  const slice = pageSlice(rows, S.weekPage, PER_PAGE);
-  const byDay = h('section.card.ldr-rows', { dataset: { ldr: 'by-day' } },
-    h('div.card-h', h('h3', `By day · ${weekText(week)}`), h('span.muted', `${r.rowsTotal.toLocaleString()} rows · one per device, log type and day`),
-      h('input.ldr-find#ldr-find-week', { type: 'search', placeholder: 'Find', 'aria-label': 'Find in the rows', value: S.weekFind, oninput: (e) => { S.weekFind = e.target.value; S.weekPage = 0; S.repaint(); } })),
-    rows.length ? lateTable(slice.rows) : h('p.muted.ldr-empty', allRows.length ? 'No row has that text.' : none ? 'Nothing was measured that week.' : 'No device was late that week.'),
-    slice.pages > 1 ? pagerBar(slice, (p) => { S.weekPage = p; S.repaint(); }, { label: 'rows', dense: true }) : null,
-    shownNote(r.byDay.length, r.rowsTotal, 'rows'));
+  const byDay = findCard('week', { ldr: 'by-day' }, [h('h3', `By day · ${weekText(week)}`), h('span.muted', `${r.rowsTotal.toLocaleString()} rows · one per device, log type and day`)],
+    { id: 'ldr-find-week', value: S.weekFind, set: (v) => { S.weekFind = v; S.weekPage = 0; } }, () => {
+      const rows = findRows(allRows, S.weekFind);
+      const slice = pageSlice(rows, S.weekPage, PER_PAGE);
+      return [rows.length ? lateTable(slice.rows) : h('p.muted.ldr-empty', allRows.length ? 'No row has that text.' : none ? 'Nothing was measured that week.' : 'No device was late that week.'),
+        slice.pages > 1 ? pagerBar(slice, (p) => { S.weekPage = p; S.repaint(); }, { label: 'rows', dense: true }) : null,
+        shownNote(r.byDay.length, r.rowsTotal, 'rows')];
+    });
   const ds = pageSlice(r.byDevice, S.devPage, PER_PAGE);
   const byDevice = h('section.card.ldr-rows', { dataset: { ldr: 'by-device' } },
     h('div.card-h', h('h3', 'By device · the week'), h('span.muted', `${r.devicesTotal.toLocaleString()} devices · most days late first`)),
@@ -618,7 +637,8 @@ function all() {
           h('td', { dataset: { label: 'State' } }, canOpenPage('reports') ? h('a', { href: '#', onclick: (e) => { e.preventDefault(); navigateTo('reports'); } }, 'Reports › Exports ›') : 'Reports › Exports')))));
   const kept = (res.reports || []).map((k) => ({ kind: k.kind, label: k.kind === 'weekly' ? 'Weekly late devices' : 'Date-wise late devices',
     covers: `${k.kind === 'weekly' ? weekText(k.period) : dmy(k.period)}${k.partial ? ` · ${soFarText(k.untilText || '?')}` : ''}${k.late ? ' · built late' : ''}`,
-    at: k.builtAt, by: k.scheduled ? 'schedule' : k.by, rows: k.rows, none: k.nothingMeasured === true, kept: k.fileKept && k.mayDownload, gone: !k.fileKept, id: k.id, mail: k.mail, src: 'ldr' }));
+    at: k.builtAt, by: k.scheduled ? 'schedule' : k.by, rows: k.rows, none: k.nothingMeasured === true, kept: k.fileKept && k.mayDownload, gone: !k.fileKept, id: k.id, mail: k.mail, src: 'ldr',
+    notListed: Array.isArray(k.notListed) ? k.notListed : [] }));
   const jobs = ((res.jobs && res.jobs.jobs) || []).filter((j) => j.report === 'log_delay' && j.status === 'done')
     .map((j) => ({ kind: 'log_delay', label: 'Log delay report', covers: (j.period && j.period.label) || '', at: j.endedAt || j.createdAt, by: j.by === '(schedule)' ? 'schedule' : j.by,
       rows: null, kept: !!j.file && j.fileKept !== false, gone: !j.file || j.fileKept === false, id: j.id, src: 'job' }));
@@ -637,7 +657,12 @@ function all() {
     listAll.length ? h('table.tbl.ldr-table',
       h('thead', h('tr', ...['Report', 'Covers', 'Built', 'By', 'Late rows', 'Files'].map(th))),
       h('tbody', ...listAll.map((x) => h('tr', { dataset: { kept: x.kept ? '1' : '0' } },
-        h('td', { dataset: { label: 'Report' } }, x.label), h('td', { dataset: { label: 'Covers' } }, x.covers),
+        h('td', { dataset: { label: 'Report' } }, x.label), h('td', { dataset: { label: 'Covers' } }, x.covers,
+          // 0.3.109: built over a cluster not in the cluster list now (gone from the config, or a Zabbix
+          // list that could not be read): its rows count it, the Date-wise page of that day cannot show it.
+          x.notListed && x.notListed.length ? h('div.muted.ldr-notlisted', { dataset: { ldr: 'not-listed' },
+            title: 'The report was built when this cluster was in the list. Its late rows count it; the Date-wise and Weekly pages show only the clusters listed now, so they can read differently for the same days.' },
+          `also covers ${notListedText(x.notListed)}`) : null),
         h('td', { dataset: { label: 'Built' } }, x.at ? fmtDate(x.at) : '—'), h('td', { dataset: { label: 'By' } }, x.by || ''),
         // A period with nothing measured has no late rows to count: "not measured", never 0.
         x.none ? h('td.num.muted', { dataset: { label: 'Late rows', ldr: 'not-measured' }, title: 'Nothing was measured in this period: how many were late is not known, never 0' }, 'not measured')

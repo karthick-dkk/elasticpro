@@ -62,8 +62,23 @@ test('the figure is the core\'s, shown as it is: whole, "at least" with why, or 
   const dark = VOL.repoSizeOf(darkStore);
   assert.equal(dark.measured, true);
   assert.equal(VOL.repoNoFigureText(dark), 'measured: nothing could be read');
+  assert.equal(VOL.repoNoFigureText(dark, { short: true }), 'nothing read', 'Play: the same rule, short enough for a TV cell');
+  assert.equal(VOL.repoNoFigureText(VOL.repoSizeOf(null), { short: true }), 'not measured');
   assert.equal(VOL.repoMeasureText(dark, String), 'measured: nothing could be read · 0 of 23 snapshots measured (23 could not be read)');
   assert.equal(VOL.repoNoFigureText(VOL.repoSizeOf(null)), 'not measured');
+  // 0.3.109: Reports › Capacity's "Backup space used" (and its CSV, Every parameter) says the same,
+  // through volumeReport — not "not measured yet: press Measure" after a Measure that read nothing.
+  const used = VOL.SHEET_COLUMNS.find((c) => c.label === 'Backup space used');
+  const cluster = { id: 'c', name: 'c' };
+  const darkRow = VOL.volumeReport(cluster, {}, [], null, { repoAtLeast: null, repoWhy: VOL.repoMeasureText(dark, String), repoMeasure: dark });
+  assert.equal(darkRow.repoNoFigure, 'measured: nothing could be read');
+  assert.equal(used.get(darkRow), null, 'no figure: the column is blank, never 0');
+  assert.equal(used.note(darkRow), 'measured: nothing could be read · 0 of 23 snapshots measured (23 could not be read)', 'said once, as the Backup disk card says it');
+  const neverRow = VOL.volumeReport(cluster, {}, [], null, { repoAtLeast: null, repoWhy: '', repoMeasure: null });
+  assert.equal(neverRow.repoNoFigure, null);
+  assert.match(used.note(neverRow), /^not measured yet: press Measure/);
+  const plain = VOL.volumeReport(cluster, {}, [], null);
+  assert.deepEqual([plain.repoNoFigure, plain.repoWhy], [null, ''], 'a caller with no opts (the Zabbix feed, Play) reads as before');
   for (const store of [null, { ok: true }, { ok: true, size: null }, storeOf(d, { bytes: 5, def: 2 }), storeOf(d, { bytes: 5, def: 3 })]) {
     const m = VOL.repoSizeOf(store);
     assert.deepEqual([m.total, m.atLeast, m.measured], [null, null, false], 'no figure, or one of an older definition: not measured');

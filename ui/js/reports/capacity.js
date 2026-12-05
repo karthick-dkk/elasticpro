@@ -288,7 +288,7 @@ export function reportsOf(clusters) {
     const part = repoPartial.get(c.id);
     return volumeReport(c, f.data, state.indices.get(c.id) || [], repoBytes.has(c.id) ? repoBytes.get(c.id) : null,
       { perDayBytes: f.perDay, disk: f.disk, repoAtLeast: part && part.atLeast !== null ? part.atLeast : null,
-        repoWhy: part ? repoMeasureText(part, bytes) : '', repoAt: (repoMeasured.get(c.id) || {}).at });
+        repoWhy: part ? repoMeasureText(part, bytes) : '', repoAt: (repoMeasured.get(c.id) || {}).at, repoMeasure: part || null });
   });
 }
 

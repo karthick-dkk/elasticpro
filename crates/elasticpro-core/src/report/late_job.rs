@@ -53,8 +53,18 @@ const LATE_AFTER_MS: i64 = 60 * 60_000;
 /// it may have gone, so it is not sent again.
 const MAIL_LEASE_MS: i64 = 15 * 60_000;
 /// When the send-once marker could not be written, the mail waits this long before it is tried
-/// again (nothing was sent): not every minute with the same words.
+/// again (nothing was sent): not every minute with the same words. Each time again in a row the
+/// wait doubles, up to `MARKER_RETRY_MAX_MS` (`marker_wait`).
 const MARKER_RETRY_MS: i64 = 5 * 60_000;
+/// The longest wait between two tries whose marker could not be written: a disk that keeps
+/// refusing makes at most twelve failed runs a day, each saying why, not 288.
+const MARKER_RETRY_MAX_MS: i64 = 2 * 60 * 60_000;
+
+/// The wait after the `n`th try in a row whose marker could not be written (n ≥ 1): 5, 10, 20,
+/// 40, 80 minutes, then 2 hours.
+fn marker_wait(n: u32) -> i64 {
+    (MARKER_RETRY_MS << n.saturating_sub(1).min(5)).min(MARKER_RETRY_MAX_MS)
+}
 /// How long a trend answer may spend reading days it has no digest of yet.
 const TREND_BUDGET_MS: u64 = 8_000;
 /// Undigested days the timer reads per cluster per tick, so the trend's first look is quick.
@@ -163,6 +173,10 @@ pub struct MailState {
     pub at: Option<i64>,
     pub to: usize,
     pub error: Option<String>,
+    /// Tries in a row not made because their send-once marker could not be written (nothing was
+    /// sent); 0 once a try is made. Each one doubles the wait (`marker_wait`).
+    #[serde(default)]
+    pub not_tried: u32,
 }
 
 /// One built report.
@@ -235,6 +249,12 @@ pub struct Index {
 /// Rule for the index (one process at a time within a process; the send-once marker across
 /// processes).
 static INDEX_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// The send-once marker of one try of a kept report's mail, keyed by the report and period, not the
+/// build: two builds of one period never mail twice. Created (exclusively) before the send begins.
+fn marker_of(data: &Path, k: &Kept, attempt: u32) -> PathBuf {
+    dir_of(data).join("mail").join(format!("{}-{}.{attempt}", k.kind.key(), k.period))
+}
 
 fn dir_of(data: &Path) -> PathBuf {
     data.join(DIR)
@@ -792,10 +812,13 @@ fn mail_words(m: &MailState) -> String {
     match m.status {
         MailStatus::Sent => format!("mailed to {}", m.to),
         MailStatus::Off => format!("not mailed: {}", m.error.as_deref().unwrap_or("")),
-        MailStatus::Pending if m.error.is_some() => match m.next_at {
-            Some(n) => format!("mail not tried: {} — tried again at {} IST", m.error.as_deref().unwrap_or(""), hhmm(n)),
-            None => format!("mail not tried: {}", m.error.as_deref().unwrap_or("")),
-        },
+        MailStatus::Pending if m.error.is_some() => {
+            let times = if m.not_tried > 1 { format!(" ({} times in a row)", m.not_tried) } else { String::new() };
+            match m.next_at {
+                Some(n) => format!("mail not tried{times}: {} — tried again at {} IST", m.error.as_deref().unwrap_or(""), hhmm(n)),
+                None => format!("mail not tried{times}: {}", m.error.as_deref().unwrap_or("")),
+            }
+        }
         MailStatus::Pending | MailStatus::Sending => "mail pending".into(),
         MailStatus::Failed => match m.next_at {
             Some(n) => format!("the mail failed (try {}): {} — tried again at {} IST", m.attempts, m.error.as_deref().unwrap_or(""), hhmm(n)),
@@ -881,7 +904,7 @@ impl Core {
             let off = if !sched.enabled { Some("the log delay report's mailed schedule is off (Reports › Exports & schedules)") }
                       else if sched.recipients() == 0 { Some("the log delay report has no recipients (Reports › Exports & schedules)") } else { None };
             MailState { status: if off.is_some() { MailStatus::Off } else { MailStatus::Pending }, attempts: 0, next_at: None, at: None,
-                        to: sched.recipients(), error: off.map(String::from) }
+                        to: sched.recipients(), error: off.map(String::from), not_tried: 0 }
         });
         let kept = Kept {
             id, kind: which, period: period.format("%Y-%m-%d").to_string(), label: fig.label.clone(),
@@ -954,20 +977,22 @@ impl Core {
             let m = k.mail.clone()?;
             return Some((k, m));
         };
-        let marks = dir_of(&data).join("mail");
-        let _ = std::fs::create_dir_all(&marks);
-        // Keyed by the report and period, not the build: two builds of one period never mail twice.
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(marks.join(format!("{}-{}.{attempt}", k.kind.key(), k.period))) {
+        let _ = std::fs::create_dir_all(dir_of(&data).join("mail"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(marker_of(&data, &k, attempt)) {
             Ok(_) => {}
             // Another process has this try.
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return None,
             // The marker could not be written (a disk that refuses): nothing was sent — the try is
             // given back, pending, never left "sending" to be called "may have gone" later. It
-            // waits MARKER_RETRY_MS, and the caller is handed that state with why, to say it.
+            // waits `marker_wait` (longer each time in a row), and the caller is handed that state
+            // with why, to say it. When the list cannot take it back either, the try stays
+            // "sending" there; the 15-minute sweep (`ldr_mail_due`) finds no marker for it and gives
+            // it back then, as not sent — never "may have gone".
             Err(e) => {
-                let next = now + MARKER_RETRY_MS;
+                let not_tried = k.mail.as_ref().map_or(0, |m| m.not_tried) + 1;
+                let next = now + marker_wait(not_tried);
                 let why = format!("the send-once marker could not be written ({e}): nothing was sent");
-                tracing::warn!(report = %k.id, error = %why, "log delay reports: mail not tried");
+                tracing::warn!(report = %k.id, error = %why, not_tried, "log delay reports: mail not tried");
                 let back = with_index(&data, |i| {
                     let m = i.kept.iter_mut().find(|x| x.id == id).and_then(|x| x.mail.as_mut())
                         .filter(|m| m.status == MailStatus::Sending && m.attempts == attempt)?;
@@ -976,10 +1001,12 @@ impl Core {
                     m.at = None;
                     m.next_at = Some(next);
                     m.error = Some(why.clone());
+                    m.not_tried = not_tried;
                     Some(m.clone())
                 }).ok().flatten();
                 // The list could not take it back either: said all the same, as it stands.
-                let m = back.unwrap_or(MailState { status: MailStatus::Pending, attempts: attempt - 1, next_at: Some(next), at: None, to: 0, error: Some(why) });
+                let m = back.unwrap_or(MailState { status: MailStatus::Pending, attempts: attempt - 1, next_at: Some(next), at: None, to: 0,
+                                                   error: Some(why), not_tried });
                 return Some((k, m));
             }
         }
@@ -996,6 +1023,8 @@ impl Core {
         };
         let after = with_index(&data, |i| {
             let m = i.kept.iter_mut().find(|x| x.id == id).and_then(|x| x.mail.as_mut())?;
+            // A try was made: the run of tries not made is over.
+            m.not_tried = 0;
             match &result {
                 Ok(n) => {
                     m.status = MailStatus::Sent;
@@ -1162,17 +1191,32 @@ impl Core {
     /// try), and tries cut off mid-send (not sent again: they may have gone).
     async fn ldr_mail_due(self: &Arc<Self>, data: &Path, now: i64) {
         let Ok(idx) = read_index(data) else { return };
-        let cut_off: Vec<String> = idx.kept.iter()
+        // A try still "sending" past its lease. Its send-once marker is written before the send
+        // begins: with a marker (or when whether there is one cannot be told) the send may have
+        // begun, so it may have gone; with none, it never began — nothing was sent, and it is given
+        // back as not tried (the marker could not be written and the list could not take the try
+        // back then, or the process stopped between the two). Never "may have gone" for that.
+        let cut_off: Vec<(String, bool)> = idx.kept.iter()
             .filter(|k| k.mail.as_ref().is_some_and(|m| m.status == MailStatus::Sending && m.at.is_some_and(|a| a + MAIL_LEASE_MS < now)))
-            .map(|k| k.id.clone()).collect();
+            .map(|k| (k.id.clone(), k.mail.as_ref().is_some_and(|m| !matches!(marker_of(data, k, m.attempts).try_exists(), Ok(false)))))
+            .collect();
         if !cut_off.is_empty() {
             let _ = with_index(data, |i| {
-                for k in i.kept.iter_mut().filter(|k| cut_off.contains(&k.id)) {
-                    if let Some(m) = k.mail.as_mut() {
+                for k in i.kept.iter_mut() {
+                    let Some(&(_, begun)) = cut_off.iter().find(|(id, _)| *id == k.id) else { continue };
+                    let Some(m) = k.mail.as_mut().filter(|m| m.status == MailStatus::Sending) else { continue };
+                    if begun {
                         m.status = MailStatus::Failed;
                         m.next_at = None;
                         m.error = Some("the server stopped while this mail was being sent: it may have gone, so it is not sent again \
                                         (nobody gets it twice); the file is kept to download".into());
+                    } else {
+                        m.not_tried += 1;
+                        m.status = MailStatus::Pending;
+                        m.error = Some(format!("try {} never began: its send-once marker was not written, so nothing was sent", m.attempts));
+                        m.attempts = m.attempts.saturating_sub(1);
+                        m.at = None;
+                        m.next_at = Some(now + marker_wait(m.not_tried));
                     }
                 }
             });
@@ -1345,8 +1389,13 @@ impl Core {
                             "nextAt": hosted.then(|| Self::ldr_next_at(which.job())), "last": idx.last.get(which.key()), "mail": mail, "failing": failing })
                 };
                 // A person limited to some clusters sees the reports that are all theirs.
+                // The clusters known now: a report covering one that is not (gone from the config,
+                // or a Zabbix list that could not be read) says so, so its rows are not read against
+                // a Date-wise page that cannot show that cluster.
+                let known: std::collections::HashSet<String> = self.all_specs().into_iter().map(|s| s.id).collect();
                 let list: Vec<Value> = idx.kept.iter().rev().filter(|k| may_see(&visible, k)).map(|k| {
                     let mut v = serde_json::to_value(k).unwrap_or(Value::Null);
+                    v["notListed"] = json!(k.clusters.iter().filter(|c| !known.contains(*c)).collect::<Vec<_>>());
                     v["fileKept"] = json!(file_kept(&data, k));
                     v["mayDownload"] = json!(true);
                     v["builtAtText"] = json!(late::ist_text(k.built_at));
@@ -1454,6 +1503,19 @@ mod tests {
         Kept { id: id.into(), kind: Which::Datewise, period: "2026-12-03".into(), label: "03-12-2026".into(), built_at: at, by: "ann".into(),
                scheduled: false, clusters: vec!["a".into()], clusters_measured: 1, clusters_partly: 0, devices_late: 2, devices_measured: Some(9), rows: 2,
                file: file.into(), bytes: 3, mail: None, partial: false, until: None, late: false, rebuilt: false, levels: String::new() }
+    }
+
+    /// 0.3.109: a marker that cannot be written makes the wait double, to two hours at most — at
+    /// most twelve failed runs a day, not 288 — and the words say how many times in a row.
+    #[test]
+    fn a_marker_that_keeps_failing_waits_longer_each_time() {
+        let mins: Vec<i64> = (1..=8).map(|n| marker_wait(n) / 60_000).collect();
+        assert_eq!(mins, vec![5, 10, 20, 40, 80, 120, 120, 120]);
+        assert_eq!(marker_wait(0), MARKER_RETRY_MS);
+        assert_eq!(marker_wait(u32::MAX), MARKER_RETRY_MAX_MS);
+        let m = MailState { status: MailStatus::Pending, attempts: 0, next_at: None, at: None, to: 1, error: Some("x".into()), not_tried: 3 };
+        assert_eq!(mail_words(&m), "mail not tried (3 times in a row): x");
+        assert!(mail_held(&m));
     }
 
     /// 0.3.108: a cluster with no reading today has no count of late devices today: null (the

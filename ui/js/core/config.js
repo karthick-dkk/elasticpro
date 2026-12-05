@@ -420,6 +420,37 @@ export async function loadZabbixClusters() {
 }
 
 /**
+ * Whether the Zabbix cluster list could be read, from a ZABBIX_CLUSTERS answer (0.3.109): null when
+ * it was, or when Zabbix is not set up; else `{neverRead, detail}`. `neverRead`: no sync has worked
+ * since the server started, so the list is empty — no cluster that comes from Zabbix is shown (the
+ * server keeps the last list only while it runs). `detail`: what Zabbix said, for an administrator
+ * only (the server sends it to no one else).
+ */
+export function zabbixListProblem(res) {
+  if (!res || !res.ok || !res.configured) return null;
+  const failed = res.listFailed === true || (typeof res.error === 'string' && res.error !== '');
+  if (!failed) return null;
+  return { neverRead: res.neverRead === true || (res.neverRead === undefined && !res.lastSync), detail: typeof res.error === 'string' && res.error ? res.error : null };
+}
+
+/** Where the Zabbix connection is set, named in every notice that the list could not be read. */
+export const ZABBIX_FIX = 'Check the Zabbix API address and token: Config › Zabbix (pair again), or ELASTICPRO_ZABBIX_API_URL and ELASTICPRO_ZABBIX_API_TOKEN_FILE on the server. The token’s user must be allowed to read hosts and templates.';
+
+/**
+ * The words for a Zabbix list that could not be read (zabbixListProblem), one definition for the
+ * Clusters page and Config › Zabbix. `{title, body}`; the detail and the fix are said only when the
+ * server sent the detail (an administrator).
+ */
+export function zabbixListText(p) {
+  if (!p) return null;
+  const title = 'The Zabbix cluster list could not be read';
+  const what = p.neverRead
+    ? 'No Zabbix sync has worked since the server started, so no cluster that comes from Zabbix is listed — they are missing, not removed.'
+    : 'The clusters from Zabbix are the list from the last sync that worked; a cluster added or changed in Zabbix since is not shown.';
+  return { title, body: p.detail ? `${what} Zabbix said: ${p.detail}. ${ZABBIX_FIX}` : `${what} An administrator can see why in Config › Zabbix.` };
+}
+
+/**
  * A ZABBIX_CLUSTERS row as a config-file entry, for normalize(): the effective values the core
  * built (Zabbix's, with what was set in ElasticPro laid over). A core without overlays sends
  * no `tags`: the client is the tag, as it always was. `zabbix` marks every one of them.

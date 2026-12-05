@@ -15,7 +15,7 @@ import { alertHistory } from './alert-history.js';
 // only touch the other inside functions, never while the modules are evaluating.
 import { fieldVolumeSpikes, clearFieldVolume } from './field-volume.js';
 import { diskBalance, balanceHeadline, primaryAction } from './disk-balance.js';
-import { DEFAULTS, authHeaderFor, loadZabbixClusters, mergeZabbixClusters, zabbixDrift } from './config.js';
+import { DEFAULTS, authHeaderFor, loadZabbixClusters, mergeZabbixClusters, zabbixDrift, zabbixListProblem } from './config.js';
 import { isOff } from './collection.js';
 import { loadClusterMeta, slmExempt } from './cluster-kind.js';
 import { ZABBIX_ITEMS, fromZabbix } from './zabbix-metrics.js';
@@ -34,7 +34,7 @@ import { limiter } from '../lib/limit.js';
 import { isStale } from '../lib/freshness.js';
 import { sortByName } from '../lib/cluster-order.js';
 import { ilmErrorsOf } from './lifecycle-errors.js';
-import { pausedLine } from './policy.js';
+import { pausedLine, GAP } from './policy.js';
 import { credentialsKeptOnServer } from './server-credentials.js';
 
 class Emitter {
@@ -78,6 +78,8 @@ export const state = {
   snapshot: null,      // metadata when mode === 'snapshot'
   config: null,
   handle: null,
+  /** The Zabbix cluster list could not be read (config.js zabbixListProblem), or null. */
+  zabbixList: null,
   defaults: { ...DEFAULTS },
   clients: new Map(),
   data: new Map(),
@@ -300,7 +302,11 @@ export async function clearSessionCredential() {
 export async function setConfig(config, handle) {
   // Every config, however it arrived, gets the clusters that are Zabbix hosts — here, once,
   // so reloading the file from the Config page cannot quietly drop them.
-  mergeZabbixClusters(config, (await loadZabbixClusters()).clusters);
+  const zl = await loadZabbixClusters();
+  mergeZabbixClusters(config, zl.clusters);
+  // Whether that list could be read (0.3.109): a Zabbix cluster missing because the sync failed is
+  // said on the Clusters page, not left to vanish (config.js zabbixListProblem).
+  state.zabbixList = zabbixListProblem(zl);
   // Hosted: each cluster's type, ULM and SLM expectation, once per config (cluster-kind.js).
   await loadClusterMeta();
   state.config = config;
@@ -1231,6 +1237,17 @@ export function isOnDemand(dataset) {
 }
 /** The request policy as FLEET_STATE last reported it: {mode, pausedAll, pausedSince, pausedUntil, pausedBy}, or null. */
 export function fleetPolicy() { return fleet.policy; }
+/**
+ * The core's minimum gap between two reads of the same thing, as it runs (FLEET_STATE `minGapSec`,
+ * Config › Requests "Duplicate requests"; 30–600 s). It holds a page's own reads too: asked again
+ * inside it, the core hands back the reading it holds. When the policy is not known yet the
+ * shipped default is assumed, never none. One definition: Nodes & shards' tick and the rate
+ * readings (core/node-rates.js) read it.
+ */
+export function minGapMs(policy = fleet.policy) {
+  const s = Number(policy && policy.minGapSec);
+  return (Number.isFinite(s) && s > 0 ? s : GAP.def) * 1000;
+}
 /** Answers that mean "this core has no fleet cache for that": ask the cluster directly. */
 const FALL_BACK_KINDS = new Set(['fleet_off', 'not_found', 'bad_message', 'bad_request', 'worker_error']);
 /** …of which these say the core has none at all (an older core, a stopped poller). A

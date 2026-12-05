@@ -5119,8 +5119,17 @@ impl Core {
         let fetched = match zapi.clusters().await {
             Ok(x) => x,
             Err(e) => {
-                tracing::warn!(target: "audit", error = %e, "zabbix sync failed; keeping the last list");
-                self.zbx_sync.write().error = Some(e.clone());
+                // The last list is kept in memory only: after a restart there is none, and the
+                // Zabbix clusters are missing until a sync works. Said so, not "keeping".
+                let mut z = self.zbx_sync.write();
+                if z.last_ok.is_some() {
+                    tracing::warn!(target: "audit", error = %e, "zabbix sync failed; keeping the last list");
+                } else {
+                    tracing::warn!(target: "audit", error = %e,
+                                   "zabbix sync failed; no sync has worked since the start, so no Zabbix cluster is listed until one does");
+                }
+                z.error = Some(e.clone());
+                drop(z);
                 return json!({ "ok": false, "kind": "zabbix_error", "message": e });
             }
         };
@@ -5849,6 +5858,11 @@ impl Core {
             "unverifiable": if admin { json!(z.unverifiable) } else { json!([]) },
             "clusters": clusters, "lastSync": z.last_ok,
             "error": if admin { json!(z.error) } else { Value::Null },
+            // That the list could not be read is everyone's to know (a cluster they see may be
+            // missing because of it); why is an administrator's. `neverRead`: no sync has worked
+            // since the start — the list is kept in memory only, so it is empty, not the last one.
+            "listFailed": z.error.is_some(),
+            "neverRead": z.error.is_some() && z.last_ok.is_none(),
             "skipped": if admin { json!(z.skipped) } else { json!([]) },
             "templates": if admin { json!(z.templates) } else { json!([]) },
             // Hosts held for review (zbx_conflicts): an administrator's of the whole fleet — they name

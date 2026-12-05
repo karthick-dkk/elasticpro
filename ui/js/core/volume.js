@@ -220,6 +220,8 @@ export const headroomPct = (r) => (r && r.vol && r.vol.settings ? r.vol.settings
  *                 event_logsize per day (core/volume-daily.js perDayEventBytes; null = not
  *                 measured), and `disk`, dataNodeDisk(data). Without them the report is the
  *                 index-list figure it always was (the Zabbix plan feed, Play, the alert rules).
+ *                 `repoMeasure`: the repository size as the core worked it out (repoSizeOf), so a
+ *                 Measure that read nothing is said as such (repoNoFigureText), not "not measured yet".
  */
 export function volumeReport(cluster, data = {}, indices = [], repoBytes = null, opts = {}) {
   let vol = dailyVolume(indices, cluster);
@@ -269,6 +271,10 @@ export function volumeReport(cluster, data = {}, indices = [], repoBytes = null,
   const repoGB = repoBytes === null || repoBytes === undefined ? null : bytesToGB(repoBytes);
   // Only "at least": the lower bound and why, for the notes only (never in a figure column).
   const repoAtLeastGB = repoGB === null && typeof opts.repoAtLeast === 'number' && isFinite(opts.repoAtLeast) ? bytesToGB(opts.repoAtLeast) : null;
+  // Measured, and no figure at all (every snapshot asked failed): the words the Backup disk card,
+  // the repository row and the hover view use (0.3.108) — never "not measured yet". null otherwise.
+  const rm = opts.repoMeasure && opts.repoMeasure.measured ? opts.repoMeasure : null;
+  const repoNoFigure = repoGB === null && repoAtLeastGB === null && rm ? repoNoFigureText(rm) : null;
   const repos = data.repos || [];
 
   // The repository's total size is a fact only the operator has; the used figure is
@@ -321,7 +327,7 @@ export function volumeReport(cluster, data = {}, indices = [], repoBytes = null,
     liveLogsDays: vol.daysCovered,
     liveLogsLeftOut: vol.leftOut,
 
-    repoGB, repoAtLeastGB, repoWhy: repoAtLeastGB !== null ? String(opts.repoWhy || '') : '',
+    repoGB, repoAtLeastGB, repoNoFigure, repoWhy: repoAtLeastGB !== null || repoNoFigure !== null ? String(opts.repoWhy || '') : '',
     // When the size was measured (a person's Measure): the figure is from then.
     repoAt: typeof opts.repoAt === 'number' && isFinite(opts.repoAt) ? opts.repoAt : null,
     repoSummary: repos.length
@@ -750,7 +756,10 @@ export const SHEET_COLUMNS = [
   { group: 'Backups (snapshots)', label: 'Backup space used', unit: 'GB', kind: 'num', get: (r) => gbDigits(r.repoGB),
     // The core's figure (repoSizeOf); a lower bound is said in the note, never as the figure.
     note: (r) => (r.repoGB !== null ? `${REPO_SIZE_DEFINITION}${r.repoAt ? ` (measured ${dayOf(r.repoAt)})` : ''}. ${REPO_SIZE_LIMIT}`
-      : r.repoAtLeastGB !== null ? `at least ${gb(r.repoAtLeastGB)}${r.repoWhy ? ` — ${r.repoWhy}` : ''}` : 'not measured yet: press Measure (Snapshots › Backup disk, or Measure here)'),
+      : r.repoAtLeastGB !== null ? `at least ${gb(r.repoAtLeastGB)}${r.repoWhy ? ` — ${r.repoWhy}` : ''}`
+      // `repoWhy` (repoMeasureText) begins with these words already when it is given: said once.
+      : r.repoNoFigure ? (r.repoWhy && r.repoWhy.startsWith(r.repoNoFigure) ? r.repoWhy : `${r.repoNoFigure}${r.repoWhy ? ` — ${r.repoWhy}` : ''}`)
+      : 'not measured yet: press Measure (Snapshots › Backup disk, or Measure here)'),
     help: REPO_SIZE_INFO },
   { group: 'Backups (snapshots)', label: 'Backup space free', unit: 'GB', kind: 'num', get: (r) => gbDigits(r.backupFreeGB),
     note: (r) => (r.backupFreeGB !== null ? 'available − used'
@@ -954,8 +963,11 @@ export function repoMeasureText(m, fmt) {
  * repository row and the Clusters hover view (0.3.108): measured, but every snapshot asked failed
  * — "nothing could be read", never "not measured" under a "measured 1 min ago"; else not measured.
  */
-export function repoNoFigureText(m) {
-  return m && m.measured && m.failed > 0 && !m.counted ? 'measured: nothing could be read' : 'not measured';
+export function repoNoFigureText(m, { short = false } = {}) {
+  // `short`: Play's Size cell on a TV (0.3.109) — no tooltip there, and "measured: not…" cut short
+  // read as "not measured". Same rule, fewer words.
+  if (m && m.measured && m.failed > 0 && !m.counted) return short ? 'nothing read' : 'measured: nothing could be read';
+  return 'not measured';
 }
 
 /**

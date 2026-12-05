@@ -49,20 +49,6 @@ test('tasks: how many run, how many run long', () => {
   assert.equal(D.taskSummary(null), null);
 });
 
-test('a rate needs two readings seconds apart; a counter that went backwards is no rate', () => {
-  const stats = (q, i) => ({ nodes: { n1: { indices: { search: { query_total: q }, indexing: { index_total: i } } }, n2: { indices: { search: { query_total: q }, indexing: { index_total: 0 } } } } });
-  const a = D.statsCounters(stats(100, 1000), 1000), b = D.statsCounters(stats(310, 4000), 11000);
-  assert.deepEqual(a, { query: 200, index: 1000, at: 1000 });
-  const r = D.rateBetween(a, b);
-  assert.equal(r.seconds, 10);
-  assert.equal(r.qps, 42);
-  assert.equal(r.dps, 300);
-  assert.equal(D.rateBetween(null, b), null);
-  assert.equal(D.rateBetween(a, { ...b, at: 1500 }), null, 'half a second apart is not a reading');
-  assert.equal(D.rateBetween(b, a), null, 'backwards is a restart, not a negative rate');
-  assert.equal(D.statsCounters(null), null);
-});
-
 test('the SLM policies that write to a repository, with what they last produced', () => {
   const slm = [
     { id: 'nightly', policy: { name: '<daily-{now/d}>', repository: 'daily', schedule: '0 30 1 * * ?' }, last_success: { snapshot_name: 'daily-2026.10.25', time: 5 } },

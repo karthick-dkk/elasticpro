@@ -431,6 +431,14 @@ async fn the_schedule_builds_each_period_once_when_final_and_mails_it_once() {
     assert!(h["mail"]["error"].as_str().unwrap().contains("send-once marker could not be written"), "{h}");
     c.ldr_tick_at(t3 + 60_000).await;
     assert_eq!(held(&reports(&c, &s).await)["mail"]["nextAt"], json!(t3 + 5 * 60_000), "not tried again before its wait");
+    assert_eq!(h["mail"]["notTried"], json!(1), "{h}");
+    // 0.3.109: still refused once its wait is over — nothing sent, and the wait doubles (10 min),
+    // so a disk that keeps refusing does not make a failed run every five minutes for ever.
+    c.ldr_tick_at(t3 + 5 * 60_000).await;
+    assert_eq!(mails().len(), 5, "nothing sent without its marker");
+    let h = held(&reports(&c, &s).await);
+    assert_eq!((h["mail"]["status"].clone(), h["mail"]["attempts"].clone(), h["mail"]["nextAt"].clone(), h["mail"]["notTried"].clone()),
+               (json!("pending"), json!(0), json!(t3 + 15 * 60_000), json!(2)), "{h}");
     std::fs::remove_file(&mail_dir).unwrap();
     std::fs::rename(&kept_dir, &mail_dir).unwrap();
     for e in std::fs::read_dir(&mail_dir).unwrap().flatten() {
@@ -438,10 +446,28 @@ async fn the_schedule_builds_each_period_once_when_final_and_mails_it_once() {
             std::fs::remove_file(e.path()).unwrap();
         }
     }
-    c.ldr_tick_at(t3 + 5 * 60_000).await;
+    c.ldr_tick_at(t3 + 10 * 60_000).await;
+    assert_eq!(mails().len(), 5, "not tried again before its longer wait");
+    c.ldr_tick_at(t3 + 15 * 60_000).await;
     assert_eq!(mails().len(), 6, "its wait over, the marker written: sent, once");
     let h = held(&reports(&c, &s).await);
-    assert_eq!((h["mail"]["status"].clone(), h["mail"]["error"].clone()), (json!("sent"), Value::Null), "{h}");
+    assert_eq!((h["mail"]["status"].clone(), h["mail"]["error"].clone(), h["mail"]["notTried"].clone()), (json!("sent"), Value::Null, json!(0)), "{h}");
+
+    // 0.3.109: a try left "sending" with no send-once marker (its marker could not be written and
+    // the list could not take the try back then): it never began, so nothing was sent. The
+    // 15-minute sweep gives it back as not tried — never "may have gone".
+    let mut idx: Value = serde_json::from_slice(&std::fs::read(&ip).unwrap()).unwrap();
+    let k = idx["kept"].as_array_mut().unwrap().iter_mut().find(|k| k["period"] == json!(newest)).unwrap();
+    k["mail"] = json!({ "status": "sending", "attempts": 2, "nextAt": null, "at": t3 - 3_600_000, "to": 1, "error": null });
+    std::fs::write(&ip, serde_json::to_vec(&idx).unwrap()).unwrap();
+    let t4 = t3 + 15 * 60_000 + 30_000;
+    c.ldr_tick_at(t4).await;
+    assert_eq!(mails().len(), 6, "nothing sent by the sweep");
+    let h = held(&reports(&c, &s).await);
+    assert_eq!((h["mail"]["status"].clone(), h["mail"]["attempts"].clone(), h["mail"]["nextAt"].clone(), h["mail"]["notTried"].clone()),
+               (json!("pending"), json!(1), json!(t4 + 5 * 60_000), json!(1)), "{h}");
+    let why = h["mail"]["error"].as_str().unwrap();
+    assert!(why.contains("never began") && why.contains("nothing was sent") && !why.contains("may have gone"), "{h}");
 
     // 0.3.107: the mailed schedule switched off since the build — a pending mail is not sent; it
     // is off, said why.
@@ -457,6 +483,18 @@ async fn the_schedule_builds_each_period_once_when_final_and_mails_it_once() {
     let off = l["reports"].as_array().unwrap().iter().find(|r| r["period"] == json!(newest)).cloned().unwrap();
     assert_eq!(off["mail"]["status"], json!("off"), "{off}");
     assert!(off["mail"]["error"].as_str().unwrap().contains("switched off"), "{off}");
+
+    // 0.3.109: a report built over a cluster not in the cluster list now (gone from the config, or a
+    // Zabbix list that could not be read) names it, so its rows are not read against a Date-wise
+    // page that cannot show that cluster. The clusters listed are not named.
+    assert!(l["reports"].as_array().unwrap().iter().all(|r| r["notListed"] == json!([])), "{l}");
+    let mut idx: Value = serde_json::from_slice(&std::fs::read(&ip).unwrap()).unwrap();
+    let k = idx["kept"].as_array_mut().unwrap().iter_mut().find(|k| k["period"] == json!(newest)).unwrap();
+    k["clusters"].as_array_mut().unwrap().push(json!("zbx-gone"));
+    std::fs::write(&ip, serde_json::to_vec(&idx).unwrap()).unwrap();
+    let l = reports(&c, &s).await;
+    let r = l["reports"].as_array().unwrap().iter().find(|r| r["period"] == json!(newest)).cloned().unwrap();
+    assert_eq!(r["notListed"], json!(["zbx-gone"]), "{r}");
 }
 
 /// A reports list that cannot be read stops every write; it is rebuilt only by an admin, on purpose.

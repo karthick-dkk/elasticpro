@@ -555,7 +555,9 @@ await go('shards');
       ok(!/req\/s|docs\/s/.test(qp.textContent), 'pressure: rates are on the card (they belong to the Clusters overview)');
       const headPill = qp.querySelector('header .pill');
       if (headPill && headPill.textContent.includes('measuring')) {
-        ok(/measuring · next poll/.test(qp.textContent), 'pressure: unmeasured, but the card does not say "measuring · next poll"');
+        // 0.3.109: with one reading held, the second comes after the core's minimum gap, and it says so.
+        ok(/measuring · (next poll|the second reading comes after the server's \d+ s minimum gap \(Config › Requests\))/.test(qp.textContent),
+          `pressure: unmeasured, but the card does not say it is measuring and when the next reading comes (${qp.textContent})`);
         ok(tiles[1] && tiles[1].querySelector('.v').textContent === '–' && tiles[2].querySelector('.v').textContent === '–',
           `pressure: before two readings rejected / trips must be unknown, not 0 (${tiles[1] && tiles[1].querySelector('.v').textContent})`);
       }
@@ -2470,15 +2472,20 @@ await go('shards');
   ok(!!tl && pane.querySelector('.ns-tabs [data-tab="tasks"]').getAttribute('aria-selected') === 'true', 'shards: the Search card\'s Tasks link did not open the Tasks tab');
   press(pane.querySelector('.ns-tabs [data-tab="nodes"]')); await settleFor(150);
 
-  // Query pressure, measured: the first reading on opening, the second ten seconds later. The fixture's
-  // node-3 write queue stands at 5 on every reading — a queue above zero for two polls is pressure.
+  // Query pressure, measured: the first reading on opening, the second once the core's minimum gap
+  // after it is over (60 s by default). The fixture's node-3 write queue stands at 5 on every
+  // reading — a queue above zero for two polls is pressure. 0.3.109: the second used to be taken ten
+  // seconds after the first, inside the gap — the core's copy of the first, stamped as new: a
+  // "second poll" of a cluster at rest. The two polls are now at least the gap apart.
   const qp = [...pane.querySelectorAll('section.card')].find((sec) => (sec.querySelector('header h2') || {}).textContent === 'Query pressure');
   ok(!!qp, 'pressure: no Query pressure card');
   if (qp) {
     const live = () => [...pane.querySelectorAll('section.card')].find((sec) => (sec.querySelector('header h2') || {}).textContent === 'Query pressure');
     const pillOf = () => ((live() || qp).querySelector('header .pill') || {}).textContent || '';
-    for (let i = 0; i < 150 && /measuring/.test(pillOf()); i++) await settleFor(100);
+    for (let i = 0; i < 800 && /measuring/.test(pillOf()); i++) await settleFor(100);
     ok(pillOf() === 'Under pressure', `pressure: the pill reads "${pillOf()}", expected Under pressure (node-3's write queue stands at 5)`);
+    const apart = Number((/between the last two polls, (\d+) s apart/.exec((live() || qp).textContent) || [])[1]);
+    ok(apart >= 59, `pressure: the two polls are ${apart} s apart — inside the core's 60 s minimum gap, so the second was a copy of the first`);
     const tiles = [...(live() || qp).querySelectorAll('.ns-pressure .edge-tile')];
     const vals = tiles.map((t) => t.querySelector('.v').textContent);
     ok(tiles.length === 5 && /^(\d[\d,]* ms|–)$/.test(vals[0]) && JSON.stringify(vals.slice(1)) === JSON.stringify(['0', '0', '0', '5']),
@@ -3781,6 +3788,21 @@ await go('log-delay');
     ok(nmAt === sections.length - 2 && /3 of 3/.test(sections[nmAt].textContent) && /connection refused/.test(sections[nmAt].textContent),
       'reports: the clusters with no reading are not listed at the end, with their tries and reason');
     ok(!/Beta/.test(q('.ldr [data-ldr="rows"]').textContent), 'reports: a cluster with no reading shows as rows');
+    // 0.3.109: the Find box is the same element through every keystroke, and keeps the keyboard.
+    {
+      const box0 = doc.getElementById('ldr-find-day');
+      const before = q('.ldr [data-ldr="rows"]').querySelectorAll('tbody tr').length;
+      if (box0) {
+        box0.focus();
+        for (const v of ['3', '33', '330.059']) { box0.value = v; box0.dispatchEvent(new window.Event('input', { bubbles: true })); await settleFor(40); }
+        ok(doc.getElementById('ldr-find-day') === box0 && box0.isConnected, 'reports: the Find box was rebuilt while typing');
+        ok(doc.activeElement === box0, `reports: typing in Find lost the keyboard to ${doc.activeElement && (doc.activeElement.id || doc.activeElement.tagName)}`);
+        const after = q('.ldr [data-ldr="rows"]').querySelectorAll('tbody tr').length;
+        ok(after >= 1 && after <= before && /330\.059/.test(q('.ldr [data-ldr="rows"] tbody').textContent), `reports: Find did not narrow the rows (${before} → ${after})`);
+        box0.value = ''; box0.dispatchEvent(new window.Event('input', { bubbles: true })); await settleFor(40);
+        ok(q('.ldr [data-ldr="rows"]').querySelectorAll('tbody tr').length === before, 'reports: clearing Find did not bring the rows back');
+      } else ok(false, 'reports: no Find box on Date-wise');
+    }
     ok(/raw minutes/.test(q('.ldr-foot').textContent) && /12 readings were stored before/.test(q('.ldr-foot').textContent), 'reports: the footnote does not say raw minutes, or the readings before the fields');
     ok(q('.ldr-pill').dataset.built === '0', 'reports: an unbuilt day shows as built');
     // The calendar: a dot on a built day; a day pressed is asked for.
@@ -10488,7 +10510,7 @@ for (const id of ['snapshots', 'indices', 'shards', 'jobs', 'console']) {
   // Rates: before two readings the Search card says so — never a zero.
   {
     const s = card('search');
-    ok(!!s && (s.dataset.state === 'measuring' ? /measuring · next poll|not measured/.test(s.textContent) && !/\b0 queries/.test(s.textContent) : /queries\/s/.test(s.textContent)), `shards: the Search card reads "${s && s.textContent}"`);
+    ok(!!s && (s.dataset.state === 'measuring' ? /measuring · (next poll|the second reading comes after)|not measured/.test(s.textContent) && !/\b0 queries/.test(s.textContent) : /queries\/s/.test(s.textContent)), `shards: the Search card reads "${s && s.textContent}"`);
   }
   // Log delay devices: the last run, or why there is none.
   await settleFor(600);
@@ -10744,11 +10766,18 @@ for (const id of ['snapshots', 'indices', 'shards', 'jobs', 'console']) {
       `hover: a minute passing rebuilt the pinned view or dropped the keyboard (on ${doc.activeElement && (doc.activeElement.className || doc.activeElement.tagName)})`);
     const d0 = st.state.data.get(id);
     if (d0 && d0.health) {
+      // 0.3.109: a real change rebuilds only the parts it touched — the head, its Pin and the
+      // keyboard on it stay put (at 390 px the whole view was rebuilt and the focus blinked out).
+      const body0 = panel() && panel().querySelector('.cl-hv-body');
+      const partsBefore = body0 ? [...body0.children] : [];
+      const printBefore = body0 ? body0.innerHTML : '';
       st.state.data.set(id, { ...d0, health: { ...d0.health, active_shards: Number(d0.health.active_shards) + 7 } });
       redraw(); await settleFor(150);
+      const body1 = panel() && panel().querySelector('.cl-hv-body');
       const now = panel() && panel().querySelector('.cl-hv-pin');
-      ok(!!panel() && panel().querySelector('.cl-hv-body').firstElementChild !== was && !!now && doc.activeElement === now,
-        `hover: after a real change the keyboard is not back on Pin (on ${doc.activeElement && (doc.activeElement.className || doc.activeElement.tagName)})`);
+      ok(!!body1 && body1.innerHTML !== printBefore && [...body1.children].some((p, i) => p !== partsBefore[i]), 'hover: a real change did not redraw what it touched');
+      ok(!!body1 && body1.firstElementChild === was && now === pin && doc.activeElement === pin,
+        `hover: after a real change the head was rebuilt or the keyboard left Pin (on ${doc.activeElement && (doc.activeElement.className || doc.activeElement.tagName)})`);
       st.state.data.set(id, d0);
       redraw(); await settleFor(150);
     } else ok(false, `hover: ${id} has no health to change`);

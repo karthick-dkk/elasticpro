@@ -126,7 +126,12 @@ test('a mail is said as it stands; no cluster measured is not known, never 0', (
   assert.equal(L.mailText({ status: 'pending' }), 'mail pending');
   assert.match(L.mailText({ status: 'pending', error: 'the send-once marker could not be written (disk full): nothing was sent', nextAt: Date.parse('2026-12-04T19:35:00Z') }),
     /^mail not tried: the send-once marker .* — tried again at 01:05 IST$/, 'a try given back says why and when again');
+  assert.match(L.mailText({ status: 'pending', notTried: 3, error: 'the send-once marker could not be written (disk full): nothing was sent', nextAt: Date.parse('2026-12-04T19:35:00Z') }),
+    /^mail not tried \(3 times in a row\): the send-once marker .* — tried again at 01:05 IST$/, 'tries given back in a row are counted');
   assert.match(L.mailText({ status: 'off', error: 'no recipients' }), /^not mailed: no recipients/);
+  assert.equal(L.notListedText(['zbx-a']), '1 cluster not in the cluster list now: zbx-a');
+  assert.equal(L.notListedText(['a', 'b']), '2 clusters not in the cluster list now: a, b');
+  assert.equal(L.notListedText([]), '');
   assert.equal(L.noneMeasured({ clustersMeasured: 0, clustersPartly: 0, clusters: 2, nothingMeasured: true }), true);
   assert.equal(L.noneMeasured({ clustersMeasured: 0, clustersPartly: 1, clusters: 2, nothingMeasured: false }), false, 'partly measured: its late devices are known');
   assert.equal(L.noneMeasured({ clustersMeasured: 2, clustersPartly: 0, clusters: 2, devicesMeasured: 0, nothingMeasured: true }), true, 'clusters read, no device measured: not known');

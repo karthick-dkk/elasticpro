@@ -291,3 +291,19 @@ export function tickDelay(everyMs, readAt, now = Date.now(), gapMs = 0, lastAt =
   const wait = Math.max(everyMs, gapMs || 0);
   return Math.min(wait + 3000, Math.max(everyMs, due - now));
 }
+
+/**
+ * Where a tick already set moves to when a reading lands after it was set (the nodes after the
+ * health; a newer health a background poll read): past that reading's gap (`lastAt` + `gapMs`, and
+ * a little) — sooner, the tick would be handed that reading back. Never to "the interval after the
+ * newest health": a poller that read the health more often than that pushed the tick on for ever
+ * and the page's own reads were never renewed (0.3.108). Only ever later, and at most one interval
+ * (the longer of `everyMs` and the gap) past `firstDue`, the time the tick was first set for.
+ * Returns the new time, or null when the tick stays.
+ */
+export function tickMovedTo(firstDue, tickAt, everyMs, gapMs, lastAt) {
+  if (!firstDue || !lastAt) return null;
+  const gap = Math.max(0, gapMs || 0);
+  const to = Math.min(lastAt + gap + TICK_MARGIN_MS, firstDue + Math.max(everyMs, gap));
+  return to > tickAt + 500 ? to : null;
+}

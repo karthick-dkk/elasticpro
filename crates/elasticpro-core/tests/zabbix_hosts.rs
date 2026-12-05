@@ -62,9 +62,15 @@ async fn zabbix_hosts_become_clusters() {
     let (h, p) = (es_host.clone(), es_port.clone());
     let item_calls = Arc::new(Mutex::new(Vec::<Value>::new()));
     let ic = item_calls.clone();
+    // A token that may not read templates (0.3.109, the test VM's "template.get: Not authorized.").
+    let templates_refused = Arc::new(AtomicBool::new(true));
+    let refused = templates_refused.clone();
     let zbx = TestServer::with(move |hit| {
         assert_eq!(hit.header("authorization"), Some("Bearer zbx-token"), "the API token must be sent");
         let b: Value = serde_json::from_str(&hit.body).unwrap();
+        if b["method"] == "template.get" && refused.load(Ordering::SeqCst) {
+            return (200, json!({ "jsonrpc": "2.0", "error": { "code": -32602, "message": "Invalid params.", "data": "Not authorized." }, "id": 1 }).to_string());
+        }
         let m = |k: &str, v: &str, t: &str| json!({ "macro": k, "value": v, "type": t });
         let result = match b["method"].as_str().unwrap() {
             "template.get" => json!([{ "templateid": "900", "host": "Elasticsearch Cluster by HTTP EP", "macros": [
@@ -117,6 +123,20 @@ async fn zabbix_hosts_become_clusters() {
     let c = Core::new_with_rounds(Some(data.0.clone()), Edition::Hosted, 1);
     c.zabbix_sso().set_secret(SECRET).unwrap();
 
+    // --- 0.3.109: the first sync since the start fails. The list is kept in memory only, so there is
+    // none: everyone is told the list could not be read (`listFailed`, `neverRead`) — the clusters
+    // are missing, not removed — and only an administrator is told why.
+    let failed = c.zabbix_sync().await;
+    assert_eq!(failed["ok"], json!(false), "{failed}");
+    let admin0 = zsession(&c, "sara", 3, &[]).await;
+    let l = c.handle(json!({ "type": "ZABBIX_CLUSTERS", "session": admin0 })).await;
+    assert_eq!((l["listFailed"].clone(), l["neverRead"].clone(), l["clusters"].clone()), (json!(true), json!(true), json!([])), "{l}");
+    assert!(l["error"].as_str().unwrap_or("").contains("Not authorized"), "{l}");
+    let user0 = zsession(&c, "uma", 1, &["ES vm-1"]).await;
+    let l = c.handle(json!({ "type": "ZABBIX_CLUSTERS", "session": user0 })).await;
+    assert_eq!((l["listFailed"].clone(), l["neverRead"].clone(), l["error"].clone()), (json!(true), json!(true), Value::Null), "{l}");
+    templates_refused.store(false, Ordering::SeqCst);
+
     // --- a sync finds the hosts, and says which one is not a cluster yet
     let sync = c.zabbix_sync().await;
     assert_eq!(sync["ok"], json!(true), "{sync}");
@@ -125,6 +145,7 @@ async fn zabbix_hosts_become_clusters() {
 
     let admin = zsession(&c, "sara", 3, &[]).await;
     let list = c.handle(json!({ "type": "ZABBIX_CLUSTERS", "session": admin })).await;
+    assert_eq!((list["listFailed"].clone(), list["neverRead"].clone(), list["error"].clone()), (json!(false), json!(false), Value::Null), "a sync that worked clears it");
     let vm1 = list["clusters"].as_array().unwrap().iter().find(|x| x["_id"] == "zbx-vm-1-cluster").unwrap().clone();
     assert_eq!(vm1["credential"], json!("vault"));
     assert_eq!(vm1["credentialOk"], json!(true));
@@ -218,4 +239,11 @@ async fn zabbix_hosts_become_clusters() {
     assert!(vm1["notes"].to_string().contains("last password"), "{vm1}");
     c.handle(json!({ "type": "ES", "session": admin, "clusterId": "zbx-vm-1-cluster", "method": "GET", "path": "/" })).await;
     assert_eq!(es.last_hit().unwrap().header("authorization"), Some(want.as_str()));
+
+    // --- a sync that fails after one worked: the last list is kept (while the server runs), and said
+    templates_refused.store(true, Ordering::SeqCst);
+    assert_eq!(c.zabbix_sync().await["ok"], json!(false));
+    let l = c.handle(json!({ "type": "ZABBIX_CLUSTERS", "session": admin })).await;
+    assert_eq!((l["listFailed"].clone(), l["neverRead"].clone()), (json!(true), json!(false)), "{l}");
+    assert!(l["clusters"].as_array().unwrap().iter().any(|x| x["_id"] == "zbx-vm-1-cluster"), "the last list is kept: {l}");
 }

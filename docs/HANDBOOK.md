@@ -870,7 +870,10 @@ belong to the cluster they were asked of and are dropped on another.
 decimal, then ">99.9 %" and "<0.1 %".
 
 **Query pressure** (`core/node-rates.js`): a counter that reset, a section not reported, a reading
-over six minutes old or two readings from different nodes is *not measured*, never "No pressure".
+over six minutes old (or the core's minimum gap and a minute, when that is longer) or two readings
+from different nodes is *not measured*, never "No pressure". A reading is stamped with when the
+cluster gave it (`takeReading`): the core's cached copy of a reading inside its minimum gap is not a
+second reading, and the second is asked only once the gap is over (`nextReadingAt`).
 
 **Log delay** (`core/logdelay-report.js`): *No delay* = on time + silent + can't measure, always with
 its split (`noDelayOf`, LOGDELAY.md "Levels"); a clock ahead is can't measure, never on time. A

@@ -118,32 +118,8 @@ export function taskSummary(res, { slowMs = 60000 } = {}) {
   return { running, slow };
 }
 
-/** The cluster-wide search and indexing counters out of one `_nodes/stats` answer. */
-export function statsCounters(res, at = Date.now()) {
-  if (!res || !res.nodes) return null;
-  let query = 0, index = 0;
-  for (const n of Object.values(res.nodes)) {
-    const i = (n && n.indices) || {};
-    query += Number(i.search && i.search.query_total) || 0;
-    index += Number(i.indexing && i.indexing.index_total) || 0;
-  }
-  return { query, index, at };
-}
-
-/**
- * Searches and documents per second between two readings. Not a rate until there are
- * two readings some seconds apart; a counter that went backwards (a node restarted) is a
- * new baseline, not a negative rate. `query_total` counts once per shard, so the figure
- * is shard-level, which the page says.
- */
-export function rateBetween(prev, now) {
-  if (!prev || !now) return null;
-  const sec = (now.at - prev.at) / 1000;
-  if (!(sec >= 1)) return null;
-  const dq = now.query - prev.query, di = now.index - prev.index;
-  if (dq < 0 || di < 0) return null;
-  return { qps: dq / sec, dps: di / sec, seconds: sec };
-}
+// Search and indexing rates have one definition, core/node-rates.js (0.3.109: the second one
+// that stood here, statsCounters/rateBetween, had no caller and stamped readings "now").
 
 /** The SLM policies that write to `repoName`, each with what it last produced. */
 export function slmForRepo(slm, repoName) {

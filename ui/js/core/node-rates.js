@@ -15,14 +15,30 @@
  *
  * The arithmetic is `readingOf` + `ratesBetween`, pure and tested in tools/unit/node-rates.test.mjs.
  * The readings are kept here, per cluster, the last two only (`recordReading`), by whichever
- * page is polling the cluster.
+ * page is polling the cluster, each through `takeReading`.
+ *
+ * When a reading was taken is when the cluster gave it (0.3.109). The read is an Interactive GET
+ * the core answers from its read cache when the same request was answered less than its minimum
+ * gap ago (Config › Requests, 60 s unless changed): such a copy carries the time of the reading it
+ * copies, so it is ignored (`r.at <= last.at`), never a second reading of a cluster at rest ("0/s",
+ * a measured "No pressure") nor a rate divided by the wrong time. A new reading is asked for only
+ * once the gap since the last is over (`nextReadingAt`).
  */
 
-import { state } from './state.js';
+import { state, minGapMs } from './state.js';
 import { dur } from '../lib/fmt.js';
 
 /** A reading older than this is not "now": a page left for an hour does not show that hour's end as current. */
 export const READING_MAX_AGE_MS = 6 * 60000;
+/**
+ * How old a reading — and how far apart two — may be and still be "now": six minutes, or the
+ * core's minimum gap and a minute when that is longer (it is 30–600 s). Under a 10-minute gap two
+ * readings are never less than ten minutes apart; a window shorter than the gap would leave the
+ * card "measuring" for ever.
+ */
+export const readingWindowMs = (gapMs = minGapMs()) => Math.max(READING_MAX_AGE_MS, gapMs + 60000);
+/** How far past the gap a new reading is asked for: the core's clock and this page's are a little apart. */
+export const GAP_MARGIN_MS = 1500;
 
 /* ------------------------------------ tasks ------------------------------------ */
 
@@ -119,14 +135,14 @@ function delta(a, b, key) {
  * searches between the readings, and null when there were none (no searches, no latency —
  * not 0 ms). `rejected` and `breakerTrips` are counts between the two readings.
  */
-export function ratesBetween(a, b, now = null) {
+export function ratesBetween(a, b, now = null, maxAgeMs = READING_MAX_AGE_MS) {
   if (!a || !b) return unmeasured(b || a || null);
   const sec = (b.at - a.at) / 1000;
   if (!(sec >= 1)) return unmeasured(b);
-  if (now !== null && now - b.at > READING_MAX_AGE_MS) return { ...unmeasured(b, `the last reading is ${dur(now - b.at)} old`), searchQueue: null, writeQueue: null };
+  if (now !== null && now - b.at > maxAgeMs) return { ...unmeasured(b, `the last reading is ${dur(now - b.at)} old`), searchQueue: null, writeQueue: null };
   // Two polls far apart (the page was left, then opened again): their counters' difference is an
   // average over that whole gap, not the rate now. The newer reading is the baseline for the next.
-  if (b.at - a.at > READING_MAX_AGE_MS) return unmeasured(b, `the two polls are ${dur(b.at - a.at)} apart: not a rate now · next poll`);
+  if (b.at - a.at > maxAgeMs) return unmeasured(b, `the two polls are ${dur(b.at - a.at)} apart: not a rate now · next poll`);
   // A node that answered one reading and not the other would count its whole life as this interval.
   if (a.nodes !== undefined && b.nodes !== undefined && a.nodes !== b.nodes) return unmeasured(b, 'the nodes that answered changed between the two polls');
   const dq = delta(a, b, 'query'), dqMs = delta(a, b, 'queryMs');
@@ -209,13 +225,38 @@ export function latestReadingAt(clusterId) {
 export function readingCount(clusterId) { return (readings.get(clusterId) || []).length; }
 
 /**
+ * When a new reading of a cluster can be had (ms): the core's minimum gap after the reading held,
+ * and a little more — asked sooner, the core hands that reading back. 0 when none is held.
+ */
+export function nextReadingAt(clusterId, gapMs = minGapMs()) {
+  const at = latestReadingAt(clusterId);
+  return at ? at + gapMs + GAP_MARGIN_MS : 0;
+}
+
+/**
+ * Take one rate reading of a cluster through its client (EsClient.nodesRates, `{json, at, cached}`)
+ * and keep it, stamped with when the cluster gave it (`at`: now, or the age of the reading the core
+ * answered from its cache) — not when it landed here. The one way every page reads the rates
+ * (Nodes & shards, the Clusters hover view). A copy of a reading already held is ignored by
+ * recordReading (it is not newer). Throws what the read threw. Returns `{at, cached, count}`:
+ * when the answer was given, whether it was the core's copy, and how many readings are held now.
+ */
+export async function takeReading(clusterId, cl) {
+  const got = await cl.nodesRates();
+  const answer = got && typeof got === 'object' && 'json' in got ? got.json : got;
+  const at = got && Number.isFinite(got.at) ? got.at : Date.now();
+  recordReading(clusterId, answer, at);
+  return { at, cached: !!(got && got.cached), count: readingCount(clusterId) };
+}
+
+/**
  * The query pressure of one cluster, from its two most recent readings, plus the tasks in
  * flight from the shard dataset the page already holds (state.shards `tasks`; null when not
  * read). `measured: false` with null rates until two readings exist.
  */
 export function nodeRates(clusterId, now = Date.now()) {
   const kept = readings.get(clusterId) || [];
-  const rates = ratesBetween(kept.length > 1 ? kept[0] : null, kept[kept.length - 1] || null, now);
+  const rates = ratesBetween(kept.length > 1 ? kept[0] : null, kept[kept.length - 1] || null, now, readingWindowMs());
   const got = state.shards.get(clusterId);
   return { ...rates, activeTasks: activeTaskCount(got && got.tasks) };
 }
