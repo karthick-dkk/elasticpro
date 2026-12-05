@@ -944,9 +944,18 @@ export function repoSizeOf(store, only = null) {
 export function repoMeasureText(m, fmt) {
   if (!m || m.total !== null) return '';
   if (!m.measured) return 'not measured yet: press Measure';
-  const parts = [m.atLeast === null ? 'not measured' : `at least ${fmt(m.atLeast)}`, ...m.why];
+  const parts = [m.atLeast === null ? repoNoFigureText(m) : `at least ${fmt(m.atLeast)}`, ...m.why];
   if (m.running) parts.push(`${plural(m.running, 'snapshot')} running, not counted`);
   return parts.join(' · ');
+}
+
+/**
+ * The words for a repository a Measure gave no figure, one definition for Backup disk, the
+ * repository row and the Clusters hover view (0.3.108): measured, but every snapshot asked failed
+ * — "nothing could be read", never "not measured" under a "measured 1 min ago"; else not measured.
+ */
+export function repoNoFigureText(m) {
+  return m && m.measured && m.failed > 0 && !m.counted ? 'measured: nothing could be read' : 'not measured';
 }
 
 /**

@@ -597,3 +597,30 @@ async fn a_listing_that_cannot_be_read_is_said_and_the_next_measure_lists_it() {
     assert_eq!(g["counts"]["counted"], json!(6), "{g}");
     assert_eq!(g["size"]["bytes"], json!(150), "{g}");
 }
+
+/// 0.3.108: the per-shard book that cannot be written (its folder is a file here) does not fail
+/// the run — the sizes file was written, so the figure is kept and shown; the run says it in its
+/// note. Only the last save's sizes file decides Failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_book_that_cannot_be_written_is_a_note_not_a_failed_run() {
+    let es = fake(six(), Arc::default()).await;
+    let dir = TempDir::new("repo-size-book");
+    let c = portable(&dir, json!([{ "id": "prod", "url": es.url() }])).await;
+    c.repo_size_tune(10, 0);
+    let root = dir.join("repo-size");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(elasticpro_core::repo_size::SHARDS_DIR), b"not a folder").unwrap();
+    assert_eq!(c.handle(json!({ "type": "REPO_SIZE_RUN", "clusterId": "prod" })).await["started"], json!(true));
+    let g = wait_idle(&c, "prod").await;
+    assert_eq!(g["counts"]["counted"], json!(6), "the sizes file was written: {g}");
+    let mut r = Value::Null;
+    for _ in 0..400 {
+        r = last_run(&c, "prod").await;
+        if r["status"] != Value::Null && r["status"] != json!("running") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(r["status"], json!("completed"), "{r}");
+    assert!(r["note"].as_str().unwrap_or("").contains("the per-shard sizes could not be written"), "{r}");
+}

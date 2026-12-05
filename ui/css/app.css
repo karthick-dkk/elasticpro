@@ -2532,6 +2532,7 @@ table.cl-tbl > tbody > tr.cl-detail-row:hover > td {
 .cl-warnink { font-size: 12px; color: var(--warning-ink); font-weight: 600; }
 .cl-dwrap { display: flex; align-items: center; gap: 12px; }
 .cl-donut { flex: none; transform: rotate(-90deg); }
+.cl-card .ring-gauge .ring-centre { font-size: 13px; } /* the hover view's 64 px disk ring (0.3.108) */
 .cl-dleg { flex: 1; min-width: 0; min-height: 64px; display: flex; flex-direction: column; justify-content: center; gap: 1px; font-size: 12px; line-height: 14px; }
 .cl-dhead { display: flex; align-items: baseline; gap: 5px; line-height: 16px; }
 .cl-dhead b { font-size: 13.5px; }
@@ -3690,6 +3691,16 @@ html.ov-fit .page.ns-page { flex: 1 1 auto; min-height: 0; display: flex; flex-d
   .topbar #cluster-select { min-width: 8.5em; max-width: 46vw; }
   html:has(.topbar .ns-refresh) .nav-brand b { display: none; }
   .ns-refresh { margin-right: 2px; }
+  /* 0.3.108: a phone gives the menu and the bar a row each. Side by side, the bar took 70 % and
+     the menu's tabs scrolled in the rest — a sliver that showed half a tab ("A" of Alerts) — and
+     on Nodes & shards the bar's ↻, interval, chooser and ▶ Play did not fit, so ▶ Play lay over
+     the chooser. Now the tabs scroll across the whole width, and the bar wraps rather than lays
+     one control over another; the chooser keeps its own width. */
+  .head-fix { flex-wrap: wrap; }
+  .head-fix > .nav { flex: 1 1 100%; }
+  .head-fix > .topbar { flex: 1 1 100%; max-width: 100%; height: auto; min-height: 36px; flex-wrap: wrap; row-gap: 4px; padding-top: 2px; padding-bottom: 2px; }
+  .topbar .cluster-pick { flex: 0 0 auto; }
+  .topbar .ns-refresh { flex: 0 0 auto; }
 }
 
 /* ------------------------------ Clusters: the hover view ------------------------------ */
@@ -4064,5 +4075,30 @@ td.la-bad { color: var(--critical-ink); font-weight: 600; }
   .ldr .ldr-table tr { border: 1px solid var(--border); border-radius: 6px; margin: 0 0 6px; padding: 4px 8px; }
   .ldr .ldr-table td { display: flex; gap: 8px; border: 0; padding: 2px 0; text-align: left; }
   .ldr .ldr-table td::before { content: attr(data-label); flex: 0 0 40%; color: var(--text-muted); font-size: 11px; }
+  /* A card's line is as tall as its value: `.ld table.tbl td` (32 px, one line) printed a value of
+     two or three lines over the next one (All reports › Schedules "Built" over "Sent"; the
+     clusters with no reading, Reason over Fix and out of the card). */
+  .ld.ldr table.tbl.ldr-table td { height: auto; min-height: 22px; white-space: normal; overflow-wrap: anywhere; }
+  .ld.ldr table.tbl.ldr-table td > * { min-width: 0; }
   .ldr .ldr-find { width: 100%; margin-left: 0; }
+}
+
+/* 0.3.108: a card's head on a phone (390 px). Title, subtitle and actions in one row squeezed the
+   title to one word a line and ran a search box off the right edge (Log Delay › Devices in this
+   cluster, "Filter devices"). Narrow, the head wraps: the title keeps its words on one line, the
+   subtitle takes what is left or a line of its own, the actions wrap and a box is never wider
+   than the card. */
+@media (max-width: 520px) {
+  .card > header { flex-wrap: wrap; row-gap: 6px; }
+  .card > header h2 { flex: 0 0 auto; max-width: 100%; }
+  .card > header .sub { flex: 1 1 140px; min-width: 0; }
+  .card > header > div:last-child:not(:first-child) { flex-wrap: wrap; max-width: 100%; min-width: 0; }
+  .card > header input[type="search"], .card > header input[type="text"] { min-width: 0; max-width: 100%; flex: 1 1 140px; }
+  /* A button's words stay on one line ("7 d", "30 d", "Open daily ›" read as 2–3 lines on Reports
+     › Overview): the actions wrap as whole buttons instead. */
+  .card > header > div:last-child:not(:first-child) button { white-space: nowrap; }
+  /* Reports › Overview › Top 10: the cluster's name on a line of its own over its figures, whole
+     (it read "Local…"). */
+  .rp-ch { grid-template-columns: minmax(0, 1fr) auto auto auto; row-gap: 2px; }
+  .rp-ch > .rp-ch-n, .rp-ch-h > span:first-child { grid-column: 1 / -1; white-space: normal; overflow-wrap: anywhere; }
 }

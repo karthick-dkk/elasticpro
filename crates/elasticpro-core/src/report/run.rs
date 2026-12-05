@@ -807,8 +807,9 @@ impl Core {
         self.report_mail_parts_why(kind, by, subject, text, html, files, kept_at).await.map_err(|f| f.why)
     }
 
-    /// `report_mail_parts`, its failure typed: `may_have_gone` when the send got no answer (the
-    /// mail may be out), for a caller that must never send it twice.
+    /// `report_mail_parts`, its failure typed: `may_have_gone` when the message had begun to go
+    /// and no answer of the server's came (out of time, the connection ended or broke: the mail
+    /// may be out), for a caller that must never send it twice.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn report_mail_parts_why(&self, kind: ReportKind, by: &str, subject: &str, text: &str, html: Option<&str>,
                                               files: Vec<(String, String, Vec<u8>)>, kept_at: Option<&str>) -> Result<usize, MailFailure> {

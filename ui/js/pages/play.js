@@ -30,7 +30,7 @@ import { summarise } from '../core/log-delay.js';
 import { ldBoard } from '../core/logdelay-report.js';
 import { statusFor, loadLevels } from '../core/delay-levels.js';
 import { healthState } from '../core/state.js';
-import { repoSizeOf } from '../core/volume.js';
+import { repoSizeOf, repoNoFigureText } from '../core/volume.js';
 import { getRepoSizes } from '../core/repo-size.js';
 import { playState, readPlayState, defaultPlayState, zoomSet } from '../play/api.js';
 import { loadAcks, acksOnServer } from '../core/acks.js';
@@ -531,7 +531,9 @@ async function loadRepoSizes() {
     // The size when whole; else "at least" (or nothing): never an older exact figure.
     const low = m.total === null ? m.atLeast : null;
     repoSize.set(c.id, { measuredAt: m.at, sizesAt: m.at, bytes: m.total, atLeast: low,
-      why: low !== null && m.why.length ? String(m.why[0]) : null });
+      why: low !== null && m.why.length ? String(m.why[0]) : null,
+      // No figure at all: the words Snapshots › Backup disk says ("measured: nothing could be read"), 0.3.108.
+      noFigure: m.total === null && low === null ? repoNoFigureText(m) : null });
   }, { limit: 4 });
   draw();
 }

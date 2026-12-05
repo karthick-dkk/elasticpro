@@ -7,6 +7,7 @@
 import { h, svg, mount, reconcile } from '../lib/dom.js';
 import { nodeCache, objId } from '../lib/keyed.js';
 import { bytes, num, pct, ago, dt, toCsv, download } from '../lib/fmt.js';
+import { ringGauge } from '../lib/charts.js';
 import { state, activeClusters, client, healthState, refreshAll, openAlertsNow, requestsFor, requestLoad, jvmSummary, clusterRev, askForPage, keepFresh, fleetMode, datasetFreshness } from '../core/state.js';
 import { card, table, diskCell, lastSnapshotOf, snapshotCellFor, empty, usageBar, HEAP_TITLE } from './common.js';
 import { refreshButton } from '../lib/freshness.js';
@@ -38,7 +39,7 @@ import { nodeFreeBytes, isDataNode, roleChips, nodesSummary, problemIndices, pro
          unassignedByIndex, unassignedText, explainLine, reasonFor, donutSegments, shardCard, ilmCard, slmCard } from '../core/cluster-boxes.js';
 import { sumKnown } from '../core/index-figures.js';
 import { repoOverview, spanTitle } from '../core/snapshot-evidence.js';
-import { leftOutShort, repoSizeOf, repoMeasureText, repoMeasureLeft, repoMeasuredText, REPO_SIZE_INFO } from '../core/volume.js';
+import { leftOutShort, repoSizeOf, repoMeasureText, repoNoFigureText, repoMeasureLeft, repoMeasuredText, REPO_SIZE_INFO } from '../core/volume.js';
 import { logMapButton } from '../ui/log-map.js';
 import { repoListing, cutText, spanText, reposRead, noRepository } from '../core/snapshot-restorable.js';
 import { nodeRates, pressureState, recordReading, readingCount } from '../core/node-rates.js';
@@ -1219,9 +1220,11 @@ function placeHover() {
 }
 
 /**
- * The texts in the view that move with the clock alone ("read 2 min ago", "… · 3 h ago"), and the plain
- * texts whose tooltip says an age (a backup size "measured 7 min ago", rates "between the last two
- * readings, 57 s apart"): said in place, so a minute passing does not rebuild the view.
+ * The texts in the view that move with the clock alone ("read 2 min ago", "… · 3 h ago", a run's
+ * time that becomes its date at midnight), and the plain texts whose tooltip says an age (a backup
+ * size, exact or "not measured", "measured 7 min ago"; rates "between the last two readings, 57 s
+ * apart"): said in place, so a minute passing does not rebuild the view. Only on text-only
+ * elements: their text is blanked for the comparison and put back as one string.
  */
 const AGES = '.cl-hv-age, .cl-ago';
 const agesIn = (kids) => kids.flatMap((k) => (k && k.nodeType === 1 ? [...(k.matches(AGES) ? [k] : []), ...k.querySelectorAll(AGES)] : []));
@@ -1799,7 +1802,8 @@ export function backupsCard(r) {
     return card4('slm', '', head,
       h('div.cl-big-row',
         h(`span.cl-big.${tone}`, v.headline),
-        v.at ? h('span.muted.cl-when', { title: dt(v.at) }, clock(v.at)) : null),
+        // clock(): the time today, the date from tomorrow — it moves with the clock at midnight.
+        v.at ? h('span.muted.cl-when.cl-ago', { title: dt(v.at) }, clock(v.at)) : null),
       h('div.cl-card-note.mono', { title: v.others > 0 ? `${v.others + 1} policies take the log indices` : null },
         [v.failed.length ? v.failed.slice(0, 2).join(', ') : v.policy, v.part ? `takes ${v.takes}` : null].filter(Boolean).join(' · ')));
   }
@@ -1833,10 +1837,14 @@ function diskCard(d) {
     { key: 'other', label: 'Other', n: u.notIndices === null ? 0 : u.notIndices, v: u.notIndices },
     { key: 'free', label: 'Free', n: u.free === null ? 0 : u.free, v: u.free },
   ];
-  const share = Math.round(inUse);
+  // 0.3.108: the same ring Nodes & shards draws (lib/charts.js ringGauge), the share in use in its
+  // middle — not beside it.
+  const ring = ringGauge(drawn ? parts.map((p) => ({ label: p.label, value: p.n, color: SEG_COLOR[p.key] })) : [],
+    { total: u.total || 0, size: 64, stroke: 10, centre: pct(inUse, 0, ''),
+      label: `Cluster disk: ${parts.map((p) => `${p.label} ${p.v === null ? 'not known' : bytes(p.v)}`).join(', ')}` });
   return card4('disk', '', cardHead('Cluster disk', pill),
-    h('div.cl-dwrap', donut(drawn ? parts : [], `Cluster disk: ${parts.map((p) => `${p.label} ${p.v === null ? 'not known' : bytes(p.v)}`).join(', ')}`),
-      h('div.cl-dleg', h('div.cl-dhead', h('b', `${share} %`), h('span.muted', 'in use')),
+    h('div.cl-dwrap', ring,
+      h('div.cl-dleg', h('div.cl-dhead', h('b', bytes(u.used)), h('span.muted', `of ${bytes(u.total)} in use`)),
         ...parts.slice(0, 2).map((p) => h('div.cl-dl', h('i.cl-dot', { style: { background: SEG_COLOR[p.key] } }), h('span.cl-dn', p.label),
           h('span.mono.cl-dc', p.v === null ? '–' : bytes(p.v)))))));
 }
@@ -1928,10 +1936,10 @@ function repoSection(c, d) {
       size: () => h('td.num', sz.loading && !unlisted ? h('span.muted', { title: 'Reading the measured size' }, '…')
         : unlisted ? unlisted()
         : !sz.store ? h('span.muted', { title: `The measured size could not be read: ${sz.why}` }, 'not known')
-        : size !== null ? h('span.mono', { title: `${REPO_SIZE_INFO}\n${sized.counted} finished snapshot(s)${sized.running ? `; ${sized.running} running, not counted` : ''}; ${repoMeasuredText(sized)}.` }, bytes(size))
+        : size !== null ? h('span.mono.cl-ago', { title: `${REPO_SIZE_INFO}\n${sized.counted} finished snapshot(s)${sized.running ? `; ${sized.running} running, not counted` : ''}; ${repoMeasuredText(sized)}.` }, bytes(size))
         : sized.atLeast !== null
           ? h('span.muted.cl-ago', { title: `${repoMeasureText(sized, bytes)}; ${repoMeasuredText(sized)}.${repoMeasureLeft(sized) ? ` ${MEASURE_HINT}` : ''}` }, `≥ ${bytes(sized.atLeast)}`)
-          : h('span.muted', { title: `${sized.measured ? `${repoMeasureText(sized, bytes)}; ${repoMeasuredText(sized)}.` : 'Not measured yet.'} ${MEASURE_HINT}` }, 'not measured')),
+          : h('span.muted.cl-ago', { title: `${sized.measured ? `${repoMeasureText(sized, bytes)}; ${repoMeasuredText(sized)}.` : 'Not measured yet.'} ${MEASURE_HINT}` }, repoNoFigureText(sized))),
       actions: () => h('td.num', h('div.cl-acts',
         canOpenPage('snapshots')
           ? h('a.cl-lnk', { href: '#/snapshots', title: 'Open Snapshots: list, take, restore, delete, SLM policies',

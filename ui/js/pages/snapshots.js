@@ -26,7 +26,7 @@ import { slmExempt, ulmLabel, ULM_WHY, clusterKindRev } from '../core/cluster-ki
 import { takeFocus, revealFocus } from '../core/focus.js';
 import { isOff, offText } from '../core/collection.js';
 import { listingTitle, listingEmptyText, repoOverview, openRepo, spanTitle, repoEmptyFacts } from '../core/snapshot-evidence.js';
-import { leftOutShort, leftOutText, repoSizeOf, repoMeasureText, repoMeasureLeft, repoMeasuredText, sameLocation, REPO_SIZE_INFO } from '../core/volume.js';
+import { leftOutShort, leftOutText, repoSizeOf, repoMeasureText, repoNoFigureText, repoMeasureLeft, repoMeasuredText, sameLocation, REPO_SIZE_INFO } from '../core/volume.js';
 import { backupDisk, capacityBytes, levelClass, whenText, objectStorage, RATE_DAYS, lastsText, coveredRepos, coveredText } from '../core/backup-disk.js';
 import { measureNow, getRepoSizes, waitMeasured, sizesFrom } from '../core/repo-size.js';
 import { diskLines } from '../core/alert-tuning.js';
@@ -763,7 +763,7 @@ function repoSizeCell(d, r, l, sz, unknown, notKnown, twin = '') {
   const when = repoMeasuredLine(m);
   if (m.total !== null) return h('span', { title: `${num(m.counted)} snapshots measured${m.running ? `; ${m.running} running, not counted` : ''}; ${when}.${same}` }, bytes(m.total), twin ? h('span.muted', ' (same location)') : null);
   if (m.atLeast !== null) return notMeasured(`≥ ${bytes(m.atLeast)}`, `${repoMeasureText(m, bytes)}; ${when}.${repoMeasureLeft(m) ? ` ${MEASURE_FIX}` : ''}`);
-  return notMeasured(m.failed ? 'not known' : 'not measured', `${repoMeasureText(m, bytes)}; ${when}. ${MEASURE_FIX}`);
+  return notMeasured(repoNoFigureText(m), `${repoMeasureText(m, bytes)}; ${when}. ${MEASURE_FIX}`);
 }
 
 /** "measured 3 days ago by ann" for a size's hover. */

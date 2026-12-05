@@ -108,6 +108,16 @@ test('recordReading keeps the last two readings per cluster and nodeRates measur
   R.recordReading('c1', answer({ q: 999 }), 15000);
   assert.equal(R.latestReadingAt('c1'), 21000, 'an older answer does not replace a newer reading');
   assert.equal(R.recordReading('c1', { acknowledged: true }), null);
+  // 0.3.108: two reads landing together are one poll, so the second poll still goes and measures.
+  R.recordReading('c9', answer({ q: 10 }), 1000);
+  R.recordReading('c9', answer({ q: 12 }), 1600);
+  assert.equal(R.readingCount('c9'), 1, 'a reading 0.6 s after the last takes its place');
+  assert.equal(R.latestReadingAt('c9'), 1600);
+  R.recordReading('c9', answer({ q: 42 }), 11600);
+  assert.equal(R.nodeRates('c9', 12000).measured, true);
+  assert.equal(R.nodeRates('c9', 12000).searchPerSec, 9, 'from the 1.6 s reading: (42 − 12) × 3 over 10 s');
+  R.recordReading('c9', answer({ q: 45 }), 12000);
+  assert.equal(R.nodeRates('c9', 12500).sinceMs, 10400, 'two held: the newer one moves, the baseline stays');
   assert.equal(R.nodeRates('c1', 22000).activeTasks, null, 'no shard dataset read: tasks unknown');
   assert.equal(R.nodeRates('other').measured, false);
 });

@@ -49,6 +49,12 @@ fn row_cells(r: &Row) -> Vec<Cell> {
     ]
 }
 
+/// A week's day with nothing measured, as one By day line: the date, then "not measured" and why.
+fn day_not_measured(d: &late::WeekDay) -> Vec<Cell> {
+    let who = if d.not_measured.is_empty() { "no device was measured".to_string() } else { format!("no reading from {}", d.not_measured.join(", ")) };
+    vec![date_cell(&d.day), Cell::text(format!("{NOT_MEASURED} — {who}: whether any device was late is not known, never 0"))]
+}
+
 fn header(cols: &[&str]) -> Vec<Cell> {
     cols.iter().map(|c| Cell::head(*c)).collect()
 }
@@ -178,7 +184,16 @@ pub fn weekly(w: &WeekReport, b: &Built<'_>) -> Result<Vec<u8>, String> {
         by_day.push(vec![Cell::head(format!("SO FAR, until {u} IST — not final: the week is not over ({n_days} of 7 days begun), its figures will change"))]);
     }
     by_day.push(header(&COLUMNS));
-    by_day.extend(w.by_day.iter().map(row_cells));
+    // 0.3.108: a day nothing was measured has a line of its own, in its place among the days (the
+    // page's By day does the same): such a day has no late row, and that is not "none late".
+    let mut dark = w.days.iter().filter(|d| d.nothing_measured).peekable();
+    for r in &w.by_day {
+        while let Some(d) = dark.next_if(|d| d.day < r.day) {
+            by_day.push(day_not_measured(d));
+        }
+        by_day.push(row_cells(r));
+    }
+    by_day.extend(dark.map(day_not_measured));
     by_day.extend(coverage_rows(&w.not_measured, &w.partly));
     let days_head = format!("days_late (of {n_days})");
     let mut by_device = vec![header(&["company", "branch", "log_type", "zone", "device_ip", "src_hostname", "device", "device_status",
@@ -212,7 +227,7 @@ pub fn weekly(w: &WeekReport, b: &Built<'_>) -> Result<Vec<u8>, String> {
         ("Not measured".into(), format!("{} Also listed below the By day table.", not_measured_text(&w.not_measured))),
         ("Partly measured".into(), format!("{} A cluster with readings on some days and none on others, or with too many failed tries, is partly measured.", partly_text(&w.partly))),
         ("Measured, partly, not".into(), COVERAGE_TEXT.into()),
-        ("By day".into(), format!("The owner's 11 columns for every day of the week: one row per device, log type and day it was late, by day then longest delay first. {} rows.", w.by_day.len())),
+        ("By day".into(), format!("The owner's 11 columns for every day of the week: one row per device, log type and day it was late, by day then longest delay first, and a \"not measured\" line for a day nothing was measured. {} rows.", w.by_day.len())),
         ("By device".into(), format!("One row per device and log type late at least once in the week: days late, the average delay_min over the week's late readings, \
 its highest day and when. {} rows. {}", w.by_device.len(),
             if w.tiles.nothing_measured { NOTHING_MEASURED_TEXT.to_string() } else { format!("{} devices late of {} measured in the week.", w.tiles.devices_late, w.tiles.devices_measured) })),
@@ -408,6 +423,10 @@ mod tests {
         // 0.3.107: a day with nothing measured is "not measured" in its counts, never 0.
         assert_eq!(&book[2].1[2][1..4], ["not measured", "not measured", "not measured"], "{:?}", book[2].1[2]);
         assert_eq!(&book[2].1[1][1..4], ["1", "0", "1"], "Thu: measured, one critical device");
+        // 0.3.108: By day has the late Thursday row, then a "not measured" line for each dark day.
+        assert_eq!(book[0].1[1][9], "142.604", "Thu's late row first: {:?}", book[0].1[1]);
+        assert!(book[0].1[2][1].starts_with("not measured — no reading from Cluster-1"), "Fri: {:?}", book[0].1[2]);
+        assert_eq!(book[0].1[2..8].iter().filter(|r| r[1].starts_with("not measured")).count(), 6, "{:?}", book[0].1);
     }
 
     /// The trend's devices not read yet are "pending", never 0.
