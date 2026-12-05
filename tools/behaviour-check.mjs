@@ -9286,7 +9286,7 @@ await settleFor(300);
     /* ---- Summary (the fleet view of Reports › Log delay before 0.3.60), second tab: tiles, Delay reduced, Day by day, rings ---- */
     {
       const tabIds = [...doc.querySelectorAll('.ld-tabs a')].map((a) => `${a.dataset.tab}:${a.textContent.trim()}`);
-      ok(tabIds.join('|') === 'fleet:Dashboard|summary:Summary|devices:Devices|live:Live', `log delay: the tabs read ${tabIds.join(' · ')}`);
+      ok(tabIds.join('|') === 'fleet:Dashboard|summary:Summary|devices:Devices|live:Live|reports:Reports', `log delay: the tabs read ${tabIds.join(' · ')}`);
       press(doc.querySelector('.ld-tabs a[data-tab="summary"]'));
       await waitFor(() => ldView() === 'summary' && g('ld-sum-tiles') && g('ld-rings'), 'log delay: the Summary tab did not draw');
       ok(location.hash === '#/log-delay/summary', `log delay: the Summary address reads ${location.hash}`);

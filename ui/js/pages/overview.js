@@ -405,7 +405,7 @@ function rowSig(r) {
   const q = requestsFor(r.c.id);
   const L = live.get(r.c.id);
   return [clusterRev(r.c.id), objId(r.d), objId(r.cl), r.cl && r.cl.state, objId(r.c), L ? L.at : 0,
-    objId(prefs && prefs.details), (sizeStores.get(r.c.id) || {}).rev || 0,
+    objId(prefs && prefs.details),
     (alertCounts && alertCounts.get(r.c.id)) || 0, q.last5m, q.perMinute.toFixed(1), minute(), objId(state.defaults),
     objId(state.indices.get(r.c.id)), clusterKindRev()].join('|');
 }
@@ -1263,7 +1263,9 @@ function fillHover() {
     closePinned(c ? c.name : hv.id, !r ? 'the cluster is no longer listed' : isDown(r) ? 'the cluster stopped answering' : 'its row is no longer in the list');
     return;
   }
-  const sig = `${rowSig(r)}|${hv.pinned}`;
+  // The repository sizes (sizeStoreFor) are drawn only here, never in the row: their read
+  // redraws the view, not the row under it.
+  const sig = `${rowSig(r)}|${(sizeStores.get(c.id) || {}).rev || 0}|${hv.pinned}`;
   if (sig !== hv.sig) {
     hv.sig = sig;
     hv.el.setAttribute('aria-label', `Details of ${c.name}`);
