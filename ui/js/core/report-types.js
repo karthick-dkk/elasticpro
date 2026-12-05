@@ -121,7 +121,7 @@ export function managedKeys(list) {
 
 /**
  * The global hosts settings of config.txt, from `config` in the hosts schedule reply:
- * {fields:[...], clientIdField, branchField, branchDefault, collectAt, keepMonths, maxPages, mailMaxMb,
+ * {fields:[...], clientIdField, branchField, branchDefault, collectWindow, keepMonths, maxPages, mailMaxMb,
  *  managed:[config.txt keys]}. Absent from a core that does not say: the rows read "not reported".
  */
 export const CONFIG_ROWS = [
@@ -129,7 +129,7 @@ export const CONFIG_ROWS = [
   ['clientIdField', 'ClientID field', 'UI_REPORT_CLIENT_ID_FIELD'],
   ['branchField', 'Branch field', 'UI_REPORT_BRANCH_FIELD'],
   ['branchDefault', 'Branch when missing', 'UI_REPORT_BRANCH_DEFAULT'],
-  ['collectAt', 'Collection time (server time)', 'UI_REPORT_HOSTS_AT'],
+  ['collectWindow', 'Collection window (server time)', null],
   ['keepMonths', 'Months kept', 'UI_REPORT_HOSTS_KEEP_MONTHS'],
   ['maxPages', 'Most pages per cluster-day', 'UI_REPORT_HOSTS_MAX_PAGES'],
   ['mailMaxMb', 'Largest mail attachment (MB)', 'UI_REPORT_MAIL_MAX_MB'],
@@ -197,6 +197,41 @@ const fillField = (fields, given, re) => (given && fields.includes(given) ? give
 /** A row's event size: null when no document of it had one (the sum of none is not a measured 0). */
 const eventOf = (r) => (num(r.eventBytes) === 0 && num(r.eventMissingDocs) > 0 && num(r.eventMissingDocs) >= (num(r.docs) ?? Infinity) ? null : num(r.eventBytes));
 
+/** Why the core says a Volume by host day is not final, when its read fell short (closed, red or deleted indices); null when it was only read too early, or an older core does not say. */
+const notFinalWhyOf = (x) => (x && x.final === false && typeof x.notFinalWhy === 'string' && x.notFinalCause !== 'early' ? x.notFinalWhy : null);
+/** What kind of not final, as the core says it: early (read too soon), gone (never final: indices deleted before the final read), closed, unreadable (read once more when they can be read); null when final or not said. */
+const NOT_FINAL_CAUSES = ['early', 'gone', 'closed', 'unreadable'];
+const notFinalCauseOf = (x) => (x && x.final === false && NOT_FINAL_CAUSES.includes(x.notFinalCause) ? x.notFinalCause : null);
+
+/**
+ * The Volume by host banner over the days that are not final, worded per cause: read too soon
+ * (read once more when it can be final), indices deleted before the final read (never final),
+ * an index closed or red (read once more when every index can be read). A day an older core
+ * sends without a cause keeps the old sentence. '' when none.
+ */
+export function notFinalBannerText(days) {
+  const list = Array.isArray(days) ? days : [];
+  if (!list.length) return '';
+  const said = (xs) => xs.map((x) => (x.notFinalWhy ? `${x.day} (${x.notFinalWhy})` : x.day)).join(', ');
+  const of = (c) => list.filter((x) => x.notFinalCause === c);
+  const parts = [];
+  const early = of('early');
+  if (early.length) parts.push(`${said(early)}: read less than 24 hours after the day ended; read once more when it can be final.`);
+  const gone = of('gone');
+  if (gone.length) parts.push(`${said(gone)}: indices deleted before the final read; never final, the rows are what was read.`);
+  const waits = list.filter((x) => x.notFinalCause === 'closed' || x.notFinalCause === 'unreadable');
+  if (waits.length) parts.push(`${said(waits)}: an index closed or red; read once more when every index of the day can be read.`);
+  const old = list.filter((x) => !x.notFinalCause);
+  if (old.length) parts.push(`${said(old)}: read less than 24 hours after the day ended, or the read did not reach every index of the day.`);
+  return `Not final: ${parts.join(' ')}`;
+}
+
+/** "2026-11-01, 2026-11-02: final (read by an older version; …)": held final days an older version collected. '' when none. */
+export function olderReadText(days) {
+  const list = (Array.isArray(days) ? days : []).filter((d) => d && d.finalNote);
+  return list.length ? `${list.map((d) => d.day).join(', ')}: ${list[0].finalNote}.` : '';
+}
+
 /** A HOSTS_QUERY reply as the view reads it; every missing figure stays null. */
 export function hostsOf(res) {
   const t = (res && res.totals) || {};
@@ -205,7 +240,9 @@ export function hostsOf(res) {
     day: d.day, held: !!d.held, incomplete: !!d.incomplete, rows: num(d.rows),
     notes: asList(d.notes), failed: d.failed ? String(d.failed) : null, collecting: !!d.collecting,
     // False only when the core says so: an older one says nothing about it.
-    notFinal: !!d.held && d.final === false, readAt: num(d.readAt),
+    notFinal: !!d.held && d.final === false, readAt: num(d.readAt), notFinalWhy: notFinalWhyOf(d), notFinalCause: notFinalCauseOf(d),
+    // A held final day an older version collected: the core's words (`finalNote`), no copy here.
+    finalNote: d.held && d.final === true && d.readByOlder === true && typeof d.finalNote === 'string' ? d.finalNote : null,
   }));
   const fill = (res && res.fill) || {};
   return {
@@ -215,7 +252,7 @@ export function hostsOf(res) {
       eventMissingDocs: num(r.eventMissingDocs),
       clientId: r.clientId ?? null, branch: r.branch ?? null,
       // Set by the core on a value it filled in: not in the logs.
-      clientIdFilled: r.clientIdFilled === true, branchFilled: r.branchFilled === true, incomplete: !!r.incomplete, notFinal: r.final === false, readAt: num(r.readAt),
+      clientIdFilled: r.clientIdFilled === true, branchFilled: r.branchFilled === true, incomplete: !!r.incomplete, notFinal: r.final === false, readAt: num(r.readAt), notFinalWhy: notFinalWhyOf(r), notFinalCause: notFinalCauseOf(r),
       subMissingDocs: num(r.subMissingDocs),
       meta: r.meta && typeof r.meta === 'object' ? r.meta : {},
     })),
@@ -226,6 +263,7 @@ export function hostsOf(res) {
     incompleteDays: res && Array.isArray(res.incompleteDays) ? res.incompleteDays : days.filter((d) => d.incomplete).map((d) => d.day),
     failedDays: days.filter((d) => !d.held && d.failed),
     notFinalDays: days.filter((d) => d.notFinal),
+    olderDays: days.filter((d) => d.finalNote),
     collectingDays: days.filter((d) => !d.held && d.collecting),
     days,
     fill: { clientId: fill.clientId ?? null, branchDefault: fill.branchDefault ?? null },
@@ -291,11 +329,17 @@ export function clusterLineText(l) {
   return parts.join(' · ');
 }
 
-/** The report a job builds, in words: every job carries `reportKind` (absent before 0.3.54: the volume report). */
+/**
+ * The report a job builds, in words: every job carries `reportKind` (absent before 0.3.54: the
+ * volume report). A kind this page does not know is named as the core sends it, never taken for
+ * the volume report (kindOf's fallback).
+ */
 export const jobKindLabel = (job) => {
   const k = (job && (job.reportKind || job.report)) || 'volume';
   // The log delay report (0.3.57) is built from Reports › Log delay and Config › Data, not from this list.
-  return k === 'log_delay' ? 'Log delay report' : kindOf(k).label;
+  if (k === 'log_delay') return 'Log delay report';
+  const known = KINDS.find((x) => x.id === k);
+  return known ? known.label : String(k);
 };
 
 /** The sort string for a column and direction. */

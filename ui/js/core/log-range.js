@@ -5,8 +5,9 @@
  *
  * Two sets of ranges, each kept on its own (pages/log-delay.js): the boards (Dashboard, Summary,
  * Devices and the cluster and device views — the core's store) offer 30m to 12h and, in a menu,
- * 1d to 60d; Live (measured from this browser, heavy over long windows) offer
- * 5m to 12h. An id means the same in both sets: the sets are lists of ids from one table.
+ * 1d to 60d, and Custom; Live (measured from this browser, heavy over long windows) offers
+ * 5m to 12h and nothing else — no Custom, no dates (the owner, 0.3.105). An id means the same in
+ * both sets: the sets are lists of ids from one table.
  */
 
 /**
@@ -25,8 +26,8 @@ const DEFS = Object.freeze({
 
 /** The boards' ranges, in the order the selector lists them: six buttons, the day ranges in its More menu, Custom. */
 export const BOARD_RANGES = Object.freeze(['30m', '1h', '2h', '4h', '8h', '12h', '1d', '3d', '7d', '15d', '30d', '60d', 'custom']);
-/** Live's ranges (Log Delay › Live), in order. */
-export const LIVE_RANGES = Object.freeze(['5m', '10m', '30m', '1h', '3h', '12h', 'custom']);
+/** Live's ranges (Log Delay › Live), in order: up to 12h, no Custom (the owner, 0.3.105). */
+export const LIVE_RANGES = Object.freeze(['5m', '10m', '30m', '1h', '3h', '12h']);
 export const DEFAULT_RANGE = '1h';
 /**
  * The longest period a LOGDELAY_* message takes (`from`/`to` at most 1200 days apart, else
@@ -49,14 +50,16 @@ const spanOf = (id) => (DEFS[id][1] !== null ? DEFS[id][1] : DEFS[id][2] !== nul
  * A range as kept: `{id}`, or `{id: 'custom', from, to}` in unix ms. Unknown is the default.
  * With `set` (BOARD_RANGES, LIVE_RANGES), a range from the other set becomes the shortest of this
  * one that covers as much, else its longest — a 5m kept from before is 30m on the boards, a 7d
- * on Live is 12h — said nowhere, the buttons show what is used.
+ * on Live is 12h — said nowhere, the buttons show what is used. A custom range in a set without
+ * Custom (Live since 0.3.105) has no length to match: it is the default.
  */
 export function normaliseRange(r, set = null) {
   let id = r && Object.prototype.hasOwnProperty.call(DEFS, r.id) ? r.id : DEFAULT_RANGE;
   if (set && !set.includes(id)) {
     const fixed = set.filter((k) => k !== 'custom').sort((a, b) => spanOf(a) - spanOf(b));
     const want = spanOf(id);
-    id = fixed.find((k) => spanOf(k) >= want) || fixed[fixed.length - 1];
+    id = want === null ? (fixed.includes(DEFAULT_RANGE) ? DEFAULT_RANGE : fixed[0])
+      : fixed.find((k) => spanOf(k) >= want) || fixed[fixed.length - 1];
   }
   if (id !== 'custom') return { id };
   return { id, from: finite(r.from) ? r.from : null, to: finite(r.to) ? r.to : null };

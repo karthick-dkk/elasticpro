@@ -26,9 +26,10 @@ pub fn dot(d: NaiveDate) -> String {
 pub fn yesterday() -> NaiveDate {
     today() - Duration::days(1)
 }
-/// Late today, local time: past any `collectAt`, so the daily run is due.
+/// Late in today's volume window, local time (03:00–05:00 by default, docs/JOBS.md "Windows"):
+/// past every cluster's place in its first half, so the daily run is due.
 pub fn local_late() -> chrono::NaiveDateTime {
-    chrono::Local::now().date_naive().and_hms_opt(23, 59, 0).expect("a time")
+    chrono::Local::now().date_naive().and_hms_opt(3, 59, 0).expect("a time")
 }
 
 /// What the fake store holds and how it behaves.
@@ -137,7 +138,19 @@ pub fn respond(f: &Shared, hit: &Hit) -> (u16, String) {
                 })).collect();
                 return (200, json!({ "hits": { "total": { "value": total }, "hits": hits } }).to_string());
             }
-            let hits: Vec<Value> = f.docs.iter().map(|s| json!({ "_source": s, "sort": [s["day"], s["clusterId"]] })).collect();
+            // `_source.excludes`, as the store applies it: a light read gets no sources.
+            let body: Value = serde_json::from_str(&hit.body).unwrap_or(Value::Null);
+            let excluded: Vec<String> = body.pointer("/_source/excludes").and_then(Value::as_array).into_iter().flatten()
+                .filter_map(Value::as_str).map(String::from).collect();
+            let hits: Vec<Value> = f.docs.iter().map(|s| {
+                let mut src = s.clone();
+                if let Some(o) = src.as_object_mut() {
+                    for k in &excluded {
+                        o.remove(k);
+                    }
+                }
+                json!({ "_source": src, "sort": [s["day"], s["clusterId"]] })
+            }).collect();
             let shards = if f.partial {
                 json!({ "total": 4, "successful": 3, "failed": 1, "failures": [{ "reason": { "reason": "node left" } }] })
             } else {
@@ -184,8 +197,16 @@ pub async fn tls_store(f: Shared) -> TlsServer {
 /// A monitored cluster: one day index (yesterday) for the volume collector, one device for
 /// the delay measurement. It accepts a write only so that a test can prove none arrived.
 pub async fn cluster() -> TestServer {
+    cluster_down_while(Arc::new(std::sync::atomic::AtomicBool::new(false))).await
+}
+
+/// As `cluster`, answering 500 to everything while `down` is set.
+pub async fn cluster_down_while(down: Arc<std::sync::atomic::AtomicBool>) -> TestServer {
     let index = format!("logstash-linux-{}", dot(yesterday()));
     TestServer::with(move |hit| {
+        if down.load(std::sync::atomic::Ordering::SeqCst) {
+            return (500, r#"{"error":"down"}"#.into());
+        }
         if hit.path.starts_with("/_cat/indices/") {
             return (200, json!([{ "index": index, "status": "open", "docs.count": "100", "pri.store.size": "1000", "store.size": "2000" }]).to_string());
         }

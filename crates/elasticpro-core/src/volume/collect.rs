@@ -285,9 +285,17 @@ fn req(cluster: &str, method: &str, path: String, body: Option<String>) -> EsReq
 }
 
 pub fn cat_request(cluster: &str, ind: &Indices) -> EsRequest {
-    req(cluster, "GET", format!(
-        "/_cat/indices/{}?format=json&bytes=b&h=index,status,docs.count,pri.store.size,store.size", ind.expr()
-    ), None)
+    req(cluster, "GET", cat_indices_path(ind), None)
+}
+
+/// The `_cat/indices` columns every listing of a pattern asks for (review round 3, one
+/// definition): the volume collection's, whose answer is the listing a scheduled indices mail
+/// sends (`Store::write_listing`), and the indices report's own fresh read (`report::indices`).
+pub const CAT_INDICES_COLUMNS: &str = "index,status,health,docs.count,pri.store.size,store.size,creation.date";
+
+/// The path of that listing for `ind`: sizes in bytes, JSON.
+pub fn cat_indices_path(ind: &Indices) -> String {
+    format!("/_cat/indices/{}?format=json&bytes=b&h={CAT_INDICES_COLUMNS}", ind.expr())
 }
 
 /// The pattern preview's one request: names only.
@@ -428,17 +436,26 @@ pub fn search_request(cluster: &str, ind: &Indices, d: NaiveDate, group: &DayGro
 pub struct DayGroup {
     pub indices: u64,
     pub open: u64,
-    /// Indices `_cat` gave no size for (closed, red): not in the two sums below.
+    /// Indices a search cannot read whole: closed, red (a primary shard with no copy), or with
+    /// no size in `_cat`. Not in the two sums below; a day with one is never final.
     pub unreadable: u64,
     pub pri_bytes: u64,
     pub total_bytes: u64,
     pub sources: BTreeMap<String, SourceTotals>,
     /// index name → source, to read `by_index` back into sources.
     pub index_source: BTreeMap<String, String>,
+    /// Of `index_source`, the names of the ones counted in `unreadable`.
+    pub unreadable_names: BTreeSet<String>,
     /// The open time-split indices this day's search counts (name → source).
     pub time_split: BTreeMap<String, String>,
     /// Why the time-split part of this day is not measured this run, when it is not.
     pub split_missing: Option<String>,
+    /// Of `time_split`, the red ones (a primary shard with no copy): the search may lack their
+    /// documents whether or not it says so, so the day is not final.
+    pub split_red: u64,
+    /// The time-split indices that are closed, by name: they may hold documents of the day and
+    /// no search counts them, so the day is not final.
+    pub split_closed: Vec<String>,
 }
 
 /// One index split into days by its time field.
@@ -446,6 +463,8 @@ pub struct DayGroup {
 pub struct SplitIndex {
     pub source: String,
     pub open: bool,
+    /// `health: red` in the listing: open, but a primary shard has no copy.
+    pub red: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -470,6 +489,16 @@ impl Listing {
         self.time_split.values().filter(|i| !i.open).count()
     }
 
+    /// The closed time-split indices, by name.
+    pub fn split_closed_names(&self) -> Vec<String> {
+        self.time_split.iter().filter(|(_, i)| !i.open).map(|(n, _)| n.clone()).collect()
+    }
+
+    /// The open time-split indices that are red: a search reads what is left of them.
+    pub fn split_red(&self) -> usize {
+        self.time_split.values().filter(|i| i.open && i.red).count()
+    }
+
     /// Indices dated by name.
     pub fn dated(&self) -> u64 {
         self.days.values().map(|g| g.indices).sum()
@@ -483,6 +512,8 @@ impl Listing {
             Split::None => {}
             Split::Known { .. } => {
                 g.time_split = self.time_split.iter().filter(|(_, i)| i.open).map(|(n, i)| (n.clone(), i.source.clone())).collect();
+                g.split_red = self.split_red() as u64;
+                g.split_closed = self.split_closed_names();
             }
             Split::Unknown(why) => g.split_missing = Some(why.clone()),
         }
@@ -540,12 +571,15 @@ pub fn cat_bytes(v: Option<&Value>) -> Option<u64> {
 
 /// Group a `_cat/indices?format=json&bytes=b` answer by the day in each name; an index that
 /// is split by time is listed apart. A closed or red index counts as an index of its day, with
-/// no size (`_cat` reports none for it): the day's size is then not measured.
+/// no size: the day's size is then not measured. A red index may still give a size — that of
+/// the shards that are there — and its search may answer for those shards only, so `health`
+/// decides, not the size alone.
 pub fn read_cat(rows: &Value, ind: &Indices) -> Listing {
     let mut out = Listing::default();
     for r in rows.as_array().into_iter().flatten() {
         let Some(name) = r.get("index").and_then(Value::as_str) else { continue };
         let open = r.get("status").and_then(Value::as_str).is_none_or(|s| s == "open");
+        let red = r.get("health").and_then(Value::as_str) == Some("red");
         let (day, source) = match ind.place(name) {
             Placement::Skipped => {
                 out.skipped_count += 1;
@@ -556,13 +590,13 @@ pub fn read_cat(rows: &Value, ind: &Indices) -> Listing {
             }
             Placement::TimeSplit(source) => {
                 out.matched += 1;
-                out.time_split.insert(name.to_string(), SplitIndex { source, open });
+                out.time_split.insert(name.to_string(), SplitIndex { source, open, red });
                 continue;
             }
             Placement::Dated(day, source) => (day, source),
         };
         out.matched += 1;
-        let sizes = cat_bytes(r.get("pri.store.size")).zip(cat_bytes(r.get("store.size")));
+        let sizes = cat_bytes(r.get("pri.store.size")).zip(cat_bytes(r.get("store.size"))).filter(|_| open && !red);
         let (pri, total) = sizes.unwrap_or((0, 0));
         let g = out.days.entry(day).or_default();
         g.indices += 1;
@@ -575,10 +609,66 @@ pub fn read_cat(rows: &Value, ind: &Indices) -> Listing {
         s.unreadable_indices += sizes.is_none() as u64;
         s.pri_bytes = Some(s.pri_bytes.unwrap_or(0) + pri);
         s.total_bytes = Some(s.total_bytes.unwrap_or(0) + total);
+        if sizes.is_none() {
+            g.unreadable_names.insert(name.to_string());
+        }
         g.index_source.insert(name.to_string(), source);
     }
     out.skipped.sort();
     out
+}
+
+/// How the indices dated on a day compare with what the record has of them, by identity: by name
+/// when the record has the names (0.3.105), else source by source — never by the day's count
+/// alone, where one deleted and one that appeared cancel out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Diff {
+    /// Recorded, and not in the listing or in it but not readable whole (closed, red, unsized).
+    pub gone: u64,
+    /// Recorded, and not in the listing at all: deleted.
+    pub missing: u64,
+    /// In the listing, and not recorded.
+    pub appeared: u64,
+}
+
+impl Diff {
+    pub fn of(day: &Day, g: Option<&DayGroup>) -> Diff {
+        let none = DayGroup::default();
+        let g = g.unwrap_or(&none);
+        let recorded = day.indices.saturating_sub(day.unmeasured_size_indices);
+        let readable = g.indices.saturating_sub(g.unreadable);
+        // By count: a floor the finer comparisons below never go under.
+        let mut out = Diff { gone: recorded.saturating_sub(readable), missing: recorded.saturating_sub(g.indices),
+                             appeared: g.indices.saturating_sub(recorded) };
+        let finer = if day.index_names.len() as u64 == recorded && recorded > 0 && g.index_source.len() as u64 == g.indices {
+            let listed = |n: &String| g.index_source.contains_key(n);
+            Diff {
+                gone: day.index_names.iter().filter(|n| !listed(n) || g.unreadable_names.contains(*n)).count() as u64,
+                missing: day.index_names.iter().filter(|n| !listed(n)).count() as u64,
+                appeared: g.index_source.keys().filter(|n| !day.index_names.contains(*n)).count() as u64,
+            }
+        } else {
+            // A record of before 0.3.105: source by source, when its sources add up to the day.
+            let dated = |s: &SourceTotals| s.indices.saturating_sub(s.unmeasured_size_indices);
+            if day.sources.values().map(dated).sum::<u64>() != recorded {
+                return out;
+            }
+            let mut d = Diff::default();
+            let names: BTreeSet<&String> = day.sources.keys().chain(g.sources.keys()).collect();
+            for n in names {
+                let rec = day.sources.get(n).map_or(0, dated);
+                let (listed, unreadable) = g.sources.get(n).map_or((0, 0), |s| (s.indices, s.unreadable_indices));
+                d.gone += rec.saturating_sub(listed.saturating_sub(unreadable));
+                d.missing += rec.saturating_sub(listed);
+                d.appeared += listed.saturating_sub(rec);
+            }
+            d
+        };
+        out.gone = out.gone.max(finer.gone);
+        out.missing = out.missing.max(finer.missing);
+        out.appeared = out.appeared.max(finer.appeared);
+        out
+    }
 }
 
 /// Refresh one month's days from a listing and the time split. Every day that still has
@@ -591,9 +681,18 @@ pub fn read_cat(rows: &Value, ind: &Indices) -> Listing {
 /// The size is the dated indices' (`None` when the day has none); the time-split part keeps
 /// what its last search counted (`unmeasured_size_indices`, per source too) until the next.
 ///
-/// A final day that lists fewer dated indices than recorded, or an index with no size now, keeps
-/// its recorded sizes and sources — they are the day's, what is left is not — and counts them
-/// (`Day::gone_indices`).
+/// A **final** day keeps the figures of its final read (docs/VOLUME.md "Final means complete"):
+/// indices of it closed, red or deleted since are counted (`Day::gone_indices`), never read in
+/// their place; indices dated on it that appear later are counted (`Day::appeared_after_final`)
+/// and read into a copy that is kept only when that read is whole (`apply_search`). A final day
+/// an older version read (`Day::read_by_older`) is left as it is. A final day whose indices are
+/// all there, and no more, has its sizes refreshed.
+///
+/// A day **not final** that lists fewer dated indices than recorded: deleted once it was over by
+/// 24 hours (`schedule::final_from`), before its final read — it keeps what was last measured,
+/// while they were all there (`Day::gone_before_final`), is never searched again and never final;
+/// deleted before that — the ones left are read on, and the day says how many went and when
+/// (`Day::deleted_indices`). Every day ends by the rule in force (`Day::settle`).
 ///
 /// Days outside `[oldest, ..)` are left alone; the caller prunes those.
 pub fn apply_totals(days: &mut BTreeMap<String, Day>, month: &str, listing: &Listing, split: &Split, now_ms: i64) -> bool {
@@ -609,49 +708,47 @@ pub fn apply_totals(days: &mut BTreeMap<String, Day>, month: &str, listing: &Lis
         let g = listing.days.get(&d);
         day.live = true;
         let recorded = day.indices.saturating_sub(day.unmeasured_size_indices);
-        let readable = g.map_or(0, |g| g.indices - g.unreadable);
-        // Sizes of before 0.3.89 may lack indices that were closed then: kept only when what is
-        // missing now is gone, not merely closed.
-        let closed_now = g.is_some_and(|g| g.unreadable > 0);
-        let kept = day.sized_whole || !closed_now;
-        if day.is_final && day.pri_bytes.is_some_and(|b| b > 0) && day.unreadable_indices == 0 && kept && readable < recorded {
-            if day.gone_indices != recorded - readable {
-                day.gone_indices = recorded - readable;
+        let diff = Diff::of(day, g);
+        if day.is_final && day.totals_at > 0 && (day.read_by_older() || diff.gone > 0 || diff.appeared > 0) {
+            if (day.gone_indices, day.appeared_after_final) != (diff.gone, diff.appeared) {
+                (day.gone_indices, day.appeared_after_final) = (diff.gone, diff.appeared);
                 changed = true;
             }
             continue;
         }
-        day.gone_indices = 0;
-        // An index of a final day that went before its size was ever read: what is left is not
-        // the day's size.
-        let lost = if day.is_final && !day.sized_whole && day.unreadable_indices > 0 {
-            recorded.saturating_sub(g.map_or(0, |g| g.indices))
-        } else {
-            0
-        };
-        day.unreadable_indices = g.map_or(0, |g| g.unreadable) + lost;
-        day.sized_whole = g.is_some() && day.unreadable_indices == 0;
-        day.totals_at = now_ms;
-        day.indices = g.map_or(0, |g| g.indices) + lost + day.unmeasured_size_indices;
-        day.pri_bytes = g.map(|g| g.pri_bytes);
-        day.total_bytes = g.map(|g| g.total_bytes);
-        // Sizes come from _cat every run; what the search measured per source stays until
-        // the day is aggregated again. A source that is gone from the day goes.
-        let mut old = std::mem::take(&mut day.sources);
-        for (name, s) in g.map(|g| &g.sources).into_iter().flatten() {
-            let prev = old.remove(name);
-            let prev = prev.as_ref();
-            let split_n = prev.map_or(0, |p| p.unmeasured_size_indices);
-            day.sources.insert(name.clone(), SourceTotals {
-                indices: s.indices + split_n, pri_bytes: s.pri_bytes, total_bytes: s.total_bytes,
-                docs: prev.and_then(|p| p.docs), event_bytes: prev.and_then(|p| p.event_bytes),
-                sub_bytes: prev.and_then(|p| p.sub_bytes), unmeasured_size_indices: split_n, unreadable_indices: s.unreadable_indices,
-            });
+        if !day.is_final && day.totals_at > 0 {
+            // Taken for deleted on one listing's word, back in a later one — a short `_cat`
+            // answer, an index pattern edited and put back: every index the day recorded is
+            // listed again, so the day is read as any day.
+            if day.gone_before_final > 0 && !day.index_names.is_empty()
+                && g.is_some_and(|g| day.index_names.iter().all(|n| g.index_source.contains_key(n))) {
+                day.gone_before_final = 0;
+                changed = true;
+            }
+            let late = now_ms >= super::schedule::final_from(d);
+            // Deleted before the final read: what was measured while they were there stays;
+            // nothing read now is whole. One that appeared in the meantime makes up for none.
+            if day.gone_before_final > 0 || (late && diff.missing > 0) {
+                let gone = day.gone_before_final.max(diff.missing);
+                let newly = gone - day.gone_before_final;
+                day.gone_before_final = gone;
+                let why = super::deleted_before_final_note(Some((day.gone_before_final, recorded)));
+                if newly > 0 || day.error.as_deref() != Some(why.as_str()) {
+                    day.error = Some(why);
+                    changed = true;
+                }
+                continue;
+            }
+            // Deleted while the day was not yet over by 24 hours: the rest is the day now.
+            if diff.missing > 0 {
+                day.deleted_indices += diff.missing;
+                day.deleted_at = Some(now_ms);
+            }
         }
-        // A source that only had time-split documents: no size, and its counts as searched.
-        for (name, p) in old.into_iter().filter(|(_, p)| p.unmeasured_size_indices > 0) {
-            day.sources.insert(name, SourceTotals { indices: p.unmeasured_size_indices, pri_bytes: None, total_bytes: None, unreadable_indices: 0, ..p });
-        }
+        take_listing(day, g, now_ms);
+        // An index of a day read whole by this version and kept final although its read was
+        // short (`Day::settle`).
+        day.settle();
         changed = true;
     }
     for (key, day) in days.iter_mut() {
@@ -662,8 +759,8 @@ pub fn apply_totals(days: &mut BTreeMap<String, Day>, month: &str, listing: &Lis
             day.live = false;
             if !day.is_final {
                 day.error = Some(match day.aggregated_at {
-                    Some(_) => "its indices went before the day was aggregated as final: the figures are the last ones measured".into(),
-                    None => "its indices went before the day was aggregated: only the sizes were measured".into(),
+                    Some(_) => super::deleted_before_final_note(None),
+                    None => format!("{}: it was never searched; only its sizes were measured", super::DELETED_BEFORE_FINAL),
                 });
             }
             changed = true;
@@ -677,10 +774,54 @@ pub fn apply_totals(days: &mut BTreeMap<String, Day>, month: &str, listing: &Lis
 /// never final, so it is searched every run.
 ///
 /// A day already searched 24 hours after it ended whose only lack is closed indices is asked
-/// again when one of them is opened, not on every run.
+/// again when one of them is opened, not on every run. A day that lost indices before its final
+/// read is not asked again: a read now would count only what is left (`Day::gone_before_final`).
+/// A day read with failed shards or a red index is asked again on every run.
+///
+/// A final day is searched only when indices dated on it appeared after its final read, none of
+/// the ones it recorded went (`Day::gone_indices`: a read now would lack them), and the read can
+/// be whole — every index the listing has for it readable, no index split by time red, closed or
+/// uncounted — so a read that can never be kept is not run on every run. `group` is what the
+/// day's search would cover (`Listing::group_for`, the time split included), as `apply_search`
+/// is given it.
 pub fn needs_search(day: &Day, group: Option<&DayGroup>, in_split: bool) -> bool {
     let searchable = in_split || group.is_some_and(|g| g.open > 0);
-    day.live && !day.is_final && searchable && !waits_for_closed(day, group)
+    if day.is_final {
+        return day.live && day.appeared_after_final > 0 && day.gone_indices == 0 && !day.read_by_older() && searchable
+            && group.is_some_and(|g| g.unreadable == 0 && g.split_red == 0 && g.split_missing.is_none() && g.split_closed.is_empty());
+    }
+    day.live && day.gone_before_final == 0 && searchable && !waits_for_closed(day, group)
+}
+
+/// A day's dated part as the listing gives it: sizes, sources, indices that could not be read.
+/// What the search measured per source stays until the day is searched again.
+fn take_listing(day: &mut Day, g: Option<&DayGroup>, now_ms: i64) {
+    day.index_names = g.map(|g| g.index_source.keys().cloned().collect()).unwrap_or_default();
+    day.gone_indices = 0;
+    day.appeared_after_final = 0;
+    day.unreadable_indices = g.map_or(0, |g| g.unreadable);
+    day.sized_whole = g.is_some() && day.unreadable_indices == 0;
+    day.totals_at = now_ms;
+    day.indices = g.map_or(0, |g| g.indices) + day.unmeasured_size_indices;
+    day.pri_bytes = g.map(|g| g.pri_bytes);
+    day.total_bytes = g.map(|g| g.total_bytes);
+    // Sizes come from _cat every run; what the search measured per source stays until
+    // the day is aggregated again. A source that is gone from the day goes.
+    let mut old = std::mem::take(&mut day.sources);
+    for (name, s) in g.map(|g| &g.sources).into_iter().flatten() {
+        let prev = old.remove(name);
+        let prev = prev.as_ref();
+        let split_n = prev.map_or(0, |p| p.unmeasured_size_indices);
+        day.sources.insert(name.clone(), SourceTotals {
+            indices: s.indices + split_n, pri_bytes: s.pri_bytes, total_bytes: s.total_bytes,
+            docs: prev.and_then(|p| p.docs), event_bytes: prev.and_then(|p| p.event_bytes),
+            sub_bytes: prev.and_then(|p| p.sub_bytes), unmeasured_size_indices: split_n, unreadable_indices: s.unreadable_indices,
+        });
+    }
+    // A source that only had time-split documents: no size, and its counts as searched.
+    for (name, p) in old.into_iter().filter(|(_, p)| p.unmeasured_size_indices > 0) {
+        day.sources.insert(name, SourceTotals { indices: p.unmeasured_size_indices, pri_bytes: None, total_bytes: None, unreadable_indices: 0, ..p });
+    }
 }
 
 /// Read late enough to be final, whole, but for the indices that were closed — and are still.
@@ -690,10 +831,7 @@ pub fn waits_for_closed(day: &Day, group: Option<&DayGroup>) -> bool {
     closed > 0 && day.closed_indices == closed && late && day.error.as_deref() == Some(closed_note(closed, group.map_or(0, |g| g.indices)).as_str())
 }
 
-/// Why a searched day with closed indices is not final.
-pub fn closed_note(closed: u64, of: u64) -> String {
-    format!("{closed} of its {of} indices closed: their documents are in no figure; asked again when one is opened")
-}
+pub use super::closed_note;
 
 /// Why a past day that is not final is not searched this run, as its `error` says it —
 /// `None` when it is final, or is searched (`needs_search`), or is today. A day whose
@@ -707,15 +845,28 @@ pub fn not_searched_why(day: &Day, group: Option<&DayGroup>, split: &Split, toda
     if day.is_final || !day.live || split.has(date) {
         return None;
     }
+    if day.gone_before_final > 0 {
+        let dated = day.indices.saturating_sub(day.unmeasured_size_indices);
+        return Some(super::deleted_before_final_note(Some((day.gone_before_final, dated))));
+    }
     match (group, split) {
-        (Some(g), _) if g.open == 0 => Some(format!(
-            "not aggregated: {} of its indices {} closed; asked again on a later run while they are open",
-            g.indices, if g.indices == 1 { "is" } else { "are" })),
+        (Some(g), _) if g.open == 0 => Some(format!("not aggregated: {}", closed_note(g.indices, g.indices))),
         (None, Split::Unknown(why)) if has_time_split(day) => Some(format!("not aggregated: {why}; asked again on the next run")),
         (None, Split::Known { complete: false, .. }) if has_time_split(day) => Some(
             "not aggregated: some of the indices split by time are closed; asked again on a later run while they are open".into()),
         _ => None,
     }
+}
+
+/// Say on a past day that is not searched this run why it is not final (`not_searched_why`), and
+/// how many of its indices are closed when that is why. `true` when the day changed.
+pub fn note_not_searched(day: &mut Day, group: Option<&DayGroup>, split: &Split, today: NaiveDate) -> bool {
+    let Some(e) = not_searched_why(day, group, split, today) else { return false };
+    let closed = group.filter(|g| g.open == 0 && day.gone_before_final == 0).map_or(day.closed_indices, |g| g.indices);
+    let changed = day.error.as_deref() != Some(e.as_str()) || day.closed_indices != closed;
+    day.error = Some(e);
+    day.closed_indices = closed;
+    changed
 }
 
 /// What a search answer that is not whole says: shards that failed, or a time-out. Its
@@ -920,11 +1071,33 @@ fn bucket_key(b: &Value) -> Option<String> {
 }
 
 /// Write one search answer into its day. `today` decides `final`: a day before today's
-/// UTC date is done, and is never asked again — unless the time-split part of it was not
-/// measured (`group.split_missing`), or some of its indices were closed (`closed_note`).
-/// Callers pass `schedule::final_today` as `today`. Returns what went wrong with the answer:
-/// closed indices are said on the day, and are no fault of the run.
+/// UTC date is done, and is never asked again — only when the answer is whole and covers every
+/// index of the day: not when shards failed or it timed out (`partial_answer`), the time-split
+/// part was not measured (`group.split_missing`), some of its indices were closed
+/// (`closed_note`) or red, or some went before (`Day::final_blocked`, the one rule).
+/// Callers pass `schedule::final_today` as `today`. Returns what went wrong with the answer
+/// itself — failed shards, a time-out, the time split not counted: a failed run. Closed and red
+/// indices are the day's, said on it, and no fault of the run: it is read again by the next one.
+///
+/// A final day searched again (an index dated on it appeared after its final read,
+/// `needs_search`) is read into a copy, kept only when that copy is final: a final day's figures
+/// are never replaced by a read that is not whole.
 pub fn apply_search(day: &mut Day, res: &Value, rows: &[RowResolution], group: &DayGroup, today: NaiveDate, now_ms: i64) -> Option<String> {
+    if day.is_final {
+        // An index the final read had is gone or unreadable now: no read now is the whole day,
+        // whoever asks (the backfill reaches here without `needs_search`).
+        if day.gone_indices > 0 || Diff::of(day, Some(group)).gone > 0 {
+            return None;
+        }
+        let mut copy = day.clone();
+        copy.is_final = false;
+        take_listing(&mut copy, Some(group), now_ms);
+        let e = apply_search(&mut copy, res, rows, group, today, now_ms);
+        if copy.is_final {
+            *day = copy;
+        }
+        return e;
+    }
     let (ev_on, sub_on) = (resolved(rows, "eventSize").is_some(), resolved(rows, "subSize").is_some());
     let aggs = res.get("aggregations").cloned().unwrap_or(Value::Null);
     day.docs = total_hits(res);
@@ -970,7 +1143,7 @@ pub fn apply_search(day: &mut Day, res: &Value, rows: &[RowResolution], group: &
             !only_split || group.sources.contains_key(name) || per.get(name).is_some_and(|e| e.3 > 0) || !complete
         });
     }
-    day.indices = group.indices + day.unmeasured_size_indices;
+    day.indices = group.indices + day.gone_before_final + day.unmeasured_size_indices;
     for (name, s) in day.sources.iter_mut() {
         let dated = group.sources.get(name);
         if counted {
@@ -1051,9 +1224,25 @@ pub fn apply_search(day: &mut Day, res: &Value, rows: &[RowResolution], group: &
     let partial = partial_answer(res).or_else(|| group.split_missing.as_ref()
         .map(|why| format!("the indices split by time were not counted: {why}; asked again on the next run")));
     day.closed_indices = group.indices.saturating_sub(group.open);
+    // Indices this listing found red (open, a primary with no copy): the answer may lack them
+    // whether or not it says so.
+    let red = group.unreadable.saturating_sub(day.closed_indices);
+    day.unreadable_indices = day.unreadable_indices.max(group.unreadable);
+    let red = (red > 0).then(|| format!("{red} of its {} indices red (a primary shard with no copy): their documents may be \
+                                          in no figure; asked again on the next run", group.indices));
+    let split_red = (group.split_red > 0).then(|| {
+        let r = super::Reach { split_red: group.split_red, ..super::Reach::default() };
+        format!("{}; asked again on the next run", r.short_of().map(|(_, w)| w).unwrap_or_default())
+    });
+    let split_closed = (!group.split_closed.is_empty()).then(|| super::split_closed_note(&group.split_closed));
+    let blocked = day.final_blocked();
+    day.is_final = partial.is_none() && split_red.is_none() && split_closed.is_none() && blocked.is_none() && day.live
+        && parse_day(&day.day).is_some_and(|d| is_closed(d, today));
+    // Only this rule makes a day final, and it asks for every index: said on the day, so a final
+    // day an older version made is told apart (`Day::read_by_older`).
+    day.read_whole = day.is_final;
     let closed = (day.closed_indices > 0).then(|| closed_note(day.closed_indices, group.indices));
-    day.is_final = partial.is_none() && closed.is_none() && parse_day(&day.day).is_some_and(|d| is_closed(d, today));
-    day.error = partial.clone().or(closed);
+    day.error = partial.clone().or(closed).or(red).or(split_red).or(split_closed).or(blocked);
     partial
 }
 
@@ -1170,17 +1359,29 @@ mod tests {
             { "index": "logstash-win-dc-2026.10.20", "status": "close", "pri.store.size": null, "store.size": null }]), &legacy());
         apply_totals(&mut days, "2026-10", &shut, &Split::None, 10);
         assert_eq!((days["2026-10-20"].sizes(), days["2026-10-20"].gone_indices), ((Some(1500), Some(3000)), 1));
-        // A record of before 0.3.89 summed a closed index as 0 bytes: it is not the whole day's.
+        // A final day made final by a version before 0.3.105 (no `read_whole`): whatever is closed
+        // or deleted since, it stays final with the figures it has — never read again in their
+        // place, never dropped to not final — and says that whether every index was read is not
+        // recorded. Its listing's `sized_whole` changes nothing: it is the listing's, not the read's.
         let mut old = days.clone();
         let x = old.get_mut("2026-10-20").unwrap();
-        (x.sized_whole, x.gone_indices, x.pri_bytes, x.total_bytes) = (false, 0, Some(0), Some(0));
-        assert_eq!(x.sizes(), (None, None), "an index takes some bytes: 0 was never measured");
-        x.pri_bytes = Some(1000);
-        apply_totals(&mut old, "2026-10", &shut, &Split::None, 10);
-        assert_eq!((old["2026-10-20"].sizes(), old["2026-10-20"].unreadable_indices), ((None, None), 1), "closed means not measured");
-        apply_totals(&mut old, "2026-10", &fewer, &Split::None, 11);
-        let x = &old["2026-10-20"];
-        assert_eq!((x.sizes(), x.indices, x.sized_whole), ((None, None), 2, false), "deleted before its size was ever read: the other index is not the day");
+        (x.read_whole, x.gone_indices, x.index_names) = (false, 0, BTreeSet::new());
+        assert!(x.sized_whole && x.read_by_older());
+        let before = x.clone();
+        for (listing, at) in [(&shut, 10), (&fewer, 11), (&l, 12)] {
+            apply_totals(&mut old, "2026-10", listing, &Split::None, late("2026-10-20") + at);
+            let x = &old["2026-10-20"];
+            assert!(x.is_final && x.read_by_older(), "{x:?}");
+            assert_eq!((x.docs, x.pri_bytes, x.total_bytes, x.totals_at, x.unreadable_indices), (before.docs, before.pri_bytes, before.total_bytes, before.totals_at, 0),
+                       "never overwritten");
+            assert!(!needs_search(x, listing.days.get(&d("2026-10-20")), false), "never read again");
+            assert!(!x.clone().settle(), "and read as final");
+            assert!(super::super::derive::day_notes(x).contains(&super::super::READ_BY_OLDER.to_string()), "{:?}", super::super::derive::day_notes(x));
+        }
+        // Even one an older version summed as 0 bytes (its indices closed then): kept, and said.
+        let x = old.get_mut("2026-10-20").unwrap();
+        (x.pri_bytes, x.total_bytes) = (Some(0), Some(0));
+        assert!(!x.settle() && x.is_final && x.read_by_older());
         // All there again: read again.
         apply_totals(&mut days, "2026-10", &l, &Split::None, 11);
         assert_eq!((days["2026-10-20"].gone_indices, days["2026-10-20"].totals_at), (0, 11));
@@ -1355,7 +1556,7 @@ mod tests {
         let closed = DayGroup { indices: 1, open: 0, ..DayGroup::default() };
         let waiting = Day { day: "2026-10-21".into(), live: true, ..Day::default() };
         assert!(!needs_search(&waiting, Some(&closed), false));
-        assert!(not_searched_why(&waiting, Some(&closed), &Split::None, today).unwrap().contains("1 of its indices is closed"));
+        assert!(not_searched_why(&waiting, Some(&closed), &Split::None, today).unwrap().contains("1 of its 1 indices closed"));
         assert!(needs_search(&waiting, Some(&DayGroup { indices: 1, open: 1, ..DayGroup::default() }), false));
         assert_eq!(not_searched_why(&waiting, Some(&closed), &Split::None, d("2026-10-21")), None, "today is not past");
         assert_eq!(not_searched_why(&day, Some(&closed), &Split::None, today), None, "a final day needs no reason");
@@ -1366,7 +1567,7 @@ mod tests {
         days.insert("2026-10-23".to_string(), Day { day: "2026-10-23".into(), live: true, totals_at: 1, ..Day::default() });
         apply_totals(&mut days, "2026-10", &Listing::default(), &Split::None, 5);
         assert!(days["2026-10-22"].error.as_deref().unwrap().contains("last ones measured"));
-        assert!(days["2026-10-23"].error.as_deref().unwrap().contains("only the sizes"));
+        assert!(days["2026-10-23"].error.as_deref().unwrap().contains("only its sizes"));
     }
 
     #[test]
@@ -1381,6 +1582,298 @@ mod tests {
         assert_eq!(day.sub_bytes, None);
         assert_eq!(day.sources["linux"].docs, Some(0));
         assert_eq!(day.sources["linux"].event_bytes, None);
+    }
+
+    /* ------------------------- final means complete (0.3.105) ------------------------- */
+
+    fn late(day: &str) -> i64 {
+        super::super::schedule::final_from(d(day)) + 1
+    }
+
+    fn whole(docs: u64) -> Value {
+        json!({ "_shards": { "total": 2, "successful": 2, "skipped": 0, "failed": 0 }, "hits": { "total": { "value": docs } }, "aggregations": {} })
+    }
+
+    /// A red index — a primary shard with no copy — may still give `_cat` a size (the shards that
+    /// are there) and leave the search's `_shards.failed` at 0. The listing's `health` says it:
+    /// the day is not final, says so, and is asked again on every run until it is green.
+    #[test]
+    fn a_red_index_keeps_its_day_from_being_final_whatever_the_answer_says() {
+        let cat = |health: &str| json!([
+            { "index": "logstash-linux-2026.10.20", "status": "open", "health": "green", "pri.store.size": "1000", "store.size": "2000" },
+            { "index": "logstash-win-2026.10.20", "status": "open", "health": health, "pri.store.size": "300", "store.size": "300" }]);
+        let red = read_cat(&cat("red"), &legacy());
+        let g = &red.days[&d("2026-10-20")];
+        assert_eq!((g.indices, g.open, g.unreadable, g.pri_bytes), (2, 2, 1, 1000), "a red index's size is that of the shards that are left: not the index's");
+        let mut days = BTreeMap::new();
+        apply_totals(&mut days, "2026-10", &red, &Split::None, 1);
+        let day = days.get_mut("2026-10-20").unwrap();
+        assert_eq!(day.sizes(), (None, None));
+        let at = late("2026-10-20");
+        assert_eq!(apply_search(day, &whole(9), &[], g, d("2026-10-29"), at), None,
+                   "a red index is the day's, not a failed run: no retry of its own, the prune goes on");
+        assert!(!day.is_final, "not every shard of the day was read");
+        assert!(day.error.as_deref().unwrap().starts_with("1 of its 2 indices red"), "{:?}", day.error);
+        assert!(needs_search(day, Some(g), false), "asked again on the next run");
+        // Green again: read whole, final.
+        let green = read_cat(&cat("green"), &legacy());
+        apply_totals(&mut days, "2026-10", &green, &Split::None, at + 1);
+        let day = days.get_mut("2026-10-20").unwrap();
+        apply_search(day, &whole(12), &[], &green.days[&d("2026-10-20")], d("2026-10-29"), at + 2);
+        assert!(day.is_final && day.error.is_none(), "{day:?}");
+        assert_eq!((day.docs, day.sizes()), (Some(12), (Some(1300), Some(2300))));
+    }
+
+    /// Closed indices: never final, the count said, and the fix (open it) said with it — on a
+    /// day searched for its open indices, and on one whose indices are all closed.
+    #[test]
+    fn a_closed_index_says_how_to_have_its_day_measured() {
+        let some = DayGroup { indices: 2, open: 1, unreadable: 1, ..DayGroup::default() };
+        let mut day = Day { day: "2026-10-20".into(), live: true, indices: 2, unreadable_indices: 1, ..Day::default() };
+        apply_search(&mut day, &whole(5), &[], &some, d("2026-10-29"), late("2026-10-20"));
+        assert!(!day.is_final);
+        assert!(day.error.as_deref().unwrap().contains("open the index to have the day measured"), "{:?}", day.error);
+        let all = DayGroup { indices: 2, open: 0, unreadable: 2, ..DayGroup::default() };
+        let mut shut = Day { day: "2026-10-21".into(), live: true, indices: 2, unreadable_indices: 2, totals_at: 1, ..Day::default() };
+        assert!(!needs_search(&shut, Some(&all), false));
+        assert!(note_not_searched(&mut shut, Some(&all), &Split::None, d("2026-10-29")));
+        assert_eq!(shut.closed_indices, 2, "how many, for the status");
+        assert!(shut.error.as_deref().unwrap().starts_with("not aggregated: 2 of its 2 indices closed"), "{:?}", shut.error);
+        assert!(shut.error.as_deref().unwrap().contains("open the index"), "{:?}", shut.error);
+        assert!(!note_not_searched(&mut shut, Some(&all), &Split::None, d("2026-10-29")), "said once");
+    }
+
+    /// Documents without event_logsize are what the data holds: the sum over the others is exact,
+    /// the day is final, and the note says it plainly — never "incomplete", never estimated.
+    #[test]
+    fn documents_without_event_size_leave_the_day_final_and_are_counted() {
+        let mut rows = resolve_rows(&fc(), &VolumeSettings::default());
+        rows.iter_mut().find(|r| r.key == "eventSize").unwrap().resolved = Some("event_logsize".into());
+        let g = DayGroup { indices: 1, open: 1, index_source: [("i".to_string(), "linux".to_string())].into(), ..DayGroup::default() };
+        let mut day = Day { day: "2026-10-20".into(), live: true, indices: 1, sized_whole: true, pri_bytes: Some(10), total_bytes: Some(20), ..Day::default() };
+        let res = json!({ "_shards": { "total": 1, "successful": 1, "failed": 0 }, "hits": { "total": { "value": 10 } }, "aggregations": {
+            "ev": { "value": 700.0 }, "ev_n": { "value": 7 }, "by_index": { "buckets": [{ "key": "i", "doc_count": 10, "ev": { "value": 700.0 }, "ev_n": { "value": 7 } }] } } });
+        apply_search(&mut day, &res, &rows, &g, d("2026-10-29"), late("2026-10-20"));
+        assert!(day.is_final && day.error.is_none(), "{day:?}");
+        assert_eq!((day.event_bytes, day.event_missing_docs), (Some(700), Some(3)), "the sum of the seven that carry it, exactly");
+        assert_eq!(day.final_blocked(), None);
+        let notes = super::super::derive::day_notes(&day);
+        assert_eq!(notes, vec!["3 of 10 documents have no event_logsize: the sum is over the ones that carry it".to_string()]);
+    }
+
+    /// Indices deleted before the final read (retention): the day keeps what was measured while
+    /// they were all there, is never searched again — a read now would count only what is left —
+    /// and is never final. All of them gone: `live: false`, the same words.
+    #[test]
+    fn indices_deleted_before_the_final_read_keep_the_day_not_final_for_good() {
+        let both = read_cat(&json!([
+            { "index": "logstash-linux-2026.10.20", "status": "open", "pri.store.size": "1000", "store.size": "2000" },
+            { "index": "logstash-win-2026.10.20", "status": "open", "pri.store.size": "500", "store.size": "1000" }]), &legacy());
+        let mut days = BTreeMap::new();
+        apply_totals(&mut days, "2026-10", &both, &Split::None, 1);
+        // Read the day after: not final yet (less than 24 h after it ended).
+        let early = super::super::schedule::final_from(d("2026-10-20")) - 3_600_000;
+        apply_search(days.get_mut("2026-10-20").unwrap(), &whole(30), &[], &both.days[&d("2026-10-20")], d("2026-10-20"), early);
+        assert!(!days["2026-10-20"].is_final);
+        // One index goes once the day is over by 24 hours, before the final read.
+        let one = read_cat(&json!([
+            { "index": "logstash-linux-2026.10.20", "status": "open", "pri.store.size": "1000", "store.size": "2000" }]), &legacy());
+        assert!(apply_totals(&mut days, "2026-10", &one, &Split::None, late("2026-10-20")));
+        let day = days.get_mut("2026-10-20").unwrap();
+        assert_eq!((day.gone_before_final, day.indices, day.docs, day.sizes()), (1, 2, Some(30), (Some(1500), Some(3000))),
+                   "the last figures, of both indices");
+        assert!(day.error.as_deref().unwrap().starts_with(super::super::DELETED_BEFORE_FINAL), "{:?}", day.error);
+        let g = &one.days[&d("2026-10-20")];
+        assert!(!needs_search(day, Some(g), false), "not read again: what is left is not the day");
+        assert_eq!(super::super::backfill::classify(Some(day), Some(g), false), super::super::backfill::Kind::Gone);
+        // Even a whole answer cannot make it final.
+        apply_search(day, &whole(10), &[], g, d("2026-10-29"), late("2026-10-20"));
+        assert!(!day.is_final && day.error.as_deref().unwrap().starts_with(super::super::DELETED_BEFORE_FINAL));
+        // Another index for the day later (not the one that went): still not final, the count stays.
+        let other = read_cat(&json!([
+            { "index": "logstash-linux-2026.10.20", "status": "open", "pri.store.size": "1000", "store.size": "2000" },
+            { "index": "logstash-mac-2026.10.20", "status": "open", "pri.store.size": "50", "store.size": "100" }]), &legacy());
+        apply_totals(&mut days, "2026-10", &other, &Split::None, late("2026-10-20") + 3);
+        assert_eq!((days["2026-10-20"].is_final, days["2026-10-20"].gone_before_final), (false, 1));
+        // Every index it recorded listed again (a short listing before, not a deletion): cleared,
+        // the day is read as any day (tests/volume.rs has the run).
+        let mut again = days.clone();
+        apply_totals(&mut again, "2026-10", &both, &Split::None, late("2026-10-20") + 3);
+        assert_eq!(again["2026-10-20"].gone_before_final, 0);
+        assert!(needs_search(&again["2026-10-20"], both.days.get(&d("2026-10-20")), false));
+        // All gone.
+        apply_totals(&mut days, "2026-10", &Listing::default(), &Split::None, late("2026-10-20") + 4);
+        let day = &days["2026-10-20"];
+        assert!(!day.live && !day.is_final);
+        assert!(day.error.as_deref().unwrap().starts_with(super::super::DELETED_BEFORE_FINAL), "{:?}", day.error);
+    }
+
+    /// A final day that lists an index its final read did not have (created late, restored) stays
+    /// final with the figures of its final read, says the new index is in no figure, and is read
+    /// again — into a copy kept only when that read is whole. A read that is not whole (failed
+    /// shards, an index closed or red) never replaces its figures.
+    #[test]
+    fn a_new_index_on_a_final_day_is_read_again_and_only_a_whole_read_replaces_it() {
+        let one = read_cat(&json!([
+            { "index": "logstash-linux-2026.10.20", "status": "open", "pri.store.size": "1000", "store.size": "2000" }]), &legacy());
+        let mut days = BTreeMap::new();
+        apply_totals(&mut days, "2026-10", &one, &Split::None, 1);
+        apply_search(days.get_mut("2026-10-20").unwrap(), &whole(30), &[], &one.days[&d("2026-10-20")], d("2026-10-29"), late("2026-10-20"));
+        assert!(days["2026-10-20"].is_final);
+        let final_read = days["2026-10-20"].clone();
+        let two = |health: &str, status: &str| read_cat(&json!([
+            { "index": "logstash-linux-2026.10.20", "status": "open", "health": health, "pri.store.size": "1000", "store.size": "2000" },
+            { "index": "logstash-late-2026.10.20", "status": status, "pri.store.size": "50", "store.size": "100" }]), &legacy());
+        let at = late("2026-10-20") + 10;
+        // One of them closed or red now: not read (the read would not be whole), kept as it was.
+        for l in [two("green", "close"), two("red", "open")] {
+            apply_totals(&mut days, "2026-10", &l, &Split::None, at);
+            let day = &days["2026-10-20"];
+            assert!(day.is_final && day.appeared_after_final == 1 && day.docs == Some(30), "{day:?}");
+            assert!(!needs_search(day, l.days.get(&d("2026-10-20")), false));
+        }
+        let open = two("green", "open");
+        let g = &open.days[&d("2026-10-20")];
+        apply_totals(&mut days, "2026-10", &open, &Split::None, at + 1);
+        let day = days.get_mut("2026-10-20").unwrap();
+        assert!(day.is_final && day.docs == Some(30) && day.sizes() == final_read.sizes(), "the figures of its final read: {day:?}");
+        assert!(super::super::derive::day_notes(day).iter().any(|n| n.starts_with("1 index dated on the day appeared after its final read")));
+        assert!(needs_search(day, Some(g), false), "read again");
+        // A read with failed shards: the final figures stay, and it is a failed run.
+        let cut = json!({ "_shards": { "total": 2, "successful": 1, "failed": 1 }, "hits": { "total": { "value": 3 } } });
+        assert!(apply_search(day, &cut, &[], g, d("2026-10-29"), at + 2).is_some());
+        assert_eq!((day.is_final, day.docs, day.appeared_after_final), (true, Some(30), 1), "never replaced by a read that is not whole");
+        // A whole read: it is the day now, final.
+        assert_eq!(apply_search(day, &whole(35), &[], g, d("2026-10-29"), at + 3), None);
+        assert_eq!((day.is_final, day.docs, day.appeared_after_final, day.indices, day.sizes()), (true, Some(35), 0, 2, (Some(1050), Some(2100))));
+        assert!(!needs_search(day, Some(g), false));
+    }
+
+    /// Indices deleted while the day is not yet over by 24 hours (today, yesterday): the ones left
+    /// are the day, read on as any day's; the day says how many went and when, and is not frozen.
+    #[test]
+    fn indices_deleted_before_the_day_is_over_by_24_hours_leave_the_rest_read_on() {
+        let both = read_cat(&json!([
+            { "index": "logstash-linux-2026.10.20", "status": "open", "pri.store.size": "1000", "store.size": "2000" },
+            { "index": "logstash-win-2026.10.20", "status": "open", "pri.store.size": "500", "store.size": "1000" }]), &legacy());
+        let one = read_cat(&json!([
+            { "index": "logstash-linux-2026.10.20", "status": "open", "pri.store.size": "1000", "store.size": "2000" }]), &legacy());
+        let mut days = BTreeMap::new();
+        let early = super::super::schedule::final_from(d("2026-10-20")) - 3_600_000;
+        apply_totals(&mut days, "2026-10", &both, &Split::None, early - 10);
+        apply_search(days.get_mut("2026-10-20").unwrap(), &whole(30), &[], &both.days[&d("2026-10-20")], d("2026-10-20"), early - 9);
+        apply_totals(&mut days, "2026-10", &one, &Split::None, early);
+        let day = days.get_mut("2026-10-20").unwrap();
+        let g = &one.days[&d("2026-10-20")];
+        assert_eq!((day.gone_before_final, day.deleted_indices, day.deleted_at, day.indices, day.sizes()), (0, 1, Some(early), 1, (Some(1000), Some(2000))));
+        assert!(needs_search(day, Some(g), false), "read on");
+        assert!(super::super::derive::day_notes(day).iter().any(|n| n.starts_with("1 index of this day was deleted (")), "said");
+        // Its final read, of what is left: final, and the deletion still said.
+        apply_search(day, &whole(10), &[], g, d("2026-10-29"), late("2026-10-20"));
+        assert!(day.is_final && day.docs == Some(10) && day.deleted_indices == 1, "{day:?}");
+    }
+
+    /// What went and what appeared is told by identity, never by the day's count, where one
+    /// deleted and one appearing cancel out. (a) A final day of 2 with 1 deleted and 1 new is not
+    /// read again — a read now would lack the deleted one — and keeps its final read whole, sizes,
+    /// sources and all. (b) A final day of 3 with 1 deleted and 2 new: the same, never replaced by
+    /// a copy without the deleted one, whoever asks (the backfill reaches `apply_search` without
+    /// `needs_search`). (c) A day not final, past its final time, with 1 deleted and 1 new: deleted
+    /// before its final read, never final.
+    #[test]
+    fn a_deleted_index_and_a_new_one_do_not_cancel_out() {
+        let cat = |names: &[&str]| read_cat(&Value::Array(names.iter().map(|n| json!({ "index": format!("logstash-{n}-2026.10.20"), "status": "open",
+            "health": "green", "pri.store.size": "100", "store.size": "200" })).collect()), &legacy());
+        let day_of = |names: &[&str]| {
+            let l = cat(names);
+            let mut days = BTreeMap::new();
+            apply_totals(&mut days, "2026-10", &l, &Split::None, 1);
+            apply_search(days.get_mut("2026-10-20").unwrap(), &whole(30), &[], &l.days[&d("2026-10-20")], d("2026-10-29"), late("2026-10-20"));
+            assert!(days["2026-10-20"].is_final && days["2026-10-20"].read_whole);
+            days
+        };
+        let at = late("2026-10-20") + 10;
+        for (before, now, gone, appeared) in [(&["a", "b"][..], &["a", "c"][..], 1, 1), (&["a", "b", "x"][..], &["a", "x", "c", "e"][..], 1, 2)] {
+            let mut days = day_of(before);
+            let kept = days["2026-10-20"].clone();
+            let l = cat(now);
+            let g = &l.days[&d("2026-10-20")];
+            apply_totals(&mut days, "2026-10", &l, &Split::None, at);
+            let day = days.get_mut("2026-10-20").unwrap();
+            assert_eq!((day.gone_indices, day.appeared_after_final), (gone, appeared), "{before:?} → {now:?}");
+            assert_eq!((day.is_final, day.docs, day.indices, day.sizes(), &day.sources, &day.index_names),
+                       (true, Some(30), kept.indices, kept.sizes(), &kept.sources, &kept.index_names), "the final read, as it was");
+            assert!(!needs_search(day, Some(g), false), "not read again: {before:?} → {now:?}");
+            assert_eq!(super::super::backfill::classify(Some(day), Some(g), false), super::super::backfill::Kind::Done);
+            // Asked anyway: refused, nothing replaced.
+            assert_eq!(apply_search(day, &whole(99), &[], g, d("2026-10-29"), at + 1), None);
+            assert_eq!((day.is_final, day.docs, day.gone_indices), (true, Some(30), gone));
+            // A final day the backfill would read (its documents not measured): refused all the same.
+            day.docs = None;
+            assert_eq!(super::super::backfill::classify(Some(day), Some(g), false), super::super::backfill::Kind::Gone);
+            apply_search(day, &whole(99), &[], g, d("2026-10-29"), at + 2);
+            assert_eq!((day.is_final, day.docs, day.indices), (true, None, kept.indices), "never a copy without the deleted one");
+        }
+        // (c) Not final, read early; past its final time one index deleted and one new.
+        let both = cat(&["a", "b"]);
+        let mut days = BTreeMap::new();
+        apply_totals(&mut days, "2026-10", &both, &Split::None, 1);
+        let early = super::super::schedule::final_from(d("2026-10-20")) - 3_600_000;
+        apply_search(days.get_mut("2026-10-20").unwrap(), &whole(30), &[], &both.days[&d("2026-10-20")], d("2026-10-20"), early);
+        let swapped = cat(&["a", "c"]);
+        apply_totals(&mut days, "2026-10", &swapped, &Split::None, late("2026-10-20"));
+        let day = days.get_mut("2026-10-20").unwrap();
+        assert_eq!((day.is_final, day.gone_before_final, day.docs), (false, 1, Some(30)), "{day:?}");
+        let g = &swapped.days[&d("2026-10-20")];
+        assert!(!needs_search(day, Some(g), false));
+        apply_search(day, &whole(20), &[], g, d("2026-10-29"), late("2026-10-20") + 1);
+        assert!(!day.is_final, "never final");
+        // The same before its final time: the deleted one is said, the new one read on.
+        let mut days = BTreeMap::new();
+        apply_totals(&mut days, "2026-10", &both, &Split::None, early - 10);
+        apply_totals(&mut days, "2026-10", &swapped, &Split::None, early);
+        assert_eq!((days["2026-10-20"].deleted_indices, days["2026-10-20"].indices), (1, 2));
+    }
+
+    /// A record of before 0.3.105 has no index names: compared source by source, so one deleted in
+    /// one source and one new in another still do not cancel out.
+    #[test]
+    fn a_record_without_names_is_compared_source_by_source() {
+        let l = read_cat(&json!([
+            { "index": "logstash-linux-2026.10.20", "status": "open", "pri.store.size": "100", "store.size": "200" },
+            { "index": "logstash-win-2026.10.20", "status": "open", "pri.store.size": "100", "store.size": "200" }]), &legacy());
+        let mut day = Day { day: "2026-10-20".into(), live: true, is_final: true, read_whole: true, indices: 2, totals_at: 1, docs: Some(5), ..Day::default() };
+        for s in ["linux", "mac"] {
+            day.sources.insert(s.into(), SourceTotals { indices: 1, ..SourceTotals::default() });
+        }
+        assert_eq!(Diff::of(&day, l.days.get(&d("2026-10-20"))), Diff { gone: 1, missing: 1, appeared: 1 });
+        // Sources that do not add up to the day: by count, never less.
+        day.sources.clear();
+        assert_eq!(Diff::of(&day, l.days.get(&d("2026-10-20"))), Diff::default());
+    }
+
+    /// A final day an index appeared on is not read again while an index split by time is red, or
+    /// the split is not counted: that read could never be kept.
+    #[test]
+    fn a_final_day_is_not_read_again_for_nothing() {
+        let day = Day { day: "2026-10-20".into(), live: true, is_final: true, read_whole: true, indices: 1, appeared_after_final: 1, ..Day::default() };
+        let g = DayGroup { indices: 2, open: 2, ..DayGroup::default() };
+        assert!(needs_search(&day, Some(&g), false));
+        assert!(!needs_search(&day, Some(&DayGroup { split_red: 1, ..g.clone() }), false));
+        assert!(!needs_search(&day, Some(&DayGroup { split_missing: Some("x".into()), ..g.clone() }), false));
+    }
+
+    /// A run cut short never leaves a day final: an answer the cluster cut at its time-out, or
+    /// with failed shards, is kept and asked again.
+    #[test]
+    fn a_read_cut_short_is_never_final() {
+        let g = DayGroup { indices: 1, open: 1, ..DayGroup::default() };
+        for res in [json!({ "timed_out": true, "_shards": { "total": 1, "successful": 1, "failed": 0 }, "hits": { "total": { "value": 3 } } }),
+                    json!({ "_shards": { "total": 2, "successful": 1, "failed": 1 }, "hits": { "total": { "value": 3 } } })] {
+            let mut day = Day { day: "2026-10-20".into(), live: true, indices: 1, ..Day::default() };
+            assert!(apply_search(&mut day, &res, &[], &g, d("2026-10-29"), late("2026-10-20")).is_some());
+            assert!(!day.is_final && needs_search(&day, Some(&g), false), "{res}");
+        }
     }
 }
 
@@ -1457,7 +1950,7 @@ mod pattern_tests {
         let g = &l.days[&d("2026-10-20")];
         assert_eq!((g.indices, g.pri_bytes, g.total_bytes), (2, 1500, 3000));
         assert_eq!(l.time_split.len(), 2);
-        assert_eq!(l.time_split["logstash-linux-2026.10"], SplitIndex { source: "linux-2026.10".into(), open: true });
+        assert_eq!(l.time_split["logstash-linux-2026.10"], SplitIndex { source: "linux-2026.10".into(), open: true, red: false });
         assert!(!l.time_split["logstash-app"].open);
         assert_eq!((l.split_open(), l.split_closed()), (vec!["logstash-linux-2026.10".to_string()], 1));
     }
@@ -1491,7 +1984,7 @@ mod pattern_tests {
     #[test]
     fn the_legacy_requests_are_unchanged() {
         let f = Indices { naming: Naming::Format(IndexFormat::new("logstash-*-YYYY.MM.DD").unwrap()), day_from: DayFrom::Name, time_field: "@timestamp".into() };
-        assert_eq!(cat_request("c", &f).path, "/_cat/indices/logstash-*-*?format=json&bytes=b&h=index,status,docs.count,pri.store.size,store.size");
+        assert_eq!(cat_request("c", &f).path, "/_cat/indices/logstash-*-*?format=json&bytes=b&h=index,status,health,docs.count,pri.store.size,store.size,creation.date");
         let s = VolumeSettings::default();
         assert!(!field_caps_request("c", &f, &s, false).path.contains("@timestamp"));
         let l = read_cat(&cat(), &f);
@@ -1625,7 +2118,9 @@ mod pattern_tests {
         assert_eq!((day.indices, day.unmeasured_size_indices), (3, 1));
         assert_eq!(day.pri_bytes, Some(1500), "the dated part is kept in the record");
         assert_eq!(day.sizes(), (None, None), "but it is not the day's size");
-        assert!(day.is_final && day.error.is_none());
+        // The listing has a closed index split by time (logstash-app): it may hold documents of
+        // the day, so the day is not final, and says which and what to do.
+        assert!(!day.is_final && day.error.as_deref().is_some_and(|e| e.contains("logstash-app") && e.contains("open it")), "{:?}", day.error);
         let src = &day.sources["linux-2026.10"];
         assert_eq!((src.docs, src.event_bytes, src.pri_bytes, src.unmeasured_size_indices), (Some(30), Some(3000), None, 1));
         assert_eq!(day.sources["linux"].sizes(), (Some(1000), Some(2000)));
@@ -1680,5 +2175,26 @@ mod pattern_tests {
         assert_eq!(day.sources["linux"].sizes(), (Some(1000), Some(2000)));
         let back = serde_json::to_value(&day).unwrap();
         assert_eq!((back["priBytes"].clone(), back["unmeasuredSizeIndices"].clone()), (json!(1500), json!(0)));
+    }
+
+    /// Time-split indices are read for their health too: a red one may lack documents of any day
+    /// it holds, so a day whose search covers it is not final — the day's fault, not the run's.
+    #[test]
+    fn a_red_index_split_by_time_keeps_the_day_from_being_final() {
+        let ind = pattern("logstash-*", DayFrom::Name);
+        let cat = |health: &str| json!([
+            { "index": "logstash-linux-2026.10.20", "status": "open", "health": "green", "pri.store.size": "1000", "store.size": "2000" },
+            { "index": "logstash-app", "status": "open", "health": health, "pri.store.size": "300", "store.size": "300" }]);
+        let split = Split::Known { days: [d("2026-10-20")].into_iter().collect(), complete: true };
+        for (health, fin) in [("red", false), ("green", true)] {
+            let l = read_cat(&cat(health), &ind);
+            let g = l.group_for(d("2026-10-20"), &split);
+            let mut day = Day { day: "2026-10-20".into(), live: true, ..Day::default() };
+            assert_eq!(apply_search(&mut day, &json!({ "_shards": { "total": 2, "successful": 2, "failed": 0 }, "hits": { "total": { "value": 9 } } }), &[], &g, d("2026-10-29"), super::super::schedule::final_from(d("2026-10-20")) + 1), None, "{health}: not a failed run");
+            assert_eq!(day.is_final, fin, "{health}: {day:?}");
+            if !fin {
+                assert!(day.error.as_deref().unwrap().starts_with("1 of the indices split by time red"), "{:?}", day.error);
+            }
+        }
     }
 }

@@ -83,7 +83,7 @@ async fn an_unreadable_config_file_stops_collection_until_it_is_fixed() {
 
     // The timer: nothing sent, nothing marked, the reason on the cluster.
     let before = srv.connections();
-    assert!(c.volume_tick_at(local("23:59")).await.is_empty(), "nothing runs under built-in settings");
+    assert!(c.volume_tick_at(local("03:59")).await.is_empty(), "nothing runs under built-in settings");
     assert_eq!(srv.connections(), before, "nothing reached the cluster");
     let d = c.handle(json!({ "type": "VOLUME_DAILY", "session": s, "clusterId": "prod-eu" })).await;
     assert_eq!(d["ok"], true, "the record is still shown: {d}");
@@ -124,12 +124,12 @@ async fn an_unreadable_config_file_stops_collection_until_it_is_fixed() {
     assert_eq!(settings["settings"]["forwarder"], json!(["fwdtag"]), "clusters[].volume found without an id: {settings}");
     assert_eq!(settings["overrides"], json!(["prod-eu"]));
     assert!(settings.get("configError").is_none());
-    assert_eq!(c.volume_tick_at(local("23:59")).await, vec!["prod-eu".to_string()]);
+    assert_eq!(c.volume_tick_at(local("03:59")).await, vec!["prod-eu".to_string()]);
     let d = settle(&c, &s, "prod-eu").await;
     assert_eq!(d["status"]["lastError"], Value::Null, "{d}");
     assert!(d["status"]["lastRunAt"].is_i64());
     let search = srv.hits().into_iter().find(|h| h.path.contains("/_search")).expect("a search");
     let body: Value = serde_json::from_str(&search.body).unwrap();
     assert_eq!(body["aggs"]["f_forwarder"]["terms"], json!({ "field": "fwdtag", "size": 40, "shard_size": 500 }), "{body}");
-    assert!(c.volume_tick_at(local("23:59")).await.is_empty(), "once a day");
+    assert!(c.volume_tick_at(local("03:59")).await.is_empty(), "once a day");
 }

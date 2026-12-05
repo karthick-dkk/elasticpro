@@ -13,7 +13,8 @@ const R = await import(pathToFileURL(path.join(ROOT, 'ui/js/core/log-range.js'))
 
 test('the ranges each selector offers, in order: the boards 30m to 60d, the live tabs 5m to 12h', () => {
   assert.deepEqual([...R.BOARD_RANGES], ['30m', '1h', '2h', '4h', '8h', '12h', '1d', '3d', '7d', '15d', '30d', '60d', 'custom']);
-  assert.deepEqual([...R.LIVE_RANGES], ['5m', '10m', '30m', '1h', '3h', '12h', 'custom']);
+  assert.deepEqual([...R.LIVE_RANGES], ['5m', '10m', '30m', '1h', '3h', '12h'], 'Live: up to 12h, no Custom (0.3.105)');
+  assert.ok(R.BOARD_RANGES.includes('custom') && !R.LIVE_RANGES.includes('custom'), 'Custom on the boards only');
   assert.ok(!R.BOARD_RANGES.includes('5m') && !R.BOARD_RANGES.includes('10m'), 'no 5m or 10m on the boards');
   assert.deepEqual(R.BOARD_RANGES.filter((id) => R.rangeDays(id) !== null), ['1d', '3d', '7d', '15d', '30d', '60d'], 'the More menu holds the day ranges');
   assert.equal(R.LIVE_RANGES.filter((id) => R.rangeDays(id) !== null).length, 0, 'no day range on the live tabs');
@@ -37,7 +38,9 @@ test('a range from the other set becomes the shortest of this one that covers as
   assert.deepEqual(R.normaliseRange({ id: '2h' }, L), { id: '3h' });
   assert.deepEqual(R.normaliseRange({ id: '8h' }, L), { id: '12h' });
   assert.deepEqual(R.normaliseRange({ id: '30d' }, B), { id: '30d' });
-  assert.deepEqual(R.normaliseRange({ id: 'custom', from: 1, to: 2 }, B), { id: 'custom', from: 1, to: 2 }, 'custom is in both');
+  assert.deepEqual(R.normaliseRange({ id: 'custom', from: 1, to: 2 }, B), { id: 'custom', from: 1, to: 2 }, 'custom stays on the boards');
+  assert.deepEqual(R.normaliseRange({ id: 'custom', from: 1, to: 2 }, L), { id: R.DEFAULT_RANGE }, 'a Custom kept for Live is the default, not 5m');
+  assert.deepEqual(R.normaliseRange({ id: 'custom' }, L), { id: '1h' });
   assert.deepEqual(R.normaliseRange({ id: 'bogus' }, B), { id: '1h' });
   assert.deepEqual(R.normaliseRange(null, L), { id: '1h' });
   assert.deepEqual(R.normaliseRange({ id: 'toString' }), { id: '1h' }, 'not a prototype key');

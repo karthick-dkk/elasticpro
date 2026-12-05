@@ -1,75 +1,17 @@
-//! When the daily run is due, and what "today" means.
+//! What "today" and "final" mean, and the daily run's tries.
 //!
 //! Two clocks, on purpose. A *day of data* is the date in the index name, finished when
 //! it is before today's UTC date — index names are written in UTC by every shipper this
 //! product meets, and the server's own time zone has nothing to do with them. The *run*
-//! happens at `collectAt` in the server's local time (TZ of the core process), because
-//! that is how an operator says "after the night's indices roll over, before we start".
+//! happens in the volume window in the server's local time (TZ of the core process,
+//! `jobs::windows`, docs/JOBS.md "Windows"), and a day it read too soon to be final is read
+//! again in the retry window.
 //!
 //! Everything here takes the time as an argument; only `local_now` and `local_to_ms` read
 //! the clock or the zone database, so every rule is testable without either.
 
 use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime};
 
-/// What the daily run does in a heavy-job window that leaves its own place out (docs/JOBS.md
-/// "Per-cluster switches"): `Shift::of`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Shift {
-    /// This window session has had its run.
-    NotDue,
-    /// Due, but the window is closed: it waits for the window.
-    Closed,
-    /// The window is open, but the newest UTC day closed less than the run's usual margin ago;
-    /// a later moment of this window session is far enough past UTC midnight: wait for it.
-    Hold,
-    /// Run now. `margin_ms` > 0: no moment of this window session is far enough past UTC
-    /// midnight, so the run goes now and leaves a day that ended less than `margin_ms` ago not
-    /// final — the next run makes it final.
-    Run { margin_ms: u64 },
-}
-
-const DAY_MS: i64 = 86_400_000;
-
-impl Shift {
-    /// The window session `local` falls in, named by the date it ends on: a window across midnight
-    /// (22–06) is one session from 22:00 to 06:00, the next day's date — so 22:00 and the 00:00
-    /// after it are the same session, and one run covers it.
-    pub fn session(local: NaiveDateTime, h: crate::collection::Hours) -> NaiveDate {
-        use chrono::Timelike;
-        if h.from > h.to && local.hour() >= h.from as u32 { local.date() + Duration::days(1) } else { local.date() }
-    }
-
-    /// The rule. The run's margin is how far past UTC midnight its own place (`start`, on this
-    /// local date) lies — 06:00 IST is 00:30 UTC, 30 minutes — so a shifted run never makes a day
-    /// final sooner after it ended than the run at its own place would. `to_ms` turns a local time
-    /// into unix ms (`local_to_ms`; the tests give a fixed offset). `last`: the session last run.
-    pub fn of(local: NaiveDateTime, start: NaiveTime, h: crate::collection::Hours, last: Option<NaiveDate>,
-              to_ms: &dyn Fn(NaiveDateTime) -> Option<i64>) -> (Shift, NaiveDate) {
-        let session = Shift::session(local, h);
-        if last.is_some_and(|l| l >= session) {
-            return (Shift::NotDue, session);
-        }
-        if !h.open_at(local) {
-            return (Shift::Closed, session);
-        }
-        let tod = |t: NaiveDateTime| to_ms(t).map(|ms| ms.rem_euclid(DAY_MS));
-        let margin = tod(local.date().and_time(start)).unwrap_or(0);
-        if tod(local).is_none_or(|x| x >= margin) {
-            return (Shift::Run { margin_ms: 0 }, session);
-        }
-        let mut t = local;
-        while t - local < Duration::hours(24) {
-            t += Duration::minutes(15);
-            if !h.open_at(t) {
-                break;
-            }
-            if tod(t).is_some_and(|x| x >= margin) {
-                return (Shift::Hold, session);
-            }
-        }
-        (Shift::Run { margin_ms: margin as u64 }, session)
-    }
-}
 
 /// `HH:MM`, 00:00 to 23:59. Leading zeros required: this is a setting, not free text.
 pub fn parse_hhmm(s: &str) -> Option<NaiveTime> {
@@ -139,26 +81,50 @@ pub fn oldest_kept_month(today: NaiveDate, keep_months: u32) -> NaiveDate {
     NaiveDate::from_ymd_opt(total.div_euclid(12), total.rem_euclid(12) as u32 + 1, 1).unwrap_or(today)
 }
 
-/// Whether the scheduled run is due: local time is past `collect_at` and today's run has
-/// not happened. `last` is the local date of the last scheduled run, persisted — so a
-/// restart after the run does not repeat it, and a restart after a missed one (the core
-/// was down at `collect_at`) runs it once, at the first tick.
-pub fn is_due(local_now: NaiveDateTime, collect_at: NaiveTime, last: Option<NaiveDate>) -> bool {
-    let today = local_now.date();
-    local_now.time() >= collect_at && last.is_none_or(|l| l < today)
+/// The days a scheduled run left not final (`ClusterState::not_final`) that a read at `now_ms`
+/// would make final: each ended `FINAL_AFTER_MS` ago or more. What the retry window fetches for a
+/// cluster whose run succeeded (docs/JOBS.md "Windows"): the newest day read in the volume window
+/// before it could be final — with Asia/Kolkata, the UTC day before yesterday's, final from 05:30
+/// IST — and any day the run's own search left short. Empty: the cluster is not touched.
+pub fn retry_wanted(not_final: &[String], now_ms: i64) -> Vec<NaiveDate> {
+    let mut out: Vec<NaiveDate> = not_final.iter().filter_map(|d| parse_day(d)).filter(|d| final_from(*d) <= now_ms).collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
-/// When the next scheduled run will happen, local time. Today's `collect_at` if today's
-/// has not happened yet; otherwise tomorrow's. A run that is overdue (due now) answers now.
-pub fn next_run(local_now: NaiveDateTime, collect_at: NaiveTime, last: Option<NaiveDate>) -> NaiveDateTime {
-    let today = local_now.date();
-    if last.is_some_and(|l| l >= today) {
-        return (today + Duration::days(1)).and_time(collect_at);
+/// What the retry window's run of one cluster searches (docs/JOBS.md "Windows", owner's decision
+/// 2026-12-04), and nothing else — never a backfill day:
+/// * the days the cluster's last run left not final (`ClusterState::not_final`) that are past their
+///   finality now (`retry_wanted`), and
+/// * when the volume window's run of the session did not succeed, the days that run would have
+///   searched as its own: `main_failed` is the UTC days the volume window opened and closed on (one
+///   day, or two when the window crosses UTC midnight), and the run's own days are each of them and
+///   the days before it, `backfill::RUN_OWN_DAYS` in all — UTC yesterday included.
+pub fn retry_days(not_final: &[String], now_ms: i64, main_failed: Option<(NaiveDate, NaiveDate)>) -> Vec<NaiveDate> {
+    let mut out = retry_wanted(not_final, now_ms);
+    if let Some((first, last)) = main_failed {
+        let from = first - Duration::days(super::backfill::RUN_OWN_DAYS - 1);
+        out.extend(from.iter_days().take_while(|d| *d <= last));
     }
-    if local_now.time() >= collect_at {
-        return local_now;
-    }
-    today.and_time(collect_at)
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The days a run of the record keeps in `ClusterState::not_final`: the run's own days
+/// (`backfill::RUN_OWN_DAYS`: today and the two UTC days before it) that a search has read (`aggregated_at`) and left not final,
+/// still live, and not held back by a closed index (a read cannot make those final; they wait for
+/// the index to open). A day never read — one the backfill has queued — is not among them: the
+/// retry window reads again only what a read left not final, never a backfill day.
+pub fn not_final_own(days: &[&super::Day], today: NaiveDate) -> Vec<String> {
+    let from = today - Duration::days(super::backfill::RUN_OWN_DAYS - 1);
+    let mut out: Vec<String> = days.iter()
+        .filter(|d| d.live && !d.is_final && d.closed_indices == 0 && d.aggregated_at.is_some()
+            && parse_day(&d.day).is_some_and(|x| x >= from && x <= today))
+        .map(|d| d.day.clone()).collect();
+    out.sort();
+    out
 }
 
 /* ------------------------------ within 24 hours (0.3.103) ------------------------------ */
@@ -221,15 +187,6 @@ pub fn retry_pending(t: Option<&DayTries>, day: &str, now_ms: i64) -> Option<i64
     t.filter(|t| t.day == day).and_then(|t| t.retry_at).filter(|at| *at > now_ms)
 }
 
-/// An earlier day whose run failed and whose retry has come, though the day's own place has
-/// passed (after midnight, before `collectAt`): that day, to run for now. `last`: the last day
-/// that succeeded.
-pub fn retry_due(t: Option<&DayTries>, last: Option<NaiveDate>, now_ms: i64) -> Option<NaiveDate> {
-    let t = t?;
-    let day = parse_day(&t.day)?;
-    (t.tries > 0 && last.is_none_or(|l| l < day) && t.retry_at.is_some_and(|at| at <= now_ms)).then_some(day)
-}
-
 /// What a busy cluster's due run does at `now_ms`, having waited since `busy_since`: `Some(until)`
 /// — it waits, at most until then; `None` — the wait is over, it runs anyway.
 pub fn busy_wait_until(busy_since: i64, now_ms: i64) -> Option<i64> {
@@ -287,63 +244,6 @@ pub fn local_to_ms(t: NaiveDateTime) -> Option<i64> {
 }
 
 #[cfg(test)]
-mod shift_tests {
-    use super::*;
-    use crate::collection::Hours;
-
-    /// A fixed offset, as Asia/Kolkata (+05:30) or UTC.
-    fn at_offset(minutes: i64) -> impl Fn(NaiveDateTime) -> Option<i64> {
-        move |t: NaiveDateTime| Some(t.and_utc().timestamp_millis() - minutes * 60_000)
-    }
-    fn at(d: u32, h: u32, m: u32) -> NaiveDateTime {
-        NaiveDate::from_ymd_opt(2026, 11, d).unwrap().and_hms_opt(h, m, 0).unwrap()
-    }
-    fn six() -> NaiveTime {
-        NaiveTime::from_hms_opt(6, 0, 0).unwrap()
-    }
-
-    #[test]
-    fn ist_00_06_runs_at_midnight_with_the_utc_day_long_closed() {
-        let ist = at_offset(330);
-        let w = Hours::new(0, 6).unwrap();
-        // 00:00 IST is 18:30 UTC: the newest wanted day (the UTC day before) ended 18.5 h ago,
-        // far past the 30 minutes 06:00 IST (00:30 UTC) gives: final as at the usual place.
-        assert_eq!(Shift::of(at(21, 0, 0), six(), w, None, &ist), (Shift::Run { margin_ms: 0 }, NaiveDate::from_ymd_opt(2026, 11, 21).unwrap()));
-        assert_eq!(Shift::of(at(21, 3, 0), six(), w, NaiveDate::from_ymd_opt(2026, 11, 21), &ist).0, Shift::NotDue, "once a session");
-        assert_eq!(Shift::of(at(21, 9, 0), six(), w, NaiveDate::from_ymd_opt(2026, 11, 20), &ist).0, Shift::Closed);
-        // 05:45 IST is 00:15 UTC — the UTC day ended 15 minutes ago, and the window shuts at 06:00:
-        // run, but leave that day not final (30 min margin).
-        assert_eq!(Shift::of(at(21, 5, 45), six(), w, NaiveDate::from_ymd_opt(2026, 11, 20), &ist).0, Shift::Run { margin_ms: 30 * 60_000 });
-    }
-
-    #[test]
-    fn ist_22_06_runs_once_a_session_at_22_and_never_twice_in_a_night() {
-        let ist = at_offset(330);
-        let w = Hours::new(22, 6).unwrap();
-        let (s, session) = Shift::of(at(20, 22, 0), six(), w, None, &ist);
-        assert_eq!(s, Shift::Run { margin_ms: 0 }, "22:00 IST is 16:30 UTC: yesterday's UTC day long closed");
-        assert_eq!(session, NaiveDate::from_ymd_opt(2026, 11, 21).unwrap(), "the session ends on the 21st");
-        // Marked with its session: the 00:00 that follows is the same session — no second run.
-        assert_eq!(Shift::of(at(21, 0, 0), six(), w, Some(session), &ist).0, Shift::NotDue);
-        assert_eq!(Shift::of(at(21, 12, 0), six(), w, Some(session), &ist).0, Shift::NotDue);
-        assert_eq!(Shift::of(at(21, 22, 0), six(), w, Some(session), &ist).0, Shift::Run { margin_ms: 0 }, "the next night's");
-    }
-
-    #[test]
-    fn a_window_with_no_moment_far_enough_past_utc_midnight_runs_and_leaves_the_day_not_final() {
-        // A UTC server, 00–06, collectAt 06:00: its margin is 6 h, and every moment of the window
-        // is less than 6 h past UTC midnight.
-        let utc = at_offset(0);
-        let w = Hours::new(0, 6).unwrap();
-        assert_eq!(Shift::of(at(21, 0, 0), six(), w, None, &utc).0, Shift::Run { margin_ms: 6 * 3_600_000 });
-        // A window 02–10 there: at 02:00 too soon, 06:00 is inside — wait for it.
-        let w2 = Hours::new(2, 10).unwrap();
-        assert_eq!(Shift::of(at(21, 2, 0), six(), w2, None, &utc).0, Shift::Hold);
-        assert_eq!(Shift::of(at(21, 6, 0), six(), w2, None, &utc).0, Shift::Run { margin_ms: 0 });
-    }
-}
-
-#[cfg(test)]
 mod zone_tests {
     use super::*;
     use std::path::Path;
@@ -385,34 +285,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn due_once_a_local_day_after_collect_at() {
-        let six = parse_hhmm("06:00").unwrap();
-        // Before collectAt: not due, even with no run ever.
-        assert!(!is_due(at("2026-10-29 05:59"), six, None));
-        // At and after: due, once.
-        assert!(is_due(at("2026-10-29 06:00"), six, None));
-        assert!(is_due(at("2026-10-29 06:00"), six, Some(d("2026-10-28"))));
-        // The run happened today: no repeat the same local day, restart or not.
-        assert!(!is_due(at("2026-10-29 06:01"), six, Some(d("2026-10-29"))));
-        assert!(!is_due(at("2026-10-29 23:59"), six, Some(d("2026-10-29"))));
-        // Tomorrow it is due again, not before collectAt.
-        assert!(!is_due(at("2026-10-30 05:00"), six, Some(d("2026-10-29"))));
-        assert!(is_due(at("2026-10-30 06:00"), six, Some(d("2026-10-29"))));
-    }
-
-    #[test]
-    fn a_missed_run_after_restart_runs_once() {
-        let six = parse_hhmm("06:00").unwrap();
-        // Down from 05:00 to 09:30: the first tick after the restart runs it...
-        assert!(is_due(at("2026-10-29 09:30"), six, Some(d("2026-10-28"))));
-        // ...and records today, so the next tick and the next restart do not.
-        assert!(!is_due(at("2026-10-29 09:31"), six, Some(d("2026-10-29"))));
-        // Down for days: still one run, not one per missed day.
-        assert!(is_due(at("2026-10-29 09:30"), six, Some(d("2026-10-20"))));
-        assert!(!is_due(at("2026-10-29 09:31"), six, Some(d("2026-10-29"))));
-    }
-
     /// 0.3.103: the day is done only after it succeeded; a failed try is tried again 15 min later,
     /// then hourly; a restart keeps the count (it is in `state.json`).
     #[test]
@@ -439,19 +311,6 @@ mod tests {
         assert_eq!(retry_pending(Some(&t), "2026-10-30", at_ms("2026-10-29 06:00")), None);
     }
 
-    /// A day still failing at midnight is tried at its retry time, before the next day's
-    /// `collectAt` — the measurement comes within 24 h.
-    #[test]
-    fn a_failed_day_is_retried_after_midnight() {
-        let at_ms = |s: &str| at(s).and_utc().timestamp_millis();
-        let t = DayTries { day: "2026-10-29".into(), tries: 5, retry_at: Some(at_ms("2026-10-30 01:00")), busy_since: None };
-        assert_eq!(retry_due(Some(&t), Some(d("2026-10-28")), at_ms("2026-10-30 00:59")), None);
-        assert_eq!(retry_due(Some(&t), Some(d("2026-10-28")), at_ms("2026-10-30 01:00")), Some(d("2026-10-29")));
-        assert_eq!(retry_due(Some(&t), Some(d("2026-10-29")), at_ms("2026-10-30 01:00")), None, "it succeeded since");
-        assert_eq!(retry_due(Some(&DayTries { retry_at: None, ..t.clone() }), None, at_ms("2026-10-30 01:00")), None, "nothing to retry");
-        assert_eq!(retry_due(Some(&DayTries { tries: 0, ..t }), None, at_ms("2026-10-30 01:00")), None, "never tried");
-    }
-
     /// A busy cluster's run waits at most 4 h, then goes anyway.
     #[test]
     fn a_busy_wait_is_capped_at_four_hours() {
@@ -459,15 +318,6 @@ mod tests {
         let since = at_ms("2026-10-29 06:00");
         assert_eq!(busy_wait_until(since, at_ms("2026-10-29 09:59")), Some(at_ms("2026-10-29 10:00")));
         assert_eq!(busy_wait_until(since, at_ms("2026-10-29 10:00")), None, "four hours: run anyway");
-    }
-
-    #[test]
-    fn next_run_is_today_tomorrow_or_now() {
-        let six = parse_hhmm("06:00").unwrap();
-        assert_eq!(next_run(at("2026-10-29 05:00"), six, Some(d("2026-10-28"))), at("2026-10-29 06:00"));
-        assert_eq!(next_run(at("2026-10-29 07:00"), six, Some(d("2026-10-29"))), at("2026-10-30 06:00"));
-        assert_eq!(next_run(at("2026-10-29 07:00"), six, None), at("2026-10-29 07:00"), "overdue: now");
-        assert_eq!(next_run(at("2026-12-31 07:00"), six, Some(d("2026-12-31"))), at("2027-01-01 06:00"));
     }
 
     #[test]
@@ -481,5 +331,65 @@ mod tests {
         assert_eq!(oldest_kept_month(d("2026-03-01"), 36), d("2023-04-01"));
         assert_eq!(parse_day("2026-02-30"), None);
         assert_eq!(parse_day("2026-1-01"), None);
+    }
+
+    /// The 05:30 IST finality (owner's decision 2026-12-03): index days are UTC days, final 24 h
+    /// after their UTC end. The 03:00 IST run reads the UTC day before yesterday less than 24 h after
+    /// it ended — not final — and the 08:00 IST retry reads it again, final. A UTC server's 03:00 run
+    /// is already late enough: nothing for its retry window.
+    #[test]
+    fn a_day_crosses_its_finality_at_05_30_ist() {
+        // 2026-12-03 03:00 IST is 2026-12-02 21:30 UTC.
+        let ist = |s: &str| at(s).and_utc().timestamp_millis() - 330 * 60_000;
+        let utc = |s: &str| at(s).and_utc().timestamp_millis();
+        let run = ist("2026-12-03 03:00");
+        assert_eq!(utc_day(run), d("2026-12-02"), "UTC today at 03:00 IST is the 2nd");
+        assert_eq!(final_today(run, 0), d("2026-12-01"), "days before the 1st are final; the 1st is not");
+        assert_eq!(final_from(d("2026-12-01")), ist("2026-12-03 05:30"), "the 1st is final from 05:30 IST on the 3rd");
+        let left = vec!["2026-12-01".to_string(), "2026-12-02".to_string()];
+        assert_eq!(retry_wanted(&left, ist("2026-12-03 05:29")), Vec::<NaiveDate>::new());
+        assert_eq!(retry_wanted(&left, ist("2026-12-03 08:00")), vec![d("2026-12-01")], "the retry window makes the 1st final; the 2nd waits for tomorrow");
+        assert_eq!(final_today(ist("2026-12-03 08:00"), 0), d("2026-12-02"));
+        // A UTC server: 03:00 UTC on the 3rd is 27 h after the 1st ended — final already.
+        assert_eq!(final_today(utc("2026-12-03 03:00"), 0), d("2026-12-02"));
+        let left_utc = vec!["2026-12-02".to_string(), "2026-12-03".to_string()];
+        assert_eq!(retry_wanted(&left_utc, utc("2026-12-03 08:00")), Vec::<NaiveDate>::new(), "a UTC server's retry window has nothing to make final");
+        // FINAL_AFTER_MS is not shortened.
+        assert_eq!(FINAL_AFTER_MS, 24 * 3_600_000);
+    }
+
+    /// The retry window's days (owner's decision 2026-12-04): only what is past finality now, and,
+    /// for a cluster whose 03:00 run failed, that run's own days — never anything older.
+    #[test]
+    fn the_retry_window_searches_only_its_own_days() {
+        let ist = |s: &str| at(s).and_utc().timestamp_millis() - 330 * 60_000;
+        let left = vec!["2026-12-01".to_string(), "2026-12-02".to_string()];
+        // The 03:00 IST run of the 3rd succeeded: only the 1st, final since 05:30.
+        assert_eq!(retry_days(&left, ist("2026-12-03 08:00"), None), vec![d("2026-12-01")]);
+        // It failed (03:00–05:00 IST is the 2nd in UTC): its own days, the 30th to the 2nd — no older day.
+        let main = Some((d("2026-12-02"), d("2026-12-02")));
+        assert_eq!(retry_days(&left, ist("2026-12-03 08:00"), main),
+                   vec![d("2026-11-30"), d("2026-12-01"), d("2026-12-02")]);
+        // A volume window across UTC midnight: either day's run's own days.
+        let across = Some((d("2026-12-02"), d("2026-12-03")));
+        assert_eq!(retry_days(&[], ist("2026-12-03 08:00"), across),
+                   vec![d("2026-11-30"), d("2026-12-01"), d("2026-12-02"), d("2026-12-03")]);
+        // Nothing left not final and the run went through: nothing to search.
+        assert!(retry_days(&[], ist("2026-12-03 08:00"), None).is_empty());
+    }
+
+    #[test]
+    fn a_run_keeps_its_own_days_that_are_not_final() {
+        let day = |k: &str, is_final: bool, live: bool, closed: u64| super::super::Day { day: k.into(), is_final, live, closed_indices: closed, aggregated_at: Some(1), ..Default::default() };
+        let mut days = vec![day("2026-11-28", false, true, 0), day("2026-11-29", false, true, 0), day("2026-11-30", true, true, 0),
+                            day("2026-12-01", false, true, 0), day("2026-12-02", false, true, 2), day("2026-12-03", false, false, 0)];
+        // Never read by a search (the backfill's, queued): not a day a read left not final.
+        days.push(super::super::Day { aggregated_at: None, ..day("2026-12-03", false, true, 0) });
+        let refs: Vec<&super::super::Day> = days.iter().collect();
+        assert_eq!(not_final_own(&refs, d("2026-12-03")), vec!["2026-12-01".to_string()],
+                   "older than the run's own days, final, held by a closed index, gone or never read: left out");
+        // The run's own days are `backfill::RUN_OWN_DAYS`, one definition: on the 4th, the 1st is
+        // the backfill's, not the run's.
+        assert!(not_final_own(&refs, d("2026-12-04")).is_empty());
     }
 }

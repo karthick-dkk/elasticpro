@@ -22,6 +22,29 @@ disagree, this file wins and the difference is a bug in one of them: fix it.
   *needs a policy* in amber and, where a setting would fix it, names it. A planning value not
   set in a template says `[set]` and totals leave it out and say how many they left out.
 - **Compact density**, 32 px rows, ElasticPro tokens (`ui/css/app.css`). No new colours.
+- **A mail before 09:00 can carry a day that is not final** (0.3.105). Mailed reports keep their
+  own schedule (`at`), apart from the collection windows (docs/JOBS.md "Windows"). Index days are
+  UTC days and the newest becomes final at 05:30 IST; the 03:00–05:00 volume run reads it live and
+  the 08:00–09:00 retry window makes it final. A mail sent before the retry window has run can
+  carry such a day with its figure as read so far, not final; the next mail, or the page after
+  09:00, has the final one. Send mails after 09:00 for final days only.
+- **A scheduled mail never collects** (owner's decision 2026-12-04). The schedule's own job
+  (`by: "(schedule)"`, the built-in schedules and the ones people created) asks no cluster: not
+  the emergency stop, nor heavy-job hours, nor anything else decides that — it builds from what the
+  record and the hosts day files already hold, and sends. Each cluster the record is short of says
+  "\<cluster\> not collected — a scheduled mail never asks the cluster (collections run in their
+  windows): it sends what is already held" (`report::SCHEDULED_SENDS_HELD`, one definition), and
+  the mail's *Not complete* lines and the file's About sheet name, per cluster, the days missing
+  ("N of M days not measured …: days") and not final ("N of M days not final: days"); the hosts
+  file's notes name its days not collected and not final the same way. The scheduled indices mail
+  sends the `_cat/indices` listing a volume collection last read of each cluster
+  (`<data>/volume/<cluster>/listing.json`) and says when: "\<cluster\>: indices as listed at
+  2026-12-04 03:12 (server time)"; one more than 24 h old ends the job with a warning and puts
+  a line naming its time at the top of the mail; with none held it says "no listing held: …"
+  (`report::indices::NOTHING_HELD`) for that cluster, and a listing read at another address,
+  route or index pattern than the cluster's now is not sent ("listing not sent: …",
+  `report::indices::LISTING_MOVED`). A person's **Send now**
+  and **Run now** still collect what is missing first.
 
 ## The page
 

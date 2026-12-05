@@ -68,6 +68,8 @@ let visHooked = false;
 let notice = null;
 /** All jobs: the rows whose details are open. */
 const expanded = new Set();
+/** Clusters not answering: the cluster lines opened to their skipped jobs. */
+const downOpen = new Set();
 /** A job to show in Settings (a row's "Settings"): marked, and scrolled to once. */
 let focusJob = null;
 let focusScrolled = false;
@@ -341,7 +343,7 @@ function jobsKids(now) {
   // The approved graphical view (0.3.77): Now, Health, ElasticPro health (an administrator's),
   // Runs — then the tables.
   // Slow searches now (0.3.81) sits under Now: what is running long on the clusters right now.
-  return [nowCard(now), slowCard(), healthCard(now), isAdmin() ? appHealthCard() : null, runsCard(now),
+  return [nowCard(now), unreachableCard(now), slowCard(), healthCard(now), isAdmin() ? appHealthCard() : null, runsCard(now),
     allJobsCard(now), upNextCard(now), createdCard(now)].filter(Boolean);
 }
 
@@ -494,6 +496,49 @@ function nowTiles(c, gov, g) {
   return box;
 }
 
+/**
+ * Clusters not answering (board 5, owner-approved for 0.3.105): one line per cluster the core
+ * holds unreachable now (JOBS_LIST.unreachable — confirmed: two failed health checks in a row,
+ * the last within 10 minutes; the core drops it the moment that stops being true), with since
+ * when, how long ago it last failed its check, the reason and how many jobs skipped it. ▸ opens
+ * the jobs: when each last skipped it and whether the next window (or the retry window, for the
+ * cluster's own days) makes the work up. The skips the card holds have no red line of their own
+ * under each job — the core's one rule, `run.saidOnCard` (D.troubleOf); a cluster that answers
+ * again, and a real error from before its outage, keep theirs. Nothing at all while none is down.
+ */
+function unreachableCard(now) {
+  const lines = J.unreachableLines(list);
+  if (!lines.length) return null;
+  const at = (t) => (t === null ? '—' : J.absoluteText(t, { tz: tz(), now }).text);
+  const canFix = canOpenPage('settings');
+  const kids = lines.map((u) => {
+    const open = downOpen.has(u.cluster);
+    const k = `down:${u.cluster}`;
+    const n = u.skipped.length;
+    const checked = u.checkedAt !== null ? `last check failed ${at(u.checkedAt)} (${J.relativeText(u.checkedAt, now)})` : null;
+    const head = h('div.jb-ux', { dataset: { down: u.cluster } },
+      h('button.jb-x', { type: 'button', 'aria-expanded': String(open), title: open ? 'Hide its jobs' : 'Show the jobs that skipped it',
+        onclick: () => { if (downOpen.has(u.cluster)) downOpen.delete(u.cluster); else downOpen.add(u.cluster); draw(); } }, open ? '▾' : '▸'),
+      pill('Unreachable', 'red', 'two failed health checks in a row, the last within 10 minutes'),
+      h('b.jb-ux-n', nameOfCluster(u.cluster)),
+      h('span.jb-ux-d', `unreachable since ${at(u.since)}${checked ? ` · ${checked}` : ''} · ${n ? `${n} job${n === 1 ? '' : 's'} skipped` : 'no job has come due since'}`),
+      u.reason ? h('span.muted.jb-ux-why', { title: u.reason }, J.truncate(u.reason, 90)) : null,
+      canFix ? h('a.jb-ux-fix', { href: '#', title: 'Config › Clusters: its address and jump host',
+        onclick: (e) => { e.preventDefault(); navigateTo('settings', null, { cluster: u.cluster }); } }, 'Check address or jump host ›') : null);
+    const body = open ? h('div.jb-ux-jobs', n
+      ? u.skipped.map((s) => h('div.jb-ux-job', { dataset: { skip: s.jobId } },
+        h('b', s.name), h('span.muted', s.at !== null ? at(s.at) : '—'),
+        h('span', 'skipped: no request sent'),
+        h(`span.${s.catchUp.yes === false || s.catchUp.yes === 'partly' ? 'jb-warn' : 'muted'}`, `catches up: ${s.catchUp.text}`)))
+      : h('div.muted', 'No timed job has come due since it went down.')) : null;
+    return built.same(k, h('div.jb-ux-c', { dataset: { cluster: u.cluster } }, head, body));
+  });
+  const box = built.get('down:box', 'div', () => h('div.jb-ux-list'));
+  reconcile(box, kids);
+  return keptCard(built, 'down', 'Clusters not answering',
+    `${lines.length} · their timed jobs skip them, not fail · each catches up in its next window, or the retry window for its own days, where the job can`, box);
+}
+
 /** "Just ran": the newest finished runs (J.justRan) as chips — ✓ / ⚠ / ✗, the job, when, a short note. */
 function justRanChips(now) {
   const runs = J.justRan(list, 6);
@@ -573,6 +618,20 @@ const ALL_HEADERS = [
   { label: 'Priority · requests', sort: 'priority', title: 'its priority · the requests it may use at once (what the governor gives it now, when it reports it)' },
 ];
 
+/**
+ * "2 unreachable ↑" beside a run's result: the clusters it skipped that are still down, which have
+ * their line in *Clusters not answering* above (pressing it goes there). Nothing for a cluster
+ * that answers again.
+ */
+function downMark(run) {
+  // The core's one rule (`saidOnCard`): the skips the card holds, never a cluster that answers again.
+  const ids = run && Array.isArray(run.unreachable) ? [...new Set(run.unreachable.map((u) => u && u.cluster).filter((c) => c && D.saidOnItsOwnLine(run, c)))] : [];
+  if (!ids.length) return null;
+  return h('button.jb-ux-up', { type: 'button', title: `${ids.map(nameOfCluster).join(', ')}: skipped, not failed — see Clusters not answering`,
+    onclick: () => { const el = host && host.querySelector('.jb-ux-list'); if (el && el.scrollIntoView) el.scrollIntoView({ block: 'nearest' }); } },
+  `${ids.length} unreachable ↑`);
+}
+
 /** The line under a row of All jobs: what the run processed, and the last run's trouble (a deferral amber, an error red). Null when neither. */
 function subLineOf(run, last) {
   const rec = run && run.records !== null && run.records !== undefined ? `${fmtNum(run.records)} record${run.records === 1 ? '' : 's'}` : '';
@@ -611,7 +670,7 @@ function allJobsCard(now) {
       td(`${k}:dur`, run ? D.runDuration(run, now) : '—', { num: true, cls: run ? '' : 'muted' }),
       td(`${k}:next`, r.next.at !== null ? D.exactTime(r.next.at, { tz: tz(), seconds: false }) : '—', { cls: r.next.at !== null ? 'mono' : 'muted',
         title: r.next.at !== null ? `${r.next.rel} · ${r.next.zone}` : r.next.note }),
-      td(`${k}:last`, last ? pill(res.text, res.tone, last.endedAt ? `ended ${D.exactTime(last.endedAt, { tz: tz() })}` : null) : dash(), { cls: 'jb-res' }),
+      td(`${k}:last`, last ? [pill(res.text, res.tone, last.endedAt ? `ended ${D.exactTime(last.endedAt, { tz: tz() })}` : null), downMark(last)].filter(Boolean) : dash(), { cls: 'jb-res' }),
       td(`${k}:req`, `${J.priorityText(job.priority)} · ${req.text}`, { title: req.title }),
       admin ? td(`${k}:act`, rowMenu(() => jobMenu(job.id), { title: `Actions for ${job.name}`, menuLabel: job.name }), { cls: 'jb-acts' }) : null,
     ].filter(Boolean), { cls: sub ? 'jb-has-sub' : '', data: { job: job.id, status: r.status } }));
@@ -1049,6 +1108,10 @@ async function loadSettings({ again = false } = {}) {
 
 function draftOf(res) {
   const overall = { ...(res.overall || {}) };
+  // The windows are objects: the draft gets its own copies, or typing would change the saved ones.
+  if (overall.windows && typeof overall.windows === 'object') {
+    overall.windows = Object.fromEntries(Object.entries(overall.windows).map(([k, w]) => [k, { ...w }]));
+  }
   const jobs = {};
   for (const j of res.jobs || []) jobs[j.jobId] = { enabled: !!j.enabled, auto: !!j.auto, min: (j.requests || {}).min, max: (j.requests || {}).max, priority: j.priority };
   return { overall, jobs };
@@ -1074,7 +1137,18 @@ function settingsKids() {
       h('span', 'Automatic optimisation (the adaptive governor moves each job\'s requests)'), lockNote('auto'))
     : h('div.muted.jb-auto-note', 'Automatic optimisation is switched per job below (the Auto column)',
       gov && typeof gov.auto === 'boolean' ? ` · the governor is ${gov.auto ? 'on' : 'off'} now` : '', '.');
-  const overall = h('div.jb-overall', autoField, h('div.jb-ofields', ...overallFields));
+  // The collection windows (docs/JOBS.md "Windows"): server local time, from and to.
+  const wins = d.overall.windows && typeof d.overall.windows === 'object' ? d.overall.windows : null;
+  const timeIn = (key, f) => h('input.jb-time', {
+    id: `jb-s-win-${key}-${f}`, type: 'time', step: '60', value: (wins[key] && wins[key][f]) || '',
+    'aria-label': `${f === 'from' ? 'From' : 'To'}, ${key} window`, disabled: locked.has('windows'),
+    oninput: (e) => { wins[key] = { ...(wins[key] || {}), [f]: e.target.value }; syncSave(); },
+  });
+  const windowFields = wins ? h('div.jb-ofields.jb-windows',
+    ...J.WINDOW_FIELDS.map(([key, label]) => h('label.field.jb-ofield', label,
+      h('span.jb-in', timeIn(key, 'from'), h('span.muted', '–'), timeIn(key, 'to'))))) : null;
+  const windowNote = wins ? h('div.muted.jb-auto-note', 'Server time. Outside these windows nothing collects by itself; Collect now and Run now work at any hour.') : null;
+  const overall = h('div.jb-overall', autoField, h('div.jb-ofields', ...overallFields), windowFields, windowNote);
   const changes = J.settingsChanges(sett.res, d).length;
   const acts = h('div.jb-save',
     h('button#jb-s-save.btn.sm.primary', { type: 'button', disabled: !changes || sett.saving, onclick: saveSettings }, sett.saving ? 'Saving…' : 'Save'),
@@ -1140,10 +1214,18 @@ function readOnlySettings() {
   });
   return [
     built.same('sro', h('div.banner.jb-ro-note', 'These settings are an administrator\'s. The overall limits (most jobs at once, CPU and memory thresholds, the retry policy) are read by administrators only.',
-      gov ? ` The adaptive governor: ${gov.text}${gov.auto ? `, ${gov.auto}` : ''}.` : '')),
+      gov ? ` The adaptive governor: ${gov.text}${gov.auto ? `, ${gov.auto}` : ''}.` : '',
+      roWindows(list && list.windows))),
     keptCard(built, 'sro-jobs', 'Per job', 'as JOBS_LIST reports them', keptTable(built, 'sro-jobs', ['Job', 'Automatic runs', 'Auto', 'Requests', 'Priority', 'Paused'], rows,
       { emptyText: list ? 'No jobs listed.' : 'Reading the jobs…' })),
   ];
+}
+
+/** " Collection windows (server time): …" from JOBS_LIST `windows`, or '' when it did not send them. */
+function roWindows(w) {
+  const t = w && w.text;
+  if (!t) return '';
+  return ` Collection windows (server time): daily volume ${t.volume || '?'}, hosts ${t.hosts || '?'}, retry ${t.retry || '?'}; nothing collects by itself outside them.`;
 }
 
 async function saveSettings() {

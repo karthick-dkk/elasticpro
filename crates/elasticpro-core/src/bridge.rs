@@ -6394,6 +6394,26 @@ impl Core {
                     }
                     continue;
                 }
+                // The timer's run (a slot's, or its retry of a cluster): a cluster the health check
+                // cannot reach is not tried — one skipped part, "unreachable since HH:MM", code
+                // UNREACHABLE, never a failure, and no retry of its own; the next slot reads it once
+                // it answers (docs/JOBS.md "Unreachable clusters"). A person's Fetch now still tries.
+                if paced || scope.retry {
+                    if let Some(since) = self.cluster_unreachable_since(id) {
+                        let at = crate::fleet::now_ms();
+                        if let Some(r) = run {
+                            r.unreachable(id, since);
+                        }
+                        ld_part(run, id, at, 0, Some((PartStatus::Skipped, &crate::jobs::unreachable_text(since, at))));
+                        (next, done) = (next + 1, done + 1);
+                        if let Some(r) = run {
+                            if !one_cluster {
+                                r.progress(done as u64, targets.len() as u64);
+                            }
+                        }
+                        continue;
+                    }
+                }
                 if paced {
                     // Asked before every cluster, and while it waits for its place: the run was
                     // decided up to ten minutes ago, and an admin's disarm, the emergency stop or a

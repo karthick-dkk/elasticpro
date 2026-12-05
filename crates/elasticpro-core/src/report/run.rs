@@ -15,7 +15,7 @@ use super::jobs::{FileRef, Format, Job, Kind, ReportKind, Status, Which, MAX_CON
 use super::mail::{self, Auth, MailFile, PasswordFrom, Ready};
 use super::period::{self, Period};
 use super::schedule::{self as rsched, Cadence, Clock, LastSent, ReportSchedule, Retry, ScheduleFile};
-use super::{xlsx, zip, MAX_DOWNLOAD_BYTES, SCHEDULE_BY};
+use super::{xlsx, zip, MAX_DOWNLOAD_BYTES, SCHEDULE_BY, SCHEDULED_SENDS_HELD};
 use crate::auth::{Caller, Edition, Role};
 use crate::bridge::Core;
 use crate::volume::run::CollectOpts;
@@ -309,7 +309,7 @@ impl Core {
         self.report_pump();
         tracing::info!(user = %by, jobs = ids.len(), period = %period.label, "volume report: queued");
         let q = self.reports.queue.lock();
-        let out: Vec<Value> = ids.iter().filter_map(|id| q.get(id)).map(job_view).collect();
+        let out: Vec<Value> = ids.iter().filter_map(|id| q.get(id)).map(|j| self.reports.view(j)).collect();
         let mut v = json!({ "ok": true, "jobs": out, "refused": refused });
         if !joined.is_empty() {
             v["joined"] = json!(joined.iter().map(|id| format!("report-{id}")).collect::<Vec<_>>());
@@ -329,8 +329,10 @@ impl Core {
         jobs.sort_by_key(|j| std::cmp::Reverse(j.seq));
         // `concurrency` is the setting (`overall.mostAtOnce`, which REPORT_CONCURRENCY_SET writes).
         let most = self.jobs.controls().overall.most_at_once;
-        let mut out = json!({ "ok": true, "jobs": jobs.into_iter().map(job_view).collect::<Vec<_>>(),
-                              "concurrency": most, "running": q.running(), "queued": q.queued() });
+        // `keepFileDays`: how long a file is kept, what the page says beside the list.
+        let mut out = json!({ "ok": true, "jobs": jobs.into_iter().map(|j| self.reports.view(j)).collect::<Vec<_>>(),
+                              "concurrency": most, "running": q.running(), "queued": q.queued(),
+                              "keepFileDays": super::KEEP_FILE_DAYS });
         if let Some(w) = self.worker_line() {
             out["worker"] = w;
         }
@@ -391,11 +393,16 @@ impl Core {
             return bad("forbidden", "only the person who started a report, or an administrator, may download it");
         }
         let Some(file) = &job.file else { return bad("not_found", "this job has no file (yet)") };
-        let Some(path) = self.reports.file_path(&job.id, &file.name) else { return bad("not_found", "no file") };
-        match std::fs::metadata(&path) {
-            Ok(m) if m.len() > MAX_DOWNLOAD_BYTES => return bad("too_large", "the file is too large to hand over this way"),
-            Ok(_) => {}
-            Err(_) => return bad("not_found", format!("the file was removed (files are kept {} days)", super::KEEP_FILE_DAYS)),
+        // The list's `fileKept` is this same check (Reports::file_on_server).
+        let (path, len) = match self.reports.file_on_server(&job.id, &file.name) {
+            super::FileOnServer::Kept(path, len) => (path, len),
+            super::FileOnServer::Removed => {
+                return bad("not_found", format!("the file was removed (files are kept {} days)", super::KEEP_FILE_DAYS));
+            }
+            super::FileOnServer::Unknown(why) => return bad("io_error", format!("the file cannot be read: {why}")),
+        };
+        if len > MAX_DOWNLOAD_BYTES {
+            return bad("too_large", "the file is too large to hand over this way");
         }
         match std::fs::read(&path) {
             Ok(bytes) => {
@@ -542,8 +549,10 @@ impl Core {
 
     /// Collect what the record is missing for one cluster and the period. `acc` is the
     /// job's progress so far (days done, days counted), for a job over several clusters.
-    /// `Ok((warning, searched, total))`, or how the job ends.
-    async fn report_collect(self: &Arc<Self>, job_id: &str, cluster: &str, s: &VolumeSettings, p: &Period, acc: (u64, u64))
+    /// `Ok((warning, searched, total))`, or how the job ends. `by`: who the job is by — the
+    /// schedule's own job never collects (`super::may_collect`): it builds from what the record
+    /// holds, says so, and the file and mail name the days missing or not final (`describe`).
+    async fn report_collect(self: &Arc<Self>, job_id: &str, by: &str, cluster: &str, s: &VolumeSettings, p: &Period, acc: (u64, u64))
         -> Result<(Option<String>, u64, u64), Box<JobEnd>>
     {
         let Some(store) = self.volume.store.as_ref() else { return Err(Box::new(JobEnd::failed("no data directory"))) };
@@ -554,12 +563,15 @@ impl Core {
         if self.spec_for(cluster).is_none() {
             return Ok((Some(format!("{cluster} is no longer configured: the file has what the record already held")), 0, 0));
         }
+        if !super::may_collect(by) {
+            return Ok((Some(format!("{cluster} not collected — {SCHEDULED_SENDS_HELD}")), 0, 0));
+        }
         if self.volume_stopped() {
             return Err(Box::new(JobEnd::held("the emergency stop is on: nothing was sent to the cluster and no day was collected; run the report again when the stop is over")));
         }
-        if self.volume_unreachable(cluster) {
-            return Ok((Some(format!("{cluster} is unreachable: the file has what the record already held")), 0, 0));
-        }
+        // A person's run tries every cluster they asked for, even one the poller holds down
+        // (docs/JOBS.md "Unreachable clusters"): it fails with the cluster's own error if it does
+        // not answer. Only the timers skip (and a scheduled mail asks no cluster at all, above).
         // Its heavy-job hours (Edit cluster › Collection) are a hard rule, a person's report too.
         if let Some(why) = self.collection_for(cluster).heavy_closed_why(crate::volume::schedule::local_now()) {
             return Ok((Some(format!("{cluster} not collected now — {why}: the file has what the record already held")), 0, 0));
@@ -576,7 +588,7 @@ impl Core {
             self.report_progress(job_id, acc.0 + d, acc.1 + t + 1);
         };
         let to = p.to_date().min(today);
-        let opts = CollectOpts { origin: "volume-report", period: Some((p.from_date(), to)), stop: &stop, progress: &progress, prune: false, final_margin_ms: 0 };
+        let opts = CollectOpts { origin: "volume-report", period: Some((p.from_date(), to)), stop: &stop, progress: &progress, prune: false, final_margin_ms: 0, retry_days: None, backfill_only: None };
         let got = self.volume_collect(cluster, s, &opts).await
             .map_err(|e| Box::new(if self.volume_stopped() { JobEnd::held(e) } else { JobEnd::failed(e) }))?;
         if let Some(why) = got.interrupted {
@@ -610,7 +622,7 @@ impl Core {
         // No `clusterId` in it: the cluster's override is `volume.clusters[id]` (desktop).
         let msg = job.volume.as_ref().map(|v| json!({ "volume": v }));
         let s = self.volume_resolve(raw.as_ref(), Some(&job.cluster_id), msg.as_ref()).settings;
-        let warning = match self.report_collect(&job.id, &job.cluster_id, &s, &job.period, (0, 0)).await {
+        let warning = match self.report_collect(&job.id, &job.by, &job.cluster_id, &s, &job.period, (0, 0)).await {
             Ok((w, _, _)) => w,
             Err(end) => return *end,
         };
@@ -681,7 +693,7 @@ impl Core {
         for id in &job.cluster_ids {
             let s = self.volume_resolve(raw.as_ref(), Some(id), None).settings;
             let before = warnings.len();
-            match self.report_collect(&job.id, id, &s, &job.period, (done, counted)).await {
+            match self.report_collect(&job.id, &job.by, id, &s, &job.period, (done, counted)).await {
                 Ok((w, d, t)) => {
                     done += d;
                     counted += t;
@@ -1104,14 +1116,16 @@ The files {} ({}) are larger than the {cap_mb} MB a mail may carry (UI_REPORT_MA
                                           "sections": crate::logdelay::report::SECTIONS, "pdf": "not built: no PDF writer in this build" });
         }
         if kind == ReportKind::Hosts {
-            // The collection runs at the hosts schedule's time whether or not its mail is on.
+            // The collection runs in its window whether or not the mail is on (docs/JOBS.md
+            // "Windows"); UI_REPORT_HOSTS_AT is the mail's time only (0.3.105).
             let cfg = self.hosts_config();
             let s = crate::settings::get();
             let keys = ["UI_REPORT_HOSTS_FIELDS", "UI_REPORT_CLIENT_ID_FIELD", "UI_REPORT_BRANCH_FIELD", "UI_REPORT_BRANCH_DEFAULT",
                         "UI_REPORT_HOSTS_AT", "UI_REPORT_HOSTS_KEEP_MONTHS", "UI_REPORT_HOSTS_MAX_PAGES", "UI_REPORT_MAIL_MAX_MB"];
             let locked: Vec<&str> = keys.into_iter().filter(|k| s.text(k).is_some()).collect();
             let mail_max = s.text("UI_REPORT_MAIL_MAX_MB").and_then(|v| v.parse::<u64>().ok()).unwrap_or(MAIL_MAX_MB_DEFAULT);
-            v["config"] = json!({ "collectAt": e.at, "fields": cfg.fields, "keepMonths": cfg.keep_months, "maxPages": cfg.max_pages,
+            let win = self.job_windows();
+            v["config"] = json!({ "collectWindow": format!("{} (retry {})", win.hosts.text(), win.retry.text()), "fields": cfg.fields, "keepMonths": cfg.keep_months, "maxPages": cfg.max_pages,
                                   "clientIdField": cfg.client_id_field, "branchField": cfg.branch_field, "branchDefault": cfg.branch_default,
                                   "mailMaxMb": mail_max, "managed": locked });
         }
@@ -1276,6 +1290,16 @@ The files {} ({}) are larger than the {cap_mb} MB a mail may carry (UI_REPORT_MA
         self.report_queue_mailed_for(kind, ids, p, s, by, None)
     }
 
+    /// Tests: the built-in schedule's mailed job of `kind` ("volume", "hosts", …) for these
+    /// clusters and days, by the schedule, as its tick would queue it. The job's id.
+    #[doc(hidden)]
+    pub fn report_queue_scheduled_for_tests(self: &Arc<Self>, kind: &str, ids: Vec<String>, from: &str, to: &str) -> Result<String, String> {
+        let kind = ReportKind::of_message(&json!({ "kind": kind }))?;
+        let p: Period = serde_json::from_value(json!({ "from": from, "to": to, "label": format!("{from} – {to}") })).map_err(|e| e.to_string())?;
+        let (s, _) = self.report_schedule_effective(kind);
+        self.report_queue_mailed(kind, ids, p, &s, SCHEDULE_BY).map_err(|(_, e)| e)
+    }
+
     /// `report_queue_mailed` for a created schedule (`schedule`: its id) or the built-in one
     /// (`None`). A schedule's job for a period its last job of the same schedule did not send
     /// (the period was given back) is recorded as that job's retry (docs/JOBS.md "Retry").
@@ -1329,7 +1353,7 @@ The files {} ({}) are larger than the {cap_mb} MB a mail may carry (UI_REPORT_MA
             Ok(jid) => {
                 tracing::info!(target: "audit", user = %by, job = %jid, schedule = %c.id, "report schedule: send now");
                 let q = self.reports.queue.lock();
-                json!({ "ok": true, "job": q.get(&jid).map(job_view), "runId": format!("report-{jid}") })
+                json!({ "ok": true, "job": q.get(&jid).map(|j| self.reports.view(j)), "runId": format!("report-{jid}") })
             }
             Err((k, m)) => bad(k, m),
         }
@@ -1369,7 +1393,7 @@ The files {} ({}) are larger than the {cap_mb} MB a mail may carry (UI_REPORT_MA
         self.report_pump();
         tracing::info!(target: "audit", user = %by, job = %nid, retry_of = %id, "report: retried");
         let q = self.reports.queue.lock();
-        json!({ "ok": true, "runId": format!("report-{nid}"), "retryOf": format!("report-{id}"), "job": q.get(&nid).map(job_view) })
+        json!({ "ok": true, "runId": format!("report-{nid}"), "retryOf": format!("report-{id}"), "job": q.get(&nid).map(|j| self.reports.view(j)) })
     }
 
     pub(crate) fn report_send_now(self: &Arc<Self>, kind: ReportKind, msg: &Value, caller: Option<&Caller>) -> Value {
@@ -1401,7 +1425,7 @@ The files {} ({}) are larger than the {cap_mb} MB a mail may carry (UI_REPORT_MA
         };
         tracing::info!(target: "audit", user = %by, job = %id, report = kind.as_str(), "volume report: send now");
         let q = self.reports.queue.lock();
-        json!({ "ok": true, "job": q.get(&id).map(job_view), "runId": format!("report-{id}") })
+        json!({ "ok": true, "job": q.get(&id).map(|j| self.reports.view(j)), "runId": format!("report-{id}") })
     }
 
     /* ---------------------------------------- the timer ---------------------------------------- */
@@ -1419,7 +1443,8 @@ The files {} ({}) are larger than the {cap_mb} MB a mail may carry (UI_REPORT_MA
             loop {
                 ticker.tick().await;
                 let clock = Clock::now();
-                core.hosts_tick_at(clock.local).await;
+                // From the instant: the hour a fall-back change repeats is told apart.
+                core.hosts_tick(clock.local, clock.utc.and_utc().timestamp_millis()).await;
                 core.report_tick(clock).await;
             }
         });
@@ -1430,15 +1455,21 @@ The files {} ({}) are larger than the {cap_mb} MB a mail may carry (UI_REPORT_MA
     /// The day's scheduled collection has finished for every cluster the report covers (an
     /// unreachable one is not waited for: its run is skipped until it is back). The volume
     /// report waits for the daily volume run, the hosts report for the hosts collection; the
-    /// indices report reads the cluster afresh and waits for nothing.
+    /// indices report waits for nothing: it sends the listing held, saying when it was read.
     fn report_daily_collected(&self, kind: ReportKind, s: &ReportSchedule, local: NaiveDateTime) -> bool {
         let Some(store) = &self.volume.store else { return false };
         match kind {
-            // The indices report reads the cluster afresh; the log delay report reads the built-in
-            // store as it is: neither waits for anything.
+            // The indices mail sends the listing held (never asks the cluster, docs/REPORTS.md); the
+            // log delay report reads the built-in store as it is: neither waits for anything.
             ReportKind::Indices | ReportKind::LogDelay => true,
             ReportKind::Hosts => self.hosts_collected(s, local),
             ReportKind::Volume => {
+                // Never past the close of today's volume window (docs/JOBS.md "Windows"): after it
+                // nothing collects by itself until the retry window, and the mail keeps its own
+                // schedule — a day not final yet is said so in it.
+                if self.job_windows().main_over_today(crate::jobs::windows::Job::Volume, local) {
+                    return true;
+                }
                 let today = day_key(local.date());
                 self.report_schedule_clusters(s).iter().all(|id| {
                     self.volume_unreachable(id) || (store.read_state(id).tried_on(&today)

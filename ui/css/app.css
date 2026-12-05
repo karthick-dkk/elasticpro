@@ -1859,6 +1859,9 @@ tr.vs-special td:first-child { font-style: italic; color: var(--text-secondary);
 .rj-status-t { overflow-wrap: anywhere; }
 .rj-status-t.rj-ok { color: var(--good-ink); }
 .rj-status-t.rj-bad { color: var(--critical-ink); }
+/* Done, but the core has removed the file (kept keepFileDays): said plainly, not as something to fetch. */
+.rj-status-t.rj-removed, .rj-gone { color: var(--text-muted); }
+.rj-gone { font-size: 11.5px; cursor: help; }
 .rj-bar { display: inline-block; vertical-align: middle; width: 90px; height: 6px; margin-left: 6px; background: var(--surface-3); border-radius: 3px; overflow: hidden; }
 .rj-bar i { display: block; height: 100%; background: var(--accent); border-radius: 3px; }
 .rj-subrow > td { padding-top: 0; border-top: 0; }
@@ -3248,6 +3251,20 @@ tr.jb-detail td.jb-more { white-space: normal; height: auto; background: var(--s
 .jb-kv .v { overflow-wrap: anywhere; white-space: pre-wrap; min-width: 0; }
 /* All jobs › a job opened (0.3.81, docs/JOBS.md "Run details"): its last run's summary, exceptions and log. */
 .jb-subl .jb-warn { color: var(--warning-ink); }
+/* Jobs › Clusters not answering (board 5, 0.3.105): one line per unreachable cluster, its skipped jobs under it. Wraps, never scrolls sideways. */
+.jb-ux-list { display: flex; flex-direction: column; min-width: 0; }
+.jb-ux-c { border-bottom: 1px solid var(--border); }
+.jb-ux-c:last-child { border-bottom: 0; }
+.jb-ux { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; min-height: 32px; padding: 2px 6px; min-width: 0; }
+.jb-ux-n { overflow-wrap: anywhere; }
+.jb-ux-d { font-size: 12px; color: var(--text-secondary); }
+.jb-ux-why { font-size: 12px; overflow-wrap: anywhere; min-width: 0; }
+.jb-ux-fix { margin-left: auto; font-size: 12px; white-space: nowrap; }
+.jb-ux-jobs { display: flex; flex-direction: column; padding: 0 6px 6px 30px; font-size: 12px; }
+.jb-ux-job { display: flex; flex-wrap: wrap; gap: 2px 12px; padding: 4px 0; border-top: 1px solid var(--border); min-width: 0; }
+.jb-ux-job .jb-warn { color: var(--warning-ink); }
+.jb-ux-up { border: 0; background: transparent; padding: 0 0 0 6px; font: inherit; font-size: 11.5px; color: var(--text-secondary); cursor: pointer; white-space: nowrap; }
+.jb-ux-up:hover { color: var(--text-primary); text-decoration: underline; }
 .jb-page table.tbl td.jb-res .pill { max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
 .jb-exp { display: grid; gap: 8px; padding: 6px 8px 8px 22px; font-size: 12px; min-width: 0; }
 .jb-exp > * { min-width: 0; }
@@ -3300,6 +3317,8 @@ pre.jb-q-full { margin: 0; max-height: 50vh; overflow: auto; padding: 8px; borde
 .jb-ofield { flex: 0 1 auto; }
 .jb-in { display: inline-flex; align-items: center; gap: 4px; }
 input.jb-num { width: 72px; height: 26px; box-sizing: border-box; }
+input.jb-time { width: 92px; height: 26px; box-sizing: border-box; }
+.jb-windows { margin-top: 8px; }
 .jb-auto-note { font-size: 12px; }
 .jb-save { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; }
 tr.jb-focus td { background: var(--accent-soft); }

@@ -696,7 +696,8 @@ index); and By index family (a row switches the pattern). There is no warning ba
 end is a Missing period. A day (on the map, or a period's Days) opens its panel: the live indices
 with docs, size and health, the successful snapshots that hold them ("holds N of M"), the snapshots
 named but not counted, ‹ previous / next ›, Copy list and Open in Indices (filtered to the day and
-pattern). The ▦ button (Clusters row, Overview, Capacity) opens the same result in a dialog on its
+pattern; the list says "Day YYYY-MM-DD" above it with its own clear — the Indices page has no day or
+status boxes since 0.3.105, only the search box over the table). The ▦ button (Clusters row, Overview, Capacity) opens the same result in a dialog on its
 Periods view, with a Day map tab and a link to this tab.
 
 **Comments (people).** Operators and admins add and edit a comment per period; every role that sees
@@ -1043,14 +1044,30 @@ answers). Two things changed about *slow*:
   through only in the quiet early morning.
 - Slow ends by itself 10 minutes after the last slow answer, as well as after three quick ones.
 
+**Collection windows (0.3.105).** The daily collections run only in fixed windows of the
+server's time (Asia/Kolkata on every ElasticPro server), set on Jobs › Settings › Overall:
+
+- 03:00–05:00 — daily volume, every cluster's previous days.
+- 05:00–07:00 — hosts collection (volume by host).
+- 08:00–09:00 — retry: only a cluster whose run failed, or whose newest day was not final yet
+  (index days are UTC days; the newest becomes final at 05:30 IST), and only that day. A cluster
+  that is complete is not asked anything.
+- From 09:00 until 03:00 nothing collects by itself — no catch-up, no backfill. *Collect now* and
+  *Run now* work at any hour.
+- A run still going when its window closes stops at its next safe point and says "window closed";
+  the rest waits for the retry window or the next day.
+- A cluster that does not answer is not asked: Jobs shows it once per window as *skipped —
+  unreachable since HH:MM*, and it gets its turn in the retry window if it answers by then.
+- A mailed report sent before 09:00 can carry the newest day not final yet.
+
 **Daily volume — measured within 24 hours.** Every enabled cluster with indices gets a
 successful daily volume measurement within 24 hours:
 
 - The day counts as done only when its run *succeeded* (`lastScheduledDay` in the cluster's
   `state.json`). Before, the day was marked when the run began, so one failure lost the whole day.
-- A failed run is tried again 15 minutes later, then every hour, until it succeeds — after
-  midnight too, until the next day's run takes over (that run collects every day not yet final
-  anyway). The tries are kept in `state.json` (`dayTries`): a restart neither forgets them nor
+- A failed run is tried again 15 minutes later, then every hour, while its window is open; since
+  0.3.105 what does not fit is tried in the retry window, and then in the next day's window (that
+  run collects every day not yet final anyway). The tries are kept in `state.json` (`dayTries`): a restart neither forgets them nor
   hands out new ones, and a run that took the process down counts as a failed try (not again on
   every restart).
 - A busy cluster's run waits for it to ease — 4 hours at most. Then it runs anyway: the
@@ -1060,7 +1077,8 @@ successful daily volume measurement within 24 hours:
 - The mailed volume report waits for each cluster's first try of the day, not for every retry.
 
 Jobs › All jobs says each of these: "… is busy: …; tried again when it eases, or at 10:30 at the
-latest", "…; try 1 failed; tried again at 06:45 (then hourly until it succeeds)", or a note
+latest", "…; try 1 failed; tried again at 03:45", "…; try 2 failed; tried again in the retry
+window (08:00–09:00)", or a note
 "ran though the cluster was still busy: its 4 h wait was over".
 
 **Log delay — on the clock.** The scheduled measurement runs in fixed slots of the server's clock,
@@ -1099,8 +1117,9 @@ it, the pages show its answers. **docs/VOLUME.md is the contract** — what coun
 and their precedence, the store layout, every derived figure, and the message table; this is the
 short version.
 
-- **When**: hosted only, once a day at `collectAt` (server local time, `TZ` of the core; 06:00
-  by default), from a 60 s tick started by the bridge binary (`volume daily: timer started`, an
+- **When**: hosted only, in the volume window (server local time, `TZ` of the core; 03:00–05:00
+  by default) and, for what failed or is not final yet, the retry window (08:00–09:00); nothing by
+  itself outside them (0.3.105, docs/JOBS.md "Windows"; `collectAt` is retired), from a 60 s tick started by the bridge binary (`volume daily: timer started`, an
   audit line with no user). A restart neither repeats today's run nor skips a missed one: the
   local date of the last scheduled run that *succeeded* is kept in each cluster's `state.json`,
   with the day's tries while it has not (since 0.3.103 — "Job scheduling" below). **Refresh now**
@@ -1140,7 +1159,7 @@ short version.
 | `VOLUME_LAYOUT_GET` | guest | `{layouts: {daily, monthly, capacity, overview}}`, each `{order, hidden, labels}` |
 | `VOLUME_LAYOUT_SET {table, layout}` | operator | `{layouts}`; audited. `table` is one of `daily`, `monthly`, `capacity`, `overview` (Reports; `cluster` first and never hidden); column keys in docs/VOLUME.md |
 
-`status = {lastRunAt, nextRunAt, running, progress: {done, total} | null, lastError, collectAt}`;
+`status = {lastRunAt, nextRunAt, running, progress: {done, total} | null, lastError, window, retryWindow}`;
 `nextRunAt` is `null` where nothing schedules. Without a data directory every record message
 answers `{ok: false, kind: "no_store"}`.
 
@@ -1290,10 +1309,10 @@ The short version of docs/VOLUME.md "Reports and mail". Code: `crates/elasticpro
 | Message | Role | Answer |
 |---|---|---|
 | `REPORT_RUN {clusterIds, period, format?, mail?}` | user | `{jobs: [Job], refused: [{clusterId, reason}], joined?}`; `period` = `{from, to}`, `"month:YYYY-MM"`, `"yesterday"`, `"last7"`; `kind: too_many_jobs` / `too_many_mails` refuses the whole request. The same report already queued or running is joined, not queued again (`joined: ["report-<id>"]`; docs/JOBS.md "Duplicates") |
-| `REPORT_JOBS` | user | `{jobs, concurrency, running, queued}` — jobs of the clusters the caller sees, newest first |
+| `REPORT_JOBS` | user | `{jobs, concurrency, running, queued, keepFileDays}` — jobs of the clusters the caller sees, newest first; a job with a file carries `fileKept` (false once the file was pruned: no Download, the page says "Removed · kept N days"; left out when the reports folder cannot be read, so a lost volume never reads as removed) |
 | `REPORT_STOP {id}` / `{all: true}` | admin | `{stopped: [ids ended now], stopping: [ids asked]}`; audited |
 | `REPORT_CLEAR` | user | `{removed}` — the caller's finished jobs (admin: all) and their files |
-| `REPORT_DOWNLOAD {id}` | user (starter or admin) | `{name, mime, bytes, base64}` |
+| `REPORT_DOWNLOAD {id}` | user (starter or admin) | `{name, mime, bytes, base64}`; `not_found` (EP-206) once the file was removed (the same check as `fileKept`); `io_error` when the reports folder cannot be read |
 | `REPORT_CONCURRENCY_SET {n}` | admin | `{concurrency}`, 3..5 — writes `overall.mostAtOnce` (docs/JOBS.md "Governor") |
 | `MAIL_SETTINGS_GET` | admin | `{host, port, security, auth, user, from, passwordSet, passwordStale, passwordFrom, managed, configured, problem, canStorePassword, passwordStoreProblem}` |
 | `MAIL_SETTINGS_SET {…, password?, clearPassword?}` | admin | as GET; a managed field may be sent unchanged, not changed (`managed`) |

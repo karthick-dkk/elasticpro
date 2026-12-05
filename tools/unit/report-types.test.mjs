@@ -98,6 +98,9 @@ test('an indices/hosts job: a line per cluster, failed clusters with why, concur
   assert.deepEqual(T.jobClusterLines({ progress: { done: 1, total: 2 } }), [], 'a volume job has no cluster lines');
   assert.equal(T.jobKindLabel(job), 'Volume by host');
   assert.equal(T.jobKindLabel({}), 'Volume report');
+  // A log delay job is never taken for the volume report (the Generated reports list did, to 0.3.104).
+  assert.equal(T.jobKindLabel({ reportKind: 'log_delay' }), 'Log delay report');
+  assert.equal(T.jobKindLabel({ reportKind: 'something_new' }), 'something_new', 'an unknown kind is named as sent, not guessed');
 });
 
 test("the worker's refusals are said as the core says them, and are amber", () => {
@@ -109,4 +112,36 @@ test("the worker's refusals are said as the core says them, and are amber", () =
   assert.equal(T.workerOf(undefined), null);
   assert.deepEqual(T.workerOf({ state: 'down', heartbeatAt: 5, text: 'not running' }), { state: 'down', heartbeatAt: 5, text: 'not running', ok: false });
   assert.equal(T.scheduleOf('hosts', { ok: true, worker: { state: 'up', heartbeatAt: 1 } }).worker.ok, true);
+});
+
+test('a Volume by host day not final says why when its read fell short (the daily record\'s rule), not only when it was read', () => {
+  const why = '1 of its 2 indices closed: their documents are in no figure';
+  const gone = 'not final: indices deleted before the final read: 1 of its 2 indices';
+  const r = T.hostsOf({ ok: true, rows: [{ day: '2026-11-01', index: 'a', final: false, notFinalWhy: why, notFinalCause: 'closed', readAt: 1 }],
+    days: [{ day: '2026-11-01', held: true, final: false, notFinalWhy: why, notFinalCause: 'closed', readAt: 1 },
+      { day: '2026-11-02', held: true, final: false, notFinalWhy: null, notFinalCause: 'early', readAt: 2 },
+      { day: '2026-11-03', held: true, final: true, readAt: 3 },
+      { day: '2026-11-04', held: true, final: false, notFinalWhy: gone, notFinalCause: 'gone', readAt: 4 }] });
+  assert.equal(r.rows[0].notFinalWhy, why);
+  assert.equal(r.rows[0].notFinalCause, 'closed');
+  assert.deepEqual(r.notFinalDays.map((d) => [d.day, d.notFinalWhy, d.notFinalCause]),
+    [['2026-11-01', why, 'closed'], ['2026-11-02', null, 'early'], ['2026-11-04', gone, 'gone']], 'read too early: said by the time, as before');
+  // The banner words each cause for what it is: never "read once more" for a day that cannot be final.
+  const text = T.notFinalBannerText(r.notFinalDays);
+  assert.match(text, /2026-11-02: read less than 24 hours after the day ended; read once more when it can be final\./);
+  assert.match(text, /2026-11-04 \(not final: indices deleted before the final read: 1 of its 2 indices\): indices deleted before the final read; never final/);
+  assert.match(text, /2026-11-01 \(1 of its 2 indices closed[^)]*\): an index closed or red; read once more when every index of the day can be read\./);
+  assert.doesNotMatch(text.split('2026-11-04')[1].split('.')[0], /read once more/);
+  assert.equal(T.notFinalBannerText([]), '');
+});
+
+test('a held final day an older version collected is said in the core\'s words, beside the not-final banner', () => {
+  const note = 'final (read by an older version; whether every index was read is not recorded)';
+  const r = T.hostsOf({ ok: true, days: [
+    { day: '2026-11-01', held: true, final: true, readByOlder: true, finalNote: note },
+    { day: '2026-11-02', held: true, final: true, readByOlder: false, finalNote: null },
+  ] });
+  assert.deepEqual(r.olderDays.map((d) => d.day), ['2026-11-01']);
+  assert.equal(T.olderReadText(r.olderDays), `2026-11-01: ${note}.`);
+  assert.equal(T.olderReadText([]), '');
 });

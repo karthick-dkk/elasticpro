@@ -146,17 +146,18 @@ export function hhmm(v, zone = serverZoneName()) {
 export function utcDay(now = Date.now()) { return new Date(now).toISOString().slice(0, 10); }
 
 /**
- * Whether the desktop should ask for a run on opening Summary: the last run is older than
- * the most recent `collectAt` that has passed (today's once it is past, else yesterday's),
- * or there has never been one. Local time, as the core's `collectAt` is.
+ * Whether the page should ask for a run on opening Summary: the last run is older than the
+ * most recent opening of the volume window that has passed (today's once it is past, else
+ * yesterday's), or there has never been one. Server local time, as the core's `window`
+ * ("03:00–05:00", docs/JOBS.md "Windows") is; a core older than the windows sends `collectAt`.
  */
 export function collectDue(status, now = Date.now()) {
   if (!status || status.running) return false;
   const last = toMs(status.lastRunAt);
   if (last === null) return true;
-  const m = /^(\d{1,2}):(\d{2})$/.exec(String(status.collectAt || '06:00').trim());
+  const m = /^(\d{1,2}):(\d{2})/.exec(String(status.window || status.collectAt || '03:00').trim());
   const d = new Date(now);
-  d.setHours(m ? Number(m[1]) : 6, m ? Number(m[2]) : 0, 0, 0);
+  d.setHours(m ? Number(m[1]) : 3, m ? Number(m[2]) : 0, 0, 0);
   if (d.getTime() > now) d.setDate(d.getDate() - 1);
   return last < d.getTime();
 }
@@ -396,7 +397,8 @@ export function recordEmptyWhy(reply, { source = '', event = false } = {}) {
   }
   if (st.lastRunAt === null || st.lastRunAt === undefined) {
     return { reason: 'This cluster has never been collected.', fix: 'collect',
-      detail: st.collectAt ? `The daily collection runs at ${st.collectAt}; Collect now asks for it at once.` : 'Collect now asks for it at once.' };
+      detail: st.window ? `The daily collection runs in its window, ${st.window} server time${st.retryWindow ? ` (retry ${st.retryWindow})` : ''}; Collect now asks for it at once.`
+        : st.collectAt ? `The daily collection runs at ${st.collectAt}; Collect now asks for it at once.` : 'Collect now asks for it at once.' };
   }
   const skipped = Math.max(Number(reply.skippedCount) || 0, (reply.skipped || []).length);
   if (st.lastError) {
@@ -602,30 +604,91 @@ export const todayText = (d) => { const at = hhmm(d && (d.totalsAt ?? d.aggregat
 
 /** What the server says a day's (or a breakdown's) figures leave out or rest on (docs/VOLUME.md "notes"): its own words. */
 export const notesOf = (d) => (d && Array.isArray(d.notes) ? d.notes.map(String) : []);
-/** Documents or indices a finished day's figures do not hold: its sums are short, and say so. */
-const shortDayFigures = (d) => ['unreadableIndices', 'closedIndices', 'eventMissingDocs', 'subMissingDocs'].some((k) => Number(d[k]) > 0);
+const count = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+const MON3 = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+/** "21 Nov 06:00", in the server's zone: when a day was last read. '' when unknown. */
+export function readAtText(v, zone = serverZoneName()) {
+  const ms = toMs(v);
+  if (ms === null) return '';
+  const t = zonedText(ms, zone || Intl.DateTimeFormat().resolvedOptions().timeZone, { seconds: false });
+  const m = /^\d{4}-(\d{2})-(\d{2}) (\d{2}:\d{2})$/.exec(t);
+  return m ? `${m[2]} ${MON3[Number(m[1]) - 1]} ${m[3]}` : t;
+}
 
 /**
- * A day row's status, as the Day by day table says it: final / today so far / "N of M shards
- * failed · asked again" / not final / not aggregated / not measured; the server's notes are its
- * hover. `kind`: ok | today | warn | na.
+ * Documents of a final day that carry no event_logsize (or sub size): what the data holds, not a
+ * read that fell short — the sum over the documents that carry it is exact (docs/VOLUME.md
+ * "Final means complete"). `""` when there are none.
+ */
+export function missingFieldText(d) {
+  const ev = count(d && d.eventMissingDocs);
+  if (ev > 0) return `${ev} ${ev === 1 ? 'document has' : 'documents have'} no event_logsize`;
+  const sub = count(d && d.subMissingDocs);
+  return sub > 0 ? `${sub} ${sub === 1 ? 'document has' : 'documents have'} no sub size` : '';
+}
+
+/**
+ * A day row's status, as the Day by day table and the CSV say it. A day is **final** only when
+ * its figures are complete: read whole, at least 24 hours after it ended, with every index of
+ * the day open and readable (the core's rule, `Day::final_blocked`). Otherwise it says why it is
+ * not final: indices deleted before the final read (never final again), closed indices (open
+ * them to have it measured), failed shards or red indices (asked again), read too early.
+ * Documents without event_logsize are said beside "final": the sum over the others is exact. A
+ * final day an older version read says that whether every index was read is not recorded.
+ * Indices deleted while the day was not yet over by 24 hours are said on any day, today too.
+ * The server's notes are the hover. `kind`: ok | today | warn | na.
  */
 export function dayStatus(d, { today = utcDay() } = {}) {
+  const s = statusOf(d, today);
+  const del = d && d.live !== false && !(count(d.goneBeforeFinal) > 0) ? deletedText(d) : '';
+  return del ? { ...s, text: `${s.text} · ${del}` } : s;
+}
+
+
+/**
+ * "2 indices of this day were deleted (04 Dec 14:05 server time)": indices of a day deleted while
+ * it was not yet over by 24 hours, in the core's words (`deletedNote`, the one wording the notes
+ * use too, in the server's zone). '' when none.
+ */
+export function deletedText(d) {
+  return count(d && d.deletedIndices) > 0 && typeof d.deletedNote === 'string' ? d.deletedNote : '';
+}
+
+function statusOf(d, today) {
   if (!d) return { text: 'not measured', kind: 'na' };
   if (d.day === today) return { text: todayText(d), kind: 'today' };
   const err = d.error ? String(d.error) : '';
+  const notes = notesOf(d);
+  const title = notes.join('\n') || err;
   if (d.final === false) {
+    if (d.notFinalCause === 'gone' || d.live === false || count(d.goneBeforeFinal) > 0) {
+      const at = readAtText(d.readAt ?? d.aggregatedAt ?? d.totalsAt);
+      return { text: `not final · indices deleted before the final read${at ? ` (last read ${at})` : ''}`, kind: 'warn', title };
+    }
+    const closed = count(d.closedIndices);
+    const dated = Math.max(count(d.indices) - count(d.unmeasuredSizeIndices), closed);
+    if (closed > 0) {
+      return { text: `not final · ${closed} of ${dated} ${dated === 1 ? 'index' : 'indices'} closed — open ${closed === 1 ? 'it' : 'them'} to measure`, kind: 'warn', title };
+    }
     const m = /(\d+) of (\d+) shards failed/.exec(err);
-    if (m) return { text: `${m[1]} of ${m[2]} shards failed · asked again`, kind: 'warn', title: err };
-    if (/went before/.test(err)) return { text: 'indices went before final', kind: 'warn', title: err };
-    if (err) return { text: `${err.split(/[:;]/)[0]}${/asked again/.test(err) ? ' · asked again' : ''}`, kind: 'warn', title: err };
-    if (typeof d.docs === 'number') return { text: 'not final', kind: 'today', title: notesOf(d).join('\n') || 'Read before the day was 24 hours over; asked again.' };
+    if (m) return { text: `not final · ${m[1]} of ${m[2]} shards failed · asked again`, kind: 'warn', title };
+    const unreadable = count(d.unreadableIndices);
+    if (unreadable > 0) return { text: `not final · ${unreadable} of ${dated} ${dated === 1 ? 'index' : 'indices'} unreadable · asked again`, kind: 'warn', title };
+    if (err) return { text: `not final · ${err.replace(/^not final: /, '').split(/[:;]/)[0]}${/asked again|read again/.test(err) ? ' · asked again' : ''}`, kind: 'warn', title };
+    if (typeof d.docs === 'number') return { text: 'not final', kind: 'today', title: title || 'Read before the day was 24 hours over; asked again.' };
     return { text: 'not aggregated yet', kind: 'warn' };
   }
-  const notes = notesOf(d);
   if (eventBytesOf(d) === null) return { text: 'not measured', kind: 'na', title: notes.join('\n') || 'No event_logsize for this day: the field is not in the mapping.' };
-  if (shortDayFigures(d)) return { text: 'final · incomplete', kind: 'warn', title: notes.join('\n') };
-  return notes.length ? { text: 'final · note', kind: 'ok', title: notes.join('\n') } : { text: 'final', kind: 'ok' };
+  const missing = missingFieldText(d);
+  if (d.readByOlder === true) {
+    // The core's words (`finalNote`). One that also lacked indices when it was read stays a warning.
+    const unreadable = count(d.unreadableIndices);
+    const lacked = unreadable > 0 ? `${unreadable} of ${count(d.indices)} ${count(d.indices) === 1 ? 'index' : 'indices'} unreadable when read` : '';
+    const text = [typeof d.finalNote === 'string' ? d.finalNote : 'final', lacked, missing].filter(Boolean).join(' · ');
+    return { text, kind: lacked ? 'warn' : 'ok', title };
+  }
+  if (missing) return { text: `final · ${missing}`, kind: 'ok', title };
+  return notes.length ? { text: 'final · note', kind: 'ok', title } : { text: 'final', kind: 'ok' };
 }
 
 /** A month's heaviest finished day, from a record that reaches back that far: `{day, value}` or null. */

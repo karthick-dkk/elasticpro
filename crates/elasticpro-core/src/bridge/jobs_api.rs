@@ -46,6 +46,9 @@ impl Core {
         // The governor (docs/JOBS.md "Governor"): its figures, and each running job's allocation.
         let (governor, mut allocations) = self.governor_for_list();
         let mut list = vec![];
+        // The collections' windows (docs/JOBS.md "Windows"): their schedule in words is the windows
+        // in force, not the registry's defaults.
+        let win = self.job_windows();
         let created = self.created_job_entries(view.visible.as_ref(), who.admin);
         let entries = jobs::REGISTRY.iter().map(|d| (d.id.to_string(), d.to_json(), Some(d)))
             .chain(created.into_iter().map(|v| (v["id"].as_str().unwrap_or("").to_string(), v, None)));
@@ -55,9 +58,13 @@ impl Core {
                 mark_stale(c, stale);
             }
             let (next, why) = match d {
-                Some(d) => self.job_next_run(d).await,
+                Some(d) => self.job_next_run(d, &view).await,
                 None => self.created_next_send(&id),
             };
+            if let Some(job) = jobs::windows::Job::of(&id) {
+                v["schedule"] = json!(win.schedule_text(job));
+                v["windows"] = json!({ "main": win.main(job), "retry": win.retry });
+            }
             let set = controls.job(&id);
             // Paused or off: no time — the note says why, and who paused it.
             let (next, why) = match controls.held(&id) {
@@ -72,9 +79,43 @@ impl Core {
             });
             list.push(v);
         }
+        // Unreachable clusters the caller sees, since when, and the jobs whose runs skipped them
+        // since then (docs/JOBS.md "Unreachable clusters") — from the run records, nothing new kept.
+        let down: Vec<(String, u64)> = self.all_specs().iter().filter(|s| view.sees(&s.id))
+            .filter_map(|s| self.cluster_unreachable_since(&s.id).map(|since| (s.id.clone(), since))).collect();
+        let down_now: std::collections::HashMap<String, u64> = down.iter().cloned().collect();
+        let now = crate::fleet::now_ms();
+        for v in &mut list {
+            for k in ["current", "lastRun"] {
+                if let Some(r) = v["state"].get_mut(k).filter(|r| r.is_object()) {
+                    jobs::mark_said_on_card(r, &down_now, now);
+                }
+            }
+        }
+        // What each skip costs (`jobs::catch_up`), from the cluster's own volume settings.
+        // Settings that cannot be read leave it not known (never a guess); why is the config page's.
+        let volume_raw = if down.is_empty() { Ok(None) } else {
+            self.volume_config().await.map_err(|_| "the volume settings could not be read".to_string())
+        };
+        let unreachable: Vec<Value> = down.into_iter()
+            .map(|(cluster, since)| {
+                let mut skipped: Vec<&str> = runs.iter()
+                    .filter(|(_, r)| r.unreachable.iter().any(|u| u.cluster == cluster
+                        && jobs::said_on_card(r.started_at.unwrap_or(r.created_at), Some(u.unreachable_since), Some(since))))
+                    .map(|(_, r)| r.job_id.as_str()).collect();
+                skipped.sort();
+                skipped.dedup();
+                let (checked_at, reason) = self.cluster_unreachable_check(&cluster);
+                let settings = volume_raw.as_ref().map(|raw| self.volume_resolve(raw.as_ref(), Some(&cluster), None).settings);
+                let catch_up: serde_json::Map<String, Value> = skipped.iter()
+                    .map(|j| (j.to_string(), jobs::catch_up(j, settings.as_ref().map_err(|e| e.as_str())))).collect();
+                json!({ "cluster": cluster, "unreachableSince": since, "checkedAt": checked_at, "reason": reason, "skipped": skipped,
+                        "catchUp": catch_up })
+            }).collect();
         let (mut page, next) = jobs::page(runs, &p, who);
         for r in &mut page {
             mark_stale(r, stale);
+            jobs::mark_said_on_card(r, &down_now, now);
         }
         // Busy clusters (docs/JOBS.md "Busy clusters"): the caller's only.
         let busy: Vec<Value> = self.busy_now().into_values().filter(|b| view.sees(&b.cluster))
@@ -82,7 +123,8 @@ impl Core {
         // A run log that could not be read is said (its runs are missing, not none); where it
         // is on disk is an administrator's.
         let problems: Vec<String> = if who.admin { problems } else { problems.iter().map(|_| "a run log could not be read".to_string()).collect() };
-        json!({ "ok": true, "role": self.role.as_str(), "jobs": list, "runs": page, "next": next, "busy": busy,
+        json!({ "ok": true, "role": self.role.as_str(), "jobs": list, "runs": page, "next": next, "busy": busy, "unreachable": unreachable,
+                "windows": win.view(),
                 "governor": governor, "process": self.jobs_process(), "problems": problems })
     }
 
@@ -127,7 +169,7 @@ impl Core {
 
     /// When a job runs next (epoch ms), or `None` with why. Each is the job's own rule, read
     /// where that job keeps it (`jobs::NextRun`).
-    async fn job_next_run(&self, d: &jobs::Descriptor) -> (Option<i64>, Option<String>) {
+    async fn job_next_run(&self, d: &jobs::Descriptor, view: &crate::delay_sink::SinkView) -> (Option<i64>, Option<String>) {
         let none = |why: &str| (None, Some(why.to_string()));
         let at = |t: Option<u64>| t.map(|t| t as i64);
         if d.kind == jobs::JobKind::Automatic && !self.edition().schedules() {
@@ -163,14 +205,17 @@ impl Core {
                     None => none("the backup schedule is off (Config-Management › Backup)"),
                 }
             }
-            NextRun::VolumeDaily => match self.volume_next_run_any().await {
-                Ok(Some(t)) => (Some(t), None),
-                Ok(None) => none("no cluster to collect, or no data directory"),
+            NextRun::VolumeDaily => match self.volume_next_run_any(|id| view.sees(id), view.visible.is_some()).await {
+                Ok((Some(t), _)) => (Some(t), None),
+                Ok((None, Some(why))) => (None, Some(why)),
+                Ok((None, None)) => none("no cluster to collect, or no data directory"),
                 Err(e) => (None, Some(format!("not known: {e}"))),
             },
-            NextRun::HostsDaily => match self.hosts_next_at() {
-                Some(t) => (Some(t), None),
-                None => none("not known: the hosts schedule's time does not exist today (a clock change)"),
+            NextRun::HostsDaily if view.visible.as_ref().is_some_and(|v| v.is_empty()) => none("no cluster you can see is collected"),
+            NextRun::HostsDaily => match self.hosts_next_at(|id| view.sees(id), view.visible.is_some()) {
+                Ok(Some(t)) => (Some(t), None),
+                Ok(None) => none("not known: the hosts schedule's time does not exist today (a clock change)"),
+                Err(why) => (None, Some(why)),
             },
             NextRun::MailedSchedule => {
                 let kind = d.report.unwrap_or_default();

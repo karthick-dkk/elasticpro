@@ -169,8 +169,12 @@ pub fn retry_text(job: &str, status: PartStatus, code: Option<ErrorCode>) -> Opt
         (PartStatus::Succeeded, _) => return None,
         (_, Some(ErrorCode::IndexNotFound | ErrorCode::Auth)) => "None — config issue",
         (PartStatus::Deferred, _) | (_, Some(ErrorCode::Busy)) => "When the cluster eases (automatic)",
-        _ if job == super::HOSTS_COLLECT => "Next tick, up to 3 tries a day",
-        _ if job == super::VOLUME_DAILY => "Next scheduled run",
+        // Not tried while the health check cannot reach it (docs/JOBS.md "Unreachable clusters").
+        (PartStatus::Skipped, Some(ErrorCode::Unreachable)) if job == super::VOLUME_DAILY || job == super::HOSTS_COLLECT =>
+            "When it answers again: in the retry window, or the next window",
+        (PartStatus::Skipped, Some(ErrorCode::Unreachable)) => "When it answers again: the next run",
+        _ if job == super::HOSTS_COLLECT => "Next tick in its window, up to 3 tries a window; else the retry window",
+        _ if job == super::VOLUME_DAILY => "In its window, else the retry window",
         _ => "Next run",
     };
     Some(s.to_string())
@@ -213,6 +217,14 @@ impl Part {
                 cluster: cluster.into(), status, code: None, message: Some(redact(error)), records, elapsed_ms,
                 retry: Some(format!("When it is switched on again ({})", crate::collection::WHERE)),
                 todo: todo("Edit cluster", "switched off for this cluster: turn it on in Edit cluster › Collection (Config › Clusters)", "settings"),
+            };
+        }
+        // Its window closed while it ran (docs/JOBS.md "Windows"): not the cluster's fault — no
+        // code, and the rest goes in the next window by itself.
+        if error.starts_with(super::windows::WINDOW_CLOSED) {
+            return Part {
+                cluster: cluster.into(), status, code: None, message: Some(redact(error)), records, elapsed_ms,
+                retry: Some("In the next window (automatic)".into()), todo: None,
             };
         }
         let mut code = ErrorCode::of(error);
@@ -484,8 +496,15 @@ mod tests {
         assert_eq!(d.retry.as_deref(), Some("When the cluster eases (automatic)"));
         assert!(d.todo.is_none(), "nothing to do: it is tried again by itself");
         let t = Part::not_ok(super::super::HOSTS_COLLECT, "x", PartStatus::Failed, "the request timed out", None, None);
-        assert_eq!(t.retry.as_deref(), Some("Next tick, up to 3 tries a day"));
+        assert_eq!(t.retry.as_deref(), Some("Next tick in its window, up to 3 tries a window; else the retry window"));
         assert!(Part::ok("a", Some(3), Some(10)).retry.is_none());
+        // Unreachable (0.3.105): skipped, code UNREACHABLE, never a failure.
+        let u = Part::not_ok(super::super::VOLUME_DAILY, "dr", PartStatus::Skipped, "unreachable since 03:12", None, None);
+        assert_eq!((u.status, u.code), (PartStatus::Skipped, Some(ErrorCode::Unreachable)));
+        assert_eq!(u.retry.as_deref(), Some("When it answers again: in the retry window, or the next window"));
+        // Its window closed: deferred, no code (it is not a busy cluster), the next window by itself.
+        let w = Part::not_ok(super::super::VOLUME_DAILY, "dr", PartStatus::Deferred, "window closed after 2 of 5 days", Some(2), None);
+        assert_eq!((w.code, w.retry.as_deref()), (None, Some("In the next window (automatic)")));
     }
 
     #[test]

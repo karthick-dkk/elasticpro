@@ -19,7 +19,7 @@ import { navigateTo } from '../core/intent.js';
 import { workbook, XLSX_MIME } from '../lib/xlsx.js';
 import { utcDay, volumeMonthlyAll, monthlyAllEventCsvRows, reportDailyCsvRows, reportDailyMissingRow, recordEmptyWhy, REPORT_DAILY_CSV, toMs } from '../core/volume-daily.js';
 import { reportScheduleGet, reportSendNow, lastSentText, failText, failLevel, refreshReports } from '../core/reports.js';
-import { reportJobsMount, reportPanel, reportJobsTable, isAdmin } from '../ui/report-jobs.js';
+import { reportJobsMount, reportPanel, reportJobsTable, reportKeptNote, isAdmin } from '../ui/report-jobs.js';
 import { recordOf, recordEntry, recordState, RATE_DAYS } from './record.js';
 import { exportOverviewCsv, exportOverviewXlsx } from './overview.js';
 import { storagePlanCsv, reportsOf, exportWide, exportTall, SHEET_VIEWS } from './capacity.js';
@@ -170,7 +170,7 @@ function generated(ctx) {
   // Every job and run (report jobs among them) is on the Jobs page; this card keeps the files.
   if (!generatedCard) {
     const all = h('button#rp-all-jobs.btn.sm.ghost', { type: 'button', title: 'Every background job and run, with its progress and history', onclick: () => navigateTo('jobs') }, 'All jobs →');
-    generatedCard = card('Generated reports', 'report files built on the server; kept 7 days', [panel, jobs], [all, button]);
+    generatedCard = card('Generated reports', reportKeptNote(), [panel, jobs], [all, button]);
     generatedCard.id = 'rp-generated';
   }
   return generatedCard;

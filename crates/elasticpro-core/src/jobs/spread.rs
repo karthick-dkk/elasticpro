@@ -13,25 +13,18 @@
 //!    it (the cluster with the most company behind its jump host goes first; ties keep the
 //!    hash order). A cluster reached directly shares a jump host with nobody.
 //! 2. **Place.** The cluster at position `i` of `n` starts `i / n` of the way through the
-//!    window (`offset_ms`): the first, and one cluster alone, keep the time they were given;
-//!    nobody starts before it. `scheduled_at` is that time, for the tick and for the "next run"
-//!    the pages show alike, so the two cannot differ.
+//!    span it is given (`offset_ms`): the first, and one cluster alone, start when it opens;
+//!    nobody starts before it. Since 0.3.105 the daily volume and hosts collections are placed
+//!    over the first half of their window (`jobs::windows::place`, docs/JOBS.md "Windows"), for
+//!    the tick and for the "next run" the pages show alike, so the two cannot differ.
 //!
 //! The same fleet gives the same places every day and after every restart. Adding or removing a
 //! cluster moves the others' places a little; nothing is stored.
 //!
 //! Nothing here sends a cluster anything.
 
-use chrono::{NaiveTime, Timelike};
 use std::collections::VecDeque;
 
-/// The daily hosts collection starts its clusters across two hours from `UI_REPORT_HOSTS_AT`
-/// (06:00–08:00 by default).
-pub const HOSTS_WINDOW_MS: u64 = 2 * 3_600_000;
-/// The daily volume run starts each cluster within the half hour from its `collectAt`. Never
-/// before it: with `collectAt` just after UTC midnight (06:00 IST is 00:30 UTC) a start before
-/// it would read the day before as final with too little time for its late logs.
-pub const VOLUME_WINDOW_MS: u64 = 30 * 60_000;
 /// The scheduled log delay measurement reads a few clusters at once; on the timer's run
 /// their starts are spread over the first quarter of its interval, at most ten minutes, so a
 /// run still ends well inside its interval (`measure_spread_ms`).
@@ -119,30 +112,6 @@ pub fn offset_ms(members: &[Member], id: &str, window_ms: u64) -> u64 {
     }
 }
 
-/// When `id`'s share of a daily job starts: `base` (the job's time) plus its place in a window
-/// of `window_ms` (`offset_ms`), within the day. The one answer the tick and the pages' "next
-/// run" both use.
-pub fn scheduled_at(members: &[Member], id: &str, base: NaiveTime, window_ms: u64) -> NaiveTime {
-    start_at(base, offset_ms(members, id, window_ms) as i64)
-}
-
-/// The next start of any of `members` after `now` today (`scheduled_at`); the first of
-/// tomorrow's when every one of today's has come. `None` without members.
-pub fn next_start(members: &[Member], base: NaiveTime, window_ms: u64, now: NaiveTime) -> Option<(NaiveTime, bool)> {
-    let times: Vec<NaiveTime> = members.iter().map(|m| scheduled_at(members, &m.id, base, window_ms)).collect();
-    match times.iter().filter(|t| **t > now).min() {
-        Some(t) => Some((*t, false)),
-        None => times.iter().min().map(|t| (*t, true)),
-    }
-}
-
-/// `base` moved by `offset_ms`, kept within the same day (00:00–23:59:59): a daily run is never
-/// moved into the day before or after.
-pub fn start_at(base: NaiveTime, offset_ms: i64) -> NaiveTime {
-    let s = (base.num_seconds_from_midnight() as i64 + offset_ms / 1000).clamp(0, 86_399);
-    NaiveTime::from_num_seconds_from_midnight_opt(s as u32, 0).unwrap_or(base)
-}
-
 /// Over how long the timer's log delay measurement spreads its clusters' starts: a quarter of
 /// its interval, at most `MEASURE_SPREAD_MAX_MS`.
 pub fn measure_spread_ms(interval_ms: u64) -> u64 {
@@ -152,6 +121,9 @@ pub fn measure_spread_ms(interval_ms: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two hours, as the hosts window is by default.
+    const HOSTS_WINDOW_MS: u64 = 2 * 3_600_000;
 
     fn fleet(spec: &[(&str, Option<&str>)]) -> Vec<Member> {
         spec.iter().map(|(id, via)| Member::new(id, *via)).collect()
@@ -199,9 +171,6 @@ mod tests {
             let o = offset_ms(&m, &c.id, HOSTS_WINDOW_MS);
             assert!(o < HOSTS_WINDOW_MS, "{}: {o}", c.id);
             assert!(seen.insert(o / 60_000), "{}: one cluster a slot", c.id);
-            let base = NaiveTime::from_hms_opt(0, 30, 0).unwrap();
-            let at = scheduled_at(&m, &c.id, base, VOLUME_WINDOW_MS);
-            assert!(at >= base && at < NaiveTime::from_hms_opt(1, 0, 0).unwrap(), "{}: {at} never before collectAt", c.id);
         }
         // 32 clusters over two hours: 3¾ minutes apart, the first at the window's start.
         let first = &order(&m)[0];
@@ -215,18 +184,6 @@ mod tests {
         let mut ks = [offset_ms(&two, "a", 1_000), offset_ms(&two, "b", 1_000)];
         ks.sort();
         assert_eq!(ks, [0, 500]);
-    }
-
-    #[test]
-    fn the_next_start_is_the_ticks_own() {
-        let t = |h, m| NaiveTime::from_hms_opt(h, m, 0).unwrap();
-        let four = fleet(&[("a", None), ("b", None), ("c", None), ("d", None)]);
-        let starts: Vec<NaiveTime> = order(&four).iter().map(|id| scheduled_at(&four, id, t(6, 0), VOLUME_WINDOW_MS)).collect();
-        assert_eq!(starts, vec![t(6, 0), NaiveTime::from_hms_opt(6, 7, 30).unwrap(), t(6, 15), NaiveTime::from_hms_opt(6, 22, 30).unwrap()], "in order, 7½ min apart");
-        assert_eq!(next_start(&four, t(6, 0), VOLUME_WINDOW_MS, t(5, 0)), Some((t(6, 0), false)));
-        assert_eq!(next_start(&four, t(6, 0), VOLUME_WINDOW_MS, t(6, 10)), Some((t(6, 15), false)), "inside the window: the next cluster's");
-        assert_eq!(next_start(&four, t(6, 0), VOLUME_WINDOW_MS, t(7, 0)), Some((t(6, 0), true)), "all begun: tomorrow's first");
-        assert_eq!(next_start(&[], t(6, 0), VOLUME_WINDOW_MS, t(5, 0)), None);
     }
 
     #[test]
@@ -250,15 +207,6 @@ mod tests {
         assert_eq!(o.windows(2).filter(|w| w[0].starts_with('x') && w[1].starts_with('x')).count(), 1, "{o:?}");
         // A blank via is no jump host.
         assert_eq!(Member::new("c", Some("  ")).via, None);
-    }
-
-    #[test]
-    fn a_start_never_leaves_its_day() {
-        let t = |h, m| NaiveTime::from_hms_opt(h, m, 0).unwrap();
-        assert_eq!(start_at(t(6, 0), 20 * 60_000), t(6, 20));
-        assert_eq!(start_at(t(6, 0), -20 * 60_000), t(5, 40));
-        assert_eq!(start_at(t(0, 10), -30 * 60_000), t(0, 0), "not into yesterday");
-        assert_eq!(start_at(t(23, 50), 30 * 60_000), NaiveTime::from_hms_opt(23, 59, 59).unwrap(), "nor into tomorrow");
     }
 
     #[test]

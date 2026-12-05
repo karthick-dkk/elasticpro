@@ -12,7 +12,7 @@
 const CLUSTERS = ['frankfurt-production-logging-cluster-01', 'frankfurt-production-logging-cluster-02', 'singapore-disaster-recovery-siem'];
 
 const job = (id, name, o = {}, s = {}) => ({
-  id, name, kind: 'automatic', owner: 'worker', schedule: `${name}: once a day at each cluster's collectAt, server local time (volume settings)`,
+  id, name, kind: 'automatic', owner: 'worker', schedule: `${name}: daily 03:00–05:00, server time; retry window 08:00–09:00 (Jobs › Settings)`,
   nextRun: 'x', priority: 'medium', pausable: true, requests: { min: 1, max: 4 }, report: null, detailsFor: 'user', clusterScoped: true, ...o,
   state: { enabled: true, paused: false, pausedBy: null, pausedAt: null, current: null, activeRuns: 0, lastRun: null, nextRunAt: null, nextRunNote: null, ...s },
 });

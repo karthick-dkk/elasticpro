@@ -101,7 +101,7 @@ function schedulePart(kind) {
     w.text || 'The report worker is not running: reports and collection resume when it is back.',
     w.heartbeatAt !== null ? ` Last heartbeat ${ago(w.heartbeatAt)}.` : ' No heartbeat seen.') : null;
   // Volume by host: the daily collection's settings (config.txt), one line; unknown ones are left out.
-  const cfg = kind === 'hosts' && Array.isArray(s.config) ? s.config.filter((r) => r.known && ['collectAt', 'keepMonths', 'maxPages', 'fields'].includes(r.key)) : [];
+  const cfg = kind === 'hosts' && Array.isArray(s.config) ? s.config.filter((r) => r.known && ['collectWindow', 'keepMonths', 'maxPages', 'fields'].includes(r.key)) : [];
   const collection = cfg.length ? h('div.muted.rt-collect', { id: 'rt-hosts-collection', style: { fontSize: '11.5px' } },
     'Collection: ', cfg.map((r) => `${r.label.toLowerCase()} ${r.value}${r.locked ? ' (config.txt)' : ''}`).join(' · ')) : null;
   return h('div.rm-body',

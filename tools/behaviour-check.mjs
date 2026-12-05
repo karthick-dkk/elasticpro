@@ -891,7 +891,23 @@ await go('overview');
   const b2 = doc.getElementById('idx-search');
   ok(!!b2 && b2.value === '', `indices: a health hint kept the earlier search "${b2 && b2.value}"`);
   await waitFor(() => /logstash-beta-2026\.09\.09/.test((doc.getElementById('view') || {}).textContent || ''), 'indices: the yellow index after the health hint');
-  const clear = [...doc.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Clear');
+  // No Status box (0.3.105): the filter says itself above the list and clears on its own.
+  const note = doc.getElementById('ix-note-status');
+  ok(note && /Only yellow indices/.test(note.textContent) && note.querySelector('button'), `indices: the health filter is not said above the list (${note && note.textContent})`);
+  if (note && note.querySelector('button')) { note.querySelector('button').click(); await settleFor(150); }
+  ok(!doc.getElementById('ix-note-status'), 'indices: the health filter did not clear');
+  // The day filter a Log availability day sets: said, and cleared, the same way.
+  (await load('core/focus.js')).setFocus('indices', { day: '2026-09-09', pattern: 'logstash-*' });
+  await go('indices');
+  const dn = await waitFor(() => doc.getElementById('ix-note-day'), 'indices: a Log availability day is not said above the list');
+  ok(dn && /Day 2026-09-09, and indices with no day in the name/.test(dn.textContent), `indices: the day filter reads "${dn && dn.textContent}"`);
+  if (dn) { dn.querySelector('button').click(); await settleFor(150); }
+  ok(!doc.getElementById('ix-note-day'), 'indices: the day filter did not clear');
+  // The From day / To day / Status boxes are gone from every Indices view; Clear sits on the tabs' row.
+  const fields = [...doc.querySelectorAll('#view label.field')].map((l) => l.textContent.trim()).filter((t) => /^(From day|To day|Status)/.test(t));
+  ok(fields.length === 0, `indices: the boxes are still shown (${fields.join(', ')})`);
+  ok(!!doc.querySelector('#view .ix-views #ix-clear') && !doc.querySelector('#view input[type="date"]'), 'indices: Clear is not on the tabs row, or a date box is left');
+  const clear = doc.getElementById('ix-clear');
   if (clear) { clear.click(); await settleFor(150); }
 }
 
@@ -1212,7 +1228,7 @@ await go('reports');
   const vDay = (n) => new Date(Date.now() - n * DAYMS).toISOString().slice(0, 10);
   const settings = { sizeBasis: 'primary', extra: { name: 'Dataset', fields: ['event.dataset', 'log_type'] }, eventSize: ['event_logsize'],
     sourceHost: ['src_hostname', 'host.name'], forwarder: ['fwd_tag', 'fwdtag'], tag: ['tag1'], sourceIp: ['src_ip'] };
-  const status = { lastRunAt: Date.now() - 60000, nextRunAt: null, running: false, progress: null, lastError: null, collectAt: '06:00' };
+  const status = { lastRunAt: Date.now() - 60000, nextRunAt: null, running: false, progress: null, lastError: null, window: '03:00–05:00', retryWindow: '08:00–09:00' };
   const row = (n) => ({ day: vDay(n), final: n > 0 && n !== 4, live: true, totalsAt: Date.now() - 60000, aggregatedAt: Date.now() - 60000,
     error: n === 4 ? '2 of 28 shards failed (timeout): figures may be short; asked again on the next run' : null,
     indices: 2, docs: 5800000 - n * 1000, priBytes: n === 1 ? 1.3e10 : 8e9 + n * 1e7, totalBytes: 16e9 + n * 2e7,
@@ -1535,7 +1551,7 @@ await goOne('snapshots');
   const FILE = 'volume-prod-2026-09-01_2026-09-30.xlsx';
   const answer = (b) => {
     switch (b.type) {
-      case 'REPORT_JOBS': return { ok: true, jobs, concurrency: 3,
+      case 'REPORT_JOBS': return { ok: true, jobs, concurrency: 3, keepFileDays: 7,
         running: jobs.filter((j) => j.status === 'running').length, queued: jobs.filter((j) => j.status === 'queued').length };
       case 'REPORT_RUN': {
         const made = (b.clusterIds || []).map((id) => ({ id: `j${nextId++}`, kind: 'cluster', clusterId: id, clusterName: id, clusterIds: [id],
@@ -1547,7 +1563,8 @@ await goOne('snapshots');
       }
       case 'REPORT_STOP': return { ok: true, stopped: 1, stopping: 0 };
       case 'REPORT_CLEAR': return { ok: true, removed: 0 };
-      case 'REPORT_DOWNLOAD': return { ok: true, name: FILE, mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', bytes: 4, base64: 'UEsDBA==' };
+      case 'REPORT_DOWNLOAD': if (b.id === 'jvanish') return { ok: false, kind: 'not_found', message: 'the file was removed (files are kept 7 days)' };
+        return { ok: true, name: FILE, mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', bytes: 4, base64: 'UEsDBA==' };
       case 'REPORT_CONCURRENCY_SET': return { ok: true, concurrency: b.n };
       default: return { ok: false, kind: 'bad_message', message: `Unknown message type "${b.type}"` };
     }
@@ -1753,6 +1770,44 @@ await goOne('snapshots');
         const order = rows().map((r) => r.dataset.job);
         ok(order.indexOf('jd') < order.indexOf('jlong') && order.indexOf('jlong') < order.indexOf('jf'), `reports: the finished files are not newest first (${order.join(', ')})`);
         jobs = jobs.filter((j) => j.id !== 'jf' && j.id !== 'jlong');
+        await R.refreshReports();
+        await settleFor(50);
+      }
+
+      // A file the core has removed (fileKept: false): no Download, "Removed · kept 7 days" said
+      // plainly with why, the status not shown as a ready file; a mailed log delay job is named so.
+      {
+        const base = jobs.find((j) => j.id === 'jd');
+        jobs = [...jobs,
+          { ...base, id: 'jgone', fileKept: false, kind: 'mailed', clusterId: '*', reportKind: 'log_delay', file: { name: 'elasticpro-log-delay-2026-11-12_2026-11-12.xlsx', bytes: 9000 }, mailError: null, createdAt: Date.now() - 9 * 86400000, endedAt: Date.now() - 9 * 86400000 },
+          { ...base, id: 'jvanish', fileKept: true, mailError: null, createdAt: Date.now() - 6 * 86400000, endedAt: Date.now() - 6 * 86400000 }];
+        await R.refreshReports();
+        await settleFor(50);
+        const cell = (tr, c) => tr && tr.querySelector(`.${c}`) && tr.querySelector(`.${c}`).textContent.trim();
+        const jg = doc.querySelector('#rj-jobs .rj-job[data-job="jgone"]');
+        const gone = jg && jg.querySelector('.rj-act .rj-gone');
+        ok(jg && !jg.querySelector('.rj-dl') && !jg.querySelector('.rj-act button'), `reports: a removed file still offers a button (${jg && cell(jg, 'rj-act')})`);
+        ok(gone && gone.textContent === 'Removed · kept 7 days' && /kept 7 days on the server\. Generate the report again/.test(gone.title),
+          `reports: a removed file's cell reads "${gone && gone.textContent}" (title "${gone && gone.title}")`);
+        const gs = jg && jg.querySelector('.rj-status-t');
+        ok(gs && !gs.classList.contains('rj-ok') && gs.classList.contains('rj-removed') && /file removed/.test(gs.title), `reports: a removed file's status still looks ready (${gs && gs.className}, "${gs && gs.title}")`);
+        ok(cell(jg, 'rj-kind') === 'Mailed · Log delay report', `reports: a mailed log delay job reads "${cell(jg, 'rj-kind')}"`);
+        const sub = doc.querySelector('#rp-generated header .sub');
+        ok(sub && /kept 7 days/.test(sub.textContent), `reports: the card's subtitle reads "${sub && sub.textContent}"`);
+        // Removed between the list and the press: the toast, and the list is read again.
+        const jv = doc.querySelector('#rj-jobs .rj-job[data-job="jvanish"] .rj-dl');
+        ok(!!jv, 'reports: a kept file (fileKept: true) has no Download');
+        if (jv) {
+          jobs = jobs.map((j) => (j.id === 'jvanish' ? { ...j, fileKept: false } : j));
+          rsent.length = 0;
+          jv.click();
+          await settleFor(200);
+          ok(rsent.some((m) => m.type === 'REPORT_DOWNLOAD' && m.id === 'jvanish') && rsent.some((m) => m.type === 'REPORT_JOBS'),
+            `reports: a vanished file did not read the list again (${JSON.stringify(rsent.map((m) => m.type))})`);
+          const after = doc.querySelector('#rj-jobs .rj-job[data-job="jvanish"]');
+          ok(after && !after.querySelector('.rj-dl') && cell(after, 'rj-act') === 'Removed · kept 7 days', `reports: after the refusal the row reads "${after && cell(after, 'rj-act')}"`);
+        }
+        jobs = jobs.filter((j) => j.id !== 'jgone' && j.id !== 'jvanish');
         await R.refreshReports();
         await settleFor(50);
       }
@@ -3356,7 +3411,10 @@ await go('log-delay');
       await settleFor(400);
       ok(tabOf('live').getAttribute('aria-current') === 'page', 'live: the Live tab is not marked');
       const rangeIds = () => [...g('ld-range').querySelectorAll('button')].map((b) => b.dataset.range).join(',');
-      ok(rangeIds() === '5m,10m,30m,1h,3h,12h,custom', `live: the time range offers ${rangeIds()}`);
+      ok(rangeIds() === '5m,10m,30m,1h,3h,12h', `live: the time range offers ${rangeIds()}`);
+      // Up to 12h and nothing else (the owner, 0.3.105): no Custom, no From/To, no Apply.
+      ok(!g('ld-range').querySelector('[data-range="custom"]') && !g('ld-range-from') && !g('ld-range-to') && !g('ld-range-apply') && !/Custom/.test(g('ld-range').textContent),
+        'live: the time range still offers Custom or its dates');
       // Nothing is sent on arrival: no preflight, no measurement, no search, no tail.
       ok(esSince(n0).length === 0, `live: arriving sent ${esSince(n0).map((m) => `${m.method} ${m.path}`).join(', ')}`);
       ok(g('ld-live-empty') && /Nothing fetched yet/.test(g('ld-live-empty').textContent) && /Nothing runs until you press it/.test(g('ld-live-empty').textContent), 'live: the Delayed now card does not say nothing was fetched');
@@ -5323,7 +5381,9 @@ restoreConsole();
       'volume fields: an older core was not told apart from a broken page');
     ok(!view.textContent.includes('[object Object]'), 'volume fields: the page prints [object Object]');
     ok(['vf-index', 'vf-tag', 'vf-forwarder', 'vf-sourceHost', 'vf-sourceIp', 'vf-eventSize', 'vf-subSize', 'vf-extra', 'vf-extra-name',
-      'vf-basis', 'vf-top', 'vf-keep', 'vf-at'].every((id) => doc.getElementById(id)), 'volume fields: a field of the form is missing');
+      'vf-basis', 'vf-top', 'vf-keep', 'vf-window'].every((id) => doc.getElementById(id)), 'volume fields: a field of the form is missing');
+    // 0.3.105: no once-a-day time box; the windows set on Jobs › Settings are said, not edited here.
+    ok(!doc.getElementById('vf-at'), 'volume fields: the old "Collect once a day at" box is still drawn');
     ok(doc.getElementById('vf-tag').value === 'tag1, labels.tag1, tags', `volume fields: Tag shows "${doc.getElementById('vf-tag').value}", expected the built-in list`);
     ok(doc.getElementById('vf-day').disabled && doc.getElementById('vf-boundary').disabled, 'volume fields: Day of an index and Day boundary must be fixed');
     ok(/\d+ of \d+ clusters override these fields/.test(view.textContent), 'volume fields: the override count is missing');
@@ -9054,7 +9114,7 @@ await settleFor(300);
           await waitFor(() => /^#\/log-delay\/live/.test(location.hash) && g('ld-range') && !g('ld-range-more'), 'log delay: Live did not draw its own range');
         };
         await toLive();
-        ok(liveIds() === '5m,10m,30m,1h,3h,12h,custom' && pressedId() === '1h', `log delay: Live's range reads ${liveIds()} with ${pressedId()} pressed (the boards' 7d leaked)`);
+        ok(liveIds() === '5m,10m,30m,1h,3h,12h' && pressedId() === '1h', `log delay: Live's range reads ${liveIds()} with ${pressedId()} pressed (the boards' 7d leaked)`);
         press(g('ld-range').querySelector('[data-range="10m"]')); await settleFor(200);
         press(doc.querySelector('.ld-tabs a[data-tab="summary"]'));
         await waitFor(() => ldView() === 'summary' && g('ld-range-more'), 'log delay: Summary did not draw after Live');
@@ -9543,6 +9603,17 @@ await settleFor(300);
     press(g('ld-range').querySelector('[data-range="3h"]')); await settleFor(200);
     const now2 = JSON.parse(window.localStorage.getItem(KEY) || 'null');
     ok(now2 && now2.boards && now2.boards.id === '7d' && now2.live && now2.live.id === '3h', `log delay ranges: a choice on Live logs keeps ${JSON.stringify(now2)}, not both ranges`);
+    // A Custom kept for Live by an earlier release (0.3.104 and before) opens Live on the default,
+    // 1h, with no dates; the boards keep their own Custom with its dates.
+    await go('overview');
+    const t1 = Date.now() - 2 * 3600000, t2 = Date.now() - 3600000;
+    window.localStorage.setItem(KEY, JSON.stringify({ boards: { id: 'custom', from: t1, to: t2 }, live: { id: 'custom', from: t1, to: t2 } }));
+    await go('log-delay');
+    await waitFor(() => g('ld-range') && g('ld-range-more'), 'log delay ranges: the Dashboard did not draw with a kept Custom');
+    ok(pressedId() === 'custom' && g('ld-range-from') && g('ld-range-to') && g('ld-range-apply'), `log delay ranges: the boards lost their kept Custom (${pressedId()})`);
+    await liveTab();
+    ok(pressedId() === '1h' && !g('ld-range').querySelector('[data-range="custom"]') && !g('ld-range-from') && !g('ld-range-apply'),
+      `log delay ranges: a Custom kept for Live reads ${pressedId()} on Live, not the default 1h without dates`);
   } finally {
     try { if (saved === null) window.localStorage.removeItem(KEY); else window.localStorage.setItem(KEY, saved); } catch (_) { /* gone */ }
     await go('overview');
@@ -9580,7 +9651,12 @@ await settleFor(300);
   // hosts collection run deferred for a busy cluster — a warning, never an "Error:".
   const ldRun = { id: 'be9229a1', jobId: 'logdelay.measure', owner: 'core', trigger: 'timer', status: 'completed', createdAt: now - 3 * 3600e3, startedAt: now - 3 * 3600e3,
     endedAt: now - 3 * 3600e3 + 91_000, progress: null, done: 71, total: 71, records: 16238, error: null, clusters: [cid(0)],
-    parts: { succeeded: 67, partial: 1, failed: 3, deferred: 0, skipped: 0 } };
+    parts: { succeeded: 67, partial: 1, failed: 3, deferred: 0, skipped: 0 }, unreachable: [{ cluster: 'edge-x', unreachableSince: now - 4 * 3600e3 }], saidOnCard: ['edge-x'] };
+  // Board 5 (0.3.105): a person's report run that failed only on the cluster held unreachable —
+  // its error is said on that cluster's line, not again under the job.
+  const downReport = { id: 'run-rep', jobId: 'report.run', owner: 'worker', trigger: 'manual:ann', status: 'failed', createdAt: now - 900e3, startedAt: now - 900e3,
+    endedAt: now - 899e3, progress: null, done: null, total: null, records: null, error: 'connection refused', clusters: ['edge-x'],
+    clusterErrors: [{ cluster: 'edge-x', text: 'connection refused', at: now - 899e3 }], saidOnCard: ['edge-x'] };
   const deferredRun = { id: 'run-def', jobId: 'hosts.collect', owner: 'worker', trigger: 'timer', status: 'deferred', createdAt: now - 600e3, startedAt: null, endedAt: now - 600e3,
     progress: null, done: null, total: null, records: null, error: `${cid(1)} is busy: response time 15.7 s exceeded the 8 s threshold; tried again when it eases`, clusters: [cid(1)],
     deferred: { cluster: cid(1), signal: 'slow', reason: 'response time 15.7 s exceeded the 8 s threshold', since: now - 600e3 }, parts: { succeeded: 0, partial: 0, failed: 0, deferred: 1, skipped: 0 } };
@@ -9605,7 +9681,7 @@ await settleFor(300);
     mkJob('volume.daily', 'Daily volume collection', {}, { current: running(), activeRuns: 1, nextRunAt: now + 5 * 3600e3,
       allocation: withGov ? { requests: 2, min: 1, max: 4, auto: true, reason: 'share' } : null }),
     mkJob('hosts.collect', 'Hosts collection', { requests: { min: 1, max: 2 } }, { current: stale, activeRuns: 1, nextRunNote: 'not known: a clock change', lastRun: deferredRun }),
-    mkJob('report.run', 'Report runs', { kind: 'manual', pausable: false }, { nextRunNote: 'runs when a person asks' }),
+    mkJob('report.run', 'Report runs', { kind: 'manual', pausable: false }, { nextRunNote: 'runs when a person asks', lastRun: downReport }),
     mkJob('housekeeping', 'Housekeeping', { priority: 'low', requests: { min: 1, max: 1 }, owner: 'core', clusterScoped: false }, { current: counting, activeRuns: 1, nextRunAt: now + 40 * 60e3 }),
     mkJob('settings.backup', 'Settings backup', { owner: 'core', clusterScoped: false }, { lastRun: failed, nextRunAt: now + 26 * 3600e3 }),
     mkJob('zabbix.sync', 'Zabbix sync', { priority: 'low' }, { paused: true, pausedBy: 'ann', pausedAt: now - 600e3, nextRunNote: 'paused by ann (JOB_RESUME starts the timer again)' }),
@@ -9616,6 +9692,9 @@ await settleFor(300);
     const runs = body.before === 'p2' ? Array.from({ length: 5 }, (_, i) => hrun(60 + i)) : [running(), counting, stale, failed, ...Array.from({ length: 10 }, (_, i) => hrun(i + 1))];
     return { ok: true, role: 'core', jobs: jobs(), runs: body.jobId ? runs.filter((r) => r.jobId === body.jobId) : runs, next: body.before === 'p2' ? null : 'p2',
       busy: [{ cluster: cid(0), signal: '429', reason: 'the cluster answered 429 Too Many Requests', since: now - 300e3 }],
+      unreachable: [{ cluster: 'edge-x', unreachableSince: now - 4 * 3600e3, checkedAt: now - 120e3, reason: 'connection refused via jump host jh-dc2', skipped: ['hosts.collect', 'logdelay.measure'],
+        catchUp: { 'logdelay.measure': { yes: false, text: 'no: that slot stays "not measured", never 0' },
+          'hosts.collect': { yes: 'partly', text: 'this month only, in the next hosts window, or the retry window for the month so far: a missed day of an earlier month is not collected again' } } }],
       governor: withGov ? { auto: true, inUse: 3, total: 8, mostAtOnce: 4, jobsRunning: 2, lastChange: { at: now - 20e3, from: 16, to: 8, reason: 'people_waiting' },
         signals: { cpuPct: 41.2, memoryPct: null, peopleWaiting: 2, queue: 0, avgPageMs: 840 } } : null,
       process: { core: { role: 'core', cpuPct: 3.1, memoryPct: 19.7, gate: { running: 2, queued: 0 } }, worker: { state: 'up', cpuPct: 41, memoryPct: 23.8 } }, problems: [] };
@@ -9633,7 +9712,8 @@ await settleFor(300);
     ],
     parts: [{ id: 'core', label: 'Core', level: 'ok', text: '0.3.77 · up 4 h', at: now }, { id: 'worker', label: 'Report worker', level: 'ok', text: 'heartbeat 6 s ago', at: now },
       { id: 'redis', label: 'Redis', level: 'ok', text: 'connected', at: now }, { id: 'mail', label: 'Mail', level: 'off', text: 'not configured', at: null }] };
-  const settings = { ok: true, overall: { mostAtOnce: 4, workerTotal: 16, cpuPct: 85, memoryPct: 85, retryLimit: 3, retryWaitMinutes: 5 },
+  const settings = { ok: true, overall: { mostAtOnce: 4, workerTotal: 16, cpuPct: 85, memoryPct: 85, retryLimit: 3, retryWaitMinutes: 5,
+    windows: { volume: { from: '03:00', to: '05:00' }, hosts: { from: '05:00', to: '07:00' }, retry: { from: '08:00', to: '09:00' } } },
     jobs: jobs().map((j) => ({ jobId: j.id, enabled: true, paused: !!j.state.paused, pausedBy: j.state.pausedBy, auto: true, requests: { ...j.requests }, priority: j.priority,
       defaults: { requests: { ...j.requests }, priority: j.priority } })) };
   globalThis.fetch = async (input, init) => {
@@ -9671,6 +9751,22 @@ await settleFor(300);
     ok(/41 %/.test(tv('worker-cpu') || ''), `jobs: worker CPU reads "${tv('worker-cpu')}"`);
     ok(tv('running') === '3' && tv('queued') === '0', `jobs: Now counts ${tv('running')} running · ${tv('queued')} queued`);
     ok(tv('busy') === '1' && /429/.test(tileOf('busy').title), 'jobs: the busy cluster is not shown with its reason');
+    // Clusters not answering (board 5): one line for the cluster, since when, its last failed check
+    // and reason; opened, the job that skipped it and whether it catches up.
+    const downLine = () => doc.querySelector('.jb-ux-c[data-cluster="edge-x"]');
+    ok(doc.querySelectorAll('.jb-ux-c').length === 1 && downLine(), 'jobs: no single line for the unreachable cluster');
+    ok(downLine() && /Unreachable/.test(downLine().textContent) && /unreachable since/.test(downLine().textContent) && /last check failed .* \(2 min ago\)/.test(downLine().textContent)
+      && /connection refused via jump host jh-dc2/.test(downLine().textContent) && /2 jobs skipped/.test(downLine().textContent), `jobs: the unreachable line reads "${downLine() && downLine().textContent}"`);
+    ok(downLine() && !downLine().querySelector('.jb-ux-job'), 'jobs: the unreachable line opens by itself');
+    downLine().querySelector('.jb-x').click(); await settleFor(100);
+    const skip = downLine() && downLine().querySelector('.jb-ux-job[data-skip="logdelay.measure"]');
+    ok(skip && /Log delay measurement/.test(skip.textContent) && /skipped: no request sent/.test(skip.textContent) && /not measured/.test(skip.textContent), `jobs: the skipped job reads "${skip && skip.textContent}"`);
+    // Review round 4: "partly" (hosts: this month only) is amber like "no", never the muted "yes".
+    const part = downLine() && downLine().querySelector('.jb-ux-job[data-skip="hosts.collect"]');
+    const cu = part && [...part.querySelectorAll('span')].find((x) => /^catches up:/.test(x.textContent));
+    ok(cu && cu.classList.contains('jb-warn') && !cu.classList.contains('muted') && /this month only/.test(cu.textContent),
+      `jobs: a "partly" catch-up is not amber: "${part && part.innerHTML}"`);
+    ok(skip && skip.querySelector('.jb-warn'), 'jobs: a "no" catch-up is not amber');
     ok(tv('slots') === '—' && /not reporting/.test(tileOf('slots').textContent), `jobs: a governor figure is drawn though the core reports none: "${tileOf('slots') && tileOf('slots').textContent}"`);
     // The 24-hour tile: from the runs read (here 10 history runs, 3 failed, and the failed backup 2 h ago).
     ok(/%/.test(tv('day') || '') && /failed of \d+/.test(tileOf('day').textContent), `jobs: Last 24 hours reads "${tileOf('day') && tileOf('day').textContent}"`);
@@ -9727,7 +9823,9 @@ await settleFor(300);
     const slowRow = await waitFor(() => doc.querySelector('[data-card="slow"] tr[data-task="node-1:4712"]'), 'jobs: the slow searches card listing the mock\'s 42 s search', 9000);
     ok(count('SLOW_SEARCHES', (m) => m.minMs === 30000) >= 1, 'jobs: the slow searches card did not ask SLOW_SEARCHES at 30 s');
     const cards = [...doc.querySelectorAll('.jb-page section.card')].map((c) => (c.querySelector('header h2') || {}).textContent);
-    ok(cards.indexOf('Slow searches now') === cards.indexOf('Now') + 1, `jobs: the slow searches card is not under Now: ${cards.join(' | ')}`);
+    // Under Now (board 5, 0.3.105): Clusters not answering while one is down, then Slow searches now.
+    ok(cards.indexOf('Clusters not answering') === cards.indexOf('Now') + 1 && cards.indexOf('Slow searches now') === cards.indexOf('Now') + 2,
+      `jobs: Clusters not answering and then the slow searches card are not under Now: ${cards.join(' | ')}`);
     if (slowRow) {
       ok(/metrics-\*/.test(slowRow.textContent) && /\*error\*/.test(slowRow.querySelector('.jb-q').textContent) && /^4\ds$/.test(slowRow.querySelector('td:nth-child(2)').textContent),
         `jobs: the slow search row reads "${slowRow.textContent}"`);
@@ -9783,6 +9881,11 @@ await settleFor(300);
     const ldRow = panel('All jobs').querySelector('tbody tr[data-job="logdelay.measure"]');
     ok(/Partial · 4 of 71 clusters/.test(cell(ldRow, 7)) && ldRow.querySelector('td:nth-child(7) .pill.yellow'), `jobs: the log delay result reads "${cell(ldRow, 7)}"`);
     ok(cell(ldRow, 5) === '1m 31s', `jobs: the log delay duration reads "${cell(ldRow, 5)}"`);
+    // Board 5: the run's skip of the unreachable cluster is a mark beside its result, not a red line;
+    // a report run that failed only on that cluster has no line of its own; a real error keeps its.
+    ok(ldRow && ldRow.querySelector('td:nth-child(7) .jb-ux-up') && /1 unreachable ↑/.test(cell(ldRow, 7)), `jobs: the log delay result has no unreachable mark: "${cell(ldRow, 7)}"`);
+    ok(!panel('All jobs').querySelector('tbody tr[data-sub="report.run"]'), 'jobs: the unreachable cluster\'s error is repeated under the report run');
+    ok(panel('All jobs').querySelector('tbody tr[data-sub="settings.backup"] .jb-err'), 'jobs: a real error went with the unreachable ones');
     // Deferred, cluster busy: amber, a warning — never a red "Error:".
     const defSub = panel('All jobs').querySelector('tbody tr[data-sub="hosts.collect"]');
     ok(defSub && defSub.querySelector('.jb-warn') && !defSub.querySelector('.jb-err') && !/Error:/.test(defSub.textContent) && /deferred — response time 15\.7 s/.test(defSub.textContent)
@@ -9881,6 +9984,17 @@ await settleFor(300);
       ok(/Most jobs at once must be a whole number from 1 to 32/.test((doc.querySelector('.jb-notice') || {}).textContent || ''), 'jobs: the out-of-range setting is not said');
       doc.getElementById('jb-s-discard').click(); await settleFor(150);
       ok(doc.getElementById('jb-s-mostAtOnce').value === '4', 'jobs: Discard did not put the setting back');
+    }
+    // The collection windows (docs/JOBS.md "Windows"): shown, and a retry window over the volume one refused.
+    const rFrom = doc.getElementById('jb-s-win-retry-from');
+    ok(rFrom && rFrom.value === '08:00' && doc.getElementById('jb-s-win-volume-to').value === '05:00', `jobs: the windows read ${rFrom && rFrom.value}`);
+    if (rFrom) {
+      rFrom.value = '04:00'; rFrom.dispatchEvent(new window.Event('input', { bubbles: true })); await settleFor(50);
+      doc.getElementById('jb-s-save').click(); await settleFor(200);
+      ok(count('JOB_SETTINGS_SET') === 0, 'jobs: a retry window over the volume window was sent');
+      ok(/overlaps the volume window/.test((doc.querySelector('.jb-notice') || {}).textContent || ''), 'jobs: the overlapping windows are not said');
+      doc.getElementById('jb-s-discard').click(); await settleFor(150);
+      ok(doc.getElementById('jb-s-win-retry-from').value === '08:00' && settings.overall.windows.retry.from === '08:00', 'jobs: Discard did not put the window back, or typing changed the saved one');
     }
     // Create job: opens, and checks the form before anything is sent.
     doc.getElementById('jb-create').click(); await settleFor(200);
@@ -10300,7 +10414,7 @@ async function backToList() {
     ok(!!shown && shown.id === c.id, `indices: the page shows ${shown && shown.name}, not ${c.name}`);
     if (view().querySelectorAll('#idx-table tbody tr').length <= 1) await go('indices');
     // Earlier sections leave filters on the page (an ILM focus, a status): the toolbar's Clear.
-    const clear = [...view().querySelectorAll('.toolbar button')].find((b) => b.textContent.trim() === 'Clear');
+    const clear = view().querySelector('#ix-clear');
     if (clear) { clear.click(); await settleFor(250); }
   }
   const drawn = await waitFor(() => (view().querySelectorAll('#idx-table tbody tr').length > 1 ? true : null), 'indices: the list drawn with rows', 8000);

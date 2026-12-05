@@ -76,7 +76,7 @@ test('how a followed run ended, in words', () => {
 /* ---------------------------------- recordEmptyWhy ---------------------------------- */
 
 const reply = (over = {}) => ({ ok: true, days: [], window: { days: 40 }, matched: 4, skipped: [], skippedCount: 0,
-  status: { running: false, lastRunAt: 1794537853613, lastError: null, collectAt: '06:00' }, ...over });
+  status: { running: false, lastRunAt: 1794537853613, lastError: null, window: '03:00–05:00' }, ...over });
 
 test('a record with days to show has no empty reason; one without event_logsize says which field', () => {
   const days = [{ day: '2026-11-12', eventBytes: null }, { day: '2026-11-11', eventBytes: null }];
@@ -92,9 +92,9 @@ test('why a record is empty: running, a source with no index, never collected, f
   const src = V.recordEmptyWhy(reply(), { source: 'paloalto-fw01' });
   assert.equal(src.fix, 'source');
   assert.match(src.reason, /No index of source paloalto-fw01 in the last 40 days/);
-  const never = V.recordEmptyWhy(reply({ status: { running: false, lastRunAt: null, collectAt: '06:00' } }));
+  const never = V.recordEmptyWhy(reply({ status: { running: false, lastRunAt: null, window: '03:00–05:00' } }));
   assert.equal(never.fix, 'collect');
-  assert.match(never.detail, /runs at 06:00/);
+  assert.match(never.detail, /runs in its window, 03:00–05:00 server time/);
   const failed = V.recordEmptyWhy(reply({ newestDay: '2026-09-09', status: { lastRunAt: 1, lastError: '_cat/indices: No route to that address from this machine.' } }));
   assert.equal(failed.reason, 'The last collection did not finish.');
   assert.match(failed.detail, /No route .* · the record ends on 2026-09-09/);

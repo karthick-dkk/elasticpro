@@ -224,7 +224,7 @@ export const SETTING_INDEX = Object.freeze([
   ['reports', 'fields', 'Size that counts as volume', 'vf-basis', 'primary total'],
   ['reports', 'fields', 'Top values kept per field', 'vf-top', 'volume'],
   ['reports', 'fields', 'Keep the daily record for (months)', 'vf-keep', 'volume retention'],
-  ['reports', 'fields', 'Collect once a day at', 'vf-at', 'volume time'],
+  ['reports', 'fields', 'When it collects (server time)', 'vf-window', 'volume time window collect'],
   ['reports', 'fields', 'Fill missing days of the last', 'vf-backfill', 'volume backfill gaps'],
   ['reports', 'fields', 'Missing days filled per run', 'vf-backfill-run', 'volume backfill pressure'],
   ['reports', 'fields', 'Volume by host and Indices report', '', 'config.txt hosts client id'],

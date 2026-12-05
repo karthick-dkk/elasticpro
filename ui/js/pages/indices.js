@@ -233,21 +233,13 @@ function drawPage() {
   const all = state.indices.get(c.id) || [];
   const rows = rowsFor(c);
 
-  const sourcesMap = new Map();
-  all.forEach((r) => {
-    const k = r.source || '__none';
-    const cur = sourcesMap.get(k) || { key: k, indices: 0, docs: 0, size: 0 };
-    cur.indices++; cur.docs += r.docs || 0; cur.size += r.size || 0;
-    sourcesMap.set(k, cur);
-  });
-  const sourceList = [...sourcesMap.values()].sort((a, b) => b.size - a.size);
-
   mount(host, ...built.sameAll('ix', [
-    sourceBar(c, sourceList, all.length),
+    // The tabs and, on the same row, the list's age and Clear (the From day / To day / Status
+    // boxes that stood above them went in 0.3.105: the search box over the table is the one search).
+    viewTabs(c),
     // Paused is not a failure: nothing was asked, on purpose. Said as what it is.
     ui.error && ui.paused ? h('div.banner.warn', h('div', h('div.ttl', 'Emergency stop'), h('div', ui.error))) : null,
     ui.error && !ui.paused ? h('div.banner.err', h('div', h('div.ttl', 'Could not list indices'), h('div.mono', hideAddress(ui.error, c)))) : null,
-    viewTabs(),
     // The picker is on Summary, so an active filter has to announce itself here — a
     // filtered table with no visible control is a table that looks like it lost rows.
     ui.view === 'indices' && ui.sourceFilter !== 'all'
@@ -256,6 +248,18 @@ function drawPage() {
           h('button.btn.sm.ghost', { style: { marginLeft: '6px' },
             title: 'Show every source again',
             onclick: () => { ui.sourceFilter = 'all'; ui.page = 0; draw(); } }, 'clear'))
+      : null,
+
+    // Set only by a link from another page (Clusters' health button, a Log availability day):
+    // no box shows them any more, so each says what it keeps out and clears on its own.
+    ui.view === 'indices' && ui.status !== 'all'
+      ? filterNote('ix-note-status', `Only ${STATUS_WORDS[ui.status] || `status ${ui.status}`} indices`,
+          () => { ui.status = 'all'; })
+      : null,
+
+    ui.view === 'indices' && (ui.from || ui.to)
+      ? filterNote('ix-note-day', `${dayWords(ui.from, ui.to)}, and indices with no day in the name`,
+          () => { ui.from = ''; ui.to = ''; })
       : null,
 
     ui.view === 'indices' && ui.noPolicy
@@ -307,26 +311,30 @@ function viewSeg() {
     tab('summary', 'Summary', 'Index size per day: yesterday, the averages, today so far, and per tag1 value'),
     tab('availability', 'Log availability', 'Which days of logs are live, backed up in successful snapshots, or missing — from the date in the index names'));
 }
-function viewTabs() {
-  return h('div.ix-views', viewSeg());
-}
-
-function sourceBar(c, sourceList, total) {
-  return h('div.toolbar',
-    h('label.field', 'From day', h('input', { type: 'date', value: ui.from, onchange: (e) => { ui.from = e.target.value; draw(); } })),
-    h('label.field', 'To day', h('input', { type: 'date', value: ui.to, onchange: (e) => { ui.to = e.target.value; draw(); } })),
-    h('label.field', 'Status', (() => {
-      const s = h('select', { onchange: (e) => { ui.status = e.target.value; ui.page = 0; draw(); } },
-        h('option', { value: 'all' }, 'Any'), h('option', { value: 'green' }, 'green'),
-        h('option', { value: 'yellow' }, 'yellow'), h('option', { value: 'red' }, 'red'),
-        h('option', { value: 'open' }, 'open'), h('option', { value: 'close' }, 'closed'));
-      s.value = ui.status; return s;
-    })()),
-    h('div', { style: { marginLeft: 'auto', display: 'flex', gap: '10px', alignItems: 'flex-end' } },
+/** The tabs, then at the row's right end the list's age and Clear: one row, no band of its own. */
+function viewTabs(c) {
+  return h('div.ix-views', viewSeg(),
+    h('div.ix-list-bar', { style: { marginLeft: 'auto', display: 'flex', gap: '10px', alignItems: 'center' } },
       // This list's own age, not the last global refresh — the page serves what was
       // already fetched, so how old that is decides whether it is still true.
       freshnessBar(scrubFresh(datasetFreshness(c.id, 'indices'), c), () => load(true), { label: 'Indices', busy: ui.loading }),
-      h('button.btn.sm', { onclick: () => { resetFilters(); draw(); } }, 'Clear')));
+      h('button#ix-clear.btn.sm', { type: 'button', title: 'Clear every filter on the list', onclick: () => { resetFilters(); draw(); } }, 'Clear')));
+}
+
+/** A health or state filter (`ui.status`) in words. */
+const STATUS_WORDS = { red: 'red', yellow: 'yellow', green: 'green', open: 'open', close: 'closed' };
+
+/** The day filter (`ui.from`/`ui.to`, YYYY-MM-DD as the Day column shows it) in words. */
+function dayWords(from, to) {
+  if (from && to) return from === to ? `Day ${from}` : `Days ${from} to ${to}`;
+  return from ? `Days from ${from}` : `Days up to ${to}`;
+}
+
+/** A filter no box shows: said above the list, with its own clear. */
+function filterNote(id, text, clear) {
+  return h(`div.muted#${id}`, { style: { fontSize: '11.5px', marginBottom: '8px' } }, text,
+    h('button.btn.sm.ghost', { type: 'button', style: { marginLeft: '6px' }, title: 'Show every index again',
+      onclick: () => { clear(); ui.page = 0; draw(); } }, 'clear'));
 }
 
 /** A column head that sorts (lib/table-sort.js): its id keeps keyboard focus across the redraw a sort causes. */
