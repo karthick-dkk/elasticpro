@@ -14,8 +14,8 @@
  *
  * The title bar is one row: the tabs, and at the right end the time range then Fetch now
  * (the owner, 0.3.78: period and Fetch on one row). The time range is one button group (the
- * boards 30m to 12h with 1d to 60d in a More menu, the live tabs 5m to 12h, each set keeping its
- * own choice; or custom) behind its toggle ("⏱ 1h ▾"), which folds the group away, kept per
+ * boards 30m to 12h with 1d to 60d in a More menu or Custom, the live tabs 5m to 12h and no Custom
+ * (0.3.105), each set keeping its own choice) behind its toggle ("⏱ 1h ▾"), which folds the group away, kept per
  * browser. Fetch now (logdelay/fetch-now.js; not on Live, which has its own Fetch from the
  * browser): one cluster at a time, its late devices by default, the whole cluster from its ▾ menu.
  * Under the bar a tools row only when it has something to say: the cluster's log time zone as a
@@ -54,7 +54,7 @@ import {
   pickId, boardsSetWindow, boardsInfo, boardsZoneRows, boardsMajorityPercent,
 } from '../logdelay/boards.js';
 import { watchCard, watchStrip, watchEnter, watchLeave, watchBusy } from '../logdelay/watch.js';
-import { liveCard, liveEnter, liveLeave, liveBusy, liveRangeChanged } from '../logdelay/live-logs.js';
+import { liveCard, liveEnter, liveLeave, liveBusy } from '../logdelay/live-logs.js';
 import { fetchNowControl, fetchNowLeave, fetchNowBusy } from '../logdelay/fetch-now.js';
 
 let host = null;
@@ -98,7 +98,6 @@ function setRange(r) {
   const kind = rangeKind();
   ranges[kind] = normaliseRange(r, kind === 'live' ? LIVE_RANGES : BOARD_RANGES);
   try { localStorage.setItem(RANGE_KEY, JSON.stringify(ranges)); } catch (_) { /* kept for this visit */ }
-  if (ldTab(route.view) === 'live') liveRangeChanged();
   draw();
 }
 
@@ -341,7 +340,8 @@ function tzTools() {
  * group away and shows it again (rangeOpen, kept per browser). On the boards (BOARD_RANGES):
  * 30m · 1h · 2h · 4h · 8h · 12h, then More ▾ — a menu of 1d · 3d · 7d · 15d · 30d · 60d; with one
  * of those chosen the button reads it ("7d ▾") and is pressed — then Custom. On Live
- * (LIVE_RANGES): 5m · 10m · 30m · 1h · 3h · 12h · Custom. Each set keeps its own choice.
+ * (LIVE_RANGES): 5m · 10m · 30m · 1h · 3h · 12h, nothing else — no Custom, no dates (the owner,
+ * 0.3.105; a Custom kept for Live by an earlier release reads as the default). Each set keeps its own choice.
  * Custom opens From and To in the server's zone and Apply. The boards read their range as the
  * days it touches (boards.js boardsSetWindow), the live tabs theirs as minutes.
  */

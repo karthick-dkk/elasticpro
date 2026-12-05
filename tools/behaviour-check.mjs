@@ -891,7 +891,23 @@ await go('overview');
   const b2 = doc.getElementById('idx-search');
   ok(!!b2 && b2.value === '', `indices: a health hint kept the earlier search "${b2 && b2.value}"`);
   await waitFor(() => /logstash-beta-2026\.09\.09/.test((doc.getElementById('view') || {}).textContent || ''), 'indices: the yellow index after the health hint');
-  const clear = [...doc.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Clear');
+  // No Status box (0.3.105): the filter says itself above the list and clears on its own.
+  const note = doc.getElementById('ix-note-status');
+  ok(note && /Only yellow indices/.test(note.textContent) && note.querySelector('button'), `indices: the health filter is not said above the list (${note && note.textContent})`);
+  if (note && note.querySelector('button')) { note.querySelector('button').click(); await settleFor(150); }
+  ok(!doc.getElementById('ix-note-status'), 'indices: the health filter did not clear');
+  // The day filter a Log availability day sets: said, and cleared, the same way.
+  (await load('core/focus.js')).setFocus('indices', { day: '2026-09-09', pattern: 'logstash-*' });
+  await go('indices');
+  const dn = await waitFor(() => doc.getElementById('ix-note-day'), 'indices: a Log availability day is not said above the list');
+  ok(dn && /Day 2026-09-09, and indices with no day in the name/.test(dn.textContent), `indices: the day filter reads "${dn && dn.textContent}"`);
+  if (dn) { dn.querySelector('button').click(); await settleFor(150); }
+  ok(!doc.getElementById('ix-note-day'), 'indices: the day filter did not clear');
+  // The From day / To day / Status boxes are gone from every Indices view; Clear sits on the tabs' row.
+  const fields = [...doc.querySelectorAll('#view label.field')].map((l) => l.textContent.trim()).filter((t) => /^(From day|To day|Status)/.test(t));
+  ok(fields.length === 0, `indices: the boxes are still shown (${fields.join(', ')})`);
+  ok(!!doc.querySelector('#view .ix-views #ix-clear') && !doc.querySelector('#view input[type="date"]'), 'indices: Clear is not on the tabs row, or a date box is left');
+  const clear = doc.getElementById('ix-clear');
   if (clear) { clear.click(); await settleFor(150); }
 }
 
@@ -1535,7 +1551,7 @@ await goOne('snapshots');
   const FILE = 'volume-prod-2026-09-01_2026-09-30.xlsx';
   const answer = (b) => {
     switch (b.type) {
-      case 'REPORT_JOBS': return { ok: true, jobs, concurrency: 3,
+      case 'REPORT_JOBS': return { ok: true, jobs, concurrency: 3, keepFileDays: 7,
         running: jobs.filter((j) => j.status === 'running').length, queued: jobs.filter((j) => j.status === 'queued').length };
       case 'REPORT_RUN': {
         const made = (b.clusterIds || []).map((id) => ({ id: `j${nextId++}`, kind: 'cluster', clusterId: id, clusterName: id, clusterIds: [id],
@@ -1547,7 +1563,8 @@ await goOne('snapshots');
       }
       case 'REPORT_STOP': return { ok: true, stopped: 1, stopping: 0 };
       case 'REPORT_CLEAR': return { ok: true, removed: 0 };
-      case 'REPORT_DOWNLOAD': return { ok: true, name: FILE, mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', bytes: 4, base64: 'UEsDBA==' };
+      case 'REPORT_DOWNLOAD': if (b.id === 'jvanish') return { ok: false, kind: 'not_found', message: 'the file was removed (files are kept 7 days)' };
+        return { ok: true, name: FILE, mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', bytes: 4, base64: 'UEsDBA==' };
       case 'REPORT_CONCURRENCY_SET': return { ok: true, concurrency: b.n };
       default: return { ok: false, kind: 'bad_message', message: `Unknown message type "${b.type}"` };
     }
@@ -1753,6 +1770,44 @@ await goOne('snapshots');
         const order = rows().map((r) => r.dataset.job);
         ok(order.indexOf('jd') < order.indexOf('jlong') && order.indexOf('jlong') < order.indexOf('jf'), `reports: the finished files are not newest first (${order.join(', ')})`);
         jobs = jobs.filter((j) => j.id !== 'jf' && j.id !== 'jlong');
+        await R.refreshReports();
+        await settleFor(50);
+      }
+
+      // A file the core has removed (fileKept: false): no Download, "Removed · kept 7 days" said
+      // plainly with why, the status not shown as a ready file; a mailed log delay job is named so.
+      {
+        const base = jobs.find((j) => j.id === 'jd');
+        jobs = [...jobs,
+          { ...base, id: 'jgone', fileKept: false, kind: 'mailed', clusterId: '*', reportKind: 'log_delay', file: { name: 'elasticpro-log-delay-2026-11-12_2026-11-12.xlsx', bytes: 9000 }, mailError: null, createdAt: Date.now() - 9 * 86400000, endedAt: Date.now() - 9 * 86400000 },
+          { ...base, id: 'jvanish', fileKept: true, mailError: null, createdAt: Date.now() - 6 * 86400000, endedAt: Date.now() - 6 * 86400000 }];
+        await R.refreshReports();
+        await settleFor(50);
+        const cell = (tr, c) => tr && tr.querySelector(`.${c}`) && tr.querySelector(`.${c}`).textContent.trim();
+        const jg = doc.querySelector('#rj-jobs .rj-job[data-job="jgone"]');
+        const gone = jg && jg.querySelector('.rj-act .rj-gone');
+        ok(jg && !jg.querySelector('.rj-dl') && !jg.querySelector('.rj-act button'), `reports: a removed file still offers a button (${jg && cell(jg, 'rj-act')})`);
+        ok(gone && gone.textContent === 'Removed · kept 7 days' && /kept 7 days on the server\. Generate the report again/.test(gone.title),
+          `reports: a removed file's cell reads "${gone && gone.textContent}" (title "${gone && gone.title}")`);
+        const gs = jg && jg.querySelector('.rj-status-t');
+        ok(gs && !gs.classList.contains('rj-ok') && gs.classList.contains('rj-removed') && /file removed/.test(gs.title), `reports: a removed file's status still looks ready (${gs && gs.className}, "${gs && gs.title}")`);
+        ok(cell(jg, 'rj-kind') === 'Mailed · Log delay report', `reports: a mailed log delay job reads "${cell(jg, 'rj-kind')}"`);
+        const sub = doc.querySelector('#rp-generated header .sub');
+        ok(sub && /kept 7 days/.test(sub.textContent), `reports: the card's subtitle reads "${sub && sub.textContent}"`);
+        // Removed between the list and the press: the toast, and the list is read again.
+        const jv = doc.querySelector('#rj-jobs .rj-job[data-job="jvanish"] .rj-dl');
+        ok(!!jv, 'reports: a kept file (fileKept: true) has no Download');
+        if (jv) {
+          jobs = jobs.map((j) => (j.id === 'jvanish' ? { ...j, fileKept: false } : j));
+          rsent.length = 0;
+          jv.click();
+          await settleFor(200);
+          ok(rsent.some((m) => m.type === 'REPORT_DOWNLOAD' && m.id === 'jvanish') && rsent.some((m) => m.type === 'REPORT_JOBS'),
+            `reports: a vanished file did not read the list again (${JSON.stringify(rsent.map((m) => m.type))})`);
+          const after = doc.querySelector('#rj-jobs .rj-job[data-job="jvanish"]');
+          ok(after && !after.querySelector('.rj-dl') && cell(after, 'rj-act') === 'Removed · kept 7 days', `reports: after the refusal the row reads "${after && cell(after, 'rj-act')}"`);
+        }
+        jobs = jobs.filter((j) => j.id !== 'jgone' && j.id !== 'jvanish');
         await R.refreshReports();
         await settleFor(50);
       }
@@ -3356,7 +3411,10 @@ await go('log-delay');
       await settleFor(400);
       ok(tabOf('live').getAttribute('aria-current') === 'page', 'live: the Live tab is not marked');
       const rangeIds = () => [...g('ld-range').querySelectorAll('button')].map((b) => b.dataset.range).join(',');
-      ok(rangeIds() === '5m,10m,30m,1h,3h,12h,custom', `live: the time range offers ${rangeIds()}`);
+      ok(rangeIds() === '5m,10m,30m,1h,3h,12h', `live: the time range offers ${rangeIds()}`);
+      // Up to 12h and nothing else (the owner, 0.3.105): no Custom, no From/To, no Apply.
+      ok(!g('ld-range').querySelector('[data-range="custom"]') && !g('ld-range-from') && !g('ld-range-to') && !g('ld-range-apply') && !/Custom/.test(g('ld-range').textContent),
+        'live: the time range still offers Custom or its dates');
       // Nothing is sent on arrival: no preflight, no measurement, no search, no tail.
       ok(esSince(n0).length === 0, `live: arriving sent ${esSince(n0).map((m) => `${m.method} ${m.path}`).join(', ')}`);
       ok(g('ld-live-empty') && /Nothing fetched yet/.test(g('ld-live-empty').textContent) && /Nothing runs until you press it/.test(g('ld-live-empty').textContent), 'live: the Delayed now card does not say nothing was fetched');
@@ -9054,7 +9112,7 @@ await settleFor(300);
           await waitFor(() => /^#\/log-delay\/live/.test(location.hash) && g('ld-range') && !g('ld-range-more'), 'log delay: Live did not draw its own range');
         };
         await toLive();
-        ok(liveIds() === '5m,10m,30m,1h,3h,12h,custom' && pressedId() === '1h', `log delay: Live's range reads ${liveIds()} with ${pressedId()} pressed (the boards' 7d leaked)`);
+        ok(liveIds() === '5m,10m,30m,1h,3h,12h' && pressedId() === '1h', `log delay: Live's range reads ${liveIds()} with ${pressedId()} pressed (the boards' 7d leaked)`);
         press(g('ld-range').querySelector('[data-range="10m"]')); await settleFor(200);
         press(doc.querySelector('.ld-tabs a[data-tab="summary"]'));
         await waitFor(() => ldView() === 'summary' && g('ld-range-more'), 'log delay: Summary did not draw after Live');
@@ -9543,6 +9601,17 @@ await settleFor(300);
     press(g('ld-range').querySelector('[data-range="3h"]')); await settleFor(200);
     const now2 = JSON.parse(window.localStorage.getItem(KEY) || 'null');
     ok(now2 && now2.boards && now2.boards.id === '7d' && now2.live && now2.live.id === '3h', `log delay ranges: a choice on Live logs keeps ${JSON.stringify(now2)}, not both ranges`);
+    // A Custom kept for Live by an earlier release (0.3.104 and before) opens Live on the default,
+    // 1h, with no dates; the boards keep their own Custom with its dates.
+    await go('overview');
+    const t1 = Date.now() - 2 * 3600000, t2 = Date.now() - 3600000;
+    window.localStorage.setItem(KEY, JSON.stringify({ boards: { id: 'custom', from: t1, to: t2 }, live: { id: 'custom', from: t1, to: t2 } }));
+    await go('log-delay');
+    await waitFor(() => g('ld-range') && g('ld-range-more'), 'log delay ranges: the Dashboard did not draw with a kept Custom');
+    ok(pressedId() === 'custom' && g('ld-range-from') && g('ld-range-to') && g('ld-range-apply'), `log delay ranges: the boards lost their kept Custom (${pressedId()})`);
+    await liveTab();
+    ok(pressedId() === '1h' && !g('ld-range').querySelector('[data-range="custom"]') && !g('ld-range-from') && !g('ld-range-apply'),
+      `log delay ranges: a Custom kept for Live reads ${pressedId()} on Live, not the default 1h without dates`);
   } finally {
     try { if (saved === null) window.localStorage.removeItem(KEY); else window.localStorage.setItem(KEY, saved); } catch (_) { /* gone */ }
     await go('overview');
@@ -10300,7 +10369,7 @@ async function backToList() {
     ok(!!shown && shown.id === c.id, `indices: the page shows ${shown && shown.name}, not ${c.name}`);
     if (view().querySelectorAll('#idx-table tbody tr').length <= 1) await go('indices');
     // Earlier sections leave filters on the page (an ILM focus, a status): the toolbar's Clear.
-    const clear = [...view().querySelectorAll('.toolbar button')].find((b) => b.textContent.trim() === 'Clear');
+    const clear = view().querySelector('#ix-clear');
     if (clear) { clear.click(); await settleFor(250); }
   }
   const drawn = await waitFor(() => (view().querySelectorAll('#idx-table tbody tr').length > 1 ? true : null), 'indices: the list drawn with rows', 8000);

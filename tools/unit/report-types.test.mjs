@@ -98,6 +98,9 @@ test('an indices/hosts job: a line per cluster, failed clusters with why, concur
   assert.deepEqual(T.jobClusterLines({ progress: { done: 1, total: 2 } }), [], 'a volume job has no cluster lines');
   assert.equal(T.jobKindLabel(job), 'Volume by host');
   assert.equal(T.jobKindLabel({}), 'Volume report');
+  // A log delay job is never taken for the volume report (the Generated reports list did, to 0.3.104).
+  assert.equal(T.jobKindLabel({ reportKind: 'log_delay' }), 'Log delay report');
+  assert.equal(T.jobKindLabel({ reportKind: 'something_new' }), 'something_new', 'an unknown kind is named as sent, not guessed');
 });
 
 test("the worker's refusals are said as the core says them, and are amber", () => {

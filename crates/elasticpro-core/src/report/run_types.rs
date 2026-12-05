@@ -18,7 +18,7 @@ use super::hosts::{self, Checkpoint, ClusterHosts, DayEnd, DayHeader, HostsConfi
 use super::indices;
 use super::jobs::{ClusterProgress, FailedCluster, FileRef, Format, Job, Kind, ReportKind, Status};
 use super::period;
-use super::run::{bad, job_view, now_ms, who, JobEnd};
+use super::run::{bad, now_ms, who, JobEnd};
 use super::schedule::ReportSchedule;
 use super::{xlsx, zip};
 use crate::auth::Caller;
@@ -1187,12 +1187,12 @@ impl Core {
             tracing::info!(user = %by, report = kind.as_str(), job = %id, "volume report: joined the same report already queued");
             let q = self.reports.queue.lock();
             return json!({ "ok": true, "joined": true, "runId": format!("report-{id}"),
-                           "jobs": q.get(&id).map(job_view).into_iter().collect::<Vec<_>>(), "refused": refused });
+                           "jobs": q.get(&id).map(|j| self.reports.view(j)).into_iter().collect::<Vec<_>>(), "refused": refused });
         }
         self.report_pump();
         tracing::info!(user = %by, report = kind.as_str(), period = %period.label, "volume report: queued");
         let q = self.reports.queue.lock();
-        json!({ "ok": true, "jobs": q.get(&id).map(job_view).into_iter().collect::<Vec<_>>(), "refused": refused })
+        json!({ "ok": true, "jobs": q.get(&id).map(|j| self.reports.view(j)).into_iter().collect::<Vec<_>>(), "refused": refused })
     }
 
     /// Run `work` for every cluster: clusters red by the poller's health go to the end of

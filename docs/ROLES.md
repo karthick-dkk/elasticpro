@@ -272,3 +272,39 @@ until then the tables show each person's groups as their last sign-in said (`gro
 `zabbix sign-in code issued` now carries `source` (`group` | `zabbixRole`), `via` (the group)
 and `pinned`; `role changed: no access` is the pin; `zabbix role map changed` carries
 `admins_after`; a refused map logs `zabbix role map refused`.
+
+## What a guest may read from a cluster
+
+A guest's `ES` reads go through one allowlist, `auth::guest_may_read`: cluster and node health,
+never an index or snapshot name. Anything not named is refused ("the guest role can see cluster
+health only"). Since 0.3.105 it is matched exactly, not as a prefix:
+
+- `/`, `/_cluster/health`, `/_cluster/stats`, `/_cat/health`, `/_cat/nodes`, `/_cat/allocation`,
+  `/_cat/master` — no sub-path (`/_cluster/health/<index>` names the index it asks about);
+- `/_nodes/stats/<metrics>[/<index metrics>]`, metrics named (a bare `/_nodes/stats` answers every
+  metric, transport and http among them, and is refused), from `indices, thread_pool, breaker,
+  jvm, fs, os` (index metrics `docs, store, indexing, get, search, merge, refresh, flush,
+  fielddata, query_cache, request_cache, segments`), and `/_nodes/_all/os,thread_pool` — not
+  `/_nodes` itself (node settings, process, plugins, http) nor `hot_threads`;
+- query parameters only `format, h, v, s, bytes, time, filter_path, human, pretty, local,
+  master_timeout, timeout`, and `level` only as `cluster` — so no `level=indices|shards`, `fields`,
+  `groups` or `wait_for_*`. Parameters are decoded before they are read (`%6Cevel` is `level`); an
+  escape is exactly two hex digits, a value only letters, digits and `_ . , * : -`, and the query
+  holds no `;` or `#`, raw or escaped (Elasticsearch 7 reads `;` as a separator, so
+  `pretty=true;level=indices` would carry a second parameter).
+- `h` only on the `_cat` lists, and only with that list's columns: `_cat/nodes` the columns the
+  Nodes dataset asks (`id, name, ip, version, jdk, node.role, master`) and figures (heap, ram, cpu,
+  load, disk, uptime); `_cat/allocation` the figures and `node`, `node.role`; `_cat/master` `id`,
+  `node`; `_cat/health` its figures. Never `*`, `port`, `http_address`, `pid`, `build` or any other
+  address or process column.
+- The path must be plain name characters: a `%` escape, `..`, `\` or an empty segment (`//`) is
+  refused, so the check and Elasticsearch read the same path.
+
+What a guest **can** still read, by design: the cluster's name and uuid and its Elasticsearch
+version; node names, ids, IP addresses, roles and versions (the `_cat` lists, and the node objects
+of `_nodes/stats`, which carry each node's host, transport address and attributes); the plugin
+list and JVM / OS versions in `/_cluster/stats`; and the figures. What is refused: index and
+snapshot names, per-index and per-shard output, node settings, process info and hot threads.
+
+The fleet catalogue asks the same function (`Dataset::guest_may_read`): a guest gets the
+`health` and `nodes` datasets and nothing else.

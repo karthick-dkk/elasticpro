@@ -159,3 +159,14 @@ test('last sent, a test step, addresses, the config.txt lines and a file', () =>
   assert.ok(!lines.includes('never'), 'a password is never written into the example lines');
   assert.deepEqual([...R.base64ToBytes('UEsDBA==')], [0x50, 0x4b, 0x03, 0x04]);
 });
+
+test('a removed file, and how long files are kept, only as the core says', () => {
+  const done = { status: 'done', file: { name: 'a.xlsx', bytes: 1 } };
+  assert.equal(R.fileRemoved({ ...done, fileKept: false }), true);
+  assert.equal(R.fileRemoved({ ...done, fileKept: true }), false);
+  assert.equal(R.fileRemoved(done), false, 'an older core sends no fileKept: its files are offered as before');
+  assert.equal(R.fileRemoved({ status: 'failed', file: null, fileKept: false }), false);
+  assert.equal(R.keepDays({ keepFileDays: 7 }), 7);
+  for (const v of [undefined, null, 0, -1, 'x']) assert.equal(R.keepDays({ keepFileDays: v }), null, `keepFileDays ${v} is not a number of days`);
+  assert.equal(R.keepDays(null), null);
+});

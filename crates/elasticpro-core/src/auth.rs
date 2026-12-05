@@ -161,11 +161,18 @@ pub fn scope_allows(scope: Option<&[String]>, cluster_groups: &[String]) -> bool
 
 /* ------------------------------- what a role may do ------------------------------ */
 
-/// The ES paths a guest may read.
+/// The ES paths a guest may read: cluster and node health, never an index or snapshot name.
+///
+/// What a guest CAN read through these, and is meant to: the cluster's name and uuid and its
+/// Elasticsearch version (`/`), node names, ids, IPs, roles and versions (`_cat/nodes`,
+/// `_cat/allocation`, `_cat/master`, and the node objects of `_nodes/stats`, which carry each
+/// node's transport address, host and attributes), the plugin list and JVM / OS versions in
+/// `/_cluster/stats`, and the figures. What is refused: index and snapshot names, per-index
+/// and per-shard output, node settings, process info and hot threads.
 ///
 /// An allowlist rather than a blocklist: a new Elasticsearch endpoint, or one nobody
-/// thought of, must default to refused. Everything here is fleet-level health with no
-/// index name in the response.
+/// thought of, must default to refused. Matched exactly — no sub-path of these is a guest's
+/// (`/_cluster/health/<index>` names the index it asks about) — except `_nodes`, below.
 const GUEST_READS: &[&str] = &[
     "/",
     "/_cluster/health",
@@ -174,13 +181,68 @@ const GUEST_READS: &[&str] = &[
     "/_cat/nodes",
     "/_cat/allocation",
     "/_cat/master",
-    "/_nodes",
 ];
 
-/// Does this path match an allowlist entry exactly, or as a path prefix?
-///
-/// `/_cat/nodes` must allow `/_cat/nodes?h=name` and `/_nodes/stats/fs`, but must not
-/// allow `/_cat/nodesomething`.
+/// `/_nodes/stats/<metrics>[/<index metrics>]`, metrics required: per-node figures, summed
+/// over the node's indices at the default level (no index is named). The metrics a page asks
+/// for, and no more — a bare `/_nodes/stats` answers every metric (transport, http with client
+/// addresses, discovery, ingest, script, process …) — and not `/_nodes` itself (node settings,
+/// process, plugins, http) nor `hot_threads`. Each node object still carries its name, host,
+/// transport address and attributes: a guest sees node addresses, as `_cat/nodes` gives them.
+const GUEST_NODE_STATS: &[&str] = &["indices", "thread_pool", "breaker", "jvm", "fs", "os"];
+/// The index metrics under `/_nodes/stats/indices/…`, still per node.
+const GUEST_NODE_INDEX_METRICS: &[&str] = &[
+    "docs", "store", "indexing", "get", "search", "merge", "refresh", "flush",
+    "fielddata", "query_cache", "request_cache", "segments",
+];
+/// `/_nodes/_all/<metrics>`: the node info the Nodes page reads (processor count, pool sizes).
+const GUEST_NODE_INFO: &[&str] = &["os", "thread_pool"];
+
+/// The query parameters a guest may send: output format and trimming only. Nothing that
+/// turns on per-index or per-shard output (`level=indices|shards`, `fields`, `groups`, …)
+/// or waits on the cluster; `level` only as `cluster`; `h` only on a `_cat` list, with that
+/// list's own columns (`guest_columns`).
+const GUEST_PARAMS: &[&str] = &[
+    "format", "h", "v", "s", "bytes", "time", "filter_path", "human", "pretty", "local",
+    "master_timeout", "timeout", "level",
+];
+
+/// The `_cat/nodes` columns a guest may ask for by `h=`: what the Nodes dataset itself asks
+/// (fleet/catalogue.rs `NODE_COLS`, and ui/js/core/es.js `nodes()`: `id`, `ip`, `version` and
+/// `jdk` among them, an existing design) and plain figures. Never `*`, `port`, `http_address`,
+/// `pid`, `build` or any other address or process column.
+const GUEST_CAT_NODES_COLS: &[&str] = &[
+    "id", "name", "ip", "version", "jdk", "node.role", "master",
+    "heap.percent", "heap.current", "heap.max", "ram.percent", "ram.current", "ram.max", "cpu",
+    "load_1m", "load_5m", "load_15m", "disk.used", "disk.avail", "disk.total", "disk.used_percent", "uptime",
+];
+/// `_cat/allocation` by `h=`: the figures and the node's name.
+const GUEST_CAT_ALLOCATION_COLS: &[&str] = &[
+    "shards", "disk.indices", "disk.used", "disk.avail", "disk.total", "disk.percent", "node", "node.role",
+];
+/// `_cat/master` by `h=`: the master's id and name.
+const GUEST_CAT_MASTER_COLS: &[&str] = &["id", "node"];
+/// `_cat/health` by `h=`: the cluster's figures.
+const GUEST_CAT_HEALTH_COLS: &[&str] = &[
+    "epoch", "timestamp", "cluster", "status", "node.total", "node.data", "shards", "pri", "relo",
+    "init", "unassign", "pending_tasks", "max_task_wait_time", "active_shards_percent",
+];
+
+/// The columns `h=` may name on this path; `None` where `h` is not a guest's at all.
+fn guest_columns(bare: &str) -> Option<&'static [&'static str]> {
+    match bare {
+        "/_cat/nodes" => Some(GUEST_CAT_NODES_COLS),
+        "/_cat/allocation" => Some(GUEST_CAT_ALLOCATION_COLS),
+        "/_cat/master" => Some(GUEST_CAT_MASTER_COLS),
+        "/_cat/health" => Some(GUEST_CAT_HEALTH_COLS),
+        _ => None,
+    }
+}
+
+/// The guest rule before 0.3.105: an allowlist entry exactly or as a path prefix, any query.
+/// Kept only for the test that shows what it let through (index names under
+/// `/_cluster/health/<index>`, `?level=indices`, the whole of `/_nodes`).
+#[cfg(test)]
 fn path_allowed(path: &str, allow: &[&str]) -> bool {
     let bare = path.split('?').next().unwrap_or("/").trim_end_matches('/');
     let bare = if bare.is_empty() { "/" } else { bare };
@@ -198,8 +260,87 @@ fn path_allowed(path: &str, allow: &[&str]) -> bool {
     })
 }
 
+/// `%XX` decoded (and `+` as a space, as a query is read); `None` for a broken escape —
+/// exactly two hex digits (`from_str_radix` alone would take `%+f`).
+fn percent_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' => {
+                let hex = s.get(i + 1..i + 3)?;
+                if !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    return None;
+                }
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 3;
+            }
+            b'+' => { out.push(b' '); i += 1; }
+            c => { out.push(c); i += 1; }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Every item of a comma list is one of `allowed` (and there is at least one).
+fn all_in(list: &str, allowed: &[&str]) -> bool {
+    !list.is_empty() && list.split(',').all(|m| allowed.contains(&m))
+}
+
+/// Whether a guest may send this ES read. Decided on what Elasticsearch will be asked: the
+/// path is refused outright if it holds anything but plain name characters — no `%`
+/// escape (a `%2F` or `%2e%2e` would read differently to the proxy's URL parser or to
+/// Elasticsearch than to this check), no `..`, no empty segment (`//`) — and only then
+/// matched, exactly, against the list. The query may hold no `;` or `#`, raw or escaped
+/// (Elasticsearch 7 reads `;` as a separator too, so `pretty=true;level=indices` would carry a
+/// second parameter past a split on `&`). Every parameter is decoded and must be one of
+/// `GUEST_PARAMS`, its value only `[A-Za-z0-9_.,*:-]`, `level` only `cluster`, `h` only the
+/// columns of that `_cat` list.
 pub fn guest_may_read(path: &str) -> bool {
-    path_allowed(path, GUEST_READS)
+    let (raw, query) = match path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path, None),
+    };
+    if !raw.starts_with('/') || raw.contains("..")
+        || !raw.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'/' | b'_' | b'-' | b',' | b'.'))
+    {
+        return false;
+    }
+    let bare = if raw == "/" { "/" } else { raw.strip_suffix('/').unwrap_or(raw) };
+    if bare != "/" && bare[1..].split('/').any(str::is_empty) {
+        return false;
+    }
+    let segs: Vec<&str> = bare.split('/').skip(1).collect();
+    let path_ok = GUEST_READS.contains(&bare)
+        || match segs.as_slice() {
+            ["_nodes", "stats", m] => all_in(m, GUEST_NODE_STATS),
+            // `/_nodes/stats/breaker,indices/fielddata`: the index metrics need `indices` among the metrics.
+            ["_nodes", "stats", m, im] => all_in(m, GUEST_NODE_STATS) && m.split(',').any(|x| x == "indices")
+                && all_in(im, GUEST_NODE_INDEX_METRICS),
+            ["_nodes", "_all", m] => all_in(m, GUEST_NODE_INFO),
+            _ => false,
+        };
+    if !path_ok {
+        return false;
+    }
+    let query = query.unwrap_or("");
+    if query.contains([';', '#']) {
+        return false;
+    }
+    let value_ok = |v: &str| v.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b',' | b'*' | b':' | b'-'));
+    query.split('&').filter(|kv| !kv.is_empty()).all(|kv| {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        let (Some(k), Some(v)) = (percent_decode(k), percent_decode(v)) else { return false };
+        if !GUEST_PARAMS.contains(&k.as_str()) || !value_ok(&v) {
+            return false;
+        }
+        match k.as_str() {
+            "level" => v == "cluster",
+            "h" => guest_columns(bare).is_some_and(|cols| all_in(&v, cols)),
+            _ => true,
+        }
+    })
 }
 
 /// What a display-link caller (`play_only`) may send: the reads the Play page is made of,
@@ -3065,6 +3206,96 @@ mod tests {
     fn a_guest_cannot_walk_out_of_the_allowlist() {
         assert!(authorize(Role::Guest, "ES", "GET", "/_cluster/health/../../_cat/indices").is_err());
         assert!(authorize(Role::Guest, "ES", "GET", "/_nodes/../_cat/indices").is_err());
+    }
+
+    #[test]
+    fn a_guest_gets_no_index_name_by_a_sub_path_a_parameter_or_an_escape() {
+        let refused = [
+            // a target under health or stats names the index (or the nodes) it asks about
+            "/_cluster/health/logs-2026.12.01", "/_cluster/health/*", "/_cluster/stats/nodes/_all",
+            // per-index and per-shard output turned on by a parameter
+            "/_cluster/health?level=indices", "/_cluster/health?level=shards", "/_cluster/health?pretty&level=indices",
+            "/_cluster/health?level%3Dindices", "/_cluster/health?%6Cevel=indices", "/_cluster/health?level=Indices",
+            "/_nodes/stats?level=indices", "/_nodes/stats/indices?level=shards", "/_nodes/stats/indices?fields=*",
+            "/_nodes/stats/indices/fielddata?fielddata_fields=*", "/_nodes/stats?groups=_all",
+            "/_cluster/health?wait_for_status=green", "/_cat/nodes?h=name&expand_wildcards=all",
+            // node info and the rest of _nodes: settings, process, plugins, addresses, threads
+            // and a bare /_nodes/stats: with no metric named it answers every one
+            "/_nodes/stats", "/_nodes/stats/", "/_nodes/stats?filter_path=nodes.*.name",
+            "/_nodes", "/_nodes/settings", "/_nodes/_all", "/_nodes/_all/settings", "/_nodes/_all/os,settings",
+            "/_nodes/hot_threads", "/_nodes/stats/indices,ingest", "/_nodes/n1/stats", "/_nodes/stats/indices/search,shard_stats",
+            "/_nodes/stats/jvm/search", "/_nodes/stats/indices/search/extra",
+            // escapes and doubled slashes that a parser could read as another path
+            "/_cluster%2Fhealth", "/_cluster/health%2Flogs-x", "/_cluster/health/%2e%2e/%2e%2e/_cat/indices",
+            "/_nodes/stats/%69ndices", "//_cluster/health", "/_cluster//health", "/_nodes//stats",
+            "/_cat//nodes", "/_cat/nodes/../indices", "_cluster/health", "/_cluster/health#x", "/_cat/nodes\\..\\indices",
+            "/_cat/allocation/node-1", "/_cat/health?bogus=1", "/_cluster/health?pretty=%ZZ",
+            // `h` names only that list's own columns
+            "/_cat/nodes?h=*", "/_cat/nodes?h=name,*", "/_cat/nodes?h=ip,http_address,port,pid,version,jdk,build",
+            "/_cat/nodes?h=name,port", "/_cat/nodes?h=name,http_address", "/_cat/nodes?h=pid", "/_cat/nodes?h=build",
+            "/_cat/nodes?h=heap*", "/_cat/nodes?h=n,i", "/_cat/nodes?h=name%2Cport", "/_cat/nodes?h=",
+            "/_cat/allocation?h=host,ip", "/_cat/allocation?h=node,ip", "/_cat/master?h=host", "/_cat/master?h=ip",
+            "/_cat/health?h=status,host", "/_cluster/health?h=status", "/_nodes/stats/fs?h=name",
+            // a `;` carries a second parameter past a split on `&` (Elasticsearch 7 reads it as one)
+            "/_cluster/health?pretty=true;level=indices", "/_nodes/stats/indices?human=1;level=shards",
+            "/_cluster/health?pretty=true%3Blevel=indices", "/_cluster/health?pretty#level=indices",
+            "/_cluster/health?pretty=a%23b", "/_cluster/health?pretty=a%20b", "/_cluster/health?pretty=a+b",
+            // an escape is exactly two hex digits
+            "/_cluster/health?pretty=%+f", "/_cluster/health?pretty=%-1", "/_cluster/health?pretty=%f",
+        ];
+        for p in refused {
+            assert!(!guest_may_read(p), "guest must not read {p}");
+            assert!(authorize(Role::Guest, "ES", "GET", p).is_err(), "guest must not read {p}");
+            assert!(authorize(Role::User, "ES", "GET", p).is_ok(), "a user still reads {p}");
+        }
+        let allowed = [
+            "/", "/_cluster/health", "/_cluster/health/", "/_cluster/health?level=cluster", "/_cluster/health?pretty",
+            "/_cluster/health?filter_path=status,initializing_shards,relocating_shards,unassigned_shards",
+            "/_cluster/stats?filter_path=indices.docs,indices.store,nodes.count,nodes.jvm.mem,nodes.os.mem,nodes.fs",
+            "/_cat/health?v", "/_cat/master?format=json", "/_cat/allocation?v&s=disk.percent:desc&bytes=gb",
+            "/_cat/master?h=id,node", "/_cat/allocation?h=node,disk.percent,shards", "/_cat/health?h=cluster,status,active_shards_percent",
+            "/_cat/nodes?v&h=name,ip,node.role,master,uptime", "/_cat/nodes?v&h=name,node.role,master,heap.percent,ram.percent,cpu,load_1m,disk.used_percent",
+            "/_cat/nodes?format=json&bytes=b&h=id%2Cname%2Cip%2Cversion%2Cjdk%2Cnode.role%2Cmaster%2Cheap.percent%2Cheap.current%2Cheap.max%2Cram.percent%2Ccpu%2Cload_1m%2Cload_5m%2Cdisk.used%2Cdisk.avail%2Cdisk.total%2Cdisk.used_percent%2Cuptime",
+            "/_cat/nodes?format=json&bytes=b&h=id%2Cname%2Cip", "/_cat/nodes?v&h=name,heap.percent,heap.max,ram.percent,cpu&s=heap.percent:desc",
+            "/_nodes/stats/fs", "/_nodes/stats/jvm,fs,os?human",
+            // the circuit-breaker playbook's request (ui/js/core/alert-playbooks.js)
+            "/_nodes/stats/breaker,indices/fielddata?human&pretty",
+            // what the Nodes page and the Clusters row ask (ui/js/core/es.js)
+            "/_nodes/stats/indices,thread_pool,breaker?filter_path=nodes.*.name,nodes.*.indices.search.query_total,nodes.*.breakers.*.tripped",
+            "/_nodes/_all/os,thread_pool?filter_path=nodes.*.name,nodes.*.os.allocated_processors,nodes.*.thread_pool.search.queue_size,nodes.*.thread_pool.write.queue_size",
+            "/_nodes/stats/indices/search,indexing?filter_path=nodes.*.indices.search.query_total,nodes.*.indices.indexing.index_total",
+        ];
+        for p in allowed {
+            assert!(guest_may_read(p), "guest should read {p}");
+        }
+    }
+
+    #[test]
+    fn a_percent_escape_is_exactly_two_hex_digits() {
+        assert_eq!(percent_decode("a%2Cb%2c+c").as_deref(), Some("a,b, c"));
+        for bad in ["%+f", "%-1", "%+0", "%f", "%", "%g0", "a%2"] {
+            assert_eq!(percent_decode(bad), None, "{bad} is not an escape");
+        }
+    }
+
+    #[test]
+    fn every_path_the_catalogue_gives_a_guest_is_still_a_guests() {
+        use crate::fleet::catalogue::Dataset;
+        for d in [Dataset::Health, Dataset::Nodes] {
+            assert!(d.guest_may_read(), "{}", d.name());
+            for q in d.queries(None) {
+                assert!(authorize(Role::Guest, "ES", "GET", &q.path).is_ok(), "{} asks {}", d.name(), q.path);
+            }
+        }
+    }
+
+    #[test]
+    fn the_old_prefix_rule_let_these_through() {
+        // What a guest could read before 0.3.105 and cannot now: the prefix rule allowed them.
+        for p in ["/_cluster/health/logs-x", "/_cluster/health?level=indices", "/_nodes/stats?level=indices", "/_nodes", "/_nodes/hot_threads"] {
+            assert!(path_allowed(p, &["/", "/_cluster/health", "/_cluster/stats", "/_cat/health", "/_cat/nodes", "/_cat/allocation", "/_cat/master", "/_nodes"]), "{p}");
+            assert!(!guest_may_read(p), "{p}");
+        }
     }
 
     #[test]

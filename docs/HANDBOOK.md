@@ -696,7 +696,8 @@ index); and By index family (a row switches the pattern). There is no warning ba
 end is a Missing period. A day (on the map, or a period's Days) opens its panel: the live indices
 with docs, size and health, the successful snapshots that hold them ("holds N of M"), the snapshots
 named but not counted, ‹ previous / next ›, Copy list and Open in Indices (filtered to the day and
-pattern). The ▦ button (Clusters row, Overview, Capacity) opens the same result in a dialog on its
+pattern; the list says "Day YYYY-MM-DD" above it with its own clear — the Indices page has no day or
+status boxes since 0.3.105, only the search box over the table). The ▦ button (Clusters row, Overview, Capacity) opens the same result in a dialog on its
 Periods view, with a Day map tab and a link to this tab.
 
 **Comments (people).** Operators and admins add and edit a comment per period; every role that sees
@@ -1290,10 +1291,10 @@ The short version of docs/VOLUME.md "Reports and mail". Code: `crates/elasticpro
 | Message | Role | Answer |
 |---|---|---|
 | `REPORT_RUN {clusterIds, period, format?, mail?}` | user | `{jobs: [Job], refused: [{clusterId, reason}], joined?}`; `period` = `{from, to}`, `"month:YYYY-MM"`, `"yesterday"`, `"last7"`; `kind: too_many_jobs` / `too_many_mails` refuses the whole request. The same report already queued or running is joined, not queued again (`joined: ["report-<id>"]`; docs/JOBS.md "Duplicates") |
-| `REPORT_JOBS` | user | `{jobs, concurrency, running, queued}` — jobs of the clusters the caller sees, newest first |
+| `REPORT_JOBS` | user | `{jobs, concurrency, running, queued, keepFileDays}` — jobs of the clusters the caller sees, newest first; a job with a file carries `fileKept` (false once the file was pruned: no Download, the page says "Removed · kept N days"; left out when the reports folder cannot be read, so a lost volume never reads as removed) |
 | `REPORT_STOP {id}` / `{all: true}` | admin | `{stopped: [ids ended now], stopping: [ids asked]}`; audited |
 | `REPORT_CLEAR` | user | `{removed}` — the caller's finished jobs (admin: all) and their files |
-| `REPORT_DOWNLOAD {id}` | user (starter or admin) | `{name, mime, bytes, base64}` |
+| `REPORT_DOWNLOAD {id}` | user (starter or admin) | `{name, mime, bytes, base64}`; `not_found` (EP-206) once the file was removed (the same check as `fileKept`); `io_error` when the reports folder cannot be read |
 | `REPORT_CONCURRENCY_SET {n}` | admin | `{concurrency}`, 3..5 — writes `overall.mostAtOnce` (docs/JOBS.md "Governor") |
 | `MAIL_SETTINGS_GET` | admin | `{host, port, security, auth, user, from, passwordSet, passwordStale, passwordFrom, managed, configured, problem, canStorePassword, passwordStoreProblem}` |
 | `MAIL_SETTINGS_SET {…, password?, clearPassword?}` | admin | as GET; a managed field may be sent unchanged, not changed (`managed`) |

@@ -291,11 +291,17 @@ export function clusterLineText(l) {
   return parts.join(' · ');
 }
 
-/** The report a job builds, in words: every job carries `reportKind` (absent before 0.3.54: the volume report). */
+/**
+ * The report a job builds, in words: every job carries `reportKind` (absent before 0.3.54: the
+ * volume report). A kind this page does not know is named as the core sends it, never taken for
+ * the volume report (kindOf's fallback).
+ */
 export const jobKindLabel = (job) => {
   const k = (job && (job.reportKind || job.report)) || 'volume';
   // The log delay report (0.3.57) is built from Reports › Log delay and Config › Data, not from this list.
-  return k === 'log_delay' ? 'Log delay report' : kindOf(k).label;
+  if (k === 'log_delay') return 'Log delay report';
+  const known = KINDS.find((x) => x.id === k);
+  return known ? known.label : String(k);
 };
 
 /** The sort string for a column and direction. */

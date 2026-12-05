@@ -109,7 +109,20 @@ export function openReportJobs() {
  * What the last REPORT_JOBS said. `supported` is null until the core has answered once,
  * false for an older core (the poller then stops for good, until resetReports()).
  */
-export const reports = { supported: null, jobs: [], concurrency: 3, running: 0, queued: 0, error: null, at: 0 };
+export const reports = { supported: null, jobs: [], concurrency: 3, running: 0, queued: 0, keepFileDays: null, error: null, at: 0 };
+
+/** The days the core keeps a report file (REPORT_JOBS `keepFileDays`); null from a core that does not say. */
+export const keepDays = (res) => {
+  const n = Number(res && res.keepFileDays);
+  return res && res.keepFileDays !== null && res.keepFileDays !== undefined && Number.isFinite(n) && n > 0 ? n : null;
+};
+
+/**
+ * A finished job whose file the core has removed (it keeps files `keepFileDays`; the job stays
+ * listed longer). Only a core that says so (`fileKept: false`): an older one sends no `fileKept`,
+ * and its files are offered as before.
+ */
+export const fileRemoved = (job) => !!(job && job.status === 'done' && job.file && job.fileKept === false);
 
 const FAST_MS = 5000;
 const SLOW_MS = 60000;
@@ -165,6 +178,7 @@ export function refreshReports() {
         supported: true, error: null, at: Date.now(),
         jobs: Array.isArray(res.jobs) ? res.jobs : [],
         concurrency: Number(res.concurrency) || reports.concurrency,
+        keepFileDays: keepDays(res),
       });
       const c = jobCounts({ ...res, jobs: reports.jobs });
       reports.running = c.running;
@@ -196,7 +210,7 @@ export function resetReports() {
   timer = null;
   inflight = null;
   started = false;
-  Object.assign(reports, { supported: null, jobs: [], concurrency: 3, running: 0, queued: 0, error: null, at: 0 });
+  Object.assign(reports, { supported: null, jobs: [], concurrency: 3, running: 0, queued: 0, keepFileDays: null, error: null, at: 0 });
   notify();
 }
 

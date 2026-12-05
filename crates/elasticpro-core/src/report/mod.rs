@@ -175,6 +175,17 @@ impl Drop for Reports {
     }
 }
 
+/// A job's file on the server (`Reports::file_on_server`).
+#[derive(Debug)]
+pub(crate) enum FileOnServer {
+    /// There: its path and size.
+    Kept(PathBuf, u64),
+    /// Not there, in a reports folder that can be read: pruned after `KEEP_FILE_DAYS`.
+    Removed,
+    /// Cannot tell (no data directory, the folder gone or unreadable): why.
+    Unknown(String),
+}
+
 impl Reports {
     /// Load the queue; whatever was running when the process ended is marked failed, and a
     /// mailed job among them is recorded as the schedule's last send (not sent) — giving its
@@ -405,6 +416,41 @@ impl Reports {
         ok.then(|| self.dir()).flatten().map(|d| d.join(format!("{job_id}-{name}")))
     }
 
+    /// A job's file as it is on the server now. The one check behind REPORT_JOBS' `fileKept` and
+    /// REPORT_DOWNLOAD's "removed": one `metadata` call, the file is not read. Removed only when
+    /// the file is not there in a reports folder that can be read: no data directory, a folder
+    /// gone or unreadable (a lost volume, a permission) is not known, and must not read
+    /// "Removed · kept 7 days".
+    pub(crate) fn file_on_server(&self, job_id: &str, name: &str) -> FileOnServer {
+        let Some(dir) = self.dir() else { return FileOnServer::Unknown("no data directory".into()) };
+        let Some(path) = self.file_path(job_id, name) else { return FileOnServer::Unknown("not a report file name".into()) };
+        match std::fs::metadata(&path) {
+            Ok(m) if m.is_file() => FileOnServer::Kept(path, m.len()),
+            Ok(_) => FileOnServer::Unknown("not a file".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match std::fs::read_dir(&dir) {
+                Ok(_) => FileOnServer::Removed,
+                Err(e) => FileOnServer::Unknown(format!("the reports folder cannot be read: {e}")),
+            },
+            Err(e) => FileOnServer::Unknown(e.to_string()),
+        }
+    }
+
+    /// A job as the pages see it (`job_view`) and, for a job with a file, whether that file is
+    /// still on the server (`fileKept`): a finished job outlives its file, which is pruned after
+    /// `KEEP_FILE_DAYS`, and a list that offered Download for it would offer a file not there.
+    /// Not known (`FileOnServer::Unknown`): no `fileKept` at all, and the list says nothing either way.
+    pub(crate) fn view(&self, j: &Job) -> serde_json::Value {
+        let mut v = job_view(j);
+        if let (Some(f), Some(o)) = (&j.file, v.as_object_mut()) {
+            match self.file_on_server(&j.id, &f.name) {
+                FileOnServer::Kept(..) => { o.insert("fileKept".into(), serde_json::json!(true)); }
+                FileOnServer::Removed => { o.insert("fileKept".into(), serde_json::json!(false)); }
+                FileOnServer::Unknown(_) => {}
+            }
+        }
+        v
+    }
+
     /// Remove report files older than `KEEP_FILE_DAYS` (by modification time). The queue
     /// file and anything that is not a regular file are left alone.
     pub(crate) fn prune_files(&self, now: std::time::SystemTime) -> usize {
@@ -563,6 +609,60 @@ mod tests {
         assert!(r.file_path("abc", "../../etc/passwd").is_none());
         assert!(r.file_path("abc", ".hidden").is_none());
         assert!(Reports::open(None, true).file_path("abc", "a").is_none(), "no data directory: no files");
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn a_job_lists_whether_its_file_is_still_kept() {
+        let d = tmp();
+        let r = Reports::open(Some(&d), true);
+        std::fs::create_dir_all(r.dir().unwrap()).unwrap();
+        let p: period::Period = serde_json::from_value(serde_json::json!({ "from": "2026-11-12", "to": "2026-11-12", "label": "x" })).unwrap();
+        let mut done = Job::new(Kind::Cluster, vec!["a".into()], "a".into(), p.clone(), Format::Xlsx, false, "ann", 1);
+        done.id = "abc123".into();
+        done.status = jobs::Status::Done;
+        done.file = Some(jobs::FileRef { name: "volume-a.xlsx".into(), bytes: 1 });
+        let f = r.file_path("abc123", "volume-a.xlsx").unwrap();
+        std::fs::write(&f, b"x").unwrap();
+        assert_eq!(r.view(&done)["fileKept"], serde_json::json!(true), "the file is on disk");
+        assert!(matches!(r.file_on_server("abc123", "volume-a.xlsx"), FileOnServer::Kept(_, 1)));
+        // Pruned after KEEP_FILE_DAYS: the job stays listed, its file does not.
+        assert_eq!(r.prune_files(std::time::SystemTime::now() + std::time::Duration::from_secs((KEEP_FILE_DAYS + 1) * 86_400)), 1);
+        let v = r.view(&done);
+        assert_eq!(v["fileKept"], serde_json::json!(false), "pruned: {v}");
+        assert_eq!(v["file"]["name"], "volume-a.xlsx", "the job still names the file it made");
+        assert!(matches!(r.file_on_server("abc123", "volume-a.xlsx"), FileOnServer::Removed), "REPORT_DOWNLOAD's check says the same");
+        // A job with no file says nothing about one.
+        let queued = Job::new(Kind::Cluster, vec!["a".into()], "a".into(), p, Format::Xlsx, false, "ann", 2);
+        assert!(r.view(&queued).get("fileKept").is_none());
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn a_file_on_a_lost_or_missing_volume_is_not_called_removed() {
+        let p: period::Period = serde_json::from_value(serde_json::json!({ "from": "2026-11-12", "to": "2026-11-12", "label": "x" })).unwrap();
+        let mut done = Job::new(Kind::Cluster, vec!["a".into()], "a".into(), p, Format::Xlsx, false, "ann", 1);
+        done.id = "abc123".into();
+        done.status = jobs::Status::Done;
+        done.file = Some(jobs::FileRef { name: "volume-a.xlsx".into(), bytes: 1 });
+        // No data directory: nothing is known about the file.
+        let none = Reports::open(None, false);
+        let v = none.view(&done);
+        assert!(v.get("fileKept").is_none(), "no data directory: {v}");
+        assert!(matches!(none.file_on_server("abc123", "volume-a.xlsx"), FileOnServer::Unknown(_)));
+        // The reports folder itself gone (a lost volume): not known either, not "removed".
+        let d = tmp();
+        let r = Reports::open(Some(&d), true);
+        std::fs::create_dir_all(r.dir().unwrap()).unwrap();
+        std::fs::write(r.file_path("abc123", "volume-a.xlsx").unwrap(), b"x").unwrap();
+        r.flush();
+        std::fs::remove_dir_all(r.dir().unwrap()).unwrap();
+        let v = r.view(&done);
+        assert!(v.get("fileKept").is_none(), "reports folder gone: {v}");
+        assert!(matches!(r.file_on_server("abc123", "volume-a.xlsx"), FileOnServer::Unknown(_)));
+        // The folder there and readable, the file not: removed.
+        std::fs::create_dir_all(r.dir().unwrap()).unwrap();
+        assert_eq!(r.view(&done)["fileKept"], serde_json::json!(false));
         std::fs::remove_dir_all(d).ok();
     }
 }

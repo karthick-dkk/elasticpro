@@ -35,7 +35,7 @@ import { reportSheets, reportFilename } from '../core/delay-report.js';
 import {
   liveDeviceRow, silentDeviceRow, stateText, extraOf, countText, matchesZone, ldFixes, ldDevice, ldSummary, ldHash, scheduleOf, minutesText, whenText,
 } from '../core/logdelay-report.js';
-import { rangeBounds, rangeMinutes, rangeText, rangeWords, zonedText } from '../core/log-range.js';
+import { rangeMinutes, rangeText, rangeWords, zonedText } from '../core/log-range.js';
 import { workbook, XLSX_MIME } from '../lib/xlsx.js';
 import { toast } from '../ui/menu.js';
 import { confirmDialog } from '../ui/modal.js';
@@ -120,15 +120,10 @@ function delayRows() {
 function setEntry(id, patch) { delay.byCluster.set(id, { ...(delay.byCluster.get(id) || {}), ...patch }); }
 const signal = () => (ctl ? ctl.signal : undefined);
 
-/** The window a measurement asks: Elasticsearch date math for a "Last …" range, the instants for a custom one. */
+/** The window a measurement asks: Elasticsearch date math for the Live range, always a "Last …" one (LIVE_RANGES has no Custom). */
 function windowOf() {
   const r = ctx.range();
-  if (r.id !== 'custom') {
-    const m = rangeMinutes(r);
-    return { from: `now-${m}m`, to: 'now', text: rangeText(r, ctx.zone()) };
-  }
-  const b = rangeBounds(r);
-  return b ? { from: new Date(b.from).toISOString(), to: new Date(b.to).toISOString(), text: rangeText(r, ctx.zone()) } : null;
+  return { from: `now-${rangeMinutes(r)}m`, to: 'now', text: rangeText(r, ctx.zone()) };
 }
 
 /** The delay (minutes) a device counts as late from: the fleet's level, else the first measured cluster's; null when no one has said. */
@@ -193,7 +188,6 @@ function withContext(pre, c) {
 async function fetchDelay(list, scope) {
   if (delay.fetching || delay.running || !list.length) return;
   const win = windowOf();
-  if (!win) { toast('Set both ends of the custom range first', 'warn'); return; }
   if (!ctl && typeof AbortController !== 'undefined') ctl = new AbortController();
   const token = cancellation();
   delay.token = token; delay.running = true; delay.cancelled = false; delay.warn = null;
