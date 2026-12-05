@@ -1567,6 +1567,9 @@ impl Core {
             // The log delay report (docs/LOGDELAY.md): read from the built-in store; settings an admin's.
             "LOGDELAY_SUMMARY" | "LOGDELAY_CLUSTER" | "LOGDELAY_DEVICE" | "LOGDELAY_LOGTYPE" | "LOGDELAY_SEARCH" | "LOGDELAY_FIXES"
             | "LOGDELAY_BOARD" | "LOGDELAY_SETTINGS_GET" | "LOGDELAY_SETTINGS_SET" => self.logdelay_msg(&t, &msg, caller.as_ref()).await,
+            // Log Delay › Reports (docs/LOGDELAY.md "Reports"): date-wise, weekly, trend, kept files.
+            "LOGDELAY_REPORT_DAY" | "LOGDELAY_REPORT_WEEK" | "LOGDELAY_REPORT_LIST" | "LOGDELAY_REPORT_XLSX" | "LOGDELAY_REPORT_FILE"
+            | "LOGDELAY_REPORT_GENERATE" | "LOGDELAY_REPORT_REINDEX" | "LOGDELAY_TREND" => self.ldr_msg(&t, &msg, caller.as_ref()).await,
             // The history store (docs/HISTORY.md): a dedicated endpoint, never a monitored cluster.
             "HISTORY_STORE_GET" | "HISTORY_STORE_SET" | "HISTORY_STORE_TEST" | "HISTORY_STORE_ARM" | "HISTORY_STORE_BACKFILL" => {
                 self.history_store_msg(&t, &msg, caller.as_ref()).await
@@ -6049,8 +6052,8 @@ impl Core {
     }
 
     /// The clusters the last scheduled run could not read, read again on their own
-    /// (`delay_sink::CLUSTER_RETRY_WAITS_MS`: 5 min after the run, then 30 min after that) instead
-    /// of at the next slot. What fails both waits for the next slot. Only while armed, with nothing
+    /// (`delay_sink::cluster_retry_waits_ms`: 5, 30 and 90 min by default) instead
+    /// of at the next slot. What fails them all waits for the next slot. Only while armed, with nothing
     /// in the way — the same asks as the run itself.
     async fn delay_sink_retry(self: &Arc<Self>, now: i64) {
         let due = self.delay_sink.read().state.schedule.retries_due(now);
@@ -6152,7 +6155,7 @@ impl Core {
     }
 
     /// Which primed clusters this run measures.
-    fn delay_sink_targets(&self, cfg: &SinkConfig) -> Vec<String> {
+    pub(crate) fn delay_sink_targets(&self, cfg: &SinkConfig) -> Vec<String> {
         // Every cluster the core can reach, Zabbix hosts included (delay_sink::SinkConfig::targets).
         let known: Vec<String> = self.all_specs().into_iter().map(|s| s.id).collect();
         cfg.targets(&known)
@@ -6217,6 +6220,12 @@ impl Core {
             crate::jobs::Outcome::failed(out.error.as_ref().map(SinkNote::text).unwrap_or_else(|| "the run failed".into()),
                                          out.body["measured"].as_u64())
         };
+        // A retry setting with entries left out: said on every run, so it is seen (0.3.106).
+        let warn = delay_sink::cluster_retry_warnings();
+        if !warn.is_empty() {
+            let w = format!("warning: {}", warn.join(" "));
+            note = Some(match note { Some(n) => format!("{n}; {w}"), None => w });
+        }
         run.end(outcome.with_note(note));
         out
     }
@@ -6272,12 +6281,15 @@ impl Core {
             let s = self.delay_sink.read();
             let ids = scope.clusters.clone().unwrap_or_default();
             let parts: Vec<String> = s.state.schedule.retries.iter().filter(|r| ids.contains(&r.id))
-                .map(|r| format!("{} (retry {} of {}, after: {})", r.id, r.attempt, delay_sink::CLUSTER_RETRY_WAITS_MS.len(), r.reason))
+                .map(|r| format!("{} (retry {} of {}, after: {})", r.id, r.attempt, delay_sink::cluster_retry_waits_ms().len(), r.reason))
                 .collect();
-            format!("retry of {} cluster(s) the scheduled run could not read: {}; a cluster that fails its first retry is tried again 30 min later, after its second it waits for the next slot",
-                    ids.len(), parts.join("; "))
+            format!("retry of {} cluster(s) the scheduled run could not read: {}; the retries come {} after each failure, after the last a cluster waits for the next slot",
+                    ids.len(), parts.join("; "), delay_sink::retry_waits_text(delay_sink::cluster_retry_waits_ms()))
         });
         let (year, month, _) = delay_sink::month_and_hour_bucket(now);
+        // While this run writes lines stamped `now`, a day it began in is not final for Log
+        // Delay › Reports (late_io::final_day): no digest kept, no report built or mailed.
+        let _in_flight = self.logdelay_store().map(|st| crate::logdelay::late_io::InFlight::begin(&st, now));
         let to_history = cfg.destination == delay_sink::Destination::History;
         let to_builtin = cfg.destination == delay_sink::Destination::Builtin;
         // The destination's prefix: the store's `<prefix>-delay`, or the sink's own. The index
@@ -6556,6 +6568,7 @@ impl Core {
                 errors.push((place, SinkNote::read(id, got.error.clone().unwrap_or_default())));
                 if !filter.is_partial() {
                     self.logdelay_failed(id, now, got.error.as_deref().unwrap_or(""));
+                    self.logdelay_try(id, now, false, 0, got.error.as_deref());
                 }
                 ld_part(run, id, part_at, 0, Some((PartStatus::Failed, got.error.as_deref().unwrap_or(""))));
                 continue;
@@ -6578,9 +6591,18 @@ impl Core {
             // The memory between runs: the log time zone detected and taken out, periods opened
             // and solved, silent devices, the day's totals — kept on the server whatever the
             // destination (the pages read it).
+            let whole = !filter.is_partial();
             let (applied, daily) = match self.logdelay_apply(id, got.readings, now, &levels, &settings, read, &zone) {
-                Ok(x) => x,
+                Ok(x) => {
+                    if whole {
+                        self.logdelay_try(id, now, true, x.0.rows.len() as u64, partly.as_deref());
+                    }
+                    x
+                }
                 Err(e) => {
+                    if whole {
+                        self.logdelay_try(id, now, false, n_read, Some(&format!("the built-in store could not be written: {e}")));
+                    }
                     failed += 1;
                     write_failed += 1;
                     failed_ids.push(id.clone());

@@ -240,6 +240,7 @@ impl Core {
                     (true, None) => none("the timer has not started in this process"),
                 }
             }
+            NextRun::LateReport => (Some(Self::ldr_next_at(d.id)), None),
             NextRun::ZabbixPush => {
                 let s = self.zbx_push.lock();
                 match (s.enabled, s.next_at) {

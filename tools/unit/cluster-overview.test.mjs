@@ -1,7 +1,7 @@
 /**
- * Clusters › Overview, the figures under the board (core/cluster-overview.js): the route, which
- * node is highest (unknown left out, never read as 0), the shard split, the two tables' orders,
- * this cluster's alerts, the rate text. No DOM.
+ * The Nodes & shards board's figures (core/cluster-overview.js; Clusters › Overview until 0.3.106):
+ * the busiest-first order, the node and index facts, the tables' orders, this cluster's alerts,
+ * the rate text. No DOM. (The old Overview addresses: tools/unit/reports-route.test.mjs.)
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -11,42 +11,11 @@ import { pathToFileURL } from 'node:url';
 const ROOT = path.resolve(import.meta.dirname, '../..');
 const O = await import(pathToFileURL(path.join(ROOT, 'ui/js/core/cluster-overview.js')).href);
 
-test('the route: #/clusters/overview is the Overview, with or without a cluster; everything else on the page is the List', () => {
-  assert.equal(O.clustersSection('#/clusters/overview'), 'overview');
-  assert.equal(O.clustersSection('#/clusters/overview/c%201'), 'overview');
-  assert.equal(O.clustersSection('#/overview/overview'), 'overview', 'the page id form (render-check) reads the same');
-  assert.equal(O.clustersSection('#/clusters'), 'list');
-  assert.equal(O.clustersSection('#/overview'), 'list');
-  assert.equal(O.clustersSection('#/alerts'), 'list');
-  assert.equal(O.overviewClusterOf('#/clusters/overview/c%201'), 'c 1');
-  assert.equal(O.overviewClusterOf('#/clusters/overview'), null);
-  assert.equal(O.overviewClusterOf('#/clusters'), null);
-  assert.equal(O.overviewHash('c 1'), '#/clusters/overview/c%201');
-  assert.equal(O.overviewHash(), '#/clusters/overview');
-  assert.equal(O.listHash(), '#/clusters');
-});
-
 const NODES = [
   { name: 'node-1', master: '*', 'node.role': 'dim', cpu: '12', 'heap.percent': '61', 'heap.current': '10522669875', 'heap.max': '17179869184', 'disk.used_percent': '91', load_1m: '1.2', uptime: '10d' },
   { name: 'node-2', master: '-', 'node.role': 'dim', cpu: '9', 'heap.percent': '55', 'disk.used_percent': '55' },
   { name: 'node-3', master: '-', 'node.role': 'm', cpu: '', 'heap.percent': '38', 'disk.used_percent': '' },
 ];
-
-test('highest node: the largest reported figure; blanks are not 0; no node list is null', () => {
-  assert.deepEqual([O.highestNode(NODES, 'cpu').name, O.highestNode(NODES, 'cpu').value], ['node-1', 12]);
-  assert.equal(O.highestNode(NODES, 'disk.used_percent').name, 'node-1');
-  assert.equal(O.highestNode(NODES, 'heap.percent').name, 'node-1');
-  assert.equal(O.highestNode([{ name: 'a', cpu: '' }, { name: 'b' }], 'cpu'), null, 'nobody reported it');
-  assert.equal(O.highestNode([], 'cpu'), null);
-  assert.equal(O.highestNode(undefined, 'cpu'), null);
-  assert.equal(O.highestNode([{ name: 'z', cpu: '0' }, { name: 'a', cpu: '' }], 'cpu').name, 'z', 'a real 0 beats a blank');
-});
-
-test('heap figures and gauge levels', () => {
-  assert.deepEqual(O.heapFigures(NODES[0]), { percent: 61, current: 10522669875, max: 17179869184 });
-  assert.deepEqual(O.heapFigures(NODES[1]), { percent: 55, current: null, max: null });
-  assert.deepEqual(O.heapFigures(null), { percent: null, current: null, max: null });
-});
 
 test('busiest first: CPU, then heap, unknown CPU last; the given list is not reordered', () => {
   const given = [NODES[2], NODES[1], NODES[0]];
@@ -59,18 +28,6 @@ test('the Nodes card counts roles and names the master with its uptime; no list 
   assert.deepEqual(O.nodeCounts(NODES), { total: 3, data: 2, masterEligible: 3, masterName: 'node-1', uptime: '10d' });
   assert.equal(O.nodeCounts([]), null);
   assert.deepEqual(O.nodeCounts([{ name: 'x', master: '-', 'node.role': 'd' }]), { total: 1, data: 1, masterEligible: 0, masterName: null, uptime: null });
-});
-
-test('shard figures from health: primaries, total, the split, the assigned share; health unread is null', () => {
-  const f = O.shardFigures({ active_shards: 68, active_primary_shards: 35, relocating_shards: 0, initializing_shards: 0, unassigned_shards: 1 });
-  assert.deepEqual([f.primary, f.total, f.assigned, f.moving, f.unassigned], [35, 69, 68, 0, 1]);
-  assert.ok(Math.abs(f.pct - (68 / 69) * 100) < 1e-9);
-  assert.equal(O.placedText(f), '68 of 69 shards placed');
-  assert.equal(O.shardFigures(null), null);
-  assert.equal(O.placedText(null), '');
-  const moving = O.shardFigures({ active_shards: 10, relocating_shards: 2, initializing_shards: 1, unassigned_shards: 0 });
-  assert.equal(moving.moving, 3);
-  assert.equal(moving.primary, null, 'no primaries figure: not known, not 0');
 });
 
 const IDX = [

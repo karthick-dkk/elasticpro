@@ -34,10 +34,10 @@ export const SUMMARY_COLUMNS = [
 ];
 
 /**
- * What an open row shows, in the same show/hide panel as the columns: the boxes of the strip
- * and the four cards under it (the ids are the old tiles', so a stored choice still applies:
- * health/url/jump/bucket are strip boxes, shards/ilm/slm/tasks+rate the cards; tasks and rate
- * are the two halves of the Activity card), the two sections under them, and the columns of
+ * What a row's hover view shows, in the same show/hide panel as the columns: the four boxes
+ * and the five cards under them (the ids are the old tiles', so a stored choice still applies:
+ * health/url/jump/bucket are the boxes, shards/disk/ilm/slm/tasks+rate the cards; tasks and rate
+ * are the two halves of the Query pressure card), the two sections under them, and the columns of
  * each section's table. One choice for every cluster row. `fixed`: the name column of a
  * table is the row. Columns of earlier versions (tier, role legend, oldest, newest, status)
  * are not in the lists any more; a stored choice for one is ignored.
@@ -48,10 +48,11 @@ export const DETAIL_TILES = [
   { id: 'jump', label: 'Jump host' },
   { id: 'bucket', label: 'Log bucket (S3)' },
   { id: 'shards', label: 'Shard allocation' },
+  { id: 'disk', label: 'Cluster disk' },
   { id: 'ilm', label: 'ILM' },
   { id: 'slm', label: 'Backups (SLM)' },
-  { id: 'tasks', label: 'Activity: ES tasks' },
-  { id: 'rate', label: 'Activity: search / index rate' },
+  { id: 'tasks', label: 'Query pressure: slow tasks' },
+  { id: 'rate', label: 'Query pressure: search time and rates' },
 ];
 export const DETAIL_SECTIONS = [
   { id: 'repo', label: 'Repository/Snapshot section' },
@@ -69,20 +70,22 @@ export const REPO_COLUMNS = [
   { id: 'actions', label: 'Actions' },
 ];
 export const NODE_COLUMNS = [
+  // The hover view's node table (board 3B, 0.3.106): no RAM, CPU, JDK or uptime columns (the owner);
+  // the disk is its bar, then Used, Free and Total as on Nodes & shards. A stored choice for a column
+  // no longer here is ignored.
   { id: 'name', label: 'Node', fixed: true },
-  { id: 'version', label: 'Version' },
   { id: 'ip', label: 'IP' },
   { id: 'id', label: 'Node ID', hidden: true },
   { id: 'roles', label: 'Roles' },
-  { id: 'jdk', label: 'JDK' },
   // A figure with a bar under it reads left, like text; only the bare numbers sit right.
-  { id: 'cpu', label: 'CPU' },
   { id: 'heap', label: 'Heap' },
-  { id: 'disk', label: 'Disk' },
-  { id: 'free', label: 'Free size', num: true },
   { id: 'load', label: 'Load 1m', num: true },
+  { id: 'disk', label: 'Disk' },
+  { id: 'used', label: 'Used', num: true },
+  { id: 'free', label: 'Free', num: true },
+  { id: 'total', label: 'Total', num: true },
   { id: 'shards', label: 'Shards', num: true },
-  { id: 'uptime', label: 'Uptime', num: true },
+  { id: 'version', label: 'Version' },
 ];
 /** The groups the panel offers, keyed the way the stored preferences are. */
 export const DETAIL_GROUPS = { tiles: DETAIL_TILES, sections: DETAIL_SECTIONS, repo: REPO_COLUMNS, nodes: NODE_COLUMNS };
@@ -91,7 +94,7 @@ export const DETAIL_GROUPS = { tiles: DETAIL_TILES, sections: DETAIL_SECTIONS, r
 export const MAX_NAME = 40;
 
 const EMPTY = () => ({ v: 1, columns: { order: [], shown: {}, names: {} },
-  details: { tiles: {}, sections: {}, repo: {}, nodes: {} }, expand: false });
+  details: { tiles: {}, sections: {}, repo: {}, nodes: {} } });
 
 /** What was stored, made safe to use: wrong types dropped, nothing assumed. */
 export function sanitizePrefs(raw) {
@@ -113,7 +116,7 @@ export function sanitizePrefs(raw) {
     if (!d[g] || typeof d[g] !== 'object') continue;
     for (const [k, v] of Object.entries(d[g])) if (typeof v === 'boolean') out.details[g][k] = v;
   }
-  out.expand = raw.expand === true;
+  // `expand` (open every row expanded) went with the expanded row in 0.3.106: a stored one is dropped.
   return out;
 }
 
@@ -225,7 +228,6 @@ export function renameColumn(prefs, id, name, defs = SUMMARY_COLUMNS) {
 export function resetColumns(prefs) {
   const p = withColumns(prefs, (c) => { c.order = []; c.shown = {}; c.names = {}; });
   p.details = EMPTY().details;
-  p.expand = false;
   return p;
 }
 
@@ -258,13 +260,3 @@ export function setDetailShown(prefs, group, id, on) {
   return p;
 }
 
-/** Whether every cluster row opens expanded when the page is drawn. */
-export function expandByDefault(prefs) {
-  return sanitizePrefs(prefs).expand;
-}
-
-export function setExpandByDefault(prefs, on) {
-  const p = sanitizePrefs(prefs);
-  p.expand = !!on;
-  return p;
-}

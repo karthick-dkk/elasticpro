@@ -102,6 +102,12 @@ async function go(id) {
 }
 /** A link pressed as a person would: the harness's anchor click() only captures downloads. */
 const press = (a) => a && a.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+/** Nodes & shards (0.3.106): open one tab of the panel (nodes, shards, indices, tasks), if it is not open. */
+async function nsTab(id) {
+  const t = doc.querySelector(`#view .ns-tabs [data-tab="${id}"]`);
+  if (t && t.getAttribute('aria-selected') !== 'true') { press(t); await settleFor(200); }
+  return !!t;
+}
 
 /**
  * Wait, up to `ms`, for `find()` to give an element; a named problem and null when it never
@@ -316,30 +322,28 @@ await go('console');
 
 /* ---------------------------- charts start unfolded ---------------------------- */
 
-// The shards page replaced Nodes & shards. It has no folding panels — everything on it
-// is the working surface — so what is checked is that the surface is actually there.
+// Nodes & shards (0.3.106): one cluster, the board, and one panel of tabs — the node table on
+// Nodes, the shard table on Shards. What is checked is that the surface is actually there.
 await go('shards');
 {
   const titles = [...doc.querySelectorAll('section.card header h2')].map((x) => x.textContent);
-  ok(titles.some((t) => t.startsWith('Shards —')), `shards: no shard table card, saw ${titles.join(' | ')}`);
-  ok(titles.includes('Nodes & resource usage'), `shards: no node pane, saw ${titles.join(' | ')}`);
-  // The page is five cards and nothing else: nodes, shard allocation, query pressure, the disk, the shards.
-  ok(!titles.includes('Cluster at a glance'), `shards: the glance card is still on this page (it belongs to the Clusters overview) — ${titles.join(' | ')}`);
+  ok(!!doc.querySelector('#view .ns-panel .ns-tabs'), 'shards: no tabbed panel');
+  ok(!titles.includes('Nodes & resource usage') && !titles.some((t) => t.startsWith('Shards —')), `shards: the old cards are still drawn: ${titles.join(' | ')}`);
+  ok(!titles.includes('Cluster at a glance'), `shards: the glance card is back — ${titles.join(' | ')}`);
   ok(titles.includes('Shard allocation') && titles.includes('Query pressure'), `shards: the allocation / pressure row is missing — ${titles.join(' | ')}`);
 
-  const heads = [...doc.querySelectorAll('table.tbl thead th')].map((x) => x.textContent.replace(/[▲▼↕]/g, '').trim());
+  const headsNow = () => [...doc.querySelectorAll('#view .ns-panel-body table.tbl thead th')].map((x) => x.textContent.replace(/[▲▼↕]/g, '').trim());
+  await nsTab('nodes');
+  const nodeHeads = headsNow();
+  await nsTab('shards');
+  const heads = [...headsNow(), ...nodeHeads];
   for (const col of ['Index', 'Shard', 'Type', 'State', 'Node', 'Store', 'Unassigned reason']) {
     ok(heads.includes(col), `shards: the table has no "${col}" column, saw ${heads.join(', ')}`);
   }
-  // The page renders every selected cluster, and the fixture points two of them at the
-  // same mock — so the counts are per cluster, not absolute.
-  const shown = [...doc.querySelectorAll('section.card header h2')]
-    .filter((x) => x.textContent.startsWith('Shards —')).length;
-  // Scoped to the shard tables: the page also carries a node table per cluster now, and
-  // counting every row on the page conflates the two.
-  const shardRows = [...doc.querySelectorAll('section.card')]
-    .filter((sec) => (sec.querySelector('header h2') || {}).textContent?.startsWith('Shards —'))
-    .reduce((n, sec) => n + sec.querySelectorAll('table.tbl tbody tr').length, 0);
+  // One cluster on the page (0.3.106), its shard table in the Shards tab.
+  const shown = doc.querySelectorAll('#view .ns-shards').length;
+  ok(shown === 1, `shards: ${shown} shard tables, expected the one cluster's`);
+  const shardRows = [...doc.querySelectorAll('#view .ns-shards table.tbl tbody tr')].length;
   ok(shardRows === 3 * shown,
     `shards: expected 3 shards on each of ${shown} cluster(s), rendered ${shardRows} row(s)`);
 
@@ -354,30 +358,30 @@ await go('shards');
   ok(moves === 2 * shown,
     `shards: expected a Move button on each of the 2 started shards per cluster (${2 * shown}), found ${moves}`);
 
-  // The node half: one line per node, the id and the IP as columns of their own.
-  for (const col of ['Node', 'Node ID', 'IP', 'Roles', 'Version', 'Heap', 'RAM', 'CPU', 'Load 1m/5m', 'Disk', 'Used', 'Free', 'Total', 'Shards', 'Uptime']) {
-    ok(heads.includes(col), `shards: the node table has no "${col}" column, saw ${heads.join(', ')}`);
-  }
-  ok(/master/i.test(doc.body.textContent), 'shards: the master node is not marked');
+  // The Nodes tab (board 2A): Node, IP, Roles, Heap, RAM, CPU, Load, Disk, Used, Free, Total,
+  // Shards, Version, Uptime; the node id is the name's tooltip, not a column.
+  const NODE_COLS = ['Node', 'IP', 'Roles', 'Heap', 'RAM', 'CPU', 'Load 1m/5m', 'Disk', 'Used', 'Free', 'Total', 'Shards', 'Version', 'Uptime'];
+  ok(JSON.stringify(nodeHeads) === JSON.stringify(NODE_COLS), `shards: the Nodes tab's columns are ${nodeHeads.join(', ')}`);
+  await nsTab('nodes');
+  ok(/master/i.test(doc.getElementById('view').textContent), 'shards: the master node is not marked');
   {
-    const pane = [...doc.querySelectorAll('section.card')].find((sec) => (sec.querySelector('header h2') || {}).textContent === 'Nodes & resource usage');
+    const pane = doc.querySelector('#view .ns-panel-body');
     const n1 = pane && [...pane.querySelectorAll('table.tbl tbody tr')].find((tr) => tr.children[0].textContent.includes('node-1'));
     ok(!!n1, 'nodes: node-1 is not in the table');
     if (n1) {
-      const idCell = n1.children[1].querySelector('[title]');
-      ok(n1.children[1].textContent.trim() === 'Xk3pQ9aT' && idCell && idCell.getAttribute('title') === 'Xk3pQ9aTn1',
-        `nodes: the Node ID column is not the short id with the whole id as its tooltip (${n1.children[1].textContent.trim()})`);
-      ok(n1.children[2].textContent.trim() === '10.0.0.1', `nodes: the IP column reads ${n1.children[2].textContent.trim()}`);
+      ok(/node id Xk3pQ9aTn1/.test((n1.children[0].querySelector('[title]') || {}).title || ''), `nodes: the node id is not in the name's tooltip (${(n1.children[0].querySelector('[title]') || {}).title})`);
+      ok(n1.children[1].textContent.trim() === '10.0.0.1', `nodes: the IP column reads ${n1.children[1].textContent.trim()}`);
       ok(!n1.children[0].querySelector('div'), 'nodes: the name cell still stacks the IP under the name');
       // The disk bar and its share, then Used, Free and Total as columns of their own (the owner,
       // 0.3.101); node-1 in the fixture: 91 of 100 GB (decimal) used, shown in GiB-based units.
-      ok(n1.children[9].textContent.trim() === '91%' && /of .* used · .* free/.test((n1.children[9].querySelector('[title]') || {}).title || ''),
-        `nodes: the disk cell is not "91%" with the sizes in its tooltip (${n1.children[9].textContent.trim()})`);
-      const sizes = [10, 11, 12].map((i) => n1.children[i].textContent.trim());
+      ok(n1.children[7].textContent.trim() === '91%' && /of .* used · .* free/.test((n1.children[7].querySelector('[title]') || {}).title || ''),
+        `nodes: the disk cell is not "91%" with the sizes in its tooltip (${n1.children[7].textContent.trim()})`);
+      const sizes = [8, 9, 10].map((i) => n1.children[i].textContent.trim());
       ok(sizes.join(' | ') === '84.8 GB | 8.38 GB | 93.1 GB', `nodes: Used | Free | Total read ${sizes.join(' | ')}, not 84.8 GB | 8.38 GB | 93.1 GB`);
-      ok(n1.children[13].textContent.trim() === '38', `nodes: the Shards column reads "${n1.children[13].textContent.trim()}", not node-1's 38`);
+      ok(n1.children[11].textContent.trim() === '38', `nodes: the Shards column reads "${n1.children[11].textContent.trim()}", not node-1's 38`);
     }
   }
+  await nsTab('shards');
 
   // A header press is remembered; a link to one node's shards (largest first) lasts that
   // visit only and leaves the remembered order alone.
@@ -452,16 +456,17 @@ await go('shards');
         `allocation: the chart is not the 120 px half-circle gauge (${gauge && gauge.getAttribute('style')})`);
       ok(!!gauge && [...gauge.querySelectorAll('path')].every((p) => p.getAttribute('stroke-width') === '12'), 'allocation: the gauge stroke is not 12');
       ok(ac.classList.contains('ns-compact') && !!ac.querySelector('.split-gauge-small'), 'allocation: the card is not the compact kind, or the assigned line is not under the gauge');
-      ok(!!gauge && [...gauge.querySelectorAll('path title')].map((t) => t.textContent).join('|') === 'assigned: 3|unassigned: 1',
+      // The one split, cluster health's (core/cluster-detail.js shardAllocation): the mock reports 40 active, 2 unassigned.
+      ok(!!gauge && [...gauge.querySelectorAll('path title')].map((t) => t.textContent).join('|') === 'assigned: 40|unassigned: 2',
         `allocation: the gauge's segments are ${gauge ? [...gauge.querySelectorAll('path title')].map((t) => t.textContent).join('|') : 'absent'}`);
-      ok(/75%/.test(ac.querySelector('.split-gauge.half').textContent) && /3 of 4 shards assigned/.test(ac.querySelector('.split-gauge.half').textContent),
+      ok(/95%/.test(ac.querySelector('.split-gauge.half').textContent) && /40 of 42 shards assigned/.test(ac.querySelector('.split-gauge.half').textContent),
         `allocation: the centre text is not the assigned share (${ac.querySelector('.split-gauge.half').textContent.trim()})`);
       ok(!ac.querySelector('.split-donut'), 'allocation: the donut is still drawn beside the gauge');
       const tiles = [...ac.querySelectorAll('.ns-alloc-tiles .edge-tile')];
       const tileText = tiles.map((t) => `${t.querySelector('.v').textContent}:${t.querySelector('.k span').textContent}`);
-      ok(JSON.stringify(tileText) === JSON.stringify(['3:assigned', '0:moving', '1:unassigned']), `allocation: the tiles read ${tileText.join(' | ')}`);
+      ok(JSON.stringify(tileText) === JSON.stringify(['40:assigned', '0:moving', '2:unassigned']), `allocation: the tiles read ${tileText.join(' | ')}`);
       ok(tiles.length === 3 && tiles.every((t) => /border-left-color/.test(t.getAttribute('style') || '')), 'allocation: a tile has no colour edge');
-      ok(tiles[2] && /node left 1/.test(tiles[2].textContent), `allocation: the unassigned tile does not name the reason (${tiles[2] && tiles[2].textContent})`);
+      ok(tiles[2] && /1 listed: node left 1/.test(tiles[2].textContent), `allocation: the unassigned tile does not name the reason (${tiles[2] && tiles[2].textContent})`);
       ok(!ac.querySelector('.split-legend'), 'allocation: the small legend is drawn as well as the tiles — two pictures of one fact');
       // The donut and the three tiles, nothing else (the per-node bars were cut by the owner).
       ok(!ac.querySelector('.ns-pernode') && !ac.querySelector('.body .bar-mini'), 'allocation: the per-node bars are still drawn');
@@ -483,8 +488,7 @@ await go('shards');
         show.click(); await settleFor(250);
         const stateSel = [...doc.querySelectorAll('select')].find((x) => [...x.options].some((o) => o.textContent === 'any state'));
         ok(stateSel && stateSel.value === 'UNASSIGNED', `allocation: "show" did not set the State filter to unassigned (${stateSel && stateSel.value})`);
-        const rows = [...doc.querySelectorAll('section.card')].filter((sec) => ((sec.querySelector('header h2') || {}).textContent || '').startsWith('Shards —'))
-          .reduce((n, sec) => n + sec.querySelectorAll('table.tbl tbody tr').length, 0);
+        const rows = doc.querySelectorAll('#view .ns-shards table.tbl tbody tr').length;
         ok(rows === 1 * shown, `allocation: after "show" the table lists ${rows} row(s) for ${shown} cluster(s), expected the one unassigned shard each`);
         if (stateSel) { stateSel.value = 'all'; stateSel.dispatchEvent(new window.Event('change', { bubbles: true })); await settleFor(200); }
       }
@@ -546,16 +550,16 @@ await go('shards');
     ok(!!qp, 'pressure: no Query pressure card');
     if (qp) {
       const tiles = [...qp.querySelectorAll('.ns-pressure .edge-tile')];
-      ok(tiles.map((t) => t.querySelector('.k span').textContent).join('|') === 'rejected|breaker trips|search queue|write queue',
+      ok(tiles.map((t) => t.querySelector('.k span').textContent).join('|') === 'per search|rejected|breaker trips|search queue|write queue',
         `pressure: the tiles are ${tiles.map((t) => t.querySelector('.k span').textContent).join('|')}`);
       ok(!/req\/s|docs\/s/.test(qp.textContent), 'pressure: rates are on the card (they belong to the Clusters overview)');
       const headPill = qp.querySelector('header .pill');
       if (headPill && headPill.textContent.includes('measuring')) {
         ok(/measuring · next poll/.test(qp.textContent), 'pressure: unmeasured, but the card does not say "measuring · next poll"');
-        ok(tiles[0] && tiles[0].querySelector('.v').textContent === '–' && tiles[1].querySelector('.v').textContent === '–',
-          `pressure: before two readings rejected / trips must be unknown, not 0 (${tiles[0] && tiles[0].querySelector('.v').textContent})`);
+        ok(tiles[1] && tiles[1].querySelector('.v').textContent === '–' && tiles[2].querySelector('.v').textContent === '–',
+          `pressure: before two readings rejected / trips must be unknown, not 0 (${tiles[1] && tiles[1].querySelector('.v').textContent})`);
       }
-      ok(tiles[0] && /search .* · write .* · bulk/.test(tiles[0].title) && /parent .* · request .* · fielddata/.test(tiles[1].title),
+      ok(tiles[1] && /search .* · write .* · bulk/.test(tiles[1].title) && /parent .* · request .* · fielddata/.test(tiles[2].title),
         'pressure: the breakdowns are not in the tiles\' tooltips');
     }
   }
@@ -618,10 +622,10 @@ await go('shards');
       headBox().checked = false; headBox().dispatchEvent(new window.Event('change', { bubbles: true })); await settleFor(250);
       ok(!/selected/.test(doc.body.textContent), 'shards: the second press did not clear the selection');
     }
-    // One Refresh per page, an icon: the name is for the reader, not on screen (the owner, 2026-11-15).
-    const reload = [...doc.querySelectorAll('#view button.refresh-btn')];
-    ok(reload.length === shown && reload.every((b) => b.textContent.trim() === '↻' && b.getAttribute('aria-label') === 'Refresh' && /^Refresh/.test(b.title)),
-      `shards: Refresh is not an icon-only button (${reload.map((b) => b.textContent.trim()).join(' | ')})`);
+    // One Refresh per page, an icon, in the top bar (0.3.106): the shard table has none of its own.
+    const reload = doc.getElementById('ns-refresh');
+    ok(!doc.querySelector('#view button.refresh-btn') && !!reload && !doc.getElementById('view').contains(reload) && reload.textContent.trim() === '↻' && /^Refresh/.test(reload.title),
+      `shards: Refresh is not one icon-only button in the top bar (${reload && reload.textContent.trim()})`);
     ok(![...doc.querySelectorAll('#view button')].some((b) => /Reload|Refresh/.test(b.textContent)), 'shards: a button still spells out Reload or Refresh');
     // The filters row: labels inline beside their controls, every control 30 px (the real-browser
     // measurement is the screenshot's; here the structure).
@@ -697,22 +701,22 @@ await go('shards');
   // Heap, RAM and CPU are bars with the number beside them; load is a bar over the node's cores
   // where the count is known (node-1, node-2: 4) and the figures alone where it is not (node-3).
   {
-    const pane = [...doc.querySelectorAll('section.card')]
-      .find((sec) => (sec.querySelector('header h2') || {}).textContent === 'Nodes & resource usage');
+    await nsTab('nodes');
+    const pane = doc.querySelector('#view .ns-panel-body');
     const rows = pane ? [...pane.querySelectorAll('table.tbl tbody tr')] : [];
     const row = (name) => rows.find((tr) => tr.children[0].textContent.includes(name));
     const n1 = row('node-1'), n3 = row('node-3');
     ok(!!n1 && !!n3, `nodes: the fixture's node-1 and node-3 are not both in the table (${rows.length} rows)`);
     if (n1 && n3) {
-      for (const [i, col] of [[5, 'Heap'], [6, 'RAM'], [7, 'CPU']]) {
+      for (const [i, col] of [[3, 'Heap'], [4, 'RAM'], [5, 'CPU']]) {
         ok(!!n1.children[i].querySelector('.use-bar .bar-mini > i') && /\d+%/.test(n1.children[i].textContent),
           `nodes: the ${col} cell is not a bar with its number (${n1.children[i].textContent.trim()})`);
       }
-      const load1 = n1.children[8];
+      const load1 = n1.children[6];
       const title1 = (load1.querySelector('.use-bar') || { getAttribute: () => '' }).getAttribute('title') || '';
       ok(!!load1.querySelector('.bar-mini') && /3\.55 \/ 2\.10/.test(load1.textContent) && /load 1 m over 4 cores/.test(title1),
         `nodes: node-1's load is not a bar over its 4 cores with the raw figures (${load1.textContent.trim()} · ${title1})`);
-      const load3 = n3.children[8];
+      const load3 = n3.children[6];
       ok(!load3.querySelector('.bar-mini') && /0\.30 \/ 0\.40/.test(load3.textContent),
         `nodes: node-3 reports no processor count, so its load must be the figures alone (${load3.textContent.trim()})`);
     }
@@ -721,9 +725,10 @@ await go('shards');
   // that starts with "." is asking for them, and the choice is remembered per browser.
   {
     const HK = 'elasticpro.shards.showHidden';
-    const shardsSec = () => [...doc.querySelectorAll('section.card')].find((sec) => ((sec.querySelector('header h2') || {}).textContent || '').startsWith('Shards —'));
+    await nsTab('shards');
+    const shardsSec = () => doc.querySelector('#view .ns-shards');
     const rowsOf = () => [...shardsSec().querySelectorAll('table.tbl tbody tr')].map((tr) => (tr.children[1] || {}).textContent?.trim());
-    const subOf = () => shardsSec().querySelector('header .sub').textContent;
+    const subOf = () => shardsSec().querySelector('.ns-shards-sub').textContent;
     ok(!rowsOf().includes('.kibana_1'), 'shards: a hidden (.) index is listed by default');
     ok(/3 of 3 shard\(s\) · 1 hidden/.test(subOf()), `shards: the head does not count the hidden shard (${subOf()})`);
     const box = shardsSec().querySelector('label.field.check input[type=checkbox]');
@@ -791,14 +796,14 @@ await go('overview');
   }
 }
 
-/* ------------- the expanded row: boxes, four cards, nodes; the health list opens on hover ------------- */
-// Owner-approved board of 2026-11-05. The mock cluster is yellow (one index with an unassigned replica).
+/* ------------- the hover view (board 3B, 0.3.106): four boxes, five cards, nodes; the health list opens on hover ------------- */
+// Pinned here with the row's ▸. The mock cluster is yellow (one index with an unassigned replica).
 {
   await go('overview');
   const rowEl = doc.querySelector('tr.cl-row');
   const chev = rowEl && rowEl.querySelector('button.cl-chev');
   if (chev && !rowEl.classList.contains('open')) { chev.click(); await settleFor(250); }
-  const det = await waitFor(() => doc.querySelector('.cl-detail'), 'overview: the expanded row');
+  const det = await waitFor(() => doc.querySelector('#cl-hover'), 'overview: the hover view');
   if (det) {
     const txt = (el) => el.textContent.replace(/\s+/g, ' ').trim();
     const strip = det.querySelector('.cl-strip');
@@ -809,7 +814,10 @@ await go('overview');
     ok(!!strip && [...strip.querySelectorAll('.cl-box')].every((b) => b.firstElementChild && b.firstElementChild.classList.contains('cl-box-k') && b.children.length === 2), 'expanded row: a strip box is not "label value"');
     ok(/None \(direct\)/.test(txt(strip || det)), 'expanded row: a directly reached cluster does not say "None (direct)" as its Jump host');
     const cards = [...det.querySelectorAll('.cl-card')].map((c) => c.getAttribute('data-tile'));
-    ok(JSON.stringify(cards) === JSON.stringify(['shards', 'ilm', 'slm', 'activity']), `expanded row: the cards are ${cards.join(', ')}`);
+    ok(JSON.stringify(cards) === JSON.stringify(['shards', 'disk', 'pressure', 'ilm', 'slm']), `hover view: the cards are ${cards.join(', ')}`);
+    ok(!!det.querySelector('.cl-card[data-tile="disk"] svg.cl-donut') || /not reported/.test(txt(det.querySelector('.cl-card[data-tile="disk"]') || det)), 'hover view: the Cluster disk card is neither a ring nor says why not');
+    ok(/Cluster disk/.test(txt(det.querySelector('.cl-card[data-tile="disk"]') || det)) && /per search/.test(txt(det.querySelector('.cl-card[data-tile="pressure"]') || det)), 'hover view: the Cluster disk / Query pressure cards are not named as drawn');
+    ok(det.querySelectorAll('.cl-strip .cl-box').length === 4 && [...det.querySelectorAll('.cl-strip .cl-box')].every((b) => b.scrollWidth <= b.clientWidth + 1 || getComputedStyle(b).overflow === 'hidden'), 'hover view: the four boxes do not hold their content');
     ok(!det.querySelector('.cl-tile'), 'expanded row: the old tiles are still drawn');
     ok(!!det.querySelector('.cl-card[data-tile="shards"] svg.cl-donut'), 'expanded row: the Shard allocation card is not a donut');
     // ILM: a donut when Elasticsearch said which policy each log index has — as the mock does (its
@@ -821,7 +829,7 @@ await go('overview');
     ok(!!ilmC && !!ilmC.querySelector('svg.cl-donut'), `expanded row: the ILM card is not a donut although the mock says which policy each index has: "${ilmC && txt(ilmC)}"`);
     ok(!!ilmPill && !/^(Not known|No policy)$/.test(txt(ilmPill)), `expanded row: the ILM pill says "${ilmPill && txt(ilmPill)}" for a cluster whose log indices are all managed`);
     const shardHead = det.querySelector('.cl-card[data-tile="shards"] .cl-dhead');
-    ok(!!shardHead && /\d+(\.\d)?%\s*active/.test(txt(shardHead)), `expanded row: the shard headline is "${shardHead && txt(shardHead)}", not "NN.N% active" beside the ring`);
+    ok(!!shardHead && /\d+(\.\d)?%\s*assigned/.test(txt(shardHead)), `hover view: the shard headline is "${shardHead && txt(shardHead)}", not "NN.N% assigned" beside the ring (the one wording)`);
     const bk = det.querySelector('.cl-card[data-tile="slm"]');
     ok(!!bk && !!bk.querySelector('a.cl-card-t') && /Backups \(SLM\)/.test(txt(bk)), 'expanded row: the Backups (SLM) title is not a link');
     const quick = [...det.querySelectorAll('.cl-strip a, .cl-cards a')].map(txt).filter((t) => /^(Indices|Snapshots|REST console|Nodes) ›$/.test(t));
@@ -838,7 +846,7 @@ await go('overview');
       // So never hold the table found first: look it up again each time, and wait for the final
       // state (no "…" placeholder left in it), not for the first draw.
       const liveTbl = () => {
-        const pop = doc.querySelector('.cl-detail .cl-hp .cl-hp-pop') || hp.querySelector('.cl-hp-pop');
+        const pop = doc.querySelector('#cl-hover .cl-hp .cl-hp-pop') || hp.querySelector('.cl-hp-pop');
         return pop && pop.querySelector('table.cl-hp-tbl');
       };
       const settled = () => {
@@ -857,18 +865,20 @@ await go('overview');
       }
       ok(!!hp.querySelector('.cl-hp-head a'), 'expanded row: the list has no "Open in Indices, health" link');
     }
-    // Nodes: Version before IP, no Tier, Free size after Disk, data rows tinted.
+    // Nodes (board 3B): Node, IP, Roles, Heap, Load, Disk, Used, Free, Total, Shards, Version — no RAM, CPU or uptime; data rows tinted.
     const heads = [...det.querySelectorAll('[data-section="nodes"] thead th')].map(txt);
-    ok(heads.indexOf('Version') > -1 && heads.indexOf('Version') < heads.indexOf('IP'), `expanded row: Version is not before IP: ${heads.join(' | ')}`);
-    ok(!heads.includes('Tier'), 'expanded row: the Tier column is back');
-    ok(heads.indexOf('Free size') === heads.indexOf('Disk') + 1, `expanded row: Free size does not follow Disk: ${heads.join(' | ')}`);
+    ok(JSON.stringify(heads) === JSON.stringify(['Node', 'IP', 'Roles', 'Heap', 'Load 1m', 'Disk', 'Used', 'Free', 'Total', 'Shards', 'Version']), `hover view: the node columns are ${heads.join(' | ')}`);
+    ok(!heads.some((x) => /^(RAM|CPU|Uptime|Tier)$/.test(x)), 'hover view: a RAM, CPU, Uptime or Tier column is back');
+    ok(det.querySelectorAll('[data-section="nodes"] tbody tr').length <= 5, 'hover view: more than the five busiest nodes');
     ok(det.querySelectorAll('[data-section="nodes"] tbody tr.cl-data').length > 0, 'expanded row: no data node row is tinted');
     // 2026-11-07: no "Data node" legend, and a data node shows one plain "data" chip (tiers in its tooltip).
     ok(!/Data node/.test(txt(det.querySelector('[data-section="nodes"] .cl-sec-h') || det)) && !det.querySelector('.cl-key'), 'expanded row: the "Data node" key is back in the Nodes header');
     const chips = [...det.querySelectorAll('[data-section="nodes"] .cl-role')].map(txt);
     ok(chips.includes('data') && !chips.some((t) => /^data[:_]|hot·|·warm/.test(t)), `expanded row: the Roles column lists data tiers: ${chips.join(', ')}`);
     const nodeLinks = [...det.querySelectorAll('[data-section="nodes"] .cl-sec-h a')].map(txt);
-    ok(JSON.stringify(nodeLinks) === JSON.stringify(['Nodes & shards ›']), `expanded row: the Nodes header links are ${nodeLinks.join(', ')}`);
+    ok(nodeLinks.length === 1 && /^All \d+ nodes? ›$/.test(nodeLinks[0]), `hover view: the Nodes header links are ${nodeLinks.join(', ')}`);
+    ok([...det.querySelectorAll('.cl-hv-h a')].some((a) => /Nodes & shards ›/.test(txt(a))) && !!det.querySelector('.cl-hv-pin') && !!det.querySelector('.cl-hv-x'), 'hover view: the head has no Nodes & shards link, Pin or ✕');
+    ok(!!det.querySelector('[data-section="repo"] .lm-btn, [data-section="repo"] button[aria-label*="availability" i], [data-section="repo"] button[title*="availability" i]') || !!det.querySelector('[data-section="repo"] .cl-sec-links button'), 'hover view: the log availability button is not reachable');
     ok(/Data covered/.test(txt(det.querySelector('[data-section="repo"]') || det)), 'expanded row: the repositories table has no "Data covered" column');
   }
   // The summary line: disk % large with the index size, a 40 px bar with used / total.
@@ -1893,7 +1903,34 @@ await go('reports');
   for (const k of ['Ingested yesterday', '7-day daily average', 'Month so far', 'Disk runs out within 6 weeks', 'Backups that do not fit']) {
     ok(tiles.includes(k), `reports overview: no "${k}" tile`);
   }
-  ok(!!panel('Daily volume') && !!panel('How long the free disk lasts'), 'reports overview: the Daily volume / free disk cards are missing');
+  ok(!!panel('Daily volume') && !!panel('Top 10 changes in the 7-day average') && !panel('How long the free disk lasts'), 'reports overview: the Daily volume / Top 10 changes cards are not the two drawn (board 4)');
+  // Board 4 (0.3.106): Daily volume is a ring, every cluster its own slice (never "others"), each named on hover.
+  {
+    const dv = panel('Daily volume');
+    const slices = dv ? [...dv.querySelectorAll('svg.rp-dv path.rp-dv-slice')] : [];
+    const hits = dv ? [...dv.querySelectorAll('svg.rp-dv path.rp-dv-hit')] : [];
+    const named = dv ? dv.querySelectorAll('svg.rp-dv .rp-dv-lead').length : 0;
+    const noRing = dv && /no event_logsize|Reading the daily record|not measured/i.test(dv.textContent) && !slices.length;
+    ok(noRing || (slices.length > 0 && hits.length === slices.length && named === Math.min(8, slices.length)), `reports overview: the ring has ${slices.length} slices, ${hits.length} hover areas, ${named} leader lines`);
+    ok(!dv || !/\bothers?\b(?!”|")/i.test([...dv.querySelectorAll('svg text, .rp-dv-prow')].map((x) => x.textContent).join(' ')), 'reports overview: a slice named "others" is drawn');
+    ok(!dv || !dv.querySelector('.rp-cols'), 'reports overview: the old stacked bars are still drawn');
+    ok(slices.every((p) => /rank \d+ of \d+/.test((p.querySelector('title') || {}).textContent || '')), 'reports overview: a slice has no hover text of its own');
+    // The hit areas are drawn thinnest last (on top): the largest slice's is found by its cluster.
+    const hit0 = slices[0] && hits.find((x) => x.getAttribute('data-cluster') === slices[0].getAttribute('data-cluster'));
+    if (hit0) {
+      hit0.dispatchEvent(new window.MouseEvent('mouseenter', { bubbles: false })); await settleFor(50);
+      const small = dv.querySelector('svg.rp-dv .rp-dv-small');
+      ok(!!small && small.textContent.includes(slices[0].querySelector('title').textContent.split(',')[0]), `reports overview: hovering a slice does not name it (${small && small.textContent})`);
+      ok(/rank 1 of \d+, measured \d+ of \d+ days/.test(hit0.querySelector('title').textContent), `reports overview: the largest slice's hover text has no rank 1 and measured days (${hit0.querySelector('title').textContent})`);
+      hit0.dispatchEvent(new window.MouseEvent('mouseleave', { bubbles: false })); await settleFor(50);
+    }
+    const seg = dv && dv.querySelector('.rp-dv-seg');
+    ok(!!seg && (seg.querySelector('button.on') || {}).textContent === '30 d', 'reports overview: the period switch does not start on 30 d');
+    const tc = panel('Top 10 changes in the 7-day average');
+    ok(!!tc && tc.querySelectorAll('.rp-ch:not(.rp-ch-h)').length <= 10 && (/fewer than 14 complete days|No cluster has 14 complete days|Reading/.test(tc.textContent) || tc.querySelectorAll('.rp-ch:not(.rp-ch-h)').length > 0),
+      `reports overview: the Top 10 changes card neither ranks nor names the unranked: ${tc && tc.textContent.slice(0, 200)}`);
+    ok(!!tc && !!tc.querySelector('button.rp-ch-x'), 'reports overview: the Top 10 card has no ⤢');
+  }
   ok(!doc.querySelector('.coverage, .cov-bar') && !btnIn(doc.getElementById('view'), 'Read all'), 'reports overview: a freshness strip / Read all is drawn (docs/REPORTS.md: none)');
   ok(!/today not final/i.test(doc.getElementById('view').textContent), 'reports overview: a "today not final" pill is drawn');
   const byHeads = () => [...panel('By cluster').querySelectorAll('thead th')].map((x) => x.textContent.trim());
@@ -2320,94 +2357,146 @@ await go('settings');
   ok(!doc.querySelector('#view .cm'), 'late loader: Config-Management was painted over the Clusters page');
 }
 
-/* --------- nodes & shards opens on one cluster, and honours an explicit "all" --------- */
+/* --------- Nodes & shards (board 2A, 0.3.106): one cluster on one screen, Clusters › Overview merged in --------- */
 
 {
   const st = await load('core/state.js');
-  // Arrive from a fleet-wide page. The selection is "all" and was never asked for, so
-  // the shards page opens on a single cluster rather than a long scroll of repeats.
+  // Arrive from a fleet-wide page: the shell lends the page one cluster; "All clusters" is not offered here.
   st.state.selected = 'all';
   await go('overview');
   await go('shards');
-  ok(st.state.selected !== 'all',
-    'shards: opened on the whole fleet without anyone asking for it');
-  const one = [...doc.querySelectorAll('section.card header h2')]
-    .filter((x) => x.textContent.startsWith('Shards —')).length;
-  ok(one === 1, `shards: ${one} shard tables on entry, expected the one selected cluster`);
-
-  // Now ask for the fleet by name. It is offered — the page is multi — and the choice
-  // sticks, including after leaving and coming back.
+  await settleFor(600);
+  ok(st.state.selected !== 'all', 'shards: opened on the whole fleet');
   const sel = doc.getElementById('cluster-select');
-  ok(sel && [...sel.options].some((o) => o.value === 'all'),
-    'shards: "All clusters" is not offered, so the choice cannot be made');
-  if (sel) {
-    sel.value = 'all';
-    sel.dispatchEvent(new window.Event('change', { bubbles: true }));
-    await settleFor(500);
-    const many = [...doc.querySelectorAll('section.card header h2')]
-      .filter((x) => x.textContent.startsWith('Shards —')).length;
-    ok(many === config.clusters.length,
-      `shards: asked for all ${config.clusters.length} clusters, drew ${many}`);
-
-    await go('overview');
-    await go('shards');
-    await settleFor(400);
-    const still = [...doc.querySelectorAll('section.card header h2')]
-      .filter((x) => x.textContent.startsWith('Shards —')).length;
-    ok(still === config.clusters.length,
-      `shards: the explicit fleet choice was forgotten on the way back (${still} tables)`);
-
-    // Leave the fleet selected: later cases drive the fleet-wide log delay view, and a
-    // single-cluster selection here would silently narrow them.
-    sel.value = 'all';
-    sel.dispatchEvent(new window.Event('change', { bubbles: true }));
-    await settleFor(400);
-  }
+  ok(sel && ![...sel.options].some((o) => o.value === 'all'), 'shards: "All clusters" is offered on a one-cluster page');
+  ok(doc.querySelectorAll('#view .ns-board').length === 1, `shards: ${doc.querySelectorAll('#view .ns-board').length} boards, expected one`);
+  ok((location.hash || '').startsWith('#/shards/'), `shards: the address ${location.hash} does not name the cluster`);
+  // The menu: Nodes & shards right after Clusters; no "└ Overview" sub-item anywhere.
+  const order = [...doc.querySelectorAll('#nav button[data-page]')].map((b) => b.dataset.page);
+  ok(order.indexOf('shards') === order.indexOf('overview') + 1, `shards: the menu order is ${order.join(', ')}`);
+  ok(!doc.querySelector('#nav button.nav-sub'), 'shards: the "└ Overview" sub-item is still drawn');
+  // The old Overview address lands here, on the cluster it names.
+  const other = config.clusters[config.clusters.length - 1];
+  location.hash = `#/clusters/overview/${encodeURIComponent(other.id)}`; await settleFor(900);
+  ok(!!doc.querySelector('#view .ns-board') && st.state.selected === other.id && location.hash === `#/shards/${encodeURIComponent(other.id)}`,
+    `shards: #/clusters/overview/${other.id} opened ${location.hash} on ${st.state.selected}`);
+  location.hash = '#/clusters/overview'; await settleFor(700);
+  ok(!!doc.querySelector('#view .ns-board') && (location.hash || '').startsWith('#/shards/'), `shards: #/clusters/overview opened ${location.hash}`);
+  const back = config.clusters[0];
+  if (sel) { const s2 = doc.getElementById('cluster-select'); s2.value = back.id; s2.dispatchEvent(new window.Event('change', { bubbles: true })); await settleFor(600); }
+  ok(location.hash === `#/shards/${encodeURIComponent(back.id)}`, `shards: choosing ${back.name} left the address at ${location.hash}`);
 }
 
-/* ------------- the nodes page: the node pane on top, then allocation and pressure ------------- */
+/* ------------- board 1: one ↻ for the page, in the top bar, with its interval and the age ------------- */
 
 await go('shards');
 {
+  const btn = doc.getElementById('ns-refresh');
+  const every = doc.getElementById('ns-every');
+  const age = doc.getElementById('ns-age');
+  ok(!!btn && btn.textContent.trim() === '↻' && !doc.getElementById('view').contains(btn), 'refresh: no icon-only ↻ in the top bar');
+  ok(!!every && [...every.options].map((o) => o.textContent).join(',') === '10s,30s,1m,5m', `refresh: the interval offers ${every && [...every.options].map((o) => o.textContent).join(',')}`);
+  ok(!!age && /read|not read yet|refreshing|not answering/.test(age.textContent), `refresh: the age reads "${age && age.textContent}"`);
+  ok(!doc.getElementById('view').querySelector('.ns-filters-right button.icon, .ns-filters-right .refresh-btn')
+    && ![...doc.getElementById('view').querySelectorAll('button')].some((b) => b.textContent.trim() === '↻'), 'refresh: the shard table still has its own ↻');
+  if (every) { every.value = '60'; every.dispatchEvent(new window.Event('change', { bubbles: true })); await settleFor(50); }
+  ok(window.localStorage.getItem('elasticpro.overview.refreshSec') === '60', 'refresh: the interval chosen is not remembered');
+  if (every) { every.value = '30'; every.dispatchEvent(new window.Event('change', { bubbles: true })); }
+  if (btn) {
+    btn.click(); await settleFor(30);
+    ok(/refreshing/.test(age.textContent) || /read/.test(age.textContent), `refresh: pressing ↻ left the age at "${age.textContent}"`);
+    await waitFor(() => (!/refreshing/.test(doc.getElementById('ns-age').textContent) ? true : null), 'refresh: the refresh did not finish', 15000);
+    ok(/read (just now|\d+ s ago)/.test(doc.getElementById('ns-age').textContent), `refresh: after ↻ the age reads "${doc.getElementById('ns-age').textContent}"`);
+  }
+}
+
+/* ------------- the board: rows of cards, then the tabbed panel ------------- */
+
+{
   const pane = doc.getElementById('view');
-  const titles = [...pane.querySelectorAll('section.card header h2')].map((x) => x.textContent);
-  ok(titles.includes('Nodes & resource usage'),
-    `shards: nodes and load are not one pane, saw ${titles.join(' | ')}`);
-  ok(!titles.includes('Nodes') && !titles.includes('Cluster load') && !titles.includes('Nodes & cluster load'),
-    `shards: the old cards are still there: ${titles.join(' | ')}`);
+  const card = (id) => pane.querySelector(`.ns-board [data-card="${id}"]`);
+  const txt = (el) => (el ? el.textContent.replace(/\s+/g, ' ').trim() : '');
+  // Row 1: the cluster (v 8.x, its address, no uuid, no "shards placed"), the Nodes and Indices facts.
+  ok(!!card('cluster') && /v \d+\.\d+/.test(txt(card('cluster'))) && !!card('cluster').querySelector('.ns-url') && !/placed|uuid/i.test(txt(card('cluster'))),
+    `shards: the cluster card reads "${txt(card('cluster'))}"`);
+  ok(/\d+ nodes?/.test(txt(card('nodes'))) && /master-eligible/.test(txt(card('nodes'))), `shards: the Nodes fact reads "${txt(card('nodes'))}"`);
+  ok(/\d+ ind(ex|ices)|Indices/.test(txt(card('indices'))), `shards: the Indices fact reads "${txt(card('indices'))}"`);
+  // Row 2: Shard allocation, Query pressure, Disk watermark, Disk & dangling indices.
+  const r2 = pane.querySelector('.ns-r2');
+  const r2t = r2 ? [...r2.children].map((x) => (x.querySelector('header h2') || x.querySelector('.ns-small-t') || {}).textContent) : [];
+  ok(r2t.join(' | ') === 'Shard allocation | Query pressure | Disk watermark | Disk & dangling indices', `shards: row 2 is ${r2t.join(' | ')}`);
+  const wm = card('watermark');
+  ok(!!wm && (/cluster\.routing\.allocation\.disk\.watermark\.flood_stage/.test(txt(wm))) && (/flood stage/.test(txt(wm))), `shards: the Disk watermark card reads "${txt(wm)}"`);
+  ok(!!wm && !wm.querySelector('.use-bar, .ring-gauge, svg'), 'shards: the Disk watermark card draws a scale or a ring (the owner: the setting only)');
+  // The shard split, one wording: Assigned / Moving / Unassigned.
+  const alloc = r2 && r2.children[0];
+  ok(!!alloc && /assigned/.test(txt(alloc)) && /moving/.test(txt(alloc)) && !/placed|in flight/.test(txt(alloc)), `shards: the allocation card's words: "${txt(alloc)}"`);
+  // The disk card names its figures: the cluster's disk and the fullest node.
+  const dk = r2 && r2.children[3];
+  ok(!!dk && /cluster disk/.test(txt(dk.querySelector('header'))) , `shards: the disk card's line does not name the cluster disk: "${txt(dk && dk.querySelector('header'))}"`);
+  // Row 3: four small cards, one pattern.
+  for (const id of ['search', 'devices', 'slm', 'ilm']) {
+    const c = card(id);
+    ok(!!c && !!c.querySelector('.ns-small-h .ns-small-t') && !!c.querySelector('.ns-small-f') && !!c.querySelector('.ns-small-d'), `shards: the ${id} card is not title | figure | detail`);
+  }
+  ok(!!card('slm') && !!card('slm').querySelector('.lm-btn'), 'shards: the SLM card lost the log availability map button');
+  // The panel: four tabs; Nodes first, busiest first, with Uptime and RAM; data rows tinted.
+  const tabs = [...pane.querySelectorAll('.ns-tabs [role="tab"]')];
+  ok(tabs.map((t) => t.dataset.tab).join(',') === 'nodes,shards,indices,tasks', `shards: the tabs are ${tabs.map((t) => t.dataset.tab).join(',')}`);
+  // The tab stays as it was left for the session; Nodes is the first.
+  await nsTab('nodes');
+  const first = pane.querySelector('.ns-tabs [role="tab"]');
+  ok(!!first && first.dataset.tab === 'nodes' && first.getAttribute('aria-selected') === 'true', 'shards: the Nodes tab is not first, or did not open');
+  const heads = [...pane.querySelectorAll('.ns-panel-body thead th')].map(txt);
+  ok(['Node', 'IP', 'Roles', 'Heap', 'RAM', 'CPU', 'Load 1m/5m', 'Disk', 'Used', 'Free', 'Total', 'Shards', 'Version', 'Uptime'].every((x) => heads.includes(x)), `shards: the Nodes tab columns are ${heads.join(' | ')}`);
+  ok(pane.querySelectorAll('.ns-panel-body tbody tr.ns-data').length > 0, 'shards: no data node row is tinted');
+  const heapTh = [...pane.querySelectorAll('.ns-panel-body thead th')].find((th) => txt(th) === 'Heap');
+  ok(!!heapTh && /red above 85 %/.test(heapTh.title || (heapTh.querySelector('[title]') || {}).title || ''), 'shards: the Heap column does not say its lines (one definition)');
+  // Shards tab: the table with its filters; the keyboard moves along the tabs.
+  await nsTab('shards');
+  ok(!!pane.querySelector('.ns-panel-body input[id^="shards-filter-"]') && pane.querySelector('.ns-tabs [data-tab="shards"]').getAttribute('aria-selected') === 'true', 'shards: the Shards tab did not show the shard table');
+  const sTab = pane.querySelector('.ns-tabs [data-tab="shards"]');
+  sTab.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })); await settleFor(200);
+  ok(pane.querySelector('.ns-tabs [data-tab="indices"]').getAttribute('aria-selected') === 'true' && !!pane.querySelector('.ns-panel-body tr[data-index], .ns-panel-body .empty'), 'shards: → did not open the Indices tab');
+  press(pane.querySelector('.ns-tabs [data-tab="tasks"]')); await settleFor(200);
+  ok(pane.querySelector('.ns-tabs [data-tab="tasks"]').getAttribute('aria-selected') === 'true', 'shards: the Tasks tab did not open');
+  // The Search card's "Tasks" link opens the tab too.
+  press(pane.querySelector('.ns-tabs [data-tab="nodes"]')); await settleFor(150);
+  const tl = card('search') && [...card('search').querySelectorAll('a')].find((a) => txt(a) === 'Tasks');
+  if (tl) { press(tl); await settleFor(200); }
+  ok(!!tl && pane.querySelector('.ns-tabs [data-tab="tasks"]').getAttribute('aria-selected') === 'true', 'shards: the Search card\'s Tasks link did not open the Tasks tab');
+  press(pane.querySelector('.ns-tabs [data-tab="nodes"]')); await settleFor(150);
 
-  // The node pane comes first: it is what the page is for.
-  const cards = [...pane.querySelectorAll('section.card')];
-  const merged = cards.find((sec) => (sec.querySelector('header h2') || {}).textContent === 'Nodes & resource usage');
-  ok(merged && cards.indexOf(merged) === 0,
-    `shards: the nodes pane is at position ${merged ? cards.indexOf(merged) : -1}, expected the top`);
-  // And it holds both halves — the node table and what the cluster is busy doing.
-  ok(merged && /Uptime/.test(merged.textContent), 'shards: the merged pane lost the node table');
-  // One row of three (the owner, 0.3.101): Shard allocation, Query pressure, Disk & dangling indices.
-  const rowTitles = cards[1] && cards[1].closest('.ns-row') ? [...cards[1].closest('.ns-row').children].map((x) => (x.querySelector('header h2') || {}).textContent) : [];
-  ok(rowTitles.join(' | ') === 'Shard allocation | Query pressure | Disk & dangling indices', `shards: the row of cards is ${rowTitles.join(' | ') || 'missing'}, not allocation, pressure and disk together`);
-  ok(cards[1] && cards[1].closest('.ns-row') && (cards[1].querySelector('header h2') || {}).textContent === 'Shard allocation'
-     && cards[2] && (cards[2].querySelector('header h2') || {}).textContent === 'Query pressure',
-    `shards: the second row is not Shard allocation beside Query pressure (${titles.join(' | ')})`);
-  ok(!doc.querySelector('.pill') || ![...doc.querySelectorAll('.pill')].some((p) => /^read-only \(/.test(p.textContent)), 'shards: the read-only (role) pill is still drawn');
-
-  // Query pressure, measured: the first visit took the baseline and the second reading followed
-  // ten seconds later, so by now the card has two readings. The fixture's node-3 write queue
-  // stands at 5 on every reading — a queue above zero for two polls is pressure.
-  const qp = cards.find((sec) => (sec.querySelector('header h2') || {}).textContent === 'Query pressure');
+  // Query pressure, measured: the first reading on opening, the second ten seconds later. The fixture's
+  // node-3 write queue stands at 5 on every reading — a queue above zero for two polls is pressure.
+  const qp = [...pane.querySelectorAll('section.card')].find((sec) => (sec.querySelector('header h2') || {}).textContent === 'Query pressure');
   ok(!!qp, 'pressure: no Query pressure card');
   if (qp) {
-    const pillOf = () => (qp.querySelector('header .pill') || {}).textContent || '';
+    const live = () => [...pane.querySelectorAll('section.card')].find((sec) => (sec.querySelector('header h2') || {}).textContent === 'Query pressure');
+    const pillOf = () => ((live() || qp).querySelector('header .pill') || {}).textContent || '';
     for (let i = 0; i < 150 && /measuring/.test(pillOf()); i++) await settleFor(100);
     ok(pillOf() === 'Under pressure', `pressure: the pill reads "${pillOf()}", expected Under pressure (node-3's write queue stands at 5)`);
-    const tiles = [...qp.querySelectorAll('.ns-pressure .edge-tile')];
+    const tiles = [...(live() || qp).querySelectorAll('.ns-pressure .edge-tile')];
     const vals = tiles.map((t) => t.querySelector('.v').textContent);
-    ok(JSON.stringify(vals) === JSON.stringify(['0', '0', '0', '5']), `pressure: the tiles read ${vals.join(' | ')}, expected 0 rejected · 0 trips · 0 search · 5 write`);
-    ok(/a queue above zero for two polls/.test(qp.textContent) && /between the last two polls, \d+ s apart/.test(qp.textContent),
-      `pressure: the note does not say why and how far apart the polls were (${(qp.querySelector('.ns-note') || {}).textContent})`);
-    ok(/of 10,?000 per node · 3 nodes/.test(tiles[3].title), `pressure: the write queue's tooltip lacks the pool size and node count (${tiles[3].title})`);
-    ok(/search 0 · write 0 · bulk –/.test(tiles[0].title), `pressure: the rejected tooltip is ${tiles[0].title}`);
+    ok(tiles.length === 5 && /^(\d[\d,]* ms|–)$/.test(vals[0]) && JSON.stringify(vals.slice(1)) === JSON.stringify(['0', '0', '0', '5']),
+      `pressure: the tiles read ${vals.join(' | ')}, expected per search · 0 rejected · 0 trips · 0 search · 5 write`);
+    ok(/a queue above zero for two polls/.test((live() || qp).textContent) && /between the last two polls, \d+ s apart/.test((live() || qp).textContent),
+      `pressure: the note does not say why and how far apart the polls were (${((live() || qp).querySelector('.ns-note') || {}).textContent})`);
+    ok(tiles[4] && /of 10,?000 per node · 3 nodes/.test(tiles[4].title), `pressure: the write queue's tooltip lacks the pool size and node count (${tiles[4] && tiles[4].title})`);
+    ok(tiles[1] && /search 0 · write 0 · bulk –/.test(tiles[1].title), `pressure: the rejected tooltip is ${tiles[1] && tiles[1].title}`);
   }
+  ok(![...doc.querySelectorAll('.pill')].some((p) => /^read-only \(/.test(p.textContent)), 'shards: the read-only (role) pill is still drawn');
+}
+await go('overview');
+ok(!doc.documentElement.classList.contains('ov-fit') && !doc.getElementById('view').classList.contains('ns-page'), 'shards: leaving the page left html.ov-fit / .ns-page behind');
+// Leave the fleet chosen by name: later cases drive the fleet-wide log delay view, and the cluster
+// chosen above would otherwise come back on the next page that is not the Clusters list.
+await go('alerts');
+{
+  const s3 = doc.getElementById('cluster-select');
+  if (s3 && [...s3.options].some((o) => o.value === 'all')) { s3.value = 'all'; s3.dispatchEvent(new window.Event('change', { bubbles: true })); await settleFor(300); }
+  const st = await load('core/state.js');
+  ok(st.state.selected === 'all', `shards: the fleet could not be chosen again afterwards (${st.state.selected})`);
 }
 
 /* ------------- the scheduled measurement is offered only where it can run ------------- */
@@ -2798,16 +2887,16 @@ await go('overview');
     ok(jdkCell && /17\.0\.9/.test(jdkCell.getAttribute('title') || ''),
       'overview: the JDK cell should carry the per-version breakdown');
 
-    // The row expander is a chevron button at the START of the row; it says which way it goes
-    // (aria-expanded), is a real button (so Tab and Enter/Space reach it), and there is no
-    // per-row "Details" button any more.
+    // The ▸ at the START of the row pins the hover view (board 3B, 0.3.106); it says whether its
+    // view is open (aria-expanded), is a real button (so Tab and Enter/Space reach it), and the
+    // view opens on document.body — no row is added to the table, the list does not move.
     ok(![...firstRow.querySelectorAll('button')].some((b) => /Details/i.test(b.textContent)), 'overview: the per-row Details button is still there');
     const expand = firstRow.querySelector('td:first-child button.cl-chev');
     ok(!!expand, 'overview: no chevron button at the start of a summary row');
     if (expand) {
       ok(expand.tagName === 'BUTTON' && expand.type === 'button' && expand.tabIndex >= 0, 'overview: the chevron is not a keyboard-reachable button');
-      ok(expand.getAttribute('aria-expanded') === 'false', 'overview: a collapsed row should say so');
-      ok(/Show details for /.test(expand.getAttribute('aria-label') || ''), `overview: the chevron's name is "${expand.getAttribute('aria-label')}"`);
+      ok(expand.getAttribute('aria-expanded') === 'false' && expand.getAttribute('aria-haspopup') === 'dialog', 'overview: a closed row should say so, and that its ▸ opens a view');
+      ok(/^Details of /.test(expand.getAttribute('aria-label') || ''), `overview: the chevron's name is "${expand.getAttribute('aria-label')}"`);
       const rowId = firstRow.dataset.cluster;
       const before = summary.querySelectorAll('table.cl-tbl > tbody > tr').length;
       expand.focus();
@@ -2815,23 +2904,22 @@ await go('overview');
       await settleFor(300);
       const after = [...doc.querySelectorAll('section.card')]
         .find((sec) => (sec.querySelector('header h2') || {}).textContent === 'Cluster summary');
-      ok(after.querySelectorAll('table.cl-tbl > tbody > tr').length === before + 1,
-        'overview: pressing the chevron did not open exactly one detail row');
-      const detailRow = after.querySelector('tbody tr.cl-detail-row');
-      ok(detailRow && /Endpoint/.test(detailRow.textContent) && /Snapshot repositories/.test(detailRow.textContent) && /Shard allocation/.test(detailRow.textContent),
-        'overview: the opened row does not show the details (Endpoint, shard allocation, Snapshot repositories)');
-      ok(detailRow && !/Cluster UUID|Lucene|path\.repo|Our requests/.test(detailRow.textContent),
-        'overview: the open row still shows a tile the board removed');
-      ok(detailRow && [...detailRow.querySelectorAll('.cl-role')].length >= 3, 'overview: the Nodes table has no role chips');
+      ok(after.querySelectorAll('table.cl-tbl > tbody > tr').length === before && !doc.querySelector('#view tr.cl-detail-row'),
+        'overview: pinning the view added a row to the table (the list must not move)');
+      const hv = doc.getElementById('cl-hover');
+      ok(!!hv && hv.parentElement === doc.body && hv.classList.contains('pinned'), 'overview: the ▸ did not open a pinned hover view on the page');
+      ok(hv && /Endpoint/.test(hv.textContent) && /Shard allocation/.test(hv.textContent),
+        'overview: the hover view does not show the details (Endpoint, Shard allocation)');
+      ok(hv && !/Cluster UUID|Lucene|path\.repo|Our requests/.test(hv.textContent),
+        'overview: the hover view still shows a tile the board removed');
       const now = after.querySelector(`tbody tr[data-cluster="${rowId}"] button.cl-chev`);
-      ok(now && now.getAttribute('aria-expanded') === 'true', 'overview: an open row should say it is open');
-      ok(now && /Hide details for /.test(now.getAttribute('aria-label') || ''), 'overview: an open row should offer to close');
-      ok(now && doc.activeElement === now, 'overview: the keyboard lost the chevron when the row opened');
+      ok(now === expand && now.getAttribute('aria-expanded') === 'true' && now.getAttribute('aria-controls') === 'cl-hover', 'overview: an open row should say it is open, and what it opened');
+      ok(hv && doc.activeElement === hv, `overview: the keyboard did not move into the pinned view (${doc.activeElement && (doc.activeElement.id || doc.activeElement.className)})`);
       now.click();
       await settleFor(250);
       const closed = doc.querySelector(`#view tbody tr[data-cluster="${rowId}"] button.cl-chev`);
-      ok(closed && closed.getAttribute('aria-expanded') === 'false' && !doc.querySelector('#view tr.cl-detail-row'), 'overview: the chevron did not close the row');
-      ok(closed && doc.activeElement === closed, 'overview: the keyboard lost the chevron when the row closed');
+      ok(closed && closed.getAttribute('aria-expanded') === 'false' && !doc.getElementById('cl-hover'), 'overview: the chevron did not close the view');
+      ok(closed && doc.activeElement === closed, 'overview: the keyboard did not come back to the chevron when the view closed');
     }
 
     // The Alerts cell is a link to THAT cluster's alerts, or a dash with no link at all.
@@ -3023,7 +3111,7 @@ await go('overview');
       press(item); await settleFor(450);
     };
     await go2('Nodes');
-    ok(/#\/shards$/.test(window.location.hash) && st.state.selected === target.id, `name menu → Nodes: at ${window.location.hash}, selected ${st.state.selected}`);
+    ok(window.location.hash === `#/shards/${encodeURIComponent(target.id)}` && st.state.selected === target.id, `name menu → Nodes: at ${window.location.hash}, selected ${st.state.selected}`);
     await go2('Repo');
     ok(/#\/snapshots$/.test(window.location.hash) && st.state.selected === target.id, `name menu → Repo: at ${window.location.hash}, selected ${st.state.selected}`);
     ok(!!panel('Repositories') && !doc.querySelector('input[aria-label="Search snapshots"]'), 'name menu → Repo: the repositories view is not the one open');
@@ -3396,7 +3484,7 @@ await go('log-delay');
     const g = (id) => doc.getElementById(id);
     const tabOf = (id) => pane.querySelector(`.ld-tabs a[data-tab="${id}"]`);
     const tabText = [...pane.querySelectorAll('.ld-tabs a')].map((a) => a.textContent.trim()).join('|');
-    ok(tabText === 'Dashboard|Summary|Devices|Live' && !tabOf('watch') && !tabOf('fixes'), `log delay: the tabs read ${tabText} (Live replaces Live Watch and Live logs)`);
+    ok(tabText === 'Dashboard|Summary|Devices|Live|Reports' && !tabOf('watch') && !tabOf('fixes'), `log delay: the tabs read ${tabText} (Live replaces Live Watch and Live logs)`);
     // Everything the page sends, recorded on its way to the bridge.
     const realFetch = globalThis.fetch;
     const sent = [];
@@ -3606,6 +3694,166 @@ await go('log-delay');
     `the cluster's own reason should survive, got "${thrown.error}"`);
   ok(thrown.missing.length === 0,
     'an unasked cluster must not claim fields are missing — it does not know');
+}
+
+/* ---------- Log Delay › Reports (0.3.106): pressed; every figure the core's, unknown never zero ---------- */
+
+await go('log-delay');
+{
+  const pane = doc.getElementById('view');
+  const g = (id) => doc.getElementById(id);
+  const q = (sel) => pane.querySelector(sel);
+  const cl = config.clusters;
+  const realFetch = globalThis.fetch;
+  const lsent = [];
+  // Two days back (IST): pickable on the calendar whatever day the check runs.
+  const B2 = new Date(Date.now() + 330 * 60_000 - 2 * 86_400_000).toISOString().slice(0, 10);
+  const built = new Set([B2]);
+  const row = (over) => ({ day: '2026-12-03', date: '03-12-2026', cluster: cl[0].id, clusterName: 'Alpha', company: null, branch: 'DC1', logType: 'syslog', zone: 'UTC',
+    deviceIp: '10.0.0.1', srcHostname: 'pci-app', device: 'linux', deviceStatus: 'Low', delayMin: 330.059, level: 'critical', otherTz: true,
+    eventCreated: '2026-12-03 14:07:31', readingsLate: 3, readings: 3, beforeFields: false, ...over });
+  const rows = [row({}), row({ srcHostname: 'fw-edge-01', delayMin: 42.5, level: 'delay', otherTz: false, zone: '5.30 IST', company: 'Acme' })];
+  const nm = [{ cluster: cl[1].id, name: 'Beta', when: 'all day', days: ['2026-12-03'], tries: 3, failed: 3, reason: 'connection refused', code: 'unreachable', todo: { label: 'Edit cluster', text: 'check its address', page: 'settings' } }];
+  const per = [{ cluster: cl[0].id, name: 'Alpha', measured: true, lateRows: 2, devicesLate: 2 }, { cluster: cl[1].id, name: 'Beta', measured: false, lateRows: 0, devicesLate: 0 }];
+  const tiles = { devicesLate: 2, devicesMeasured: 40, delay: 1, critical: 1, criticalOtherTz: 1, clustersMeasured: 1, clusters: 2 };
+  const pctOf = (late, measured) => ({ late, measured, pct: measured ? Math.round((1000 * late) / measured) / 10 : null });
+  const tableRow = (id, name, today) => ({ id, name, devices: today.measured || null, h2: pctOf(0, 0), h6: today, h12: today, today, yesterday: pctOf(1, 40), week: today, lastWeek: pctOf(0, 0), trend: 'rising', days: [null, 1, 2, 2, 3, 3, 4, today.pct] });
+  const answer = (b) => {
+    if (b.type === 'LOGDELAY_REPORT_DAY') {
+      const day = b.day || '2026-12-03';
+      return { ok: true, day, date: day.split('-').reverse().join('-'), tiles, rows: rows.map((r) => ({ ...r, day })), rowsTotal: 2, notMeasured: nm, perCluster: per, linesBeforeFields: 12,
+        built: built.has(day) ? { id: 'k1', at: Date.parse('2026-12-04T19:30:00Z'), by: 'ann', scheduled: false } : null, builtPeriods: [...built], today: '2026-12-04', settled: true };
+    }
+    if (b.type === 'LOGDELAY_REPORT_WEEK') {
+      const week = b.week || '2026-11-26';
+      const days = Array.from({ length: 7 }, (_, i) => ({ day: `d${i}`, date: '', label: `D${i}`, devicesLate: i, delay: i, critical: i % 2, clustersMeasured: i === 3 ? 0 : 1, notMeasured: i === 3 ? ['Beta'] : [] }));
+      return { ok: true, week, label: '26 Nov – 2 Dec', from: '', to: '', tiles, days, byDay: rows, byDevice: [{ ...rows[0], daysLate: 7, weekAvg: 329.9, highest: 330.059, highestOn: 'Thu 26 Nov', highestDate: '26-11-2026' }],
+        rowsTotal: 2, devicesTotal: 1, notMeasured: nm, perCluster: per, linesBeforeFields: 0, built: null, builtPeriods: [], today: '2026-12-04', settled: true };
+    }
+    if (b.type === 'LOGDELAY_TREND') {
+      const table = [tableRow(cl[0].id, 'Alpha', pctOf(3, 40)), tableRow(cl[1].id, 'Beta', pctOf(0, 0))];
+      const points = [{ from: 1, to: 2, label: 'P1' }, { from: 2, to: 3, label: 'P2' }, { from: 3, to: 4, label: 'P3' }];
+      const ids = b.series && b.series.length ? b.series : [cl[0].id];
+      return { ok: true, at: Date.parse('2026-12-04T10:00:00Z'), step: b.step, days: b.days, table, pending: 0,
+        series: { step: b.step, points, clusters: ids.map((id) => ({ id, name: id === cl[0].id ? 'Alpha' : 'Beta', values: [pctOf(1, 10), null, pctOf(2, 10)] })) },
+        detail: b.detail ? { id: b.detail, name: 'Alpha', row: table[0], topToday: rows, lateToday: 2 } : null };
+    }
+    if (b.type === 'LOGDELAY_REPORT_LIST') {
+      return { ok: true, keepDays: 90, schedules: { datewise: { hosted: true, paused: false, nextAt: Date.parse('2026-12-04T19:30:00Z'), mail: 'to the log delay report’s 2 recipients' }, weekly: { hosted: true, paused: false, nextAt: null, mail: 'x' } },
+        reports: [{ id: 'k1', kind: 'datewise', period: '2026-12-02', label: '02-12-2026', builtAt: 5, by: 'ann', scheduled: false, clusters: [cl[0].id], rows: 2, fileKept: true, mayDownload: true },
+          { id: 'k0', kind: 'weekly', period: '2026-09-03', label: 'x', builtAt: 4, by: '(schedule)', scheduled: true, clusters: [cl[0].id], rows: 9, fileKept: false, mayDownload: true,
+            mail: { at: 4, ok: true, to: 2, error: null } }] };
+    }
+    if (b.type === 'LOGDELAY_REPORT_GENERATE') { built.add(b.day || b.week); return { ok: true, report: { label: '03-12-2026' } }; }
+    if (b.type === 'LOGDELAY_REPORT_XLSX') return { ok: true, name: `ldr-${b.report}.xlsx`, mime: 'application/octet-stream', bytes: 3, base64: 'YWJj' };
+    if (b.type === 'LOGDELAY_REPORT_FILE') return { ok: true, name: 'kept.xlsx', mime: 'application/octet-stream', bytes: 3, base64: 'YWJj' };
+    return { ok: false, kind: 'bad_message' };
+  };
+  globalThis.fetch = async (input, init) => {
+    let body = null;
+    try { body = init && init.body ? JSON.parse(init.body) : null; } catch (_) { body = null; }
+    if (body && /^LOGDELAY_REPORT_|^LOGDELAY_TREND$/.test(body.type)) { lsent.push(body); return stubReply(answer(body)); }
+    if (body && body.type === 'REPORT_JOBS') {
+      return stubReply({ ok: true, jobs: [{ id: 'j1', report: 'log_delay', status: 'done', file: { name: 'h.xlsx', bytes: 3 }, fileKept: false, by: '(schedule)', endedAt: 3, period: { label: '4 Dec 10:00' } },
+        { id: 'j2', report: 'log_delay', status: 'done', file: { name: 'h2.xlsx', bytes: 3 }, by: 'ann', endedAt: 2, period: { label: '4 Dec 09:00' } }] });
+    }
+    return realFetch(input, init);
+  };
+  const last = (t) => lsent.filter((m) => m.type === t).at(-1);
+  try {
+    const tabText = [...pane.querySelectorAll('.ld-tabs a')].map((a) => a.textContent.trim()).join('|');
+    ok(tabText === 'Dashboard|Summary|Devices|Live|Reports', `reports: the tabs read ${tabText}`);
+    location.hash = '#/log-delay/reports';
+    await waitFor(() => q('.ldr [data-ldr="rows"] tbody tr'), 'reports: Date-wise did not draw its rows');
+    ok(!q('.ld-bar .ld-tools-range') && !q('.ld-bar-right .ld-fetch, .ld-bar-right [data-ld="fetch"]'), 'reports: the boards’ range or Fetch now shows on Reports');
+    const heads = [...q('.ldr [data-ldr="rows"] thead tr').children].map((t) => t.textContent);
+    ok(heads.join('|') === 'Date (IST)|company|branch|log_type|zone|device_ip|src_hostname|device|device_status|delay_min|event_created (IST)', `reports: the columns read ${heads.join(' · ')}`);
+    const first = q('.ldr [data-ldr="rows"] tbody tr');
+    ok(/330\.059/.test(first.textContent) && /—/.test(first.textContent), `reports: the raw minutes or the "—" for a field not in the logs is missing (${first.textContent})`);
+    ok(first.querySelector('.ldr-minpill[data-level="critical"]') && q('.ldr [data-ldr="rows"] tbody tr:nth-child(2) .ldr-minpill[data-level="delay"]'),
+      'reports: delay_min is not a pill by its level (yellow Delay, red Critical)');
+    const sections = [...pane.querySelectorAll('.ldr > section, .ldr > p.ldr-foot')];
+    const nmAt = sections.findIndex((s) => s.dataset.ldr === 'not-measured');
+    ok(nmAt === sections.length - 2 && /3 of 3/.test(sections[nmAt].textContent) && /connection refused/.test(sections[nmAt].textContent),
+      'reports: the clusters with no reading are not listed at the end, with their tries and reason');
+    ok(!/Beta/.test(q('.ldr [data-ldr="rows"]').textContent), 'reports: a cluster with no reading shows as rows');
+    ok(/raw minutes/.test(q('.ldr-foot').textContent) && /12 readings were stored before/.test(q('.ldr-foot').textContent), 'reports: the footnote does not say raw minutes, or the readings before the fields');
+    ok(q('.ldr-pill').dataset.built === '0', 'reports: an unbuilt day shows as built');
+    // The calendar: a dot on a built day; a day pressed is asked for.
+    press(q('[data-ldr="day"]')); await settleFor(100);
+    const dot = q(`.ldr-cal-day[data-day="${B2}"]`);
+    ok(dot && dot.dataset.built === '1' && dot.querySelector('.ldr-dot'), 'reports: the calendar has no dot on a built day');
+    if (dot && !dot.disabled) {
+      press(dot);
+      await waitFor(() => last('LOGDELAY_REPORT_DAY') && last('LOGDELAY_REPORT_DAY').day === B2 && q('.ldr-pill[data-built="1"]'), 'reports: picking a built day did not ask for it, or show the built pill');
+      ok(/Built .* IST/.test(q('.ldr-pill').textContent), `reports: the built pill reads ${q('.ldr-pill').textContent}`);
+    }
+    // + Generate new report: built for the day on screen; the pill turns green after.
+    const dayNow = (last('LOGDELAY_REPORT_DAY') || {}).day;
+    press(q('[data-ldr="generate"]'));
+    await waitFor(() => last('LOGDELAY_REPORT_GENERATE'), 'reports: Generate sent nothing');
+    ok(last('LOGDELAY_REPORT_GENERATE').report === 'datewise' && last('LOGDELAY_REPORT_GENERATE').day === dayNow, 'reports: Generate built another day');
+    // .xlsx asks first: Specific clusters, one ticked, one file.
+    press(q('[data-ldr="xlsx"]'));
+    await waitFor(() => doc.querySelector('.ldr-export'), 'reports: .xlsx did not ask first');
+    const dlg = doc.querySelector('.ldr-export');
+    const tick = dlg.querySelector('.ldr-ticks input[type="checkbox"]');
+    tick.checked = true; tick.dispatchEvent(new window.Event('change', { bubbles: true }));
+    const before = files.length;
+    press(dlg.querySelector('[data-ldr="download"]'));
+    await waitFor(() => last('LOGDELAY_REPORT_XLSX'), 'reports: Download sent nothing');
+    const x = last('LOGDELAY_REPORT_XLSX');
+    ok(x.report === 'datewise' && Array.isArray(x.clusterIds) && x.clusterIds.length === 1 && x.clusterIds[0] === cl[0].id, `reports: the export asked ${JSON.stringify(x)}`);
+    await settleFor(100);
+    ok(files.length === before + 1 && files.at(-1).name === 'ldr-datewise.xlsx', 'reports: no .xlsx was saved');
+    ok(!doc.querySelector('.ldr-export'), 'reports: the export dialog stayed open');
+    // Weekly: the graph in the owner's colours and weight; By device; a day with no reading is a gap.
+    location.hash = '#/log-delay/reports/weekly';
+    await waitFor(() => q('.ldr [data-ldr="by-device"]'), 'reports: Weekly did not draw');
+    const lines = [...pane.querySelectorAll('.ldr-graph polyline')];
+    ok(lines.length >= 2 && lines.every((l) => l.getAttribute('stroke-width') === '4' && l.getAttribute('stroke-linejoin') === 'round'), 'reports: the lines are not bold with round joins');
+    ok(lines.some((l) => l.getAttribute('stroke') === '#3fae5a') && lines.some((l) => l.getAttribute('stroke') === '#2f7fd6'), 'reports: Delay is not #3fae5a or Critical not #2f7fd6');
+    ok(lines.filter((l) => l.getAttribute('stroke') === '#3fae5a').length === 2, 'reports: a day with no reading was drawn as zero, not a gap');
+    ok(/7 of 7/.test(q('[data-ldr="by-device"]').textContent), 'reports: By device has no days late');
+    // ⤢ on the weekly graph opens the bigger view.
+    press(q('.ldr-graph-card [data-ldr="big"]'));
+    await waitFor(() => doc.querySelector('.ldr-bigview'), 'reports: ⤢ did not open the bigger view');
+    press(doc.querySelector('.ldr-bigview .modal-foot .btn')); await settleFor(80);
+    // Trend: steps asked as pressed; no data is never 0 %; a cluster's details; the big view's tick limit.
+    location.hash = '#/log-delay/reports/trend';
+    await waitFor(() => q('[data-ldr="trend-table"] tbody tr'), 'reports: Trend did not draw');
+    ok(/no data/.test(q('[data-ldr="trend-table"] tbody tr[data-cluster="' + cl[1].id + '"]').textContent), 'reports: a window with nothing measured is not "no data"');
+    press(q('.ldr-steps [data-step="6h"]'));
+    await waitFor(() => last('LOGDELAY_TREND') && last('LOGDELAY_TREND').step === '6h', 'reports: the 6 h step was not asked for');
+    press(q(`[data-ldr="trend-table"] tbody tr[data-cluster="${cl[0].id}"]`));
+    await waitFor(() => q('[data-ldr="detail"]'), 'reports: a cluster pressed opened no details');
+    ok(last('LOGDELAY_TREND').detail === cl[0].id && /pci-app/.test(q('[data-ldr="detail"]').textContent), 'reports: the details do not list the top devices');
+    press(q('[data-ldr="trend-table"] [data-ldr="big"]'));
+    await waitFor(() => doc.querySelector('.ldr-bigview .ldr-ticks input'), 'reports: the trend’s bigger view has no cluster list');
+    const bv = doc.querySelector('.ldr-bigview');
+    const range = [...bv.querySelectorAll('.ldr-steps .btn')].find((b) => b.textContent === '90 d');
+    press(range);
+    await waitFor(() => last('LOGDELAY_TREND').days === 90, 'reports: the bigger view did not ask 90 days');
+    const full = [...bv.querySelectorAll('.btn')].find((b) => b.textContent === '⛶');
+    press(full); await settleFor(50);
+    ok(bv.classList.contains('ldr-full'), 'reports: full screen did nothing');
+    press(bv.querySelector('.modal-foot .btn')); await settleFor(80);
+    // All reports: a file no longer kept gets no Download, the hourly report's too (fileKept false).
+    location.hash = '#/log-delay/reports/all';
+    await waitFor(() => q('[data-ldr="kept"] tbody tr'), 'reports: All reports did not draw');
+    const kept = [...pane.querySelectorAll('[data-ldr="kept"] tbody tr')];
+    ok(kept.length === 4, `reports: ${kept.length} built reports listed, expected 4`);
+    ok(kept.filter((r) => r.querySelector('[data-ldr="file"]')).length === 2, 'reports: a file no longer kept has a Download');
+    ok(kept.filter((r) => r.querySelector('[data-ldr="gone"]')).length === 2, 'reports: a file no longer kept is not said so');
+    const dl = kept.find((r) => /Date-wise/.test(r.textContent)).querySelector('[data-ldr="file"]');
+    press(dl);
+    await waitFor(() => last('LOGDELAY_REPORT_FILE'), 'reports: .xlsx of a kept file asked nothing');
+    ok(last('LOGDELAY_REPORT_FILE').id === 'k1', 'reports: the wrong file was asked for');
+  } finally {
+    globalThis.fetch = realFetch;
+    location.hash = '#/log-delay';
+    await settleFor(200);
+  }
 }
 
 /* ------------- an alert hands over the cluster, not just the page ------------- */
@@ -5653,11 +5901,12 @@ restoreConsole();
   ok(!!doc.querySelector('#topbar [aria-label^="Fleet health"], #topbar [aria-label^="Cluster health"]'), 'top bar: the health dot on the chooser is gone');
   const first = st.clusters()[0];
   if (first) {
+    // The old Clusters › Overview address lands on Nodes & shards (0.3.106), which keeps the bell.
     location.hash = `#/clusters/overview/${first.id}`; await settleFor(600);
-    ok(/^#\/clusters\/overview/.test(location.hash) && !!bell(), `top bar: no bell on Clusters › Overview (${location.hash})`);
-    ok(!fleetPill(), `top bar: the fleet health pill is on Clusters › Overview ("${fleetPill()}")`);
+    ok(/^#\/shards\//.test(location.hash) && !!bell(), `top bar: no bell on Nodes & shards, reached by the old Overview address (${location.hash})`);
+    ok(!fleetPill(), `top bar: the fleet health pill is on Nodes & shards ("${fleetPill()}")`);
   }
-  for (const p of ['indices', 'console', 'snapshots', 'shards', 'log-delay', 'reports', 'jobs', 'alerts']) {
+  for (const p of ['indices', 'console', 'snapshots', 'log-delay', 'reports', 'jobs', 'alerts']) {
     await go(p);
     ok(!bell(), `top bar: the bell is drawn on ${p}`);
     ok(!fleetPill(), `top bar: the fleet health pill is on ${p} ("${fleetPill()}")`);
@@ -6449,13 +6698,24 @@ consolePanels: {
         const now = await onCluster();
         ok(now && now.index_template.template.settings.index.refresh_interval === '30s',
           `template edit: the cluster's template is not the edited one (${JSON.stringify(now && now.index_template.template)})`);
-        // The list the page re-read holds the edit too: opening it again shows 30s.
-        const again = doc.querySelector('#view tr[data-name="logs-app"] button[data-act="tpl-view"]');
-        if (again) {
-          again.click(); await settleFor(250);
-          ok(/"refresh_interval": "30s"/.test((doc.querySelector('#tpl-json') || {}).value || ''), 'template edit: the editor opened again shows the old body');
-          pressIn(top(), /^cancel$/i); await settleFor(150);
+        // The list the page re-read holds the edit too: opening it again shows 30s. The page says "Saved"
+        // and then re-reads the list (templates-view.js: toast, then reloadKind), so wait for that read and
+        // its answer before opening again — a click at once raced it (the test's race, not the page's).
+        const putAt = sent.findIndex((m, i) => i >= n0 && m.type === 'ES' && m.method === 'PUT' && m.path === '/_index_template/logs-app');
+        await waitFor(() => (putAt >= 0 && sent.slice(putAt + 1).some((m) => m.type === 'ES' && m.method === 'GET' && /^\/_index_template(\?|$)/.test(m.path || '')) ? true : null),
+          'template edit: the list read again after Save');
+        // Its answer may still be on the way under load: open, look, cancel, again, for up to 5 s. The old
+        // fault (a kept row opening the body from before the save) never shows 30s, however long it is given.
+        const viewBtn = () => doc.querySelector('#view tr[data-name="logs-app"] button[data-act="tpl-view"]');
+        let shown = '';
+        for (const until = Date.now() + 5000; viewBtn();) {
+          viewBtn().click(); await settleFor(250);
+          shown = (doc.querySelector('#tpl-json') || {}).value || '';
+          if (top()) { pressIn(top(), /^cancel$/i); await settleFor(150); }
+          if (/"refresh_interval": "30s"/.test(shown) || Date.now() > until) break;
+          await settleFor(200);
         }
+        ok(/"refresh_interval": "30s"/.test(shown), 'template edit: the editor opened again shows the old body');
       }
     } else ok(false, 'template edit: no View / Edit on logs-app');
     // Put the fixture back as it was for whatever runs next.
@@ -9026,7 +9286,7 @@ await settleFor(300);
     /* ---- Summary (the fleet view of Reports › Log delay before 0.3.60), second tab: tiles, Delay reduced, Day by day, rings ---- */
     {
       const tabIds = [...doc.querySelectorAll('.ld-tabs a')].map((a) => `${a.dataset.tab}:${a.textContent.trim()}`);
-      ok(tabIds.join('|') === 'fleet:Dashboard|summary:Summary|devices:Devices|live:Live', `log delay: the tabs read ${tabIds.join(' · ')}`);
+      ok(tabIds.join('|') === 'fleet:Dashboard|summary:Summary|devices:Devices|live:Live|reports:Reports', `log delay: the tabs read ${tabIds.join(' · ')}`);
       press(doc.querySelector('.ld-tabs a[data-tab="summary"]'));
       await waitFor(() => ldView() === 'summary' && g('ld-sum-tiles') && g('ld-rings'), 'log delay: the Summary tab did not draw');
       ok(location.hash === '#/log-delay/summary', `log delay: the Summary address reads ${location.hash}`);
@@ -10168,209 +10428,387 @@ for (const id of ['snapshots', 'indices', 'shards', 'jobs', 'console']) {
   ok(!/🔒 read-only|✎ writes allowed|writes enabled \(config\)/.test(t), `${id}: the read-only / writes-allowed toggle is still drawn`);
 }
 
-/* ------- Clusters › Overview: the sub-item and the tab open it, one cluster is picked, every card is there, nothing is rebuilt for nothing ------- */
+/* ------- Nodes & shards (0.3.106): the board of one cluster, kept between pushes; the chooser and the address agree ------- */
 {
   const st = await load('core/state.js');
   const view = () => doc.getElementById('view');
-  const card = (id) => view().querySelector(`.ov-board [data-card="${id}"]`);
-  const CARDS = ['cluster', 'nodes', 'indices', 'cpu', 'disk', 'heap', 'shards', 'search', 'devices', 'pressure', 'slm', 'ilm', 'nodes-table', 'indices-table'];
-  // The page menu has one sub-item: └ Overview under Clusters. It opens #/clusters/overview.
+  const card = (id) => view().querySelector(`.ns-board [data-card="${id}"]`);
+  const KEPT = ['cluster', 'nodes', 'indices', 'watermark', 'devices', 'slm', 'ilm'];
+  // No "└ Overview" under Clusters any more, and the List is the page's only face.
   st.state.selected = 'all';
   await go('overview');
   ok(location.hash === '#/clusters', `clusters: the List's address reads ${location.hash}, not #/clusters`);
-  const sub = doc.querySelector('#nav button.nav-sub[data-page="overview"][data-section="overview"]');
-  ok(!!sub && /Overview/.test(sub.textContent), 'overview: no └ Overview sub-item under Clusters in the menu');
-  ok(!!doc.querySelector('#view .cl-tabs a[data-section="list"][aria-current="page"]'), 'overview: the List tab is not marked on the list');
-  if (sub) {
-    sub.click(); await settleFor(400);
-    ok(location.hash.startsWith('#/clusters/overview/'), `overview: the sub-item opened ${location.hash}`);
-    // "All clusters" was chosen: the page picks one, as the evidence pages do, and says which in the address.
-    ok(st.state.selected !== 'all', 'overview: opened on "All clusters" instead of picking one');
-    ok(location.hash === `#/clusters/overview/${encodeURIComponent(st.state.selected)}`, `overview: the address (${location.hash}) does not name the cluster shown (${st.state.selected})`);
-    // The sub-item alone is marked (the owner, 0.3.72): Clusters steps back while its Overview is on screen.
-    ok(sub.getAttribute('aria-current') === 'page' && !(doc.querySelector('#nav button[data-page="overview"]:not(.nav-sub)') || { hasAttribute: () => false }).hasAttribute('aria-current'), 'overview: the menu does not mark the Overview sub-item alone');
-    ok(!!view().querySelector('.cl-tabs a[data-section="overview"][aria-current="page"]'), 'overview: the Overview tab is not marked');
-    // The menu marks the sub-item alone: "└ Overview", not Clusters as well (0.3.72).
-    {
-      const marked = [...doc.querySelectorAll('#nav button[aria-current="page"]')].map((b) => (b.classList.contains('nav-sub') ? 'sub:' : '') + b.dataset.page);
-      ok(marked.length === 1 && marked[0] === 'sub:overview', `overview: the menu marks ${marked.join(', ') || 'nothing'}, not the Overview sub-item alone`);
+  ok(!doc.querySelector('#nav button.nav-sub') && !view().querySelector('.cl-tabs'), 'clusters: the Overview sub-item or the List / Overview tabs are still drawn');
+  await go('shards');
+  ok(st.state.selected !== 'all' && location.hash === `#/shards/${encodeURIComponent(st.state.selected)}`, `shards: the address (${location.hash}) does not name the cluster shown (${st.state.selected})`);
+  {
+    const marked = [...doc.querySelectorAll('#nav button[aria-current="page"]')].map((b) => b.dataset.page);
+    ok(marked.length === 1 && marked[0] === 'shards', `shards: the menu marks ${marked.join(', ') || 'nothing'}`);
+  }
+  ok(!!view().querySelector('.ns-board') && doc.documentElement.classList.contains('ov-fit') && view().classList.contains('ns-page'), 'shards: the board or its fit classes are missing');
+  ok(!view().querySelector('h1') && !/\bNodes & shards\b/.test(view().textContent.slice(0, 200)), 'shards: the page repeats its name (the menu says it once)');
+  // The header card: the address, the alerts badge in its corner (when there are any) with the titles on hover.
+  const cfg = st.clusters().find((c) => c.id === st.state.selected);
+  const headTxt = (card('cluster') || {}).textContent || '';
+  ok(!!cfg && headTxt.includes(cfg.url) && /v 8\.13\.4/.test(headTxt) && !/Elasticsearch 8|shards placed|uuid/i.test(headTxt), `shards: the cluster card reads "${headTxt}"`);
+  {
+    const open = st.openAlertsNow().filter((a) => a.cluster && a.cluster.id === st.state.selected);
+    const badge = card('cluster').querySelector('.ns-alerts');
+    if (open.length) ok(!!badge && badge.textContent.includes(`${open.length}`) && (badge.title || '').includes(open[0].title) && !!badge.closest('.ns-head-side'), `shards: the alerts badge reads "${badge && badge.textContent}" for ${open.length} open alerts`);
+    else ok(!badge, 'shards: an alerts badge with no open alerts');
+  }
+  // The refresh: ↻ asks for this cluster alone.
+  {
+    const btn = doc.getElementById('ns-refresh');
+    for (let i = 0; i < 100 && btn && btn.disabled; i++) await settleFor(100);
+    const before = sent.length;
+    if (btn) { btn.click(); await settleFor(900); }
+    const asked = sent.slice(before).filter((m) => (m.type === 'ES' && m.clusterId === st.state.selected) || m.type === 'REFRESH' || m.type === 'CLUSTER_DATASET');
+    ok(asked.length > 0, `shards: ↻ sent nothing for the cluster (${sent.slice(before).map((m) => m.type).join(',') || 'no messages'})`);
+    ok(!sent.slice(before).some((m) => m.type === 'REFRESH' && Array.isArray(m.clusterIds) && m.clusterIds.length > 1), 'shards: ↻ asked for more than this cluster');
+    ok(!sent.slice(before).some((m) => m.type === 'ES' && m.clusterId && m.clusterId !== st.state.selected), 'shards: ↻ read another cluster');
+  }
+  // Rates: before two readings the Search card says so — never a zero.
+  {
+    const s = card('search');
+    ok(!!s && (s.dataset.state === 'measuring' ? /measuring · next poll|not measured/.test(s.textContent) && !/\b0 queries/.test(s.textContent) : /queries\/s/.test(s.textContent)), `shards: the Search card reads "${s && s.textContent}"`);
+  }
+  // Log delay devices: the last run, or why there is none.
+  await settleFor(600);
+  const devState = (card('devices') || { dataset: {} }).dataset.state;
+  ok(['ok', 'off', 'never', 'unsupported', 'error', undefined].includes(devState) && devState !== 'reading', `shards: the Log delay devices card is still "${devState}" after the summary was asked`);
+  // The Indices tab: the fixture's yellow index first, then by size.
+  await nsTab('indices');
+  await waitFor(() => view().querySelector('.ns-panel-body tbody tr[data-index]'), 'shards: the Indices tab has no rows');
+  const idxRows = [...view().querySelectorAll('.ns-panel-body tbody tr[data-index]')];
+  ok(idxRows.length > 0 && /Yellow/.test(idxRows[0].children[1].textContent), `shards: the first index row is not the unhealthy one (${idxRows[0] && idxRows[0].textContent.trim()})`);
+  ok([...view().querySelectorAll('.ns-panel-body thead th')].map((t) => t.textContent).join('|') === 'Index|Health|Docs|Size|Shards', 'shards: the Indices columns are not Index · Health · Docs · Size · Shards');
+  // The Nodes tab: busiest first, the master marked.
+  await nsTab('nodes');
+  const nodeRows = [...view().querySelectorAll('.ns-panel-body tbody tr[data-node]')];
+  ok(nodeRows.length === 3 && nodeRows[0].dataset.node === 'node-1' && !!nodeRows[0].querySelector('.ns-master'), `shards: the Nodes tab is not three rows busiest first, master marked (${nodeRows.map((r) => r.dataset.node).join(', ')})`);
+  ok(!/read-only \(operator\)/.test(view().textContent), 'shards: a read-only (operator) pill is drawn');
+  // Kept nodes: a push that changed nothing leaves every card where it was. (Search follows the
+  // ten-second rate poll; Log delay devices is redrawn every minute on purpose: not while this looks.)
+  if (Date.now() % 60000 > 57000) await settleFor(3500);
+  const before = KEPT.map(card);
+  st.bus.emit('data'); await settleFor(1700);
+  const after = KEPT.map(card);
+  ok(before.every((el, i) => el && el === after[i]), `shards: a push rebuilt ${KEPT.filter((_, i) => before[i] !== after[i]).join(', ')}`);
+  // The chooser moves the page and the address follows.
+  {
+    const from = st.state.selected;
+    const to = st.clusters().find((c) => c.id !== from);
+    const pickEl = doc.getElementById('cluster-select');
+    if (to && pickEl) {
+      pickEl.value = to.id; pickEl.dispatchEvent(new window.Event('change', { bubbles: true })); await settleFor(600);
+      const shown = (card('cluster') || {}).textContent || '';
+      ok(st.state.selected === to.id && doc.getElementById('cluster-select').value === to.id, `shards: choosing ${to.name} left the chooser on ${st.state.selected}`);
+      ok(shown.includes(to.name), `shards: choosing ${to.name} still shows "${shown.slice(0, 80)}"`);
+      ok(location.hash === `#/shards/${encodeURIComponent(to.id)}`, `shards: choosing ${to.name} left the address at ${location.hash}`);
     }
-    // The chooser offers one cluster at a time here: no "All clusters".
-    const sel = doc.getElementById('cluster-select');
-    ok(!!sel && ![...sel.options].some((o) => o.value === 'all'), 'overview: the chooser still offers "All clusters" on a one-cluster board');
-    // Every card of the approved board, in its grid; the page's own wrapper is the fit class.
-    ok(!!view().querySelector('.ov-board') && doc.documentElement.classList.contains('ov-fit') && view().classList.contains('ov-page'), 'overview: the board or its fit classes are missing');
-    const missing = CARDS.filter((id) => !card(id));
-    ok(!missing.length, `overview: cards missing: ${missing.join(', ')}`);
-    ok(['ov-top', 'ov-gauges', 'ov-rates', 'ov-lifecycle', 'ov-bottom'].every((k) => view().querySelector(`.ov-row.${k}`)), 'overview: the five rows are not all there');
-    ok(!view().querySelector('#view h1') && !/\bClusters\b/.test(view().querySelector('.ov-bar').textContent), 'overview: the bar repeats the page name');
-    // The header card: the cluster's URL under the version, the alerts badge in the corner (when there are any) with the titles on hover.
-    const headTxt = (card('cluster') || {}).textContent || '';
-    const cfg = st.clusters().find((c) => c.id === st.state.selected);
-    ok(!!cfg && headTxt.includes(cfg.url) && !!card('cluster').querySelector('.ov-url'), `overview: the header does not show the cluster's URL (${cfg && cfg.url})`);
-    {
-      const open = st.openAlertsNow().filter((a) => a.cluster && a.cluster.id === st.state.selected);
-      const badge = card('cluster').querySelector('.ov-alerts');
-      if (open.length) ok(!!badge && badge.textContent.includes(`${open.length} alert`) && (badge.title || '').includes(open[0].title) && badge.closest('.ov-head-pills'), `overview: the alerts badge reads "${badge && badge.textContent}" for ${open.length} open alerts`);
-      else ok(!badge, 'overview: an alerts badge with no open alerts');
-      ok(!view().querySelector('.ov-board > [data-card="alerts"], .ov-row > [data-card="alerts"]'), 'overview: alerts are drawn as a row, not a corner badge');
-    }
-    // The refresh control: ↻ and the interval alone (the age is the button's title); 30s by default; a choice is remembered.
-    const every = doc.getElementById('ov-every'), refreshBtn = doc.getElementById('ov-refresh');
-    ok(!!every && [...every.options].map((o) => o.value).join(',') === '10,30,60,300' && [...every.options].map((o) => o.textContent).join(',') === '10s,30s,1m,5m', `overview: the interval select offers ${every && [...every.options].map((o) => o.textContent).join(',')}`);
-    ok(!!every && every.value === '30', `overview: the default interval is ${every && every.value}, not 30 s`);
-    ok(!!refreshBtn && refreshBtn.textContent.trim() === '↻' && refreshBtn.getAttribute('aria-label') === 'Refresh now' && /^Refresh now · /.test(refreshBtn.title), `overview: the refresh button reads "${refreshBtn && refreshBtn.textContent}" / "${refreshBtn && refreshBtn.title}"`);
-    ok(!/Refresh\b|every|refreshed/.test(view().querySelector('.ov-refresh').textContent), 'overview: the refresh control shows words, not the icon and the interval alone');
-    if (every) {
-      every.value = '10'; every.dispatchEvent(new window.Event('change', { bubbles: true })); await settleFor(50);
-      ok(window.localStorage.getItem('elasticpro.overview.refreshSec') === '10', `overview: choosing 10 s was not remembered (${window.localStorage.getItem('elasticpro.overview.refreshSec')})`);
-      ok(doc.getElementById('ov-every') === every, 'overview: changing the interval rebuilt the control under the pointer');
-      every.value = '30'; every.dispatchEvent(new window.Event('change', { bubbles: true })); await settleFor(50);
-      window.localStorage.removeItem('elasticpro.overview.refreshSec');
-    }
-    if (refreshBtn) {
-      const before = sent.length;
-      refreshBtn.click(); await settleFor(900);
-      const asked = sent.slice(before).filter((m) => (m.type === 'ES' && m.clusterId === st.state.selected) || m.type === 'REFRESH' || m.type === 'CLUSTER_DATASET');
-      ok(asked.length > 0, `overview: Refresh now sent nothing for the cluster (${sent.slice(before).map((m) => m.type).join(',') || 'no messages'})`);
-      ok(!sent.slice(before).some((m) => m.type === 'REFRESH' && Array.isArray(m.clusterIds) && m.clusterIds.length > 1), 'overview: Refresh now asked for more than this cluster');
-      ok(/figures read (just now|\d+ s ago)/.test(refreshBtn.title), `overview: the button's title does not say when its figures were read (${refreshBtn.title})`);
-    }
-    // SLM and ILM: a heading line with the operation pill and one status line each, from the fixture's policies.
-    const slmTxt = (card('slm') || {}).textContent || '', ilmTxt = (card('ilm') || {}).textContent || '';
-    ok(/SLM/.test(slmTxt) && !!card('slm').querySelector('.ov-lc-h .pill') && !!card('slm').querySelector('.ov-lc-line'), `overview: the SLM card reads "${slmTxt}"`);
-    ok(/ILM/.test(ilmTxt) && /running/.test(ilmTxt) && !!card('ilm').querySelector('.ov-lc-line') && /in error|not readable|no policy/.test(ilmTxt), `overview: the ILM card reads "${ilmTxt}"`);
-    ok(!/schedule|retention keep|next run/i.test(slmTxt), 'overview: the SLM card grew rows the owner trimmed');
-    // No captions under the panel headings; the order is the heading's title.
-    ok(!view().querySelector('.ov-panel-c') && /busiest/i.test(view().querySelector('[data-card="nodes-table"] h2').title) && /unhealthy/i.test(view().querySelector('[data-card="indices-table"] h2').title), 'overview: the panels carry captions, or the heading lacks the order on hover');
-    // The Search card's long-running line: a pill that says none / N / not readable, and the Tasks link.
-    const long = card('search') && card('search').querySelector('.ov-long');
-    ok(!!long && !!long.querySelector('.ov-long-pill') && /none over 1 min|long-running|not readable|reading/.test(long.textContent), `overview: the Search card's long-running line reads "${long && long.textContent}"`);
-    ok(view().querySelectorAll('.ov-gauge .ring-gauge svg').length === 4, `overview: ${view().querySelectorAll('.ov-gauge .ring-gauge svg').length} rings, not four`);
-    // Figures the fixture gives: node-1 is highest on CPU, disk and heap; the shards ring has a split.
-    const highest = (id) => ((card(id) || {}).querySelector ? (card(id).querySelector('.ov-gauge-node') || {}).textContent : '');
-    ok(highest('cpu') === 'node-1' && highest('disk') === 'node-1' && highest('heap') === 'node-1', `overview: highest nodes read ${['cpu', 'disk', 'heap'].map(highest).join(', ')}`);
-    ok(/91%/.test((card('disk') || {}).textContent || '') && /Watermarks 85 % \/ 90 % \/ 95 %/.test((card('disk') || {}).textContent || ''), `overview: the Disk card reads "${(card('disk') || {}).textContent}"`);
-    ok(/3 nodes/.test((card('nodes') || {}).textContent || '') && /master node-1/.test((card('nodes') || {}).textContent || ''), `overview: the Nodes card reads "${(card('nodes') || {}).textContent}"`);
-    ok(/shards placed/.test((card('cluster') || {}).textContent || '') && /Elasticsearch 8\.13\.4/.test((card('cluster') || {}).textContent || ''), `overview: the cluster card reads "${(card('cluster') || {}).textContent}"`);
-    // Rates: before two readings the cards say so — never a zero.
-    const rateText = ['search', 'pressure'].map((id) => (card(id) || {}).textContent || '').join(' ');
-    ok(/measuring · next poll|–/.test(rateText) && !/\b0 req\/s|\b0 ms/.test(rateText), `overview: the rate cards read "${rateText}" before a measurement`);
-    // Devices & log delay, in Indexing's place: the last run's devices, the late counts by the configured levels, the Log Delay link.
-    const dev = card('devices');
-    ok(!!dev && /Devices & log delay/.test(dev.textContent) && !!dev.querySelector('a.ov-link') && !/Indexing|docs\/s/.test(view().querySelector('.ov-rates').textContent), `overview: the Devices & log delay card reads "${dev && dev.textContent}"`);
-    await settleFor(600);
-    const devState = (card('devices') || { dataset: {} }).dataset.state;
-    ok(['ok', 'off', 'never', 'unsupported', 'error'].includes(devState), `overview: the Devices card is still "${devState}" after the summary was asked`);
-    if (devState === 'ok') ok(/delayed over 30 min · .*30–60 min · .*above 60 min/.test(card('devices').textContent) && /last measured .* · next /.test(card('devices').textContent), `overview: the Devices card's lines read "${card('devices').textContent}"`);
-    if (devState === 'never') ok(/never measured: not in the scheduled measurement yet/.test(card('devices').textContent), `overview: a never-measured cluster reads "${card('devices').textContent}"`);
-    ok(!/\b(below|other time zone|silent)\b/i.test((card('devices') || {}).textContent || ''), 'overview: the Devices card shows counts the owner left out');
-    // The indices panel: the fixture's yellow index first, then by size; the nodes panel busiest first with bars.
-    await waitFor(() => view().querySelector('[data-card="indices-table"] tbody tr'), 'overview: the indices panel has no rows');
-    const idxRows = [...view().querySelectorAll('[data-card="indices-table"] tbody tr[data-index]')];
-    ok(idxRows.length > 0 && /Yellow/.test(idxRows[0].children[1].textContent), `overview: the first index row is not the unhealthy one (${idxRows[0] && idxRows[0].textContent.trim()})`);
-    ok([...view().querySelectorAll('[data-card="indices-table"] thead th')].map((t) => t.textContent).join('|') === 'Index|Health|Docs|Size|Shards', 'overview: the indices columns are not Index · Health · Docs · Size · Shards');
-    ok([...view().querySelectorAll('[data-card="nodes-table"] thead th')].map((t) => t.textContent).join('|') === 'Name|IP|CPU|Heap|Disk', 'overview: the nodes columns are not Name · IP · CPU · Heap · Disk');
-    const nodeRows = [...view().querySelectorAll('[data-card="nodes-table"] tbody tr[data-node]')];
-    ok(nodeRows.length === 3 && nodeRows[0].dataset.node === 'node-1' && nodeRows.every((r) => r.querySelectorAll('.use-bar').length === 3), `overview: the nodes panel is not three rows busiest first with three bars (${nodeRows.map((r) => r.dataset.node).join(', ')})`);
-    ok(!!nodeRows[0] && nodeRows[0].children[1].textContent === '10.0.0.1', `overview: node-1's IP cell reads "${nodeRows[0] && nodeRows[0].children[1].textContent}"`);
-    ok(!!nodeRows[0] && !!nodeRows[0].querySelector('.ov-master'), 'overview: the master is not marked');
-    // No "read-only (operator)" pill anywhere on the board (the owner banned it app-wide).
-    ok(!/read-only \(operator\)/.test(view().textContent), 'overview: a read-only (operator) pill is drawn');
-    // Kept nodes: a push that changed nothing leaves every card where it was.
-    // The Devices card is redrawn every minute on purpose ("next in 12 min"): not while this looks.
-    if (Date.now() % 60000 > 57000) await settleFor(3500);
-    const before = CARDS.map(card);
-    st.bus.emit('data'); await settleFor(1700);
-    const after = CARDS.map(card);
-    ok(before.every((el, i) => el === after[i]), `overview: a push rebuilt ${CARDS.filter((_, i) => before[i] !== after[i]).join(', ')}`);
-    // The List tab goes back to the list, and the chooser offers the fleet again.
-    press(view().querySelector('.cl-tabs a[data-section="list"]')); await settleFor(400);
-    ok(location.hash === '#/clusters' && !!view().querySelector('.cl-summary'), `overview: the List tab opened ${location.hash}`);
-    ok(!doc.documentElement.classList.contains('ov-fit'), 'overview: leaving the board left the page unable to scroll');
-    const back = doc.getElementById('cluster-select');
-    ok(!!back && [...back.options].some((o) => o.value === 'all'), 'overview: the List does not offer "All clusters" after the board');
-    // And the Overview tab opens the board again, on the same cluster.
-    press(view().querySelector('.cl-tabs a[data-section="overview"]')); await settleFor(400);
-    ok(!!view().querySelector('.ov-board') && st.state.selected !== 'all', 'overview: the Overview tab did not open the board on one cluster');
-    // A link that names another cluster moves the chooser.
+  }
+  // The old Overview addresses land here, on the cluster they name.
+  {
     const other = st.clusters().find((c) => c.id !== st.state.selected);
     if (other) {
-      location.hash = `#/clusters/overview/${encodeURIComponent(other.id)}`; await settleFor(500);
-      ok(st.state.selected === other.id && doc.getElementById('cluster-select').value === other.id, `overview: an address naming ${other.name} left the chooser on ${st.state.selected}`);
+      location.hash = `#/overview/overview/${encodeURIComponent(other.id)}`; await settleFor(600);
+      ok(location.hash === `#/shards/${encodeURIComponent(other.id)}` && st.state.selected === other.id, `shards: #/overview/overview/${other.id} opened ${location.hash} on ${st.state.selected}`);
     }
-    // And the chooser moves the board: picking another cluster shows it and the address follows
-    // (it used to snap back to the cluster the address still named).
-    {
-      const from = st.state.selected;
-      const to = st.clusters().find((c) => c.id !== from);
-      const pickEl = doc.getElementById('cluster-select');
-      if (to && pickEl) {
-        pickEl.value = to.id; pickEl.dispatchEvent(new window.Event('change', { bubbles: true })); await settleFor(500);
-        const shown = (card('cluster') || {}).textContent || '';
-        ok(st.state.selected === to.id && doc.getElementById('cluster-select').value === to.id, `overview: choosing ${to.name} in the top bar left the chooser on ${st.state.selected}`);
-        ok(shown.includes(to.name), `overview: choosing ${to.name} in the top bar still shows "${shown.slice(0, 80)}"`);
-        ok(location.hash === `#/clusters/overview/${encodeURIComponent(to.id)}`, `overview: choosing ${to.name} left the address at ${location.hash}`);
-      }
-    }
-    await go('alerts');
-    ok(!doc.documentElement.classList.contains('ov-fit'), 'overview: leaving the page left html.ov-fit');
   }
+  // render → onLeave → render: on A, away to Indices, B chosen there, then back by A's address
+  // (a bookmark, Back): the address is the person's, so the chooser moves to A.
+  {
+    const A = st.state.selected;
+    const B = st.clusters().find((c) => c.id !== A);
+    if (B) {
+      await go('indices');
+      const pickEl = doc.getElementById('cluster-select');
+      if (pickEl) { pickEl.value = B.id; pickEl.dispatchEvent(new window.Event('change', { bubbles: true })); await settleFor(400); }
+      ok(st.state.selected === B.id, `shards: choosing ${B.name} on Indices left the chooser on ${st.state.selected}`);
+      location.hash = `#/shards/${encodeURIComponent(A)}`; await settleFor(700);
+      ok(st.state.selected === A && location.hash === `#/shards/${encodeURIComponent(A)}` && ((card('cluster') || {}).textContent || '').includes(st.clusters().find((c) => c.id === A).name),
+        `shards: back at #/shards/${A} after leaving, the page shows ${st.state.selected} at ${location.hash}`);
+    }
+  }
+  // An address naming a switched-off cluster says so by name; when the cluster list changes and has
+  // it again, the notice goes and the page shows it — nothing sticks from the first draw.
+  {
+    const keep = st.state.config;
+    const here = st.state.selected;
+    const off = st.clusters().find((c) => c.id !== here);
+    if (off) {
+      st.state.config = { ...keep, clusters: keep.clusters.map((c) => (c.id === off.id ? { ...c, enabled: false } : c)) };
+      location.hash = `#/shards/${encodeURIComponent(off.id)}`; await settleFor(700);
+      const note = view().querySelector('.ns-unknown');
+      ok(!!note && note.textContent.includes(`“${off.name}” is switched off`) && /disabled in the configuration/.test(note.textContent),
+        `shards: an address naming switched-off ${off.name} reads "${note ? note.textContent.slice(0, 120) : 'no notice'}"`);
+      st.state.config = { ...keep, clusters: keep.clusters.map((c) => ({ ...c })) };
+      st.bus.emit('data'); await settleFor(1700);
+      ok(!view().querySelector('.ns-unknown') && st.state.selected === off.id && ((card('cluster') || {}).textContent || '').includes(off.name),
+        `shards: ${off.name} switched back on, the page still shows ${view().querySelector('.ns-unknown') ? 'the notice' : st.state.selected}`);
+      st.state.config = keep;
+    }
+  }
+  await go('alerts');
+  ok(!doc.documentElement.classList.contains('ov-fit') && !view().classList.contains('ns-page'), 'shards: leaving the page left html.ov-fit / .ns-page');
   await go('overview');
   st.state.selected = 'all';
   await go('overview');
 }
 
-/** From Clusters › Overview back to the List of the whole fleet, as the List tab goes. */
-async function backToList() {
-  (await load('core/state.js')).state.selected = 'all';
-  location.hash = '#/clusters'; await settleFor(400);
-  await go('overview');
-}
-/* -------- Clusters › List: the row opens; "Overview →" on the name, shown on hover or focus -------- */
+/* -------- Clusters › List: the hover view (board 3B) — dwell, pin, Esc, a click elsewhere, one at a time -------- */
 {
   await go('overview');
   const st = await load('core/state.js');
+  const ov = await load('pages/overview.js');
   const list = () => [...doc.querySelectorAll('#view table.cl-tbl > tbody > tr[data-cluster]')];
-  ok(list().length > 1, 'clusters: the fixture should have more than one row');
-  // A click on a plain cell opens the row; a second closes it.
-  const up = () => doc.querySelector('#view table.cl-tbl > tbody > tr.cl-row');
-  // Rows a link opened earlier (Alerts' cluster names) are closed first.
-  for (let i = 0, b; i < 9 && (b = doc.querySelector('#view tr.cl-row.open button.cl-chev')); i++) { b.click(); await settleFor(150); }
-  up().querySelector('td:nth-child(4)').click(); await settleFor(250);
-  ok(doc.querySelectorAll('#view tr.cl-detail-row').length === 1 && up().classList.contains('open'), 'clusters: a click on a row does not open it');
-  up().querySelector('td:nth-child(4)').click(); await settleFor(250);
-  ok(!doc.querySelector('#view tr.cl-detail-row'), 'clusters: a second click does not close the row');
-  // A link that names a cluster (Alerts): every cluster is listed, that one's row is open.
-  const { navigateTo } = await load('core/intent.js');
-  const named = up().dataset.cluster, n = list().length;
-  await go('alerts');
-  navigateTo('overview', null, { cluster: named }); await settleFor(350);
-  ok(list().length === n && st.state.selected === 'all', `clusters: a link to ${named} lists ${list().length} of ${n} clusters (chooser ${st.state.selected})`);
-  const opened = doc.querySelector(`#view tr.cl-row.open[data-cluster="${named}"]`);
-  ok(!!opened && doc.querySelectorAll('#view tr.cl-detail-row').length === 1, `clusters: a link to ${named} did not open its row`);
-  if (opened) { opened.querySelector('button.cl-chev').click(); await settleFor(200); }
-  await go('reports');
-  ok(st.state.selected === named, `clusters: after a link to ${named}, Reports shows ${st.state.selected}`);
-  await go('overview');
-  const rows = list().filter((tr) => tr.classList.contains('cl-row'));
-  const btns = rows.map((tr) => tr.querySelector('td.cl-name-td button.cl-ov'));
-  ok(btns.every((b) => b && /^Overview →$/.test(b.textContent.trim()) && b.type === 'button'), 'clusters: a row has no "Overview →" button in its name cell');
-  // Hidden until the pointer is on the name cell or the keyboard is in it, and keeping its place
-  // (opacity, not display): jsdom has no :hover, so the rule itself is read from the stylesheet.
-  const css = (await import('node:fs')).readFileSync(path.join(UI, 'css/app.css'), 'utf8');
-  const base = (css.match(/(^|\n)\.cl-ov\s*\{([^}]*)\}/) || [])[2] || '';
-  ok(/opacity:\s*0\b/.test(base) && /pointer-events:\s*none/.test(base) && !/display:\s*none/.test(base), `clusters: "Overview →" is not hidden by opacity until asked for: {${base.trim()}}`);
-  ok(/\.cl-name-td:hover\s+\.cl-ov[^{]*\.cl-name-td:focus-within\s+\.cl-ov\s*\{[^}]*opacity:\s*1[^}]*pointer-events:\s*auto/.test(css), 'clusters: "Overview →" does not show on hover and on focus of the name cell');
-  const target = rows[1];
-  const id = target.dataset.cluster;
-  const b = target.querySelector('button.cl-ov');
-  if (b) {
-    b.focus(); b.click(); await settleFor(500);
-    ok(location.hash === `#/clusters/overview/${encodeURIComponent(id)}`, `clusters: "Overview →" opened ${location.hash}, not #/clusters/overview/${id}`);
-    ok(st.state.selected === id, `clusters: the Overview chose ${st.state.selected}, not the row's cluster ${id}`);
-    ok(!!doc.querySelector('#view .ov-board') || !!doc.querySelector('#view.ov-page'), 'clusters: "Overview →" did not land on the Overview board');
-    await backToList();
+  const rowsUp = () => list().filter((tr) => tr.classList.contains('cl-row'));
+  const panel = () => doc.getElementById('cl-hover');
+  const over = (el) => el.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true, relatedTarget: doc.body }));
+  const out = (el, to = doc.body) => el.dispatchEvent(new window.MouseEvent('mouseout', { bubbles: true, relatedTarget: to }));
+  ok(rowsUp().length > 1, 'clusters: the fixture should have more than one reachable row');
+  ok(ov.HOVER_DWELL_MS === 500, `hover: the dwell is ${ov.HOVER_DWELL_MS} ms, not half a second`);
+  ok(!doc.querySelector('#view button.cl-ov') && !doc.querySelector('#view tr.cl-detail-row'), 'clusters: "Overview →" or the in-row expanded view is still drawn');
+  // Nothing open to start with.
+  if (panel()) { doc.body.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await settleFor(100); }
+  // A row is drawn again when what it shows changes (a live reading landing, a minute passing), so
+  // each use looks its row up again rather than holding a node that may have been replaced.
+  const [idA, idB] = rowsUp().map((tr) => tr.dataset.cluster);
+  const rowOf = (id) => list().find((tr) => tr.dataset.cluster === id);
+  const cellOf = (id) => rowOf(id).querySelector('td:nth-child(4)');
+  // The dwell: crossing a row opens nothing and reads nothing; resting on it opens it, unpinned.
+  {
+    const n = sent.length;
+    over(cellOf(idA)); await settleFor(200);
+    ok(!panel(), 'hover: the view opened before the pointer rested half a second');
+    out(cellOf(idA)); await settleFor(450);
+    ok(!panel(), 'hover: a row the pointer only crossed opened later');
+    ok(!sent.slice(n).some((m) => m.type === 'ES' && /^\/_(tasks|nodes\/stats)/.test(m.path || '')), 'hover: crossing a row read its tasks or node stats');
+    over(cellOf(idA)); await settleFor(650);
+    ok(!!panel() && !panel().classList.contains('pinned') && panel().parentElement === doc.body, 'hover: resting on a row did not open its view (unpinned, on the page)');
+    ok(rowOf(idA).classList.contains('open') && rowOf(idA).querySelector('button.cl-chev').getAttribute('aria-expanded') === 'true', 'hover: the open row is not marked');
+    ok(!!panel() && !!panel().querySelector('.cl-hv-pin') && !!panel().querySelector('.cl-hv-x') && /hover view/.test((panel().querySelector('.cl-hv-age') || {}).textContent || ''), 'hover: the head has no Pin / ✕ or no "hover view · read …"');
+    ok(!!panel() && [...panel().querySelectorAll('a')].some((x) => /Nodes & shards/.test(x.textContent)), 'hover: no link to Nodes & shards in the view');
+    // The pointer moves into the panel: it stays; leaving to elsewhere closes it after the grace.
+    panel().dispatchEvent(new window.MouseEvent('mouseenter'));
+    out(cellOf(idA), panel()); await settleFor(350);
+    ok(!!panel(), 'hover: moving from the row into its view closed it');
+    panel().dispatchEvent(new window.MouseEvent('mouseleave', { relatedTarget: doc.body })); await settleFor(400);
+    ok(!panel() && !rowOf(idA).classList.contains('open'), 'hover: leaving the view did not close it');
+  }
+  // A click pins; another row's hover then changes nothing; a click on another row moves the one view there.
+  {
+    const n0 = list().length;
+    cellOf(idA).click(); await settleFor(250);
+    ok(!!panel() && panel().classList.contains('pinned') && panel().querySelector('.cl-hv-pin').getAttribute('aria-pressed') === 'true', 'pin: a click on a row did not pin its view');
+    ok(list().length === n0 && !doc.querySelector('#view tr.cl-detail-row'), 'pin: the list grew a row');
+    over(cellOf(idB)); await settleFor(650);
+    ok(doc.querySelectorAll('#cl-hover').length === 1 && rowOf(idA).classList.contains('open') && !rowOf(idB).classList.contains('open'), 'pin: hovering another row moved a pinned view');
+    out(cellOf(idB));
+    cellOf(idB).click(); await settleFor(250);
+    ok(doc.querySelectorAll('#cl-hover').length === 1 && rowOf(idB).classList.contains('open') && !rowOf(idA).classList.contains('open'), 'one at a time: a click on a second row did not move the one view there');
+    cellOf(idB).click(); await settleFor(250);
+    ok(!panel() && !rowOf(idB).classList.contains('open'), 'pin: a second click on the pinned row did not close it');
+  }
+  // Esc closes and gives the keyboard back to the row's ▸; ✕ the same; a press elsewhere closes.
+  {
+    const chev = () => rowOf(idA).querySelector('button.cl-chev');
+    chev().focus(); chev().click(); await settleFor(250);
+    ok(!!panel() && doc.activeElement === panel(), 'keyboard: the ▸ did not move the keyboard into the view');
+    doc.activeElement.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await settleFor(150);
+    ok(!panel() && doc.activeElement === rowOf(idA).querySelector('button.cl-chev'), `keyboard: Esc did not close the view and return to the ▸ (${doc.activeElement && (doc.activeElement.className || doc.activeElement.tagName)})`);
+    chev().click(); await settleFor(250);
+    const x = panel() && panel().querySelector('.cl-hv-x');
+    if (x) { x.click(); await settleFor(150); }
+    ok(!panel() && doc.activeElement === rowOf(idA).querySelector('button.cl-chev'), 'keyboard: ✕ did not close the view and return to the ▸');
+    cellOf(idA).click(); await settleFor(250);
+    doc.body.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true })); await settleFor(150);
+    ok(!panel(), 'pin: a press elsewhere on the page did not close the view');
+  }
+  // Everything the old row offered is still reachable: the ILM / SLM cells pin the view; the view's
+  // links open Nodes & shards on that cluster.
+  {
+    const lc = rowOf(idA).querySelector('button.cl-pillbtn');
+    if (lc) { lc.click(); await settleFor(250); ok(!!panel() && rowOf(idA).classList.contains('open'), `hover: the ${lc.textContent} button did not open the view`); }
+    if (!panel()) { cellOf(idA).click(); await settleFor(250); }
+    const id = rowOf(idA).dataset.cluster;
+    const link = panel() && [...panel().querySelectorAll('a')].find((x) => /Nodes & shards/.test(x.textContent));
+    if (link) {
+      press(link); await settleFor(600);
+      ok(location.hash === `#/shards/${encodeURIComponent(id)}` && st.state.selected === id && !panel(), `hover: "Nodes & shards" opened ${location.hash} on ${st.state.selected}, the view left open: ${!!panel()}`);
+    } else ok(false, 'hover: no Nodes & shards link to follow');
+    await go('overview');
+  }
+  // A link that names a cluster (Alerts): every cluster is listed, that one's view is pinned.
+  {
+    const { navigateTo } = await load('core/intent.js');
+    const named = rowsUp()[0].dataset.cluster, n = list().length;
+    await go('alerts');
+    navigateTo('overview', null, { cluster: named }); await settleFor(450);
+    ok(list().length === n && st.state.selected === 'all', `clusters: a link to ${named} lists ${list().length} of ${n} clusters (chooser ${st.state.selected})`);
+    const opened = doc.querySelector(`#view tr.cl-row.open[data-cluster="${named}"]`);
+    ok(!!opened && doc.querySelectorAll('#cl-hover').length === 1 && panel().classList.contains('pinned'), `clusters: a link to ${named} did not pin its view`);
+    await go('reports');
+    ok(!panel(), 'hover: the view outlived its page');
+    ok(st.state.selected === named, `clusters: after a link to ${named}, Reports shows ${st.state.selected}`);
+    await go('overview');
+  }
+  // The 0.3.106 review. Esc with a dialog, a menu or a popover over a pinned view is theirs, not the view's.
+  const first = () => rowsUp()[0];
+  const pinFirst = async () => {
+    if (panel()) return;
+    const row = await waitFor(() => first(), 'hover: a reachable row to pin');
+    if (row) { row.querySelector('td:nth-child(4)').click(); await settleFor(250); }
+  };
+  {
+    // Real layers, opened the way a person opens them: a ui/modal.js dialog, the row's name menu, the
+    // Columns panel; and a native <dialog open>, which stops nothing, so the page itself must leave Esc to it.
+    const M = await load('ui/modal.js');
+    const esc = () => (doc.activeElement && doc.activeElement !== doc.body ? doc.activeElement : doc.body)
+      .dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    const layers = [
+      ['a dialog', '.modal-overlay', async () => { M.modal('Esc check', '', [doc.createTextNode('over the view')], () => []); }],
+      ['the name menu', '.menu-pop', async () => { const b = first() && first().querySelector('button.cl-name'); if (b) b.click(); }],
+      ['the Columns panel', '.pop.cl-cols', async () => { const b = doc.getElementById('cl-columns'); if (b) b.click(); }],
+      ['a native dialog', 'dialog[open]', async () => { const d = doc.createElement('dialog'); d.setAttribute('open', ''); d.className = 'esc-check'; doc.body.append(d); }],
+    ];
+    for (const [what, sel, open] of layers) {
+      await pinFirst();
+      await open(); await settleFor(150);
+      const layer = doc.querySelector(sel);
+      ok(!!layer && !!panel(), `keyboard: ${what} did not open over the pinned view (layer ${!!layer}, view ${!!panel()})`);
+      esc(); await settleFor(120);
+      ok(!!panel(), `keyboard: Esc with ${what} open closed the pinned hover view under it`);
+      if (sel !== 'dialog[open]') ok(!doc.querySelector(sel), `keyboard: Esc did not close ${what}`);
+      doc.querySelectorAll('dialog.esc-check').forEach((d) => d.remove());
+    }
+    await pinFirst();
+    const handled = new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    handled.preventDefault();
+    doc.body.dispatchEvent(handled); await settleFor(120);
+    ok(!!panel(), 'keyboard: an Esc another handler already took closed the pinned hover view');
+    await pinFirst();
+    doc.body.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await settleFor(120);
+    ok(!panel(), 'keyboard: Esc with nothing over the view did not close it');
+  }
+  // A pinned view is rebuilt only when what it shows changed: a minute passing keeps it, and the keyboard
+  // with it; a real change rebuilds it with the keyboard on the same control.
+  {
+    const search = () => doc.getElementById('clusters-search');
+    const redraw = () => search().dispatchEvent(new window.Event('input', { bubbles: true }));
+    // The search box is drawn once opened; typing in it redraws the list (draw(), then the open view).
+    if (!search()) { const sb = doc.getElementById('clusters-search-btn'); if (sb) sb.click(); await settleFor(150); }
+    ok(!!search(), 'hover: the search box did not open');
+    await pinFirst();
+    const id = first().dataset.cluster;
+    // The clock crosses a minute and nothing else: first to 5 s before the next minute (the view's own
+    // live reading falls due there and is let finish), then just past it — before that reading is due again.
+    const realNow = Date.now;
+    const boundary = Math.ceil((realNow() + 40_000) / 60_000) * 60_000;
+    let pin = null, was = null;
+    try {
+      Date.now = () => boundary - 5_000;
+      redraw(); await settleFor(800);
+      // The view's own live reading can land later than 800 ms on a busy runner and rebuild the view
+      // after this point. Wait until the view has stayed the same for two looks in a row (up to 6 s).
+      for (let i = 0, prev = null, same = 0; i < 15 && same < 2; i++) {
+        const cur = panel() && panel().querySelector('.cl-hv-body').firstElementChild;
+        same = cur && cur === prev ? same + 1 : 0; prev = cur;
+        await settleFor(400);
+      }
+      pin = panel() && panel().querySelector('.cl-hv-pin');
+      if (pin) pin.focus();
+      was = panel() && panel().querySelector('.cl-hv-body').firstElementChild;
+      Date.now = () => boundary + 1;
+      redraw(); await settleFor(150);
+    } finally { Date.now = realNow; }
+    ok(!!panel() && !!was && panel().querySelector('.cl-hv-body').firstElementChild === was && doc.activeElement === pin,
+      `hover: a minute passing rebuilt the pinned view or dropped the keyboard (on ${doc.activeElement && (doc.activeElement.className || doc.activeElement.tagName)})`);
+    const d0 = st.state.data.get(id);
+    if (d0 && d0.health) {
+      st.state.data.set(id, { ...d0, health: { ...d0.health, active_shards: Number(d0.health.active_shards) + 7 } });
+      redraw(); await settleFor(150);
+      const now = panel() && panel().querySelector('.cl-hv-pin');
+      ok(!!panel() && panel().querySelector('.cl-hv-body').firstElementChild !== was && !!now && doc.activeElement === now,
+        `hover: after a real change the keyboard is not back on Pin (on ${doc.activeElement && (doc.activeElement.className || doc.activeElement.tagName)})`);
+      st.state.data.set(id, d0);
+      redraw(); await settleFor(150);
+    } else ok(false, `hover: ${id} has no health to change`);
+    // Filtered out: the pinned view closes and the list says so, with the cluster's name.
+    const name = (st.clusters().find((c) => c.id === id) || {}).name || id;
+    search().value = 'zz-no-cluster-has-this-zz'; redraw(); await settleFor(200);
+    const note = doc.querySelector('#view .cl-hv-closed');
+    ok(!panel() && !!note && note.textContent.includes(name) && /filtered out/.test(note.textContent),
+      `hover: a pinned view whose row was filtered out closed without a word (${note ? note.textContent : 'no note'})`);
+    search().value = ''; redraw(); await settleFor(200);
+    // Stopped answering: the pinned view closes and the list says so.
+    {
+      await pinFirst();
+      const sid = first().dataset.cluster;
+      const sname = (st.clusters().find((c) => c.id === sid) || {}).name || sid;
+      const d1 = st.state.data.get(sid);
+      // The keyboard is inside the view when it closes: it goes to the note's ✕, not to the page.
+      const inside = panel() && panel().querySelector('.cl-hv-pin');
+      if (inside) inside.focus();
+      st.state.data.set(sid, { ...d1, reachable: false, updatedAt: d1.updatedAt || Date.now() });
+      redraw(); await settleFor(200);
+      const n2 = doc.querySelector('#view .cl-hv-closed');
+      ok(!panel() && !!n2 && n2.textContent.includes(sname) && /stopped answering/.test(n2.textContent),
+        `hover: a pinned view whose cluster stopped answering closed without a word (${n2 ? n2.textContent : 'no note'})`);
+      ok(!!n2 && doc.activeElement === n2.querySelector('button'),
+        `hover: the keyboard was in the view and is now on ${doc.activeElement && (doc.activeElement.className || doc.activeElement.tagName)}, not the note`);
+      st.state.data.set(sid, d1);
+      redraw(); await settleFor(200);
+    }
+    // A plain hover on another row leaves the note; only ✕ or a pin takes it away.
+    {
+      const other = rowsUp()[1] || rowsUp()[0];
+      const cell = other.querySelector('td:nth-child(4)');
+      over(cell); await settleFor(650);
+      redraw(); await settleFor(150);
+      ok(!!doc.querySelector('#view .cl-hv-closed'), 'hover: resting on another row took the closed-view note away');
+      out(cell); await settleFor(400);
+    }
+    // Closing outside a list redraw (Pin pressed in a view whose cluster has just stopped answering) says so too.
+    {
+      const x0 = doc.querySelector('#view .cl-hv-closed button');
+      if (x0) { x0.click(); await settleFor(150); }
+      const row = first(), cell = row.querySelector('td:nth-child(4)');
+      over(cell); await settleFor(650);
+      const sid2 = row.dataset.cluster, d2 = st.state.data.get(sid2);
+      const pinBtn = panel() && panel().querySelector('.cl-hv-pin');
+      st.state.data.set(sid2, { ...d2, reachable: false, updatedAt: d2.updatedAt || Date.now() });
+      if (pinBtn) { pinBtn.click(); await settleFor(200); }
+      const n3 = doc.querySelector('#view .cl-hv-closed');
+      ok(!!pinBtn && !panel() && !!n3 && /stopped answering/.test(n3.textContent),
+        `hover: pinned from inside the view after its cluster stopped answering, it closed without a word (${n3 ? n3.textContent : 'no note'})`);
+      st.state.data.set(sid2, d2);
+      out(cell); redraw(); await settleFor(200);
+    }
+    // A scroll inside the view is its own: the view is not re-placed (which would let go of its height and
+    // its scroll); a scroll of the page is, and re-places it. (jsdom has no layout: a re-place here hides it.)
+    {
+      await pinFirst();
+      const v = panel();
+      if (v) {
+        for (const inner of [v, v.querySelector('.cl-hv-body')].filter(Boolean)) {
+          v.style.visibility = 'visible';
+          inner.dispatchEvent(new window.Event('scroll'));
+          await settleFor(50);
+          ok(v.style.visibility === 'visible', `hover: a scroll inside the view (${inner === v ? 'the view' : 'its body'}) re-placed it`);
+        }
+        doc.dispatchEvent(new window.Event('scroll'));
+        await settleFor(50);
+        ok(v.style.visibility === 'hidden', 'hover: a scroll of the page did not re-place the view');
+      } else ok(false, 'hover: no pinned view to scroll');
+      doc.body.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await settleFor(120);
+    }
+    const x = doc.querySelector('#view .cl-hv-closed button');
+    if (x) { x.click(); await settleFor(150); }
+    ok(!doc.querySelector('#view .cl-hv-closed'), 'hover: the closed-view note does not go away');
+    const sb = doc.getElementById('clusters-search-btn');
+    if (search() && sb) { sb.click(); await settleFor(150); }
   }
 }
 

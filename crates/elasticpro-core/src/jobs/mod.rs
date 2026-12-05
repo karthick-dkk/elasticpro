@@ -141,6 +141,8 @@ pub enum NextRun {
     ZabbixSync,
     /// The push timer's `nextAt`.
     ZabbixPush,
+    /// The log delay reports' fixed IST times (`logdelay::late::next_datewise_at` / `next_weekly_at`).
+    LateReport,
 }
 
 /// Requests a job may have in flight at once, per the plan's defaults (PR 4's governor moves
@@ -196,6 +198,8 @@ pub const MAILED_LOG_DELAY: &str = "report.mailed.log_delay";
 pub const VOLUME_DAILY: &str = "volume.daily";
 pub const HOSTS_COLLECT: &str = "hosts.collect";
 pub const LOGDELAY_MEASURE: &str = "logdelay.measure";
+pub const LOGDELAY_REPORT_DATEWISE: &str = "logdelay.report.datewise";
+pub const LOGDELAY_REPORT_WEEKLY: &str = "logdelay.report.weekly";
 pub const HOUSEKEEPING: &str = "housekeeping";
 pub const HISTORY_MIRROR: &str = "history.mirror";
 pub const SETTINGS_BACKUP: &str = "settings.backup";
@@ -259,7 +263,7 @@ const fn mailed(id: &'static str, name: &'static str, kind: ReportKind) -> Descr
 }
 
 /// Every job, once. The order is the Jobs page's.
-pub static REGISTRY: [Descriptor; 14] = [
+pub static REGISTRY: [Descriptor; 16] = [
     Descriptor {
         id: LOGDELAY_MEASURE, name: "Log delay measurement", kind: JobKind::Automatic, owner: Owner::Core,
         schedule: "every everyHours while armed (Config-Management › Data › Scheduled log delay, DELAY_SINK_SET); a failing run backs off; the timer's run spreads its clusters over the first quarter of the interval (at most 10 min)",
@@ -284,6 +288,16 @@ pub static REGISTRY: [Descriptor; 14] = [
         id: REPORT_RUN, name: "Report runs", kind: JobKind::Manual, owner: Owner::Worker,
         schedule: "when a person asks (Reports, REPORT_RUN); queued; as many at once as mostAtOnce leaves (default 4, less the collections running, at least one)",
         next_run: NextRun::OnRequest, priority: Priority::Medium, pausable: false, requests: req(1, 4), report: None, cluster_scoped: true, admin_details: false,
+    },
+    Descriptor {
+        id: LOGDELAY_REPORT_DATEWISE, name: "Log delay date-wise report", kind: JobKind::Automatic, owner: Owner::Worker,
+        schedule: "daily at 01:00 IST for the day before (IST day); kept 90 days and mailed to the log delay report's recipients while its mailed schedule is on; any day built by hand with Log Delay › Reports › + Generate new report",
+        next_run: NextRun::LateReport, priority: Priority::Low, pausable: true, requests: req(1, 1), report: None, cluster_scoped: false, admin_details: false,
+    },
+    Descriptor {
+        id: LOGDELAY_REPORT_WEEKLY, name: "Log delay weekly report", kind: JobKind::Automatic, owner: Owner::Worker,
+        schedule: "Fridays at 01:00 IST for the week Thu 00:00 → Thu 00:00 IST; kept 90 days and mailed like the date-wise report",
+        next_run: NextRun::LateReport, priority: Priority::Low, pausable: true, requests: req(1, 1), report: None, cluster_scoped: false, admin_details: false,
     },
     mailed(MAILED_VOLUME, "Mailed volume report", ReportKind::Volume),
     mailed(MAILED_INDICES, "Mailed indices report", ReportKind::Indices),

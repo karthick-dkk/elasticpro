@@ -56,6 +56,7 @@ import {
 import { watchCard, watchStrip, watchEnter, watchLeave, watchBusy } from '../logdelay/watch.js';
 import { liveCard, liveEnter, liveLeave, liveBusy } from '../logdelay/live-logs.js';
 import { fetchNowControl, fetchNowLeave, fetchNowBusy } from '../logdelay/fetch-now.js';
+import { reportsNode, reportsLeave, reportsBusy } from '../logdelay/reports.js';
 
 let host = null;
 let visiting = false;
@@ -69,6 +70,7 @@ const TABS = [
   ['summary', 'Summary', 'Every device in four figures, delays reduced, day by day, and a ring per cluster worst first'],
   ['devices', 'Devices', 'Every device, by level, with its fix and its logs; one device in detail'],
   ['live', 'Live', 'Measured now from this browser on Fetch, one device watched, and its logs on Search: nothing runs until pressed'],
+  ['reports', 'Reports', 'The devices late per IST day and per week (Thu → Thu), the delay % trend per cluster, and every report built'],
 ];
 
 /* ------------------------------------ the range ------------------------------------ */
@@ -158,7 +160,7 @@ export function render(el) {
  */
 function reconcile(lead) {
   const tab = ldTab(route.view);
-  if (tab === 'live') return;
+  if (tab === 'live' || tab === 'reports') return;
   const named = route.clusterId && clusters().some((c) => c.id === route.clusterId) ? route.clusterId : null;
   const sel = pickId();
   if (named === sel) return;
@@ -201,6 +203,7 @@ export function onLeave() {
 function leave(tab) {
   if (tab === 'fleet' || tab === 'summary' || tab === 'devices') boardsLeave();
   if (tab === 'live') { watchLeave(); liveLeave(); }
+  if (tab === 'reports') reportsLeave();
 }
 
 function enter(r) {
@@ -212,7 +215,7 @@ function enter(r) {
 
 function busy() {
   const tab = ldTab(route.view);
-  return fetchNowBusy() || (tab === 'live' ? watchBusy() || liveBusy() : boardsLoading());
+  return fetchNowBusy() || (tab === 'live' ? watchBusy() || liveBusy() : tab === 'reports' ? reportsBusy() : boardsLoading());
 }
 
 /* ------------------------------------ the bar ------------------------------------ */
@@ -221,7 +224,7 @@ function busy() {
 function tabs() {
   const cur = ldTab(route.view);
   const sel = pickId();
-  const hrefOf = (id) => (id === 'fleet' && sel ? ldHash('cluster', sel, null, { tz: route.tz }) : id === 'devices' || id === 'summary' ? ldHash(id, sel, null, route) : ldHash(id, null, null, route));
+  const hrefOf = (id) => (id === 'reports' ? ldHash('reports', null, null, {}) : id === 'fleet' && sel ? ldHash('cluster', sel, null, { tz: route.tz }) : id === 'devices' || id === 'summary' ? ldHash(id, sel, null, route) : ldHash(id, null, null, route));
   return P.get('tabs', `${cur}|${route.tz}|${sel}`, () => h('nav.rp-nav.ld-tabs', { 'aria-label': 'Log Delay views' },
     ...TABS.map(([id, label, title]) => h('a', { href: hrefOf(id), title, dataset: { tab: id }, 'aria-current': cur === id ? 'page' : null }, label))));
 }
@@ -247,7 +250,9 @@ function bar() {
   const top = P.get('bar', '', () => h('div.rp-head.ld-bar', h('div.ld-bar-tabs'), h('div.ld-bar-right')));
   mount(top.children[0], tabs());
   // Live has its own Fetch, from the browser: the core's Fetch now beside it would be a second button for a different thing.
-  mount(top.children[1], status, rangePick(), ldTab(route.view) === 'live' ? null : fetchControl());
+  // Reports has its own days and weeks (IST): neither the boards' range nor Fetch now applies there.
+  const reports = ldTab(route.view) === 'reports';
+  mount(top.children[1], status, reports ? null : rangePick(), ldTab(route.view) === 'live' || reports ? null : fetchControl());
   return top;
 }
 
@@ -425,7 +430,7 @@ function tools() {
   const tab = ldTab(route.view);
   const row = P.get('tools', '', () => h('div.toolbar.ld-tools'));
   if (tab === 'live') mount(row, zoneNote());
-  else if (tab === 'summary') mount(row);
+  else if (tab === 'summary' || tab === 'reports') mount(row);
   else mount(row, tzTools());
   return row;
 }
@@ -437,6 +442,7 @@ function body() {
     mount(wrap, watchCard(), liveCard(watchStrip()));
     return wrap;
   }
+  if (tab === 'reports') return reportsNode(route, { repaint: draw });
   boardsSetWindow(ranges.boards, zone());
   return boardsNode(route, { repaint: draw });
 }

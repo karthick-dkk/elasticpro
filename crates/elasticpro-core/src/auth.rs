@@ -783,6 +783,14 @@ pub fn required_role(msg_type: &str) -> Option<Role> {
         // admin's (a limited admin may read them; SET is refused in the handler).
         "LOGDELAY_SUMMARY" | "LOGDELAY_CLUSTER" | "LOGDELAY_DEVICE" | "LOGDELAY_LOGTYPE" | "LOGDELAY_SEARCH" | "LOGDELAY_FIXES" | "LOGDELAY_BOARD" => Some(Role::User),
         "LOGDELAY_SETTINGS_GET" | "LOGDELAY_SETTINGS_SET" => Some(Role::Admin),
+        // Log Delay › Reports: the reads a user's, on the clusters they see; a kept file only when
+        // they see every cluster in it. Building one to keep is an operator's.
+        "LOGDELAY_REPORT_DAY" | "LOGDELAY_REPORT_WEEK" | "LOGDELAY_REPORT_LIST" | "LOGDELAY_REPORT_XLSX" | "LOGDELAY_REPORT_FILE"
+        | "LOGDELAY_TREND" => Some(Role::User),
+        "LOGDELAY_REPORT_GENERATE" => Some(Role::Operator),
+        // Rebuilding the reports list from the kept files, when it cannot be read: an admin's
+        // (a limited admin is refused in the handler: the entries' clusters are not known).
+        "LOGDELAY_REPORT_REINDEX" => Some(Role::Admin),
         // The history store: where the core writes unattended, with a credential it keeps.
         // Reading its settings, testing, arming and copying are an admin's (a limited admin may
         // read them, nothing more: history_store_msg). Its documents are the same facts as the

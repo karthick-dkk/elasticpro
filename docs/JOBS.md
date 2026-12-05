@@ -18,6 +18,8 @@ Jobs page.
 | `logdelay.measure` | Log delay measurement | automatic | core | High | 1–4 | yes | `delay_sink` — the measurement's `nextDueAt` while armed |
 | `volume.daily` | Daily volume collection | automatic | worker | Medium | 1–4 | yes | `volume_daily` — the earliest cluster's next place in the volume or retry window ("Windows") |
 | `hosts.collect` | Hosts collection | automatic | worker | Medium | 1–2 | yes | `hosts_daily` — the earliest cluster's next place in the hosts or retry window ("Windows") |
+| `logdelay.report.datewise` | Log delay date-wise report | automatic | worker | Low | 1–1 | yes | `late_report` — 01:00 IST tomorrow (0.3.106, docs/LOGDELAY.md "Reports") |
+| `logdelay.report.weekly` | Log delay weekly report | automatic | worker | Low | 1–1 | yes | `late_report` — the next Friday 01:00 IST |
 | `report.run` | Report runs | manual | worker | Medium | 1–4 | no | `on_request` |
 | `report.mailed.volume` | Mailed volume report | automatic | worker | Medium | 1–4 | yes | `mailed_schedule` — the schedule's next send |
 | `report.mailed.indices` | Mailed indices report | automatic | worker | Medium | 1–4 | yes | `mailed_schedule` |
@@ -888,7 +890,7 @@ what ElasticPro may ask one cluster for, and when its heavy jobs may run. One de
 
 | switch | holds back | where it shows |
 |---|---|---|
-| ILM checks | the poller's `ilm_errors` and `ilm_assign` | the Clusters page's ILM pill reads *Off* (its tooltip: where to turn it on); the Overview's ILM card *Off* |
+| ILM checks | the poller's `ilm_errors` and `ilm_assign` | the Clusters page's ILM pill reads *Off* (its tooltip: where to turn it on); Nodes & shards' ILM card *Off* |
 | Snapshots | the poller's `snapshots`, `snapshots_full`, `snapshot_status`, and the snapshot size measurement (`repo.size`, *Measure*) | the Clusters page's snapshot cell *Off*; the Snapshots page's block for the cluster says so |
 | Log delay | the measurement, scheduled and *Fetch now* | a `skipped` part of each scheduled run; *Fetch now* is refused (`switched_off`); the Log Delay page says so |
 | Hosts collection | the hosts collection (volume by host), by the timer, *Run now* and a report | one `skipped` run a day; *Run now* skips it with the reason; Reports › Volume by host says so (days already held stay readable) |

@@ -759,7 +759,7 @@ mod tests {
     fn text(c: &Cell) -> String {
         match c {
             Cell::Text(s) | Cell::Head(s) => s.clone(),
-            Cell::Int(v) | Cell::Dec(v) | Cell::Num(v) => v.to_string(),
+            Cell::Int(v) | Cell::Dec(v) | Cell::Num(v) | Cell::Styled(v, _) => v.to_string(),
             Cell::Empty => String::new(),
         }
     }

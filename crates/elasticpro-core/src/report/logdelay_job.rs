@@ -95,7 +95,7 @@ impl Core {
             self.report_mail_started(&job.id).await;
         }
         let subject = format!("{} · {}", sched.subject_for(&job.period), built.headline);
-        let sent = self.report_mail_parts(job.report, &job.by, &subject, &built.text, Some(&built.html), files).await;
+        let sent = self.report_mail_parts(job.report, &job.by, &subject, &built.text, Some(&built.html), files, None).await;
         end.recipients = *sent.as_ref().unwrap_or(&sched.recipients());
         end.mail_error = sent.err();
         tracing::info!(job = %job.id, figures = %json!(built.figures), "log delay report built");

@@ -1,13 +1,16 @@
-/** Page 1 — cluster overview: URL, name, disk, ILM/SLM, repositories and last snapshot. */
+/**
+ * Page — Clusters: the list of every cluster (or the one chosen in the top bar), one row each, and
+ * each row's details in the hover view (0.3.106, board 3B): rest the pointer on a row, or press it.
+ * Clusters › Overview, the page's other section until 0.3.106, is part of Nodes & shards.
+ */
 
 import { h, svg, mount, reconcile } from '../lib/dom.js';
 import { nodeCache, objId } from '../lib/keyed.js';
 import { bytes, num, pct, ago, dt, toCsv, download } from '../lib/fmt.js';
 import { state, activeClusters, client, healthState, refreshAll, openAlertsNow, requestsFor, requestLoad, jvmSummary, clusterRev, askForPage, keepFresh, fleetMode, datasetFreshness } from '../core/state.js';
-import { card, table, diskCell, lastSnapshotOf, snapshotCellFor, empty } from './common.js';
+import { card, table, diskCell, lastSnapshotOf, snapshotCellFor, empty, usageBar, HEAP_TITLE } from './common.js';
 import { refreshButton } from '../lib/freshness.js';
 import { CLUSTER_TYPES, clusterKind, clusterKindRev } from '../core/cluster-kind.js';
-import { heapOverHigh, HEAP_HIGH_PERCENT, HEAP_CLEAR_PERCENT, HEAP_RAISE_READINGS } from '../core/alert-rules.js';
 import { isSnapshotMode } from '../core/snapshot.js';
 import { navigateTo, canOpenPage } from '../core/intent.js';
 import { getRepoSizes } from '../core/repo-size.js';
@@ -15,10 +18,9 @@ import { compareNames } from '../lib/cluster-order.js';
 import { compareSortValues, ariaSort as ariaSortOf, sortArrow } from '../core/sort.js';
 import { tableSort } from '../lib/table-sort.js';
 import { readPrefs, writePrefs, resolveColumns, visibleColumns, setColumnShown, moveColumn, moveColumnBy,
-         renameColumn, resetColumns, MAX_NAME, detailItems, detailShown, setDetailShown,
-         expandByDefault, setExpandByDefault } from '../core/cluster-view.js';
-import { nodeRoles, roleKind, taskSummary, statsCounters, rateBetween, slmForRepo,
-         healthCounts } from '../core/cluster-detail.js';
+         renameColumn, resetColumns, MAX_NAME, detailItems, detailShown, setDetailShown } from '../core/cluster-view.js';
+import { nodeRoles, roleKind, taskSummary, slmForRepo,
+         healthCounts, shardAllocation } from '../core/cluster-detail.js';
 import { privilegeHint } from '../core/es-tasks.js';
 import { restoreSnapshotDialog } from '../ui/snapshot-dialogs.js';
 import { rowMenu, popover, ICON, toast } from '../ui/menu.js';
@@ -39,37 +41,19 @@ import { repoOverview, spanTitle } from '../core/snapshot-evidence.js';
 import { leftOutShort, repoSizeOf, repoMeasureText, repoMeasureLeft, repoMeasuredText, REPO_SIZE_INFO } from '../core/volume.js';
 import { logMapButton } from '../ui/log-map.js';
 import { repoListing, cutText, spanText, reposRead, noRepository } from '../core/snapshot-restorable.js';
-// Clusters › Overview, the page's other section (#/clusters/overview): one cluster on one screen.
-import * as board from './cluster-overview.js';
-import { clustersSection, overviewHash, OVERVIEW, LIST } from '../core/cluster-overview.js';
+import { nodeRates, pressureState, recordReading, readingCount } from '../core/node-rates.js';
+import { diskUse, usageLevel } from '../core/nodes-shards.js';
+import { rateText as rateFig, busiestFirst } from '../core/cluster-overview.js';
 
 /** Where a repository size not measured yet gets measured. */
 const MEASURE_HINT = 'Press Measure on Snapshots › Backup disk.';
 
 let host = null;
-/** The section on screen: the List (this file) or the Overview (pages/cluster-overview.js). */
-let section = LIST;
-/**
- * Whether the page is showing one cluster: the Overview section. The shell reads it (app.js
- * resolveSelection, renderTopbar, the hashchange listener) to pick a cluster as the evidence pages
- * do, to offer no "All clusters", and to draw the page again when the address moves between sections.
- */
-export const singleCluster = () => clustersSection(location.hash) === OVERVIEW;
-/** The address for a cluster picked in the top bar: the Overview names it (app.js, the chooser); the List names none. */
-export const addressFor = (id) => (singleCluster() && id && id !== 'all' ? overviewHash(id) : null);
-/** The List shows every cluster when it is opened, whichever one is chosen for the other pages (app.js resolveSelection). */
-export const opensOnAll = () => clustersSection(location.hash) === LIST;
-/** A link that names a cluster (Alerts, a Zabbix problem): its row, opened and in view, on the next draw. */
+/** The list shows every cluster when it is opened from the menu, whichever one is chosen for the other pages (app.js resolveSelection); one chosen in the top bar narrows it. */
+export const opensOnAll = () => true;
+/** A link that names a cluster (Alerts, a Zabbix problem): its row in view and its details pinned, on the next draw. */
 let wantedRow = null;
 export function reveal(id) { wantedRow = id || null; }
-/** Rows the operator opened or closed by hand; what the rest show is the preference. */
-const openedByHand = new Set();
-const closedByHand = new Set();
-const isOpen = (id) => (expandByDefault(prefs) ? !closedByHand.has(id) : openedByHand.has(id));
-function toggleRow(id) {
-  if (expandByDefault(prefs)) { closedByHand.has(id) ? closedByHand.delete(id) : closedByHand.add(id); }
-  else { openedByHand.has(id) ? openedByHand.delete(id) : openedByHand.add(id); }
-}
 
 /**
  * Sort keys, each pulling one comparable value out of a {c, d, cl} row. `null` is "not
@@ -84,8 +68,9 @@ export const SORTS = {
   disk:     { label: 'Disk used %',   get: (r) => (r.d.disk && isFinite(r.d.disk.percent) ? r.d.disk.percent : null) },
   diskFree: { label: 'Disk free',     get: (r) => (r.d.disk && isFinite(r.d.disk.total) ? (r.d.disk.total || 0) - (r.d.disk.used || 0) : null) },
   nodes:    { label: 'Nodes',         get: (r) => (r.d.health && isFinite(r.d.health.number_of_nodes) ? r.d.health.number_of_nodes : null) },
-  shards:   { label: 'Shards',        get: (r) => (r.d.health && isFinite(r.d.health.active_shards) ? r.d.health.active_shards : null) },
-  unassign: { label: 'Unassigned',    get: (r) => (r.d.health && isFinite(r.d.health.unassigned_shards) ? r.d.health.unassigned_shards : null) },
+  // The one shard split (core/cluster-detail.js shardAllocation): every shard, as the cards count them.
+  shards:   { label: 'Shards',        get: (r) => { const a = shardAllocation(r.d.health); return a ? a.total : null; } },
+  unassign: { label: 'Unassigned',    get: (r) => { const a = shardAllocation(r.d.health); return a ? a.unassigned : null; } },
   version:  { label: 'Version',       get: (r) => versionKey(r) },
   jdk:      { label: 'JDK',           get: (r) => { const j = jvmSummary(r.d.nodes).text; return j === 'unknown' ? null : j; } },
   snapshot: { label: 'Last snapshot', get: (r) => { const s = lastSnapshotOf(r.d); return s ? s.start : null; } },
@@ -245,22 +230,21 @@ function askOnOpen() {
 }
 
 export function render(el) {
-  section = clustersSection(location.hash);
-  if (section === OVERVIEW) { listLeave(); board.render(el); return; }
-  board.onLeave();
   host = el; el.classList.add('dense'); trackHeadHeight();
   sizeStores.clear();   // a Measure pressed elsewhere since: its figure, read again
+  wireHover(el);
   // "Go to" from an unreachable alert (core/alert-goto.js): that cluster's row, in view.
   const f = takeFocus('overview');
   focusDown = f && f.section === 'unreachable' ? { cluster: f.cluster || null, prepared: false } : null;
+  const pinRow = wantedRow;
   if (wantedRow) {
     currentPrefs();
-    if (!isOpen(wantedRow)) toggleRow(wantedRow);
     if (!focusDown) focusDown = { cluster: wantedRow, prepared: false };
     wantedRow = null;
   }
   askOnOpen();
   draw();
+  if (pinRow && rowEl(pinRow)) openHover(pinRow, { pinned: true });
   // The Refresh badge counts minutes, and health and node figures are kept at most 2 min old
   // while the page is open (the owner, 0.3.80: it opened on hour-old figures). Without
   // anybody on it, the core keeps them at most 5 min old (fleet::scheduler KEEP_FRESH).
@@ -268,15 +252,12 @@ export function render(el) {
   if (!ageTimer) ageTimer = setInterval(() => { if (host && host.isConnected) { paintAges(); keepListFresh(); } else onLeave(); }, 30000);
 }
 export function onData() {
-  if (section === OVERVIEW) { board.onData(); return; }
   if (host && host.isConnected) { askOnOpen(); draw(); }
 }
-/** The page's own timers stop with it: the badge tick and every open row's live readings — and the Overview's poll. */
+/** The page's own timers stop with it: the badge tick, the hover view and its live readings. */
 export function onLeave() {
-  board.onLeave();
-  listLeave();
-}
-function listLeave() {
+  unwireHover();
+  hvClosed = null;
   wantedRow = null;
   if (ageTimer) { clearInterval(ageTimer); ageTimer = null; }
   for (const L of live.values()) if (L.timer) { clearTimeout(L.timer); L.timer = null; }
@@ -423,8 +404,8 @@ let lastRows = [];
 function rowSig(r) {
   const q = requestsFor(r.c.id);
   const L = live.get(r.c.id);
-  return [clusterRev(r.c.id), objId(r.d), objId(r.cl), r.cl && r.cl.state, objId(r.c), isOpen(r.c.id), L ? L.at : 0,
-    objId(prefs && prefs.details), (sizeStores.get(r.c.id) || {}).rev || 0,
+  return [clusterRev(r.c.id), objId(r.d), objId(r.cl), r.cl && r.cl.state, objId(r.c), L ? L.at : 0,
+    objId(prefs && prefs.details),
     (alertCounts && alertCounts.get(r.c.id)) || 0, q.last5m, q.perMinute.toFixed(1), minute(), objId(state.defaults),
     objId(state.indices.get(r.c.id)), clusterKindRev()].join('|');
 }
@@ -473,18 +454,33 @@ function draw() {
   const rows = visibleRows(all);
   lastRows = rows;
   for (const r of all) r.sig = rowSig(r);
-  // A row is rebuilt when its live readings land; the keyboard on its chevron stays there.
+  // A row is rebuilt when what it reads changes; the keyboard on its ▸ stays there.
   const act = document.activeElement;
   const keepChevron = act && host.contains(act) && act.matches('button.cl-chev') ? act.closest('tr').dataset.cluster : null;
+  // A pinned view whose row is filtered out, or whose cluster stopped answering, closes — and says so.
+  if (hv.id && hv.pinned) {
+    const open = all.find((x) => x.c.id === hv.id);
+    const why = !open ? 'the cluster is no longer listed' : isDown(open) ? 'the cluster stopped answering'
+      : !rows.includes(open) ? 'its row is filtered out by the search or a filter' : null;
+    if (why) leavePinned(open ? open.c.name : hv.id, why);
+  }
   built.begin();
 
   mount(host,
-    // List · Overview, under the page's title: the same row the Overview draws (one definition of where the other is).
-    built.get('cl-tabs', LIST, () => board.clustersTabs(LIST)),
     downNote(unreachableRows(rows).length),
+    closedNote(),
     summaryCard(rows, all),
   );
   built.end();
+  // The keyboard was in a pinned view that had to close: it goes to the note's ✕, not to the page.
+  if (hvClosed && hvClosed.focus) {
+    hvClosed.focus = false;
+    const x = host.querySelector('.cl-hv-closed button');
+    if (x) x.focus({ preventScroll: true });
+  }
+  // The open panel follows: its row may have moved, been filtered out, or read something new.
+  if (hv.id) fillHover();
+  paintOpenMarks();
   stopLiveForClosed();
   scheduleHeadSync();
   revealFocused();
@@ -564,19 +560,6 @@ function nameMenu(c) {
   });
 }
 
-/** Clusters › Overview, on this cluster: the address names it, and the page and its chooser follow. */
-function openOverview(id) { location.hash = overviewHash(id); }
-
-/**
- * The way to a cluster's one-screen board: "Overview →" beside its name, shown only while the
- * pointer is on the name cell or the keyboard is inside it (app.css .cl-ov), so a hundred rows do
- * not carry a hundred buttons. It keeps its place when hidden: nothing moves as the pointer passes.
- */
-function overviewButton(c) {
-  return h('button.btn.sm.ghost.cl-ov', { type: 'button', title: `Open the Overview of ${c.name}`,
-    'aria-label': `Overview of ${c.name}`, onclick: () => openOverview(c.id) }, 'Overview \u2192');
-}
-
 /**
  * CI / DI / On-Prem beside the name (core/cluster-kind.js — the one definition the alert
  * rules read too): what the cluster is, and so whether "no snapshot" means anything.
@@ -615,8 +598,9 @@ function healthFlag(r) {
     const err = (r.cl && r.cl.lastError && r.cl.lastError.message) || '';
     title = `${err ? `${why}: ${err}` : why} \u2014 see Alerts`;
   } else if (st === 'yellow' || st === 'red') {
-    const un = d.health ? d.health.unassigned_shards : null;
-    title = isFinite(un) && un > 0 ? `${un} unassigned shard${un === 1 ? '' : 's'}` : '';
+    const a = shardAllocation(d.health);
+    const un = a ? a.unassigned : null;
+    title = un > 0 ? `${un} unassigned shard${un === 1 ? '' : 's'}` : '';
   }
   const word = st === 'loading' ? 'loading' : st === 'unreachable' ? 'Unreachable' : st[0].toUpperCase() + st.slice(1);
   return h(`span.pill.${HEALTH_PILL[st]}.cl-health`, { title: title || null, 'aria-label': title ? `${word}: ${title}` : null },
@@ -629,7 +613,7 @@ function healthFlag(r) {
  * missing from the file, or the other way round.
  */
 const CELLS = {
-  name: (r) => h('td.cl-name-td', nameMenu(r.c), typeBadge(r.c), overviewButton(r.c)),
+  name: (r) => h('td.cl-name-td', nameMenu(r.c), typeBadge(r.c)),
   version: (r) => h('td.mono', versionOf(r.d) || '–'),
   // The JVM the nodes run on. A cluster mid-upgrade has more than one, and saying "mixed"
   // with the breakdown on hover beats picking whichever node answered first.
@@ -712,7 +696,7 @@ export function lifecycleButton(r, label, view, errs, titleOf) {
   const title = [view.why, errs.count ? titleOf(errs) : '', 'Click for the cluster\u2019s details.'].filter(Boolean).join('\n\n');
   return h('span.cl-lc', h(`button.pill.cl-pillbtn.${view.tone}`, {
     type: 'button', title, 'aria-label': `${label} ${view.word}${view.covered === false ? ', not looking after the log indices' : ''}${errs.count ? ', has errors' : ''} \u2014 open details for ${r.c.name}`,
-    onclick: () => { if (!isOpen(r.c.id)) { toggleRow(r.c.id); draw(); } },
+    onclick: (e) => { e.stopPropagation(); openHover(r.c.id, { pinned: true }); },
   }, view.word), errs.count ? h('i.cl-errdot', { title: titleOf(errs), role: 'img', 'aria-label': 'errors' }) : null);
 }
 
@@ -873,9 +857,9 @@ function buildTable(cols, trs, { sort, dir, onSort, emptyText }) {
   const st = { key: sort, dir };
   const arrow = (col) => (sortArrow(st, col.id) ? ` ${sortArrow(st, col.id)}` : null);
   const ariaSort = (col) => ariaSortOf(st, col.id);
-  // The first column is the expand chevron: no name, nothing to sort by.
+  // The first column is the details ▸: no name, nothing to sort by.
   const thead = h('thead.cl-thead', h('tr',
-    h('th.cl-xth', { 'aria-label': 'Expand' }, h('span.cl-th-in', '')),
+    h('th.cl-xth', { 'aria-label': 'Details' }, h('span.cl-th-in', '')),
     ...cols.map((col) => h(`th.sortable${col.num ? '.num' : ''}`, {
       scope: 'col', 'data-col': col.id, 'aria-sort': ariaSort(col),
       // No tab stop — the strip above is what the keyboard uses — but a screen reader's
@@ -971,45 +955,388 @@ function trackHeadHeight() {
 /* ---------------------------------- the rows ---------------------------------- */
 
 /**
- * One cluster's row, and its details row when it is expanded. The chevron at the start of the
- * row opens the details; a cluster that is not answering has none to open (what is wrong, and
- * Retry and Diagnose, are on the Alerts page), and its figures are dashes.
+ * One cluster's row. Its details are the hover view (board 3B, 0.3.106 — it replaced the details
+ * row that opened inside the list): rest the pointer on a row for half a second and a panel floats
+ * just under it, over the rows below, so the list does not move. A click on the row, its ▸, Enter
+ * on the ▸ or a tap pins it; Esc, ✕ or a click elsewhere closes it. One at a time. A cluster that
+ * is not answering has none to open (what is wrong, Retry and Diagnose are on the Alerts page).
  */
 function rowNodes(r, byCluster, cols) {
-  const out = [];
-  const { c, d } = r;
+  const { c } = r;
   const down = isDown(r);
-  const open = !down && isOpen(c.id);
   const cell = (col) => (!down || col.id === 'name' || DOWN_KEEPS.has(col.id) || col.id === 'disk'
     ? CELLS[col.id](r, byCluster)
-    : h(`td${col.num ? '.num' : ''}`, h('span.muted', { 'aria-label': 'not known' }, '\u2014')));
-  const flip = () => {
-    toggleRow(c.id);
-    draw();
-    // The row was rebuilt, so the keyboard would be left on nothing: put it back.
-    const again = host && host.querySelector(`tr[data-cluster="${cssId(c.id)}"] button.cl-chev`);
-    if (again) again.focus({ preventScroll: true });
-  };
+    : h(`td${col.num ? '.num' : ''}`, h('span.muted', { 'aria-label': 'not known' }, '—')));
+  // Drawn closed; which row is open is marked in place (paintOpenMarks), so opening one never
+  // rebuilds the row under the pointer.
   const chevron = down ? h('td.cl-xtd')
     : h('td.cl-xtd', h('button.cl-chev', {
-      type: 'button',
-      'aria-expanded': open ? 'true' : 'false',
-      'aria-label': `${open ? 'Hide' : 'Show'} details for ${c.name}`,
-      title: open ? `Collapse ${c.name}` : `Expand ${c.name} \u2014 nodes, disk, repositories`,
-      onclick: flip,
-    }, h('span', { 'aria-hidden': 'true' }, open ? '\u25be' : '\u25b8')));
-  // The whole row is the handle: a click on any plain cell opens or closes it. Its own
-  // controls — the name menu, the alerts link, the chevron — keep their meaning.
-  out.push(h(`tr${down ? '.cl-row-down' : '.cl-row'}${open ? '.open' : ''}`, { 'data-cluster': c.id,
-    title: down ? null : (open ? 'Click to collapse' : 'Click to expand'),
+      type: 'button', 'aria-expanded': 'false', 'aria-haspopup': 'dialog',
+      'aria-label': `Details of ${c.name}`,
+      title: `Details of ${c.name} — nodes, disk, repositories (or rest the pointer on the row)`,
+      onclick: (e) => { e.stopPropagation(); togglePin(c.id, { focus: true }); },
+    }, h('span', { 'aria-hidden': 'true' }, '▸')));
+  // The whole row is the handle: a click on any plain cell pins its details (or unpins them).
+  // Its own controls — the name menu, the alerts link, the ▸ — keep their meaning.
+  return [h(`tr${down ? '.cl-row-down' : '.cl-row'}`, { 'data-cluster': c.id,
     onclick: (e) => {
       if (down) return;
       const t = e.target instanceof Element ? e.target : null;
       if (t && t.closest('button, a, input, select, label, .menu-pop')) return;
-      toggleRow(c.id); draw();
-    } }, chevron, ...cols.map(cell)));
-  if (open) out.push(h('tr.cl-detail-row', h('td', { colspan: cols.length + 1 }, detail(r))));
-  return out;
+      togglePin(c.id);
+    } }, chevron, ...cols.map(cell))];
+}
+
+/* ------------------------------ the hover view ------------------------------ */
+
+/** How long the pointer rests on a row before its details open, and how long they wait for it to come back. */
+export const HOVER_DWELL_MS = 500;
+export const HOVER_GRACE_MS = 250;
+/**
+ * The one open panel: whose it is, whether it is pinned, the element (on document.body, fixed, so
+ * the list never moves and a redraw of the list never removes it) and what it was last filled
+ * from. `dwell` is the half-second wait for a row the pointer rests on; nothing is read for a
+ * row until it has passed (no storm of requests as the pointer crosses the list).
+ */
+const hv = { id: null, pinned: false, el: null, body: null, sig: '', print: '', dwell: null, dwellId: null, close: null };
+/** A pinned view that had to close (its row filtered out, its cluster gone quiet): said in the list until dismissed. */
+let hvClosed = null;
+const isOpen = (id) => hv.id === id;
+
+/** The ▸ and the row of the open cluster are marked; every other row is not. In place, nothing rebuilt. */
+function paintOpenMarks() {
+  if (!host) return;
+  for (const tr of host.querySelectorAll('tr.cl-row')) {
+    const on = tr.dataset.cluster === hv.id;
+    tr.classList.toggle('open', on);
+    const b = tr.querySelector('button.cl-chev');
+    if (!b) continue;
+    if (b.getAttribute('aria-expanded') !== String(on)) {
+      b.setAttribute('aria-expanded', String(on));
+      if (on) b.setAttribute('aria-controls', 'cl-hover'); else b.removeAttribute('aria-controls');
+      b.firstChild.textContent = on ? '▾' : '▸';
+    }
+  }
+}
+const rowEl = (id) => (host && id ? host.querySelector(`tr.cl-row[data-cluster="${cssId(id)}"]`) : null);
+
+function openHover(id, { pinned = false, focus = false } = {}) {
+  if (!host || !host.isConnected) return;
+  clearTimeout(hv.dwell); hv.dwell = null; hv.dwellId = null;
+  clearTimeout(hv.close); hv.close = null;
+  if (hv.id !== id) { closeHover(); hv.id = id; hv.sig = ''; hv.print = ''; }
+  // A pin is a new choice: the note about the last pinned one goes. A plain hover leaves it.
+  if (pinned) hvClosed = null;
+  hv.pinned = pinned || hv.pinned;
+  if (!hv.el) {
+    hv.body = h('div.cl-hv-body');
+    hv.el = h('div#cl-hover.cl-hover', { role: 'dialog', 'aria-modal': 'false', tabIndex: -1,
+      onmouseenter: () => { clearTimeout(hv.close); hv.close = null; },
+      onmouseleave: (e) => {
+        const to = e.relatedTarget;
+        const row = rowEl(hv.id);
+        if (!hv.pinned && !(to && row && row.contains(to))) scheduleClose();
+      } }, hv.body);
+    document.body.append(hv.el);
+    window.addEventListener('scroll', onScrollPlace, true);
+    window.addEventListener('resize', placeHover);
+  }
+  hv.el.classList.toggle('pinned', hv.pinned);
+  fillHover();
+  paintOpenMarks();
+  if (focus && hv.el) hv.el.focus({ preventScroll: true });
+}
+
+function closeHover({ restoreFocus = false } = {}) {
+  clearTimeout(hv.close); hv.close = null;
+  const id = hv.id;
+  if (hv.el) {
+    window.removeEventListener('scroll', onScrollPlace, true);
+    window.removeEventListener('resize', placeHover);
+    hv.el.remove();
+  }
+  hv.el = null; hv.body = null; hv.id = null; hv.pinned = false; hv.sig = ''; hv.print = '';
+  paintOpenMarks();
+  stopLiveForClosed();
+  if (restoreFocus && id) {
+    const b = rowEl(id) && rowEl(id).querySelector('button.cl-chev');
+    if (b) b.focus({ preventScroll: true });
+  }
+}
+
+/** A pinned view closes for `why`, and the list says so (closedNote); the keyboard, if it was inside, goes to the note. */
+function leavePinned(name, why) {
+  const inside = !!(hv.el && hv.el.contains(document.activeElement));
+  hvClosed = { name, why, focus: inside };
+  closeHover();
+}
+/** The same from outside draw() (a re-place on scroll, a live reading, Pin): the note needs a draw to show. */
+function closePinned(name, why) {
+  leavePinned(name, why);
+  if (host && host.isConnected) draw();
+}
+
+/** Pin the row's details, or close them when they are already pinned. */
+function togglePin(id, { focus = false } = {}) {
+  if (hv.id === id && hv.pinned) { closeHover({ restoreFocus: focus }); return; }
+  openHover(id, { pinned: true, focus });
+}
+
+function scheduleClose() {
+  clearTimeout(hv.close);
+  hv.close = setTimeout(() => { hv.close = null; if (!hv.pinned) closeHover(); }, HOVER_GRACE_MS);
+}
+
+/** The list's pointer: a row rested on opens after HOVER_DWELL_MS; leaving it (not for its panel) closes. */
+function onRowOver(e) {
+  const t = e.target instanceof Element ? e.target : null;
+  const tr = t && t.closest('tr.cl-row');
+  if (!tr || !host || !host.contains(tr)) return;
+  const id = tr.dataset.cluster;
+  if (hv.id === id) { clearTimeout(hv.close); hv.close = null; return; }
+  if (hv.pinned || hv.dwellId === id) return;
+  clearTimeout(hv.dwell);
+  hv.dwellId = id;
+  hv.dwell = setTimeout(() => {
+    hv.dwell = null; hv.dwellId = null;
+    if (host && host.isConnected && rowEl(id)) openHover(id);
+  }, HOVER_DWELL_MS);
+}
+function onRowOut(e) {
+  const t = e.target instanceof Element ? e.target : null;
+  const tr = t && t.closest('tr.cl-row');
+  if (!tr) return;
+  const to = e.relatedTarget;
+  if (to && tr.contains(to)) return;
+  const id = tr.dataset.cluster;
+  if (hv.dwellId === id) { clearTimeout(hv.dwell); hv.dwell = null; hv.dwellId = null; }
+  if (hv.id === id && !hv.pinned && !(to && hv.el && hv.el.contains(to))) scheduleClose();
+}
+/** A press anywhere but the panel, a row or a menu it opened closes it. */
+function onDocDown(e) {
+  if (!hv.id) return;
+  const t = e.target instanceof Element ? e.target : null;
+  if (!t) return;
+  if ((hv.el && hv.el.contains(t)) || t.closest(`tr.cl-row, ${OVER_VIEW}`)) return;
+  closeHover();
+}
+/**
+ * What may be open over the view and owns Esc: a dialog, a menu, a popover. Those built on ui/modal.js
+ * and ui/menu.js stop Esc before it reaches the page; this is for any that does not.
+ */
+const OVER_VIEW = '.modal, .modal-overlay, .menu-pop, .pop, dialog[open], .ld-fixpop:not([hidden])';
+/**
+ * Esc closes the panel and gives the keyboard back to its row (app.js asks the page first) — unless
+ * something open over it takes Esc, or another handler already did.
+ */
+export function onKey(e) {
+  if (e.key !== 'Escape' || !hv.id || e.defaultPrevented) return false;
+  if (document.querySelector(OVER_VIEW)) return false;
+  closeHover({ restoreFocus: true });
+  return true;
+}
+let wired = null;
+function wireHover(el) {
+  if (wired === el) return;
+  unwireHover();
+  el.addEventListener('mouseover', onRowOver);
+  el.addEventListener('mouseout', onRowOut);
+  document.addEventListener('mousedown', onDocDown, true);
+  wired = el;
+}
+function unwireHover() {
+  clearTimeout(hv.dwell); hv.dwell = null; hv.dwellId = null;
+  closeHover();
+  if (!wired) return;
+  wired.removeEventListener('mouseover', onRowOver);
+  wired.removeEventListener('mouseout', onRowOut);
+  document.removeEventListener('mousedown', onDocDown, true);
+  wired = null;
+}
+
+/**
+ * Where the view goes (pure): just under its row, never over it; above it when there is no room
+ * below and more above. `view` is the band the list is seen through — `top` under the sticky top bar
+ * and column heads, `bottom` the window's foot — and the view stays inside it: taller than the room
+ * it has, it scrolls inside (maxHeight is that room, never more). A row wholly outside the band
+ * (scrolled under the heads, or below the window) hides the view: `{hidden: true}`, not closed.
+ *   → { hidden: false, left, width, top, maxHeight, side: 'below' | 'above' }
+ */
+export function hoverPlacement(rr, { vw, vh, top = 0, bottom = vh }, need) {
+  const GAP = 3, EDGE = 8;
+  if (rr.bottom <= top || rr.top >= bottom) return { hidden: true };
+  const width = Math.max(0, Math.min(1040, vw - 2 * EDGE));
+  const left = Math.max(EDGE, Math.min(rr.left + 28, vw - width - EDGE));
+  const floor = Math.min(bottom, vh) - EDGE;
+  const ceil = Math.max(top, 0) + EDGE;
+  const below = Math.max(0, floor - (rr.bottom + GAP));
+  const above = Math.max(0, (rr.top - GAP) - ceil);
+  const down = need <= below || below >= above;
+  const room = down ? below : above;
+  const height = Math.min(need, room);
+  return { hidden: false, left, width, top: down ? rr.bottom + GAP : rr.top - GAP - height, maxHeight: room, side: down ? 'below' : 'above' };
+}
+
+/** The page or the list scrolled: the view follows its row. A scroll inside the view itself is its own. */
+function onScrollPlace(e) {
+  const t = e && e.target;
+  if (hv.el && t && t.nodeType === 1 && hv.el.contains(t)) return;
+  placeHover();
+}
+
+/** The view placed by hoverPlacement, against the window under the top bar and the list's sticky heads. */
+function placeHover() {
+  const el = hv.el;
+  if (!el) return;
+  const row = rowEl(hv.id);
+  if (!row) {
+    if (hv.pinned) closePinned((activeClusters().find((x) => x.id === hv.id) || { name: hv.id }).name, 'its row is no longer in the list');
+    else closeHover();
+    return;
+  }
+  const rr = row.getBoundingClientRect();
+  const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+  const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+  const heads = [document.querySelector('.head-fix'), host && host.querySelector('.cl-head')].filter(Boolean);
+  const view = { vw, vh, top: Math.max(0, ...heads.map((x) => x.getBoundingClientRect().bottom)), bottom: vh };
+  const at = hoverPlacement(rr, view, 0);
+  el.style.visibility = at.hidden ? 'hidden' : '';
+  if (at.hidden) return;
+  // The width first: the height it needs depends on it.
+  el.style.left = `${Math.round(at.left)}px`;
+  el.style.width = `${Math.round(at.width)}px`;
+  // Measuring needs the height let go; where the person had scrolled to inside the view is put back.
+  const kept = el.scrollTop;
+  el.style.maxHeight = '';
+  const p = hoverPlacement(rr, view, el.scrollHeight || el.offsetHeight || 0);
+  el.style.maxHeight = `${Math.round(p.maxHeight)}px`;
+  if (kept && el.scrollTop !== kept) el.scrollTop = kept;
+  el.style.top = `${Math.round(p.top)}px`;
+  el.dataset.side = p.side;
+}
+
+/** The texts in the view that move with the clock alone ("read 2 min ago", "… · 3 h ago"). */
+const AGES = '.cl-hv-age, .cl-ago';
+const agesIn = (kids) => kids.flatMap((k) => (k && k.nodeType === 1 ? [...(k.matches(AGES) ? [k] : []), ...k.querySelectorAll(AGES)] : []));
+/**
+ * What the view shows, as text to compare: its markup with the ages left out, so a minute passing
+ * is not a change. Pure over the nodes given; they are left as they were.
+ */
+export function hoverPrint(kids) {
+  const ages = agesIn(kids);
+  const kept = ages.map((a) => [a.textContent, a.getAttribute('title')]);
+  ages.forEach((a) => { a.textContent = ''; a.removeAttribute('title'); });
+  const print = kids.map((k) => (k && k.nodeType === 1 ? k.outerHTML : String((k && k.textContent) || ''))).join('\u0000');
+  ages.forEach((a, i) => { a.textContent = kept[i][0]; if (kept[i][1] !== null) a.setAttribute('title', kept[i][1]); });
+  return print;
+}
+const FOCUSABLE = 'a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"])';
+const focusKey = (el) => `${el.tagName}|${el.className}|${el.getAttribute('aria-label') || ''}|${el.textContent.trim().slice(0, 60)}`;
+/** Where the keyboard is inside `box`, as something to find again in a rebuilt one; null when not in it. */
+export function focusMark(box) {
+  const a = document.activeElement;
+  if (!box || !a || a === box || !box.contains(a)) return null;
+  return { at: [...box.querySelectorAll(FOCUSABLE)].indexOf(a), key: focusKey(a) };
+}
+/** The keyboard back on the same control in a rebuilt `box`: the one that looks the same nearest its old place, else the one there. */
+export function refocus(box, mark, fallback = null) {
+  if (!mark || !box) return;
+  const all = [...box.querySelectorAll(FOCUSABLE)];
+  const same = all.filter((el) => focusKey(el) === mark.key);
+  const near = (el) => Math.abs(all.indexOf(el) - mark.at);
+  const to = same.length ? same.reduce((b, el) => (near(el) < near(b) ? el : b)) : all[mark.at] || fallback;
+  if (to) to.focus({ preventScroll: true });
+}
+
+/**
+ * The panel's content, again only when what it shows changed: the row's signature says when to
+ * look (it moves every minute, and with each read), the print says whether anything did. Only the
+ * age moved: it is said in place and nothing is rebuilt. Rebuilt: the keyboard goes back to the
+ * same control.
+ */
+function fillHover() {
+  if (!hv.el) return;
+  const c = activeClusters().find((x) => x.id === hv.id);
+  const r = c ? { c, d: state.data.get(c.id) || {}, cl: client(c.id) } : null;
+  if (!r || isDown(r) || !rowEl(hv.id)) {
+    if (!hv.pinned) { closeHover(); return; }
+    closePinned(c ? c.name : hv.id, !r ? 'the cluster is no longer listed' : isDown(r) ? 'the cluster stopped answering' : 'its row is no longer in the list');
+    return;
+  }
+  // The repository sizes (sizeStoreFor) are drawn only here, never in the row: their read
+  // redraws the view, not the row under it.
+  const sig = `${rowSig(r)}|${(sizeStores.get(c.id) || {}).rev || 0}|${hv.pinned}`;
+  if (sig !== hv.sig) {
+    hv.sig = sig;
+    hv.el.setAttribute('aria-label', `Details of ${c.name}`);
+    const kids = hoverContent(r);
+    const print = hoverPrint(kids);
+    if (print !== hv.print || !hv.body.firstChild) {
+      hv.print = print;
+      const mark = focusMark(hv.body);
+      mount(hv.body, ...kids);
+      refocus(hv.body, mark, hv.el);
+    } else {
+      // Only the ages moved: said in place, one for one (the same print has the same ages in the same order).
+      const now = [...hv.body.querySelectorAll(AGES)];
+      agesIn(kids).forEach((fresh, i) => {
+        const age = now[i];
+        if (!age) return;
+        if (age.textContent !== fresh.textContent) age.textContent = fresh.textContent;
+        const t = fresh.getAttribute('title');
+        if (t) age.setAttribute('title', t); else age.removeAttribute('title');
+      });
+    }
+  }
+  placeHover();
+}
+
+/** The line in the list that says a pinned view closed, and why; ✕ puts it away. */
+function closedNote() {
+  if (!hvClosed) return null;
+  return h('div.cl-hv-closed', { role: 'status' },
+    h('span', `The pinned details of ${hvClosed.name} closed: ${hvClosed.why}.`),
+    h('button.btn.sm.ghost', { type: 'button', 'aria-label': 'Dismiss this note', title: 'Dismiss', onclick: () => { hvClosed = null; draw(); } }, '✕'));
+}
+
+function hoverContent(r) {
+  const { c, d } = r;
+  const shown = new Set(detailShown(prefs, 'tiles').map((x) => x.id));
+  const sections = new Set(detailShown(prefs, 'sections').map((x) => x.id));
+  const L = shown.has('tasks') || shown.has('rate') ? ensureLive(c) : null;
+  const read = datasetFreshness(c.id, 'health').ts;
+  const head = h('div.cl-hv-h',
+    h('b.cl-hv-name', { title: c.name }, c.name),
+    h('span.muted.cl-hv-age', { title: read ? dt(read) : null }, `hover view · ${read ? `read ${ago(read)}` : 'not read yet'}`),
+    h('span.cl-hv-sp'),
+    pageLink('Nodes & shards', 'shards', null, c, { title: `${c.name} on one screen: nodes, shards, indices, tasks` }),
+    h('button.btn.sm.ghost.cl-hv-pin', { type: 'button', 'aria-pressed': String(hv.pinned),
+      title: hv.pinned ? 'Pinned: stays open until ✕, Esc or a click elsewhere. Press to unpin.' : 'Pin: keep it open when the pointer leaves',
+      onclick: () => { hv.pinned = !hv.pinned; hv.el.classList.toggle('pinned', hv.pinned); hv.sig = ''; fillHover(); } }, hv.pinned ? 'Pinned' : 'Pin'),
+    h('button.btn.sm.ghost.cl-hv-x', { type: 'button', 'aria-label': `Close the details of ${c.name}`, title: 'Close (Esc)',
+      onclick: () => closeHover({ restoreFocus: true }) }, '✕'));
+
+  const boxes = [];
+  if (shown.has('health')) boxes.push(healthBox(r));
+  if (shown.has('url')) boxes.push(endpointBox(c, d));
+  if (shown.has('jump')) {
+    boxes.push(box('jump', 'Jump host', c.via ? h('span.mono', { title: jumpTitle(c) }, c.via)
+      : h('span.muted', { title: 'Reached directly, no SSH tunnel' }, 'None (direct)')));
+  }
+  if (shown.has('bucket')) boxes.push(bucketBox(c));
+
+  const cards = [];
+  if (shown.has('shards')) cards.push(shardsCard(d));
+  if (shown.has('disk')) cards.push(diskCard(d));
+  if (shown.has('tasks') || shown.has('rate')) cards.push(pressureCard(c, L, shown));
+  if (shown.has('ilm')) cards.push(ilmCardOf(r));
+  if (shown.has('slm')) cards.push(backupsCard(r));
+
+  return [head,
+    boxes.length ? h('div.cl-strip', ...boxes) : null,
+    cards.length ? h('div.cl-cards', ...cards) : null,
+    sections.has('repo') ? repoSection(c, d) : null,
+    sections.has('nodes') ? nodesSection(c, d) : null].filter(Boolean);
 }
 
 /* ------------------------------- the Columns panel ------------------------------- */
@@ -1122,9 +1449,6 @@ function columnsPanel(ctx) {
       it.label, it.fixed ? h('span.cl-col-note', 'always') : null)));
   const sections = detailItems(prefs, 'sections');
   return h('div.cl-cols-panel',
-    h('label.cl-col-ck.cl-expand', h('input#cl-expand-default', { type: 'checkbox', checked: expandByDefault(prefs),
-      onchange: (e) => apply(setExpandByDefault(prefs, e.currentTarget.checked), 'cl-expand-default') }),
-      'Expand details by default'),
     h('div.cl-cols-grid',
       h('fieldset.cl-cols-group', h('legend', 'Cluster table'),
         h('ul.cl-cols-list', { 'aria-label': 'Columns, in order' }, ...cols.map(rowFor)),
@@ -1149,36 +1473,35 @@ function columnsPanel(ctx) {
 /* ---------------------------------- details ---------------------------------- */
 
 /**
- * The live readings an open row makes for itself: how many tasks the cluster is running
- * and its search/index rate. Not part of the refresh — a row is opened by hand, and these
- * two calls are made for that row only, again every 30 s while it stays open (the rate
- * needs a second reading, 10 s after the first). Closed rows and a left page stop them.
+ * The live readings the open panel makes for itself: how many tasks the cluster is running (the
+ * slow ones) and a `_nodes/stats` reading for core/node-rates.js — the one definition of the search
+ * time and rates, the one Nodes & shards reads. Not part of the refresh: only after the panel has
+ * opened (the dwell), again every 30 s while it stays open (the second reading 10 s after the first).
+ * A closed panel and a left page stop them.
  */
 const live = new Map();
 const LIVE_EVERY = 30000, LIVE_SECOND = 10000;
 function ensureLive(c) {
   let L = live.get(c.id);
-  if (!L) { L = { tasks: null, tasksError: null, counters: null, rate: null, rateError: null, at: 0, due: 0, busy: false, timer: null }; live.set(c.id, L); }
-  if (L.busy || Date.now() < L.due) return L;
-  L.busy = true;
+  if (!L) { L = { tasks: null, tasksError: null, rateError: null, at: 0, due: 0, busy: false, timer: null }; live.set(c.id, L); }
   const cl = client(c.id);
-  Promise.allSettled([cl.taskCounts(), cl.rateCounters()]).then(([t, s]) => {
+  if (!cl || L.busy || Date.now() < L.due) return L;
+  L.busy = true;
+  const refill = () => { if (host && host.isConnected && isOpen(c.id)) fillHover(); };
+  Promise.allSettled([cl.taskCounts(), typeof cl.nodesRates === 'function' ? cl.nodesRates() : Promise.reject(new Error('no rate reading'))]).then(([t, s]) => {
     L.busy = false; L.at = Date.now();
     if (t.status === 'fulfilled') { L.tasks = taskSummary(t.value); L.tasksError = null; }
     else L.tasksError = privilegeHint(t.reason && t.reason.res && t.reason.res.status, 'list') || (t.reason && t.reason.message) || 'not readable';
-    if (s.status === 'fulfilled') {
-      const now = statsCounters(s.value, L.at);
-      L.rate = rateBetween(L.counters, now) || (L.counters ? L.rate : null);
-      L.counters = now; L.rateError = null;
-    } else L.rateError = (s.reason && s.reason.message) || 'not readable';
-    L.due = L.at + (L.counters && !L.rate ? LIVE_SECOND : LIVE_EVERY);
+    if (s.status === 'fulfilled') { recordReading(c.id, s.value, L.at); L.rateError = null; }
+    else L.rateError = (s.reason && s.reason.message) || 'not readable';
+    L.due = L.at + (readingCount(c.id) < 2 ? LIVE_SECOND : LIVE_EVERY);
     if (L.timer) clearTimeout(L.timer);
-    L.timer = setTimeout(() => { L.timer = null; if (host && host.isConnected && isOpen(c.id)) draw(); }, L.due - L.at);
-    if (host && host.isConnected) draw();
+    L.timer = setTimeout(() => { L.timer = null; refill(); }, L.due - L.at);
+    refill();
   });
   return L;
 }
-/** A row that closed stops reading; the next open starts afresh after LIVE_EVERY. */
+/** A panel that closed stops reading; the next open starts afresh after LIVE_EVERY. */
 function stopLiveForClosed() {
   for (const [id, L] of live) if (!isOpen(id) && L.timer) { clearTimeout(L.timer); L.timer = null; }
 }
@@ -1216,7 +1539,7 @@ function isWebUrl(u) {
   try { const p = new URL(String(u)).protocol; return p === 'http:' || p === 'https:'; } catch (_) { return false; }
 }
 
-/* ------------------------------ the expanded row ------------------------------ */
+/* ------------------------------ the hover view's pieces ------------------------------ */
 
 /**
  * Whether this cluster's repositories and SLM policies have been read (the Snapshots page asks the
@@ -1386,7 +1709,7 @@ function bucketBox(c) {
 /* -- the four cards -- */
 
 // The states' colours (app.css --state-*); moving is information, blue.
-const SEG_COLOR = { active: 'var(--chart-good)', init: 'var(--chart-warn)', unas: 'var(--chart-bad)', reloc: 'var(--chart-info)', ok: 'var(--chart-good)', err: 'var(--chart-bad)', none: 'var(--surface-3)' };
+const SEG_COLOR = { assigned: 'var(--chart-good)', moving: 'var(--chart-info)', unassigned: 'var(--chart-bad)', idx: 'var(--chart-info)', other: 'var(--series-2)', free: 'var(--surface-3)', ok: 'var(--chart-good)', err: 'var(--chart-bad)', none: 'var(--surface-3)' };
 
 /** A 64 px donut: the share of each part, an empty ring when there is nothing to share. */
 function donut(parts, label) {
@@ -1401,7 +1724,7 @@ function donut(parts, label) {
 function donutBody(parts, figure, word, label) {
   return h('div.cl-dwrap', donut(parts, label),
     h('div.cl-dleg', h('div.cl-dhead', h('b', figure), h('span.muted', word)),
-      ...parts.map((p) => h(`div.cl-dl${p.n === 0 && p.key !== 'active' && p.key !== 'ok' ? '.zero' : ''}`,
+      ...parts.map((p) => h(`div.cl-dl${p.n === 0 && p.key !== 'assigned' && p.key !== 'ok' ? '.zero' : ''}`,
         h('i.cl-dot', { style: { background: SEG_COLOR[p.key] } }), h('span.cl-dn', p.label), h('span.mono.cl-dc', num(p.n))))));
 }
 
@@ -1412,9 +1735,13 @@ function shardsCard(d) {
   const s = shardCard(d.health);
   if (!s) return card4('shards', '', cardHead('Shard allocation', { tone: 'grey', text: 'Unknown' }), h('div.cl-card-note', 'Cluster health has not been read.'));
   const n = (k) => (s.parts.find((p) => p.key === k) || { n: 0 }).n;
+  if (s.total === null) {
+    return card4('shards', '', cardHead('Shard allocation', s.pill),
+      h('div.cl-card-note', { title: s.noTotal }, `${num(n('unassigned'))} unassigned, ${num(n('moving'))} moving; assigned and the total not known.`));
+  }
   return card4('shards', '', cardHead('Shard allocation', s.pill),
-    donutBody(s.parts, s.figure === null ? '–' : s.figure, 'active',
-      `${num(n('active'))} active, ${num(n('init'))} initializing, ${num(n('unas'))} unassigned of ${num(s.total)} shards`));
+    donutBody(s.parts, s.figure === null ? '–' : s.figure, 'assigned',
+      `${num(n('assigned'))} assigned, ${num(n('moving'))} moving, ${num(n('unassigned'))} unassigned of ${num(s.total)} shards`));
 }
 
 /**
@@ -1480,59 +1807,63 @@ export function backupsCard(r) {
     h('div.cl-card-note', v.kind === 'unread' ? 'Its policies could not be read (needs manage_slm or read_slm).' : v.why || 'Nothing is snapshotted until SLM is started again.'));
 }
 
-const rateText = (rt) => `${rt.qps >= 100 ? Math.round(rt.qps) : rt.qps.toFixed(1)} q/s · ${rt.dps >= 1000 ? `${(rt.dps / 1000).toFixed(1)}k` : rt.dps >= 100 ? Math.round(rt.dps) : rt.dps.toFixed(1)} docs/s`;
-
-function activityCard(c, L, shown) {
-  const t = shown.has('tasks') ? L && L.tasks : null, rt = shown.has('rate') ? L && L.rate : null;
-  let pill;
-  if (shown.has('tasks') && t) pill = t.slow ? { tone: 'yellow', text: `${t.slow} slow` } : { tone: 'green', text: 'Normal' };
-  else if (shown.has('tasks') && L && L.tasksError) pill = { tone: 'grey', text: 'Not readable' };
-  else pill = { tone: 'grey', text: 'Loading…' };
-  const main = [];
-  if (shown.has('tasks')) {
-    main.push(t ? h('span.cl-big', `${t.running} task${t.running === 1 ? '' : 's'}`)
-      : L && L.tasksError ? h('span.cl-big.muted', { title: L.tasksError }, '–') : h('span.cl-big.muted', '…'));
-    if (t && t.slow) main.push(h('span.cl-warnink', `${t.slow} over 60 s`));
+/**
+ * Cluster disk (board 3B): every node's data path summed (core/nodes-shards.js diskUse, the ring on
+ * Nodes & shards too) — index data, other, free — and, named apart, the fullest node, read against
+ * the cluster's own watermarks (the pill). Two different figures, each with its name.
+ */
+function diskCard(d) {
+  const u = diskUse(d.disk && d.disk.nodes);
+  const known = !!u.total && u.used !== null;
+  let fullest = null;
+  for (const x of (d.disk && d.disk.nodes) || []) {
+    const p = x && x['disk.percent'] !== '' && x['disk.percent'] != null ? Number(x['disk.percent']) : NaN;
+    if (Number.isFinite(p) && (!fullest || p > fullest.percent)) fullest = { name: x.node, percent: p };
   }
+  const lvl = fullest ? diskAgainstWatermarks({ percent: fullest.percent }, d.clusterSettings) : null;
+  const pill = !fullest ? { tone: 'grey', text: 'Unknown' }
+    : { tone: lvl.level === 'high' ? 'red' : lvl.level === 'low' ? 'yellow' : lvl.level === 'ok' ? 'green' : 'grey',
+      text: `fullest node ${Math.round(fullest.percent)} %`,
+      title: `${fullest.name}: ${pct(fullest.percent, 1, ' ')} in use — ${lvl.level === 'unknown' ? 'the cluster’s watermarks are not read' : `${lvl.label} watermark`}` };
+  if (!known) return card4('disk', '', cardHead('Cluster disk', pill), h('div.cl-card-note', 'Disk use not reported (_cat/allocation).'));
+  const parts = [
+    { key: 'idx', label: 'Index data', n: u.indices === null ? 0 : u.indices, v: u.indices },
+    { key: 'other', label: 'Other', n: u.notIndices === null ? 0 : u.notIndices, v: u.notIndices },
+    { key: 'free', label: 'Free', n: u.free === null ? 0 : u.free, v: u.free },
+  ];
+  const share = Math.round((u.used / u.total) * 100);
+  return card4('disk', '', cardHead('Cluster disk', pill),
+    h('div.cl-dwrap', donut(u.notIndices === null ? [] : parts, `Cluster disk: ${parts.map((p) => `${p.label} ${p.v === null ? 'not known' : bytes(p.v)}`).join(', ')}`),
+      h('div.cl-dleg', h('div.cl-dhead', h('b', `${share} %`), h('span.muted', 'in use')),
+        ...parts.slice(0, 2).map((p) => h('div.cl-dl', h('i.cl-dot', { style: { background: SEG_COLOR[p.key] } }), h('span.cl-dn', p.label),
+          h('span.mono.cl-dc', p.v === null ? '–' : bytes(p.v)))))));
+}
+
+/**
+ * Query pressure (board 3B): the time a search took and the rates between the last two readings —
+ * core/node-rates.js, the one definition Nodes & shards reads — and the slow tasks from the task
+ * count. The pill is node-rates.js pressureState. Before two readings it says it is measuring.
+ */
+function pressureCard(c, L, shown) {
+  const r = nodeRates(c.id);
+  const ps = pressureState(r);
+  const pill = ps.state === 'unknown' ? { tone: 'grey', text: r.measured || r.why ? 'Not measured' : 'Measuring…' }
+    : ps.state === 'pressure' ? { tone: 'red', text: 'Under pressure', title: ps.why.join(' · ') } : { tone: 'green', text: 'No pressure' };
+  const big = r.measured && r.searchLatencyMs !== null && r.searchLatencyMs !== undefined ? `${num(Math.round(r.searchLatencyMs))} ms` : '–';
+  const bits = [];
   if (shown.has('rate')) {
-    main.push(rt ? h('span.muted.cl-when', { title: 'Shard-level: query_total counts once per shard' }, rateText(rt))
-      : L && L.rateError ? h('span.muted.cl-when', { title: L.rateError }, 'rate not readable')
-      : h('span.muted.cl-when', { title: 'Two readings of _nodes/stats, ten seconds apart, make a rate' }, 'measuring…'));
+    bits.push(r.measured ? `${rateFig(r.searchPerSec)} q/s · ${rateFig(r.indexPerSec)} docs/s`
+      : L && L.rateError ? 'rate not readable' : r.why ? `not measured: ${r.why}` : 'measuring');
+  }
+  if (shown.has('tasks')) {
+    bits.push(L && L.tasks ? `${num(L.tasks.slow)} slow task${L.tasks.slow === 1 ? '' : 's'}` : L && L.tasksError ? 'tasks not readable' : 'tasks: reading…');
   }
   const link = pageLink('GET _tasks', 'console', { method: 'GET', path: '/_tasks?detailed=true&group_by=parents' }, c, { title: 'REST console with the request typed in, not sent' });
-  return card4('activity', '', cardHead('Activity', pill), h('div.cl-big-row', ...main), link ? h('div.cl-card-links', link) : null);
+  return card4('pressure', '', cardHead('Query pressure', pill),
+    h('div.cl-big-row', h('span.cl-big', big), h('span.muted.cl-when', 'per search')),
+    h('div.cl-card-note', { title: [L && L.rateError, L && L.tasksError].filter(Boolean).join(' · ') || (r.measured ? `between the last two readings, ${Math.round(r.sinceMs / 1000)} s apart` : null) }, bits.join(' · ')),
+    link ? h('div.cl-card-links', link) : null);
 }
-
-function detail(r) {
-  const { c, d } = r;
-  const root = h('div.cl-detail');
-  const shown = new Set(detailShown(prefs, 'tiles').map((x) => x.id));
-  const sections = new Set(detailShown(prefs, 'sections').map((x) => x.id));
-  const L = shown.has('tasks') || shown.has('rate') ? ensureLive(c) : null;
-
-  const boxes = [];
-  if (shown.has('health')) boxes.push(healthBox(r));
-  if (shown.has('url')) boxes.push(endpointBox(c, d));
-  if (shown.has('jump')) {
-    boxes.push(box('jump', 'Jump host', c.via ? h('span.mono', { title: jumpTitle(c) }, c.via)
-      : h('span.muted', { title: 'Reached directly, no SSH tunnel' }, 'None (direct)')));
-  }
-  if (shown.has('bucket')) boxes.push(bucketBox(c));
-  // One thin row of boxes, label beside value; no Report button at its end any more (owner, 2026-11-07).
-  if (boxes.length) root.append(h('div.cl-strip', ...boxes));
-
-  const cards = [];
-  if (shown.has('shards')) cards.push(shardsCard(d));
-  if (shown.has('ilm')) cards.push(ilmCardOf(r));
-  if (shown.has('slm')) cards.push(backupsCard(r));
-  if (shown.has('tasks') || shown.has('rate')) cards.push(activityCard(c, L, shown));
-  if (cards.length) root.append(h('div.cl-cards', ...cards));
-
-  if (sections.has('repo')) root.append(repoSection(c, d));
-  if (sections.has('nodes')) root.append(nodesSection(c, d));
-  return root;
-}
-
 
 /** Last snapshot status as a pill: Success, Partial, Failed, In progress. */
 function statusPill(s) {
@@ -1588,7 +1919,7 @@ function repoSection(c, d) {
         : span.unknown ? h('span.muted', { title: 'This repository was read with _cat, which does not name the indices. The Snapshots page reads them in full.' }, 'unknown')
         : h('span.muted', { title: snaps.length ? 'No index that can be restored from these snapshots carries a date in its name' : 'No snapshots' }, '–')),
       last: () => h('td', unlisted ? unlisted() : newest
-        ? [statusPill(newest), ' ', h('span.muted', { title: `Snapshot ${newest.id} started ${dt(newest.start)}` }, `${clock(newest.start)} · ${ago(newest.start)}`)]
+        ? [statusPill(newest), ' ', h('span.muted.cl-ago', { title: `Snapshot ${newest.id} started ${dt(newest.start)}` }, `${clock(newest.start)} · ${ago(newest.start)}`)]
         : h('span.muted', 'none')),
       // Unknown is not a figure: the core's size of the kept snapshots (core/volume.js repoSizeOf,
       // the Snapshots page's Size column says the same), else "at least" with why, else not measured.
@@ -1617,56 +1948,36 @@ function repoSection(c, d) {
 }
 
 
-/**
- * Where a node's CPU, heap and disk turn amber ('low') and red ('high'). One definition: the node
- * table here and the Clusters row colour the same reading the same way.
- */
-export const NODE_LOAD_LEVELS = { cpu: { warn: 80, crit: 90 }, heap: { warn: 75, crit: 90 }, disk: { warn: 85, crit: 90 } };
-export function nodeLoadLevel(p, which) {
-  const t = NODE_LOAD_LEVELS[which] || NODE_LOAD_LEVELS.cpu;
-  return p >= t.crit ? 'high' : p >= t.warn ? 'low' : 'ok';
-}
-
-/**
- * A node's heap: 'over' (orange, the High alert's colour) past the heap rule's line
- * (alert-rules.js heapOverHigh, 85 %), else amber or fine as NODE_LOAD_LEVELS says — so a cell
- * never shows amber for a node the Alerts page calls High. The node table and Play read it.
- */
-export function heapLevel(p) {
-  return heapOverHigh(p) ? 'over' : nodeLoadLevel(p, 'heap') === 'ok' ? 'ok' : 'low';
-}
-/** The heap column's tooltip: the line it is coloured by. */
-export const HEAP_TITLE = `JVM heap used. Amber from ${NODE_LOAD_LEVELS.heap.warn} %; orange over ${HEAP_HIGH_PERCENT} %, where a High alert is raised (after ${HEAP_RAISE_READINGS} readings in a row; it clears below ${HEAP_CLEAR_PERCENT} %).`;
-
 /** The chip a node role takes: Elasticsearch's own name, coloured by what it does. */
 const roleChip = (role) => h(`span.cl-role.${roleKind(role)}`, role);
 
+/** The node rows the panel shows: the busiest; "All N nodes" is Nodes & shards. */
+export const HOVER_NODES = 5;
+
+/**
+ * The panel's nodes (board 3B): the five busiest (CPU, then heap — the order Nodes & shards uses,
+ * core/cluster-overview.js busiestFirst), with Node, IP, Roles, Heap, Load, Disk, Used, Free, Total,
+ * Shards and Version — no RAM, CPU or uptime (the owner). Heap and disk are coloured by the ONE
+ * definition (core/nodes-shards.js USAGE_THRESHOLDS through common.js usageBar); a cell over its red
+ * line carries Elastic's troubleshooting page. Rows of nodes that hold data are tinted.
+ */
 function nodesSection(c, d) {
-  const nodes = d.nodes || [];
-  if (!nodes.length) return h('div.cl-sec', { 'data-section': 'nodes' }, secHead('Nodes', null), empty('No node list yet'));
+  const all = d.nodes || [];
+  if (!all.length) return h('div.cl-sec', { 'data-section': 'nodes' }, secHead('Nodes', null), empty('No node list yet'));
+  const nodes = busiestFirst(all).slice(0, HOVER_NODES);
   const cols = detailShown(prefs, 'nodes');
   const shardsOf = new Map(((d.disk && d.disk.nodes) || []).map((x) => [x.node, Number(x.shards)]));
-  // A node's disk level is the cluster's own watermarks, as the Disk usage cell reads them (none while they are unread).
-  const diskLvl = (p) => diskAgainstWatermarks({ percent: isFinite(p) ? p : null }, d.clusterSettings).level;
-  const bar = (p, cls) => h('div.cl-mini', { role: 'img', 'aria-label': `${Math.round(p)} percent` },
-    h(`i.${cls}`, { style: { width: `${Math.max(1.5, Math.min(100, p))}%` } }));
-  // A reading over its line (red CPU / disk, heap past the High alert) carries the troubleshooting page, in its cell.
-  const pctCell = (p, sub, which, doc) => {
-    if (!isFinite(p)) return h('span.muted', '–');
-    const cls = which === 'heap' ? heapLevel(p) : which === 'disk' ? diskLvl(p) : nodeLoadLevel(p, which);
-    const over = which === 'heap' ? cls === 'over' || cls === 'high' : cls === 'high';
-    return h('span.cl-pc', h('span.cl-pcn' + (over ? '.bad' : cls === 'low' || cls === 'over' ? '.warn' : ''), `${Math.round(p)} %`),
-      bar(p, cls === 'unknown' ? 'unk' : cls), sub ? h('span.muted.cl-sub', sub) : null, over ? docLink(doc.href, doc.text) : null);
-  };
-  const lists = nodes.map((n) => nodeRoles(n['node.role']));
-  const over = (n) => nodeLoadLevel(Number(n.cpu), 'cpu') === 'high' || ['over', 'high'].includes(heapLevel(Number(n['heap.percent'])))
-    || diskLvl(Number(n['disk.used_percent'])) === 'high';
-  const trs = nodes.map((n, i) => {
-    const roles = lists[i];
+  const fig = (v) => (v === '' || v === null || v === undefined ? NaN : Number(v));
+  const lists = all.map((n) => nodeRoles(n['node.role']));
+  const trs = nodes.map((n) => {
+    const roles = nodeRoles(n['node.role']);
     const isMaster = String(n.master || '').trim() === '*';
     const data = isDataNode(roles);
+    const heap = fig(n['heap.percent']), disk = fig(n['disk.used_percent']);
+    const used = fig(n['disk.used']), total = fig(n['disk.total']);
     const free = nodeFreeBytes(n);
-    const lvl = diskLvl(Number(n['disk.used_percent']));
+    const over = usageLevel(heap, 'heap') === 'crit' || usageLevel(disk, 'disk') === 'crit';
+    const size = (v) => (Number.isFinite(v) ? bytes(v) : h('span.muted', { title: 'This node did not report its disk' }, '–'));
     const cell = {
       name: () => h('td.cl-nm', h('span.mono', n.name), isMaster ? h('span.cl-star', { title: 'Elected master', 'aria-label': 'elected master' }, ' ★') : null),
       version: () => h('td.mono', n.version || '–'),
@@ -1678,23 +1989,25 @@ function nodesSection(c, d) {
           : k.kind ? h(`span.cl-role.${k.kind}`, { title: k.title }, k.label) : roleChip(k.label))),
         rc.more.length ? h('span.cl-role.other', { title: rc.more.join(', ') }, `+${rc.more.length}`) : null));
       },
-      jdk: () => h('td.mono', n.jdk || '–'),
-      cpu: () => h('td', pctCell(Number(n.cpu), '', 'cpu', { href: DOCS.cpu, text: 'High CPU' })),
-      heap: () => h('td', pctCell(Number(n['heap.percent']), n['heap.current'] && n['heap.max'] ? `${bytes(Number(n['heap.current']))} of ${bytes(Number(n['heap.max']))}` : '', 'heap', { href: DOCS.heap, text: 'Why high?' })),
-      disk: () => h('td', pctCell(Number(n['disk.used_percent']), n['disk.used'] && n['disk.total'] ? `${bytes(Number(n['disk.used']))} of ${bytes(Number(n['disk.total']))}` : '', 'disk', { href: DOCS.watermark, text: 'Watermark' })),
-      // disk.total − disk.used (else disk.avail), coloured with the disk level; not reported is a dash, never 0 B.
-      free: () => h('td.num.mono' + (lvl === 'high' ? '.bad' : lvl === 'low' ? '.warn' : ''),
-        free === null ? h('span.muted', { title: 'This node did not report its disk' }, '–')
-          : h('span', { title: n['disk.used'] && n['disk.total'] ? `${bytes(Number(n['disk.used']))} of ${bytes(Number(n['disk.total']))} used` : null }, bytes(free))),
+      heap: () => h('td', h('span.cl-pc', usageBar(heap, 'heap', Number.isFinite(fig(n['heap.current'])) && Number.isFinite(fig(n['heap.max']))
+        ? `heap ${heap}% — ${bytes(fig(n['heap.current']))} of ${bytes(fig(n['heap.max']))}` : `heap ${n['heap.percent']}%`),
+        usageLevel(heap, 'heap') === 'crit' ? docLink(DOCS.heap, 'Why high?') : null)),
       load: () => h('td.num.mono', n.load_1m ?? '–'),
+      disk: () => h('td', h('span.cl-pc', usageBar(disk, 'disk', Number.isFinite(used) && Number.isFinite(total) ? `disk ${bytes(used)} of ${bytes(total)} used on this node` : `disk ${n['disk.used_percent']}%`),
+        usageLevel(disk, 'disk') === 'crit' ? docLink(DOCS.watermark, 'Watermark') : null)),
+      used: () => h('td.num.mono', size(used)),
+      // total − used (else disk.avail); not reported is a dash, never 0 B.
+      free: () => h('td.num.mono', free === null ? h('span.muted', { title: 'This node did not report its disk' }, '–') : bytes(free)),
+      total: () => h('td.num.mono', size(total)),
       shards: () => h('td.num', shardsOf.has(n.name) ? num(shardsOf.get(n.name)) : h('span.muted', { title: 'Not in _cat/allocation: no shards here' }, '–')),
-      uptime: () => h('td.num.mono', n.uptime || '–'),
     };
-    return h(`tr${data ? '.cl-data' : ''}${data && over(n) ? '.over' : ''}`, ...cols.map((col) => cell[col.id]()));
+    return h(`tr${data ? '.cl-data' : ''}${over ? '.over' : ''}`, ...cols.filter((col) => cell[col.id]).map((col) => cell[col.id]()));
   });
-  const summary = nodesSummary(lists, nodes.some((n) => String(n.master || '').trim() === '*'));
+  const summary = nodesSummary(lists, all.some((n) => String(n.master || '').trim() === '*'));
+  const more = all.length > nodes.length ? `busiest ${nodes.length} of ${all.length}` : null;
   return h('div.cl-sec', { 'data-section': 'nodes' },
-    secHead('Nodes', summary,
-      h('span.cl-sec-links', pageLink('Nodes & shards', 'shards', null, c))),
-    table(cols.map((col) => ({ label: col.label, num: col.num, title: col.id === 'heap' ? HEAP_TITLE : null })), trs));
+    secHead('Nodes', [summary, more].filter(Boolean).join(' · '),
+      h('span.cl-sec-links', pageLink(`All ${num(all.length)} node${all.length === 1 ? '' : 's'}`, 'shards', null, c, { focus: { section: 'nodes' } }))),
+    table(cols.filter((col) => cell0.has(col.id)).map((col) => ({ label: col.label, num: col.num, title: col.id === 'heap' ? HEAP_TITLE : null })), trs));
 }
+const cell0 = new Set(['name', 'version', 'ip', 'id', 'roles', 'heap', 'load', 'disk', 'used', 'free', 'total', 'shards']);

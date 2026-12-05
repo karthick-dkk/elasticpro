@@ -1,20 +1,17 @@
 /**
- * Clusters › Overview — one cluster on one screen (pages/cluster-overview.js draws it). What the
- * board is drawn from, as plain data: the route (`#/clusters/overview[/<cluster>]`), which node
- * is highest on each gauge, the shard figures, the order of the two tables, this cluster's open
- * alerts. Pure — no DOM, no state — so tools/unit/cluster-overview.test.mjs holds the rules and
- * the page, the shell and the tests read ONE definition of each.
+ * One cluster on one screen — the Nodes & shards board (pages/shards.js draws it; it was Clusters ›
+ * Overview until 0.3.106). What the board's cards are drawn from, as plain data: the node and index
+ * facts, the order of the tables, this cluster's open alerts, the rates, SLM, ILM and log delay
+ * lines. Pure — no DOM, no state — so tools/unit/cluster-overview.test.mjs holds the rules and
+ * the page and the tests read ONE definition of each.
  *
- * Unknown is not zero: a node that did not report a figure is left out of "highest", a cluster
- * whose node list was never read has no highest node at all (null, and the card says so), and a
- * figure `_cat` left blank is NaN, never 0.
+ * Unknown is not zero: a figure `_cat` left blank is NaN, never 0, and a list never read is null.
  *
  * Thresholds are core/nodes-shards.js USAGE_THRESHOLDS (heap 75/85, disk and CPU 80/90) — the
  * same lines the Nodes & shards page colours its bars by.
  */
 
-import { parseHash } from '../reports/route.js';
-import { shardAllocation, nodeRoles } from './cluster-detail.js';
+import { nodeRoles } from './cluster-detail.js';
 import { isDataNode, slmCard, ilmCard } from './cluster-boxes.js';
 import { staleIndices } from './nodes-shards.js';
 import { byLevel, worstOf } from './alert-levels.js';
@@ -24,61 +21,10 @@ import { clusterKind } from './cluster-kind.js';
 import { durationMs } from './snapshot-list.js';
 import { bands, noDelayOf, partOf, countText, LD_NEVER_MEASURED, LD_SCHEDULE_OFF, LD_NO_SCHEDULER } from './logdelay-report.js';
 
-/* ------------------------------------ the route ------------------------------------ */
-
-/** The Clusters page's path in the address (`#/clusters`; `#/overview` still opens it — reports/route.js PAGE_ALIAS). */
-export const CLUSTERS_PATH = 'clusters';
-/** The Overview section's id: `#/clusters/overview`, and the tab's and the menu sub-item's data-section. */
-export const OVERVIEW = 'overview';
-export const LIST = 'list';
-
-/** 'overview' or 'list' from a hash of the Clusters page (`#/clusters/overview`, `#/overview/overview`, `#/clusters`, `#/overview`). */
-export function clustersSection(hash) {
-  const { page, rest } = parseHash(hash);
-  if (page !== 'overview') return LIST;
-  return rest.split('/')[0] === OVERVIEW ? OVERVIEW : LIST;
-}
-
-/** The cluster an Overview address names (`#/clusters/overview/<id>`), or null. */
-export function overviewClusterOf(hash) {
-  const { page, rest } = parseHash(hash);
-  if (page !== 'overview') return null;
-  const [section, id] = rest.split('/');
-  if (section !== OVERVIEW || !id) return null;
-  try { return decodeURIComponent(id); } catch (_) { return id; }
-}
-
-/** The Overview's address, for a cluster when one is named. */
-export const overviewHash = (clusterId) => `#/${CLUSTERS_PATH}/${OVERVIEW}${clusterId ? `/${encodeURIComponent(clusterId)}` : ''}`;
-/** The List's address. */
-export const listHash = () => `#/${CLUSTERS_PATH}`;
-
 /* ------------------------------------ figures ------------------------------------ */
 
 /** A _cat figure as a number: blank, missing or non-numeric is NaN (never 0). */
 export const fig = (v) => (v === '' || v === null || v === undefined ? NaN : Number(v));
-
-/**
- * The node with the highest `field` (a `_cat/nodes` percentage column: `cpu`, `heap.percent`,
- * `disk.used_percent`): { name, value, node }. Nodes that did not report the figure are left out;
- * null when none did, or when there is no node list.
- */
-export function highestNode(nodes, field) {
-  let best = null;
-  for (const n of Array.isArray(nodes) ? nodes : []) {
-    const v = fig(n && n[field]);
-    if (!Number.isFinite(v)) continue;
-    if (!best || v > best.value) best = { name: n.name || '', value: v, node: n };
-  }
-  return best;
-}
-
-/** A node's heap: { percent, current, max } in bytes; a figure not reported is null. */
-export function heapFigures(node) {
-  const n = node || {};
-  const p = fig(n['heap.percent']), cur = fig(n['heap.current']), max = fig(n['heap.max']);
-  return { percent: Number.isFinite(p) ? p : null, current: Number.isFinite(cur) ? cur : null, max: Number.isFinite(max) ? max : null };
-}
 
 /**
  * The nodes, busiest first: by CPU (highest first, nodes that did not report it last), then by
@@ -106,31 +52,6 @@ export function nodeCounts(nodes) {
     masterName: master ? master.name || null : null,
     uptime: master && master.uptime ? String(master.uptime) : null,
   };
-}
-
-/**
- * The Shards card from `_cluster/health` (cluster-detail.js shardAllocation is the one reading of
- * it): primaries, the total, and the split into assigned / moving (relocating + initializing) /
- * unassigned, with the assigned share in per cent. null when health was not read.
- */
-export function shardFigures(health) {
-  const a = shardAllocation(health);
-  if (!a) return null;
-  const primary = fig(health.active_primary_shards);
-  return {
-    primary: Number.isFinite(primary) ? primary : null,
-    total: a.total,
-    assigned: a.active,
-    moving: (a.relocating || 0) + (a.initializing || 0),
-    unassigned: a.unassigned,
-    pct: a.total > 0 ? (a.active / a.total) * 100 : null,
-  };
-}
-
-/** "68 of 69 shards placed"; '' when the figures are not known. */
-export function placedText(f) {
-  if (!f || f.total === null || f.total === undefined) return '';
-  return `${f.assigned} of ${f.total} shard${f.total === 1 ? '' : 's'} placed`;
 }
 
 /* ------------------------------------ indices ------------------------------------ */

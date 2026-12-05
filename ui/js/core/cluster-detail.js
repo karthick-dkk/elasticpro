@@ -11,6 +11,8 @@
  * - the minutes-since-refresh badge every Refresh button carries.
  */
 
+import { num } from '../lib/fmt.js';
+
 /**
  * `_cat/nodes` `node.role` is a string of letters, one per role. The letters are
  * Elasticsearch's own (cat nodes docs); `-` alone is a coordinating-only node.
@@ -58,16 +60,45 @@ export function roleKind(role) {
 }
 
 /**
- * The shard allocation gauge from `_cluster/health`. `pct` is Elasticsearch's own
- * `active_shards_percent_as_number`; unknown (no health yet) is null, never 0.
+ * The shard allocation from `_cluster/health` — THE split every shard card reads (Nodes & shards,
+ * the Clusters hover view, Play): assigned / moving / unassigned. `active_shards` already counts a
+ * relocating shard (it is active while it moves), so the whole is active + initializing +
+ * unassigned, and the parts are assigned = active − relocating, moving = relocating +
+ * initializing, unassigned. `pct` is Elasticsearch's own `active_shards_percent_as_number`;
+ * `assignedPct` is assigned of the whole. Unknown (no health yet, or no shard figure in it) is
+ * null, never 0. A health with no `active_shards` — one built from Zabbix items, which carry none —
+ * still says unassigned and moving; `active`, `assigned`, `total` and `assignedPct` are then null
+ * and `noTotal` says why (never derived from the percentage: that would be a guess).
  */
 export function shardAllocation(health) {
-  if (!health || !isFinite(Number(health.active_shards))) return null;
-  const n = (k) => Number(health[k]) || 0;
-  const active = n('active_shards'), relocating = n('relocating_shards'), initializing = n('initializing_shards'), unassigned = n('unassigned_shards');
-  const pct = isFinite(Number(health.active_shards_percent_as_number)) ? Number(health.active_shards_percent_as_number) : null;
-  return { active, relocating, initializing, unassigned, total: active + relocating + initializing + unassigned, pct,
+  if (!health) return null;
+  const has = (k) => health[k] !== null && health[k] !== undefined && health[k] !== '' && isFinite(Number(health[k]));
+  if (!['active_shards', 'unassigned_shards', 'initializing_shards', 'relocating_shards'].some(has)) return null;
+  const n = (k) => (has(k) ? Number(health[k]) : 0);
+  const active = has('active_shards') ? Number(health.active_shards) : null;
+  const relocating = active === null ? n('relocating_shards') : Math.min(n('relocating_shards'), active);
+  const initializing = n('initializing_shards'), unassigned = n('unassigned_shards');
+  const pct = has('active_shards_percent_as_number') ? Number(health.active_shards_percent_as_number) : null;
+  const total = active === null ? null : active + initializing + unassigned;
+  const assigned = active === null ? null : active - relocating;
+  return { active, relocating, initializing, unassigned, total, pct,
+    assigned, moving: relocating + initializing, assignedPct: total > 0 ? (assigned / total) * 100 : null,
+    noTotal: active === null ? 'the cluster health read has no active_shards count (a health taken from Zabbix carries none), so assigned and the total are not known' : null,
     level: unassigned > 0 && String(health.status) === 'red' ? 'bad' : (pct !== null && pct < 100) ? 'warn' : 'ok' };
+}
+
+/**
+ * Where the shards stand, in the words every card uses (Nodes & shards' line, the hover card's pill):
+ * "3 unassigned", "all assigned", "all assigned · 2 moving", "no shards"; with no whole known (a health
+ * without active_shards) never "all assigned": "none unassigned" (· N moving). Health not read: "not read yet".
+ */
+export function shardSummary(a) {
+  if (!a) return 'not read yet';
+  if (a.unassigned) return `${num(a.unassigned)} unassigned`;
+  const moving = a.moving ? ` · ${num(a.moving)} moving` : '';
+  if (a.total === null) return `none unassigned${moving}`;
+  if (!a.total) return 'no shards';
+  return `all assigned${moving}`;
 }
 
 /**

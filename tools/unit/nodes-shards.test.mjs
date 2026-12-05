@@ -9,7 +9,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(import.meta.dirname, '../..');
-const { shardSplit, isHiddenIndex, wantsHidden, visibleShards, USAGE_THRESHOLDS, usageLevel, loadPercent, coresByNode,
+const { isHiddenIndex, wantsHidden, visibleShards, USAGE_THRESHOLDS, usageLevel, loadPercent, coresByNode,
   diskUse, danglingAnswer, danglingProblem } =
   await import(pathToFileURL(path.join(ROOT, 'ui/js/core/nodes-shards.js')).href);
 
@@ -22,17 +22,6 @@ const rows = [
   { index: '.kibana_1', state: 'STARTED' },
   { index: '.security-7', state: 'STARTED' },
 ];
-
-test('shardSplit counts the three parts and the total, whatever the case of the state', () => {
-  assert.deepEqual(shardSplit(rows), { started: 4, moving: 2, unassigned: 1, total: 7 });
-  assert.deepEqual(shardSplit([]), { started: 0, moving: 0, unassigned: 0, total: 0 });
-  assert.deepEqual(shardSplit(null), { started: 0, moving: 0, unassigned: 0, total: 0 });
-});
-
-test('a state outside the three is in the total and in no part', () => {
-  const s = shardSplit([{ state: 'STARTED' }, { state: 'CLOSED' }]);
-  assert.deepEqual(s, { started: 1, moving: 0, unassigned: 0, total: 2 });
-});
 
 test('hidden indices are the ones whose name starts with "."', () => {
   assert.equal(isHiddenIndex('.kibana_1'), true);
@@ -62,12 +51,13 @@ test('visibleShards keeps hidden indices out by default and counts them', () => 
   assert.equal(asked.hidden, 0);
 });
 
-test('usage levels: heap turns at 75/85, everything else at the disk watermark shape 80/90', () => {
+test('usage levels: heap amber from 75, red above 85 (the High alert\'s line); everything else at the disk watermark shape 80/90', () => {
   assert.deepEqual(USAGE_THRESHOLDS.heap, { warn: 75, crit: 85 });
   assert.deepEqual(USAGE_THRESHOLDS.disk, { warn: 80, crit: 90 });
   assert.equal(usageLevel(74.9, 'heap'), 'ok');
   assert.equal(usageLevel(75, 'heap'), 'warn');
-  assert.equal(usageLevel(85, 'heap'), 'crit');
+  assert.equal(usageLevel(85, 'heap'), 'warn');
+  assert.equal(usageLevel(85.1, 'heap'), 'crit');
   assert.equal(usageLevel(79, 'disk'), 'ok');
   assert.equal(usageLevel(80, 'disk'), 'warn');
   assert.equal(usageLevel(90, 'disk'), 'crit');

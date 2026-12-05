@@ -19,6 +19,7 @@ import { DEFAULTS, authHeaderFor, loadZabbixClusters, mergeZabbixClusters, zabbi
 import { isOff } from './collection.js';
 import { loadClusterMeta, slmExempt } from './cluster-kind.js';
 import { ZABBIX_ITEMS, fromZabbix } from './zabbix-metrics.js';
+import { shardAllocation } from './cluster-detail.js';
 import { bridge, subscribe } from './transport.js';
 import { automationAlerts } from './automation.js';
 import { loadAlertSettings, applySettings, effectiveDefaults, isEnabled, HEAP_HIGH_PERCENT } from './alert-rules.js';
@@ -2108,8 +2109,11 @@ function clusterAlerts(c, d, add, { now = Date.now(), live = true } = {}) {
         detail: `0 delayed of ${ds.summary.devices}${part}${asOf}.${wt ? ` Worst log type: ${wt.logType} on ${wt.device}, ${Math.round(wt.delayMinutes)} min behind.` : worst}` });
     }
   }
-  if (d.health && d.health.status === 'red') add({ key: `${c.id}:health`, level: 'critical', cluster: c, title: `${c.name} health is RED`, detail: `${d.health.unassigned_shards} unassigned shards` });
-  else if (d.health && d.health.status === 'yellow') add({ key: `${c.id}:health`, level: 'warning', cluster: c, title: `${c.name} health is YELLOW`, detail: `${d.health.unassigned_shards} unassigned shards` });
+  // The unassigned count is the one shard split's (cluster-detail.js shardAllocation); not reported is said.
+  const alloc = shardAllocation(d.health);
+  const unassignedText = alloc ? `${alloc.unassigned} unassigned shards` : 'unassigned shards not reported';
+  if (d.health && d.health.status === 'red') add({ key: `${c.id}:health`, level: 'critical', cluster: c, title: `${c.name} health is RED`, detail: unassignedText });
+  else if (d.health && d.health.status === 'yellow') add({ key: `${c.id}:health`, level: 'warning', cluster: c, title: `${c.name} health is YELLOW`, detail: unassignedText });
   const bal = diskBalance(d, d.clusterSettings);
   // The fullest data node decides (Elasticsearch acts on a node, not on the average); the
   // cluster's own figure only when it lists no node.

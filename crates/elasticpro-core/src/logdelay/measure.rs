@@ -30,6 +30,10 @@ pub struct Fields {
     /// The log type field as this run aggregates it (`log_type_field`); `None`: off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_type: Option<String>,
+    /// The Reports tab's columns (`late::REPORT_FIELDS`, 0.3.106), read from the same newest
+    /// document as the extras and kept with them; not columns of the boards.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub report_fields: Vec<String>,
 }
 
 /// How a cluster's mapping has the log type field (docs/LOGDELAY.md "Log types").
@@ -138,6 +142,7 @@ fn source_fields(f: &Fields) -> Vec<String> {
     let mut source: Vec<String> = vec![f.arrival.clone()];
     source.extend(f.event_time.iter().cloned());
     source.extend(f.extras.iter().map(|e| e.trim_end_matches(".keyword").to_string()));
+    source.extend(f.report_fields.iter().cloned());
     source.extend(f.log_type.as_ref().map(|_| LOG_TYPE_FIELD.to_string()));
     let mut seen = std::collections::HashSet::new();
     source.retain(|s| seen.insert(s.clone()));
@@ -266,8 +271,11 @@ pub fn readings(res: &Value, f: &Fields) -> Vec<Reading> {
         let t = type_reading(b, f);
         let mut extras = BTreeMap::new();
         if let Some(s) = src {
-            for e in &f.extras {
+            for e in f.extras.iter().chain(f.report_fields.iter()) {
                 let name = e.trim_end_matches(".keyword");
+                if extras.contains_key(name) {
+                    continue;
+                }
                 if let Some(v) = dotted(s, name).and_then(scalar) {
                     extras.insert(name.to_string(), v);
                 }
@@ -349,6 +357,7 @@ mod tests {
             pattern: "logstash-*".into(), device: "src_hostname.keyword".into(), arrival: "@timestamp".into(),
             event_time: vec!["event_created".into(), "ingested_time".into()],
             extras: vec!["tag1".into(), "fwd_tag.keyword".into(), "parser_tag".into(), "Zone".into()],
+            report_fields: vec![],
             log_type: None,
         }
     }

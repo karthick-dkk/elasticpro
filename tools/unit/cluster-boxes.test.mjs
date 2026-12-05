@@ -116,17 +116,18 @@ test('donut segments sum to the whole ring; an empty total is an empty ring', ()
   assert.deepEqual(B.donutSegments([]), []);
 });
 
-test('shard allocation card: the pill follows unassigned, initializing, relocating', () => {
+test('shard allocation card: Assigned / Moving / Unassigned, the one wording; the pill follows unassigned, then moving', () => {
   const h = (o) => ({ status: 'green', active_shards: 100, relocating_shards: 0, initializing_shards: 0, unassigned_shards: 0, active_shards_percent_as_number: 100, ...o });
   assert.equal(B.shardCard(null), null, 'health not read is unknown, not Healthy');
-  assert.deepEqual(B.shardCard(h({})).pill, { tone: 'green', text: 'Healthy' });
+  assert.deepEqual(B.shardCard(h({})).pill, { tone: 'green', text: 'All assigned' });
   assert.equal(B.shardCard(h({})).figure, '100.0%');
   assert.deepEqual(B.shardCard(h({ status: 'yellow', unassigned_shards: 2 })).pill, { tone: 'yellow', text: '2 unassigned' });
   assert.deepEqual(B.shardCard(h({ status: 'red', unassigned_shards: 2 })).pill, { tone: 'red', text: '2 unassigned' });
-  assert.deepEqual(B.shardCard(h({ initializing_shards: 4 })).pill, { tone: 'yellow', text: '4 initializing' });
-  assert.deepEqual(B.shardCard(h({})).parts.map((p) => p.key), ['active', 'init', 'unas']);
-  assert.deepEqual(B.shardCard(h({ relocating_shards: 1 })).parts.map((p) => p.key), ['active', 'reloc', 'init', 'unas'], 'relocating is listed only when something moves');
-  assert.equal(B.shardCard(h({ active_shards_percent_as_number: undefined })).figure, null);
+  assert.deepEqual(B.shardCard(h({ initializing_shards: 4 })).pill, { tone: 'blue', text: '4 moving' });
+  assert.deepEqual(B.shardCard(h({ relocating_shards: 1, initializing_shards: 1 })).pill, { tone: 'blue', text: '2 moving' }, 'moving is relocating + initializing');
+  assert.deepEqual(B.shardCard(h({})).parts.map((p) => [p.key, p.label]), [['assigned', 'Assigned'], ['moving', 'Moving'], ['unassigned', 'Unassigned']]);
+  assert.deepEqual(B.shardCard(h({ relocating_shards: 1 })).parts.map((p) => p.n), [99, 1, 0], 'a relocating shard is moving, not assigned twice');
+  assert.equal(B.shardCard(h({ active_shards_percent_as_number: undefined })).figure, '100.0%', 'the share is of the counts, which are known');
 });
 
 const ilmData = (of, errors = {}, mode = 'RUNNING') => ({ ilm: { operation_mode: mode }, ilmOfIndex: of, ilmErrors: errors });
