@@ -1459,7 +1459,8 @@ async fn a_day_is_final_only_when_its_read_reaches_every_index() {
         let gone = [format!("logstash-red-{}", dot(d2)), format!("logstash-b-{}", dot(d1)), format!("logstash-b-{}", dot(t))];
         l.retain(|i| !gone.contains(&i.0));
     }
-    assert_eq!(c.volume_tick_at(local(t, "06:00")).await, vec!["prod".to_string()]);
+    // The volume window opens at 03:00 (docs/JOBS.md "Windows"); `collectAt` 06:00 decides nothing.
+    assert_eq!(c.volume_tick_at(local(t, "03:00")).await, vec!["prod".to_string()]);
     let daily = settle(&c, "prod").await;
     assert_eq!(daily["status"]["lastError"], Value::Null, "{}", daily["status"]);
     let r3 = row(&daily, d3);
@@ -1558,7 +1559,8 @@ async fn run_now(c: &Arc<Core>, n: i64) -> Value {
         let r = c.handle(json!({ "type": "VOLUME_RUN" })).await;
         assert_eq!(r["ok"], json!(true), "{r}");
     } else {
-        assert_eq!(c.volume_tick_at(local(today() + Duration::days(n - 1), "06:00")).await, vec!["prod".to_string()], "run {n} due");
+        // The daily timer runs in the volume window, from 03:00 (docs/JOBS.md "Windows").
+        assert_eq!(c.volume_tick_at(local(today() + Duration::days(n - 1), "03:00")).await, vec!["prod".to_string()], "run {n} due");
     }
     settle(c, "prod").await
 }

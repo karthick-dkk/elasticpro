@@ -479,6 +479,9 @@ async fn an_unreachable_cluster_is_not_measured() {
     c.start_fleet_poller();
     let d = c.handle(json!({ "type": "CLUSTER_DATASET", "clusterId": "down", "dataset": "health", "wait": true })).await;
     assert_eq!(d["reach"]["state"], json!("unreachable"), "{d}");
+    // Held down only once confirmed (docs/JOBS.md "Unreachable clusters", the owner's rule of
+    // 2026-12-04: two failures in a row, the last within ten minutes); the poller's first is one.
+    c.reach_set_for_tests("down", Some(elasticpro_core::fleet::now_ms()));
     assert_eq!(c.handle(json!({ "type": "REPO_SIZE_RUN", "clusterId": "down" })).await["kind"], json!("unreachable"));
     let j = c.handle(json!({ "type": "JOB_RUN", "jobId": "repo.size", "clusterIds": ["down"] })).await;
     assert!(j["started"].as_array().is_some_and(|a| a.is_empty()), "{j}");
