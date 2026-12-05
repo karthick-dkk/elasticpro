@@ -10572,64 +10572,67 @@ for (const id of ['snapshots', 'indices', 'shards', 'jobs', 'console']) {
   ok(!doc.querySelector('#view button.cl-ov') && !doc.querySelector('#view tr.cl-detail-row'), 'clusters: "Overview →" or the in-row expanded view is still drawn');
   // Nothing open to start with.
   if (panel()) { doc.body.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await settleFor(100); }
-  const [a, b] = rowsUp();
-  const cellA = a.querySelector('td:nth-child(4)'), cellB = b.querySelector('td:nth-child(4)');
+  // A row is drawn again when what it shows changes (a live reading landing, a minute passing), so
+  // each use looks its row up again rather than holding a node that may have been replaced.
+  const [idA, idB] = rowsUp().map((tr) => tr.dataset.cluster);
+  const rowOf = (id) => list().find((tr) => tr.dataset.cluster === id);
+  const cellOf = (id) => rowOf(id).querySelector('td:nth-child(4)');
   // The dwell: crossing a row opens nothing and reads nothing; resting on it opens it, unpinned.
   {
     const n = sent.length;
-    over(cellA); await settleFor(200);
+    over(cellOf(idA)); await settleFor(200);
     ok(!panel(), 'hover: the view opened before the pointer rested half a second');
-    out(cellA); await settleFor(450);
+    out(cellOf(idA)); await settleFor(450);
     ok(!panel(), 'hover: a row the pointer only crossed opened later');
     ok(!sent.slice(n).some((m) => m.type === 'ES' && /^\/_(tasks|nodes\/stats)/.test(m.path || '')), 'hover: crossing a row read its tasks or node stats');
-    over(cellA); await settleFor(650);
+    over(cellOf(idA)); await settleFor(650);
     ok(!!panel() && !panel().classList.contains('pinned') && panel().parentElement === doc.body, 'hover: resting on a row did not open its view (unpinned, on the page)');
-    ok(a.classList.contains('open') && a.querySelector('button.cl-chev').getAttribute('aria-expanded') === 'true', 'hover: the open row is not marked');
+    ok(rowOf(idA).classList.contains('open') && rowOf(idA).querySelector('button.cl-chev').getAttribute('aria-expanded') === 'true', 'hover: the open row is not marked');
     ok(!!panel() && !!panel().querySelector('.cl-hv-pin') && !!panel().querySelector('.cl-hv-x') && /hover view/.test((panel().querySelector('.cl-hv-age') || {}).textContent || ''), 'hover: the head has no Pin / ✕ or no "hover view · read …"');
     ok(!!panel() && [...panel().querySelectorAll('a')].some((x) => /Nodes & shards/.test(x.textContent)), 'hover: no link to Nodes & shards in the view');
     // The pointer moves into the panel: it stays; leaving to elsewhere closes it after the grace.
     panel().dispatchEvent(new window.MouseEvent('mouseenter'));
-    out(cellA, panel()); await settleFor(350);
+    out(cellOf(idA), panel()); await settleFor(350);
     ok(!!panel(), 'hover: moving from the row into its view closed it');
     panel().dispatchEvent(new window.MouseEvent('mouseleave', { relatedTarget: doc.body })); await settleFor(400);
-    ok(!panel() && !a.classList.contains('open'), 'hover: leaving the view did not close it');
+    ok(!panel() && !rowOf(idA).classList.contains('open'), 'hover: leaving the view did not close it');
   }
   // A click pins; another row's hover then changes nothing; a click on another row moves the one view there.
   {
     const n0 = list().length;
-    cellA.click(); await settleFor(250);
+    cellOf(idA).click(); await settleFor(250);
     ok(!!panel() && panel().classList.contains('pinned') && panel().querySelector('.cl-hv-pin').getAttribute('aria-pressed') === 'true', 'pin: a click on a row did not pin its view');
     ok(list().length === n0 && !doc.querySelector('#view tr.cl-detail-row'), 'pin: the list grew a row');
-    over(cellB); await settleFor(650);
-    ok(doc.querySelectorAll('#cl-hover').length === 1 && a.classList.contains('open') && !b.classList.contains('open'), 'pin: hovering another row moved a pinned view');
-    out(cellB);
-    cellB.click(); await settleFor(250);
-    ok(doc.querySelectorAll('#cl-hover').length === 1 && b.classList.contains('open') && !a.classList.contains('open'), 'one at a time: a click on a second row did not move the one view there');
-    cellB.click(); await settleFor(250);
-    ok(!panel() && !b.classList.contains('open'), 'pin: a second click on the pinned row did not close it');
+    over(cellOf(idB)); await settleFor(650);
+    ok(doc.querySelectorAll('#cl-hover').length === 1 && rowOf(idA).classList.contains('open') && !rowOf(idB).classList.contains('open'), 'pin: hovering another row moved a pinned view');
+    out(cellOf(idB));
+    cellOf(idB).click(); await settleFor(250);
+    ok(doc.querySelectorAll('#cl-hover').length === 1 && rowOf(idB).classList.contains('open') && !rowOf(idA).classList.contains('open'), 'one at a time: a click on a second row did not move the one view there');
+    cellOf(idB).click(); await settleFor(250);
+    ok(!panel() && !rowOf(idB).classList.contains('open'), 'pin: a second click on the pinned row did not close it');
   }
   // Esc closes and gives the keyboard back to the row's ▸; ✕ the same; a press elsewhere closes.
   {
-    const chev = a.querySelector('button.cl-chev');
-    chev.focus(); chev.click(); await settleFor(250);
+    const chev = () => rowOf(idA).querySelector('button.cl-chev');
+    chev().focus(); chev().click(); await settleFor(250);
     ok(!!panel() && doc.activeElement === panel(), 'keyboard: the ▸ did not move the keyboard into the view');
     doc.activeElement.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await settleFor(150);
-    ok(!panel() && doc.activeElement === a.querySelector('button.cl-chev'), `keyboard: Esc did not close the view and return to the ▸ (${doc.activeElement && (doc.activeElement.className || doc.activeElement.tagName)})`);
-    chev.click(); await settleFor(250);
+    ok(!panel() && doc.activeElement === rowOf(idA).querySelector('button.cl-chev'), `keyboard: Esc did not close the view and return to the ▸ (${doc.activeElement && (doc.activeElement.className || doc.activeElement.tagName)})`);
+    chev().click(); await settleFor(250);
     const x = panel() && panel().querySelector('.cl-hv-x');
     if (x) { x.click(); await settleFor(150); }
-    ok(!panel() && doc.activeElement === a.querySelector('button.cl-chev'), 'keyboard: ✕ did not close the view and return to the ▸');
-    cellA.click(); await settleFor(250);
+    ok(!panel() && doc.activeElement === rowOf(idA).querySelector('button.cl-chev'), 'keyboard: ✕ did not close the view and return to the ▸');
+    cellOf(idA).click(); await settleFor(250);
     doc.body.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true })); await settleFor(150);
     ok(!panel(), 'pin: a press elsewhere on the page did not close the view');
   }
   // Everything the old row offered is still reachable: the ILM / SLM cells pin the view; the view's
   // links open Nodes & shards on that cluster.
   {
-    const lc = a.querySelector('button.cl-pillbtn');
-    if (lc) { lc.click(); await settleFor(250); ok(!!panel() && a.classList.contains('open'), `hover: the ${lc.textContent} button did not open the view`); }
-    if (!panel()) { cellA.click(); await settleFor(250); }
-    const id = a.dataset.cluster;
+    const lc = rowOf(idA).querySelector('button.cl-pillbtn');
+    if (lc) { lc.click(); await settleFor(250); ok(!!panel() && rowOf(idA).classList.contains('open'), `hover: the ${lc.textContent} button did not open the view`); }
+    if (!panel()) { cellOf(idA).click(); await settleFor(250); }
+    const id = rowOf(idA).dataset.cluster;
     const link = panel() && [...panel().querySelectorAll('a')].find((x) => /Nodes & shards/.test(x.textContent));
     if (link) {
       press(link); await settleFor(600);
