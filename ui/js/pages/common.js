@@ -14,7 +14,7 @@ import { slmExempt, ulmLabel, ULM_WHY } from '../core/cluster-kind.js';
 import { reposRead, listingsKnown } from '../core/snapshot-restorable.js';
 import { trustCert, untrustCert, trustHostKey, untrustHostKey, tunnelSecret, tunnelReconnect } from '../core/es.js';
 import { STATUS } from '../lib/charts.js';
-import { usageLevel, USAGE_THRESHOLDS } from '../core/nodes-shards.js';
+import { usageLevel, USAGE_THRESHOLDS, fullestNode } from '../core/nodes-shards.js';
 import { HEAP_RAISE_READINGS, HEAP_CLEAR_PERCENT } from '../core/alert-rules.js';
 
 export function card(title, sub, body, actions) {
@@ -402,14 +402,8 @@ function kv(k, v, mono = false) {
  * The fullest data node, for the bar's tooltip: the watermarks apply to each node, and the
  * cluster-wide percentage can sit below them while one node is past them.
  */
-function fullestNode(d) {
-  let best = null;
-  for (const n of d.nodes || []) {
-    const total = Number(n['disk.total']), used = Number(n['disk.used']);
-    if (!(total > 0) || !isFinite(used)) continue;
-    const p = (used / total) * 100;
-    if (!best || p > best.percent) best = { name: n.node, percent: p };
-  }
+function fullestOf(d) {
+  const best = fullestNode(d.nodes);
   return best && (d.nodes || []).length > 1 ? best : null;
 }
 
@@ -429,7 +423,7 @@ export function diskCell(d, settings, { dataNodes = false, compact = false } = {
   // (85 / 90) and says so on hover.
   const level = w.known ? w.level : (d.percent >= 90 ? 'high' : d.percent >= 85 ? 'low' : 'ok');
   const note = w.level === 'high' ? ' \u00b7 above high watermark' : w.level === 'low' ? ' \u00b7 above low watermark' : '';
-  const node = fullestNode(d);
+  const node = fullestOf(d);
   // _cat/allocation lists the nodes that hold shards: data nodes. Master-only and
   // coordinating-only nodes are not in it, so the figure is theirs alone.
   const n = dataNodes && Array.isArray(d.nodes) ? d.nodes.length : 0;

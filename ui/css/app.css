@@ -1078,6 +1078,10 @@ a.arow-cluster:hover { text-decoration: underline; }
 .ns-nodes .use-num { min-width: 28px; font-size: 11.5px; }
 /* Disk & dangling indices: one ring and its legend, the dangling indices beside them. */
 .ns-disk { display: flex; gap: 10px 22px; align-items: center; flex-wrap: wrap; }
+/* lib/charts.js ringGauge: the figure in the ring's middle, not under it over the legend. */
+.ring-gauge { position: relative; flex: none; }
+.ring-gauge > svg { display: block; }
+.ring-centre { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; pointer-events: none; }
 .ns-disk-legend { display: grid; gap: 4px; font-size: 12px; }
 .ns-disk-legend > div { display: grid; grid-template-columns: 10px 96px 72px auto; gap: 8px; align-items: center; }
 .ns-disk-legend i { width: 10px; height: 10px; border-radius: 2px; border: 1px solid var(--border); }
@@ -2038,6 +2042,9 @@ html.play .main, html.play .page { padding: 0; margin: 0; max-width: none; }
 .pl-bkrow > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .pl-bkrow > .pl-bkwide { grid-column: 2 / 5; }
 .pl-bkrow .num { text-align: right; }
+/* The backup size's age (Play › Backups): under the figure, small, so it fits the Size column. */
+.pl-bksize { display: inline-flex; flex-direction: column; align-items: flex-end; line-height: 1.1; }
+.pl-bkwhen { font-size: .68em; color: #a7b0bc; white-space: nowrap; }
 .pl-strip { display: flex; gap: .25em; }
 .pl-strip i { display: block; flex: 1; height: 1.2em; border-radius: .2em; }
 .pl-age { display: grid; grid-template-columns: minmax(0, 1fr) 11.5em; gap: .8em; align-items: center; }
@@ -3446,6 +3453,12 @@ tr.jb-focus td { background: var(--accent-soft); }
 .ld-tools-range { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px 10px; margin-left: auto; min-width: 0; }
 .ld-range-body { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px 10px; min-width: 0; }
 .ld-range-body[hidden] { display: none; }
+/* A phone (390 px): the range buttons wrap onto a second row instead of running 10 px past the page. */
+@media (max-width: 520px) {
+  .ld-range-body, .ld-range-body .ld-range-wrap { max-width: 100%; }
+  .ld-bar .ld-tools-range .ld-range-body .seg-group { flex-wrap: wrap; height: auto; max-width: 100%; }
+  .ld-bar .ld-tools-range .ld-range-body .seg-group .seg-btn { height: 30px; }
+}
 .ld-page button.ld-range-toggle { height: 30px; cursor: pointer; font: inherit; color: var(--text-secondary); background: var(--surface-1); }
 .ld-page button.ld-range-toggle b { font-weight: 600; }
 .ld-page button.ld-range-toggle:hover { border-color: var(--accent); }
@@ -3670,6 +3683,14 @@ html.ov-fit .page.ns-page { flex: 1 1 auto; min-height: 0; display: flex; flex-d
   .ns-refresh .ns-age { display: none; }
   .ns-compact .ns-pressure { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
+/* A phone (390 px) on Nodes & shards: the page's ↻ and interval sit before the chooser, so the
+   chooser keeps a readable width (not "Loca") and the brand gives up its word, keeping its icon. */
+@media (max-width: 520px) {
+  .topbar .cluster-pick { flex: 0 1 auto; min-width: 0; }
+  .topbar #cluster-select { min-width: 8.5em; max-width: 46vw; }
+  html:has(.topbar .ns-refresh) .nav-brand b { display: none; }
+  .ns-refresh { margin-right: 2px; }
+}
 
 /* ------------------------------ Clusters: the hover view ------------------------------ */
 /* A row's details float just under it (pages/overview.js; board 3B, 0.3.106), over the rows below:
@@ -3697,6 +3718,15 @@ html.ov-fit .page.ns-page { flex: 1 1 auto; min-height: 0; display: flex; flex-d
 .cl-hover .use-bar > .bar-mini { flex: 1 1 40px; min-width: 22px; max-width: 56px; }
 tr.cl-row.open > td { background: var(--accent-soft); }
 @media (max-width: 900px) { .cl-hover .cl-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+/* A phone (390 px): the name on a line of its own, one box and one card per row, so a pill, a
+   legend's figure or a count is never cut or laid over its label. */
+@media (max-width: 520px) {
+  .cl-hv-h { flex-wrap: wrap; row-gap: 2px; }
+  .cl-hv-name { flex: 1 1 100%; }
+  .cl-hover .cl-strip, .cl-hover .cl-cards { grid-template-columns: minmax(0, 1fr); }
+  .cl-hover .cl-dl { flex-wrap: wrap; }
+  .cl-hover .cl-dc { margin-left: auto; white-space: nowrap; }
+}
 
 /* ------------------------------ Reports › Overview: Daily volume ring ------------------------------ */
 /* Every cluster its own slice (reports/overview.js; board 4, 0.3.106). */
@@ -3726,9 +3756,11 @@ tr.cl-row.open > td { background: var(--accent-soft); }
 /* Top 10 changes in the 7-day average. */
 .rp-chw { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .rp-ch-list { display: grid; gap: 0; }
-.rp-ch { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(40px, 1fr) 64px 92px 52px; gap: 8px; align-items: center; min-height: 28px; font-size: 12.5px; }
-.rp-ch-h { min-height: 22px; font-size: 11.5px; color: var(--text-secondary); }
+.rp-ch { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(40px, 1fr) 72px 96px 52px; gap: 8px; align-items: center; min-height: 28px; font-size: 12.5px; }
+.rp-ch-h { min-height: 22px; font-size: 11.5px; color: var(--text-secondary); align-items: end; }
 .rp-ch .n { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+/* A header wider than its column ("7 complete days avg") wraps in its own column, never into the next. */
+.rp-ch-h .n { white-space: normal; overflow-wrap: normal; line-height: 1.2; }
 .rp-ch-n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rp-ch-bar { display: block; height: 8px; border-radius: 4px; background: var(--surface-2); overflow: hidden; }
 .rp-ch-bar i { display: block; height: 8px; }
@@ -3987,6 +4019,11 @@ td.la-bad { color: var(--critical-ink); font-weight: 600; }
 .ldr .ldr-table { width: 100%; table-layout: fixed; }
 .ldr .ldr-table th, .ldr .ldr-table td { overflow-wrap: anywhere; word-break: break-word; white-space: normal; }
 .ldr .ldr-table td.ldr-min { font-variant-numeric: tabular-nums; }
+/* `.ld table.tbl td` keeps a Log Delay row on one line; a report table's cells wrap in their own
+   column instead of running into the next (All reports › Schedules), and a header breaks only
+   between words (or after a field name's underscore, <wbr>), never inside one. */
+.ld.ldr table.tbl.ldr-table td:not(.num) { white-space: normal; }
+.ld.ldr table.tbl.ldr-table th { overflow-wrap: normal; word-break: normal; hyphens: none; }
 /* delay_min as a pill: yellow at Delay, red at Critical — the colours the .xlsx and every page use. */
 .ldr .ldr-minpill { display: inline-block; padding: 0 6px; border-radius: 999px; font-weight: 600; }
 .ldr .ldr-minpill[data-level="delay"] { background: var(--warning-bg); color: var(--warning-ink); }
@@ -4001,7 +4038,15 @@ td.la-bad { color: var(--critical-ink); font-weight: 600; }
 .ldr-graph .ldr-grid { stroke: var(--border); stroke-width: 1; vector-effect: non-scaling-stroke; }
 .ldr-graph .ldr-axis { font-size: 10px; fill: var(--text-muted); }
 .ldr-graph .ldr-pt { opacity: 0; }
-.ldr-graph .ldr-pt:hover { opacity: 1; }
+.ldr-graph .ldr-pt:hover, .ldr-graph .ldr-pt.lone { opacity: 1; }
+/* The axis words over the drawing (HTML, not SVG text): the same size at every width. */
+.ldr-plot { position: relative; }
+.ldr-axes { position: absolute; inset: 0; pointer-events: none; }
+.ldr-ax { position: absolute; font-size: 11px; line-height: 1; color: var(--text-muted); white-space: nowrap; }
+.ldr-ax-y { transform: translateY(-115%); }
+.ldr-ax-x { transform: translateX(-50%); }
+.ldr-ax-x.start { transform: none; }
+.ldr-ax-x.end { transform: translateX(-100%); }
 .ldr-legend { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; margin-top: 4px; }
 .ldr-legend i { display: inline-block; width: 16px; height: 0; border-top: 4px solid currentColor; vertical-align: middle; margin-right: 4px; }
 .ldr-ticks { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 2px 10px; max-height: 240px; overflow-y: auto; margin: 6px 0; }

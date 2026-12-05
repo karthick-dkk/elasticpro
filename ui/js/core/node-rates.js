@@ -124,6 +124,9 @@ export function ratesBetween(a, b, now = null) {
   const sec = (b.at - a.at) / 1000;
   if (!(sec >= 1)) return unmeasured(b);
   if (now !== null && now - b.at > READING_MAX_AGE_MS) return { ...unmeasured(b, `the last reading is ${dur(now - b.at)} old`), searchQueue: null, writeQueue: null };
+  // Two polls far apart (the page was left, then opened again): their counters' difference is an
+  // average over that whole gap, not the rate now. The newer reading is the baseline for the next.
+  if (b.at - a.at > READING_MAX_AGE_MS) return unmeasured(b, `the two polls are ${dur(b.at - a.at)} apart: not a rate now · next poll`);
   // A node that answered one reading and not the other would count its whole life as this interval.
   if (a.nodes !== undefined && b.nodes !== undefined && a.nodes !== b.nodes) return unmeasured(b, 'the nodes that answered changed between the two polls');
   const dq = delta(a, b, 'query'), dqMs = delta(a, b, 'queryMs');

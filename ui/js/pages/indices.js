@@ -13,7 +13,7 @@ import { bytes, num, compact, dt, ago, toCsv, download } from '../lib/fmt.js';
 import { state, client, fetchIndices, activeClusters, datasetFreshness, fleetPolicy } from '../core/state.js';
 import { pauseFor } from '../core/policy.js';
 import { hideAddress, scrubFresh } from '../core/evidence.js';
-import { card, pill, table, empty, connectionBanner } from './common.js';
+import { card, keptCard, pill, table, empty, connectionBanner } from './common.js';
 import { navigateTo } from '../core/intent.js';
 import { syncWrites } from '../core/writes.js';
 import {
@@ -355,6 +355,7 @@ function redrawTable() {
   mount(holder, buildTable(c, slice.rows, rows), idxPager(slice));
 }
 
+
 /** Rows per page on the list: the viewer's choice in this browser, 10 until one is made (the owner, 2026-11-16). */
 function perPage() { return IDX_SIZE.get(); }
 
@@ -493,14 +494,13 @@ function buildTable(c, rows, allRows = rows) {
       th('Size', 'size', true), th('Primary', 'priSize', true), th('Created', 'created'), h('th', ''))),
     h('tbody', ...(trs.length ? trs : [h('tr', h('td', { colspan: 13 }, empty(state.indices.has(c.id) ? 'No indices match the filter' : notReadText(c))))]))));
 
-  return h('div',
-    // The one search box, where the rows are (the owner, 2026-11-15: one search only).
-    h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', padding: '0 0 8px', flexWrap: 'wrap' } },
-      h('input#idx-search', { type: 'search', value: ui.text, placeholder: 'name, logs-*, !tmp-* — or search live + snapshots…',
-        title: 'Part of a name, or a pattern with * and ?; several separated by commas; ! in front for the ones that do not match',
-        style: { flex: '1', minWidth: '220px' },
-        oninput: (e) => { ui.text = e.target.value; ui.page = 0; redrawTable(); },
-        onkeydown: (e) => { if (e.key === 'Enter' && ev.scope !== 'live' && ui.text.trim()) searchEverywhere(c); } }),
+  // The one search box, where the rows are (the owner, 2026-11-15: one search only). The box and
+  // its row are the same elements from one draw to the next (searchBar): typing redraws the table
+  // under it, never the box under the cursor.
+  const { row: barRow, input: box } = searchBar();
+  if (box.value !== ui.text) box.value = ui.text;
+  mount(barRow,
+      box,
       // The same as a leading "!": the indices the search does NOT match.
       h('button#idx-not.btn.sm', { type: 'button', 'aria-pressed': ui.not ? 'true' : 'false',
         title: 'Show the indices the search does not match (the same as starting it with !)',
@@ -537,11 +537,30 @@ function buildTable(c, rows, allRows = rows) {
         ? h('button.btn.sm.ghost', { onclick: () => {
             ui.text = ''; ui.not = false; ui.sourceFilter = 'all'; ui.status = 'all'; ui.from = ''; ui.to = ''; ui.page = 0; draw();
           } }, 'Clear filters')
-        : null),
+        : null);
+  return [barRow,
     (ev.result || ev.error) ? h('div', { style: { padding: '0 0 9px' } }, everywherePanel(c)) : null,
     h('div#idx-bulk', { style: { padding: '0 0 9px' } }, bulkBar(c, allRows)),
-    t);
+    t];
 }
+
+/** The search row and its box, made once and kept: the same elements in every draw. */
+let bar = null;
+function searchBar() {
+  if (bar) return bar;
+  const input = h('input#idx-search', { type: 'search', value: ui.text, placeholder: 'name, logs-*, !tmp-* — or search live + snapshots…',
+    title: 'Part of a name, or a pattern with * and ?; several separated by commas; ! in front for the ones that do not match',
+    style: { flex: '1', minWidth: '220px' },
+    oninput: (e) => { ui.text = e.target.value; ui.page = 0; redrawTable(); },
+    // The cluster on screen when Enter is pressed (the box outlives a draw).
+    onkeydown: (e) => { const c = cluster(); if (e.key === 'Enter' && c && evFor(c).scope !== 'live' && ui.text.trim()) searchEverywhere(c); } });
+  bar = { row: h('div.idx-searchrow', { style: { display: 'flex', gap: '8px', alignItems: 'center', padding: '0 0 8px', flexWrap: 'wrap' } }), input };
+  return bar;
+}
+
+/** The table's holder (#idx-table), kept: the search row in it stays where it is while the page redraws. */
+let holderEl = null;
+const idxHolder = () => holderEl || (holderEl = h('div#idx-table'));
 
 /** The head tick and its "N selected" for the matching `rows`: all ticked, some (half-ticked), or none. */
 function paintHead(box, count, rows) {
@@ -572,19 +591,25 @@ function tableCard(c, rows, all) {
   const slice = pageSlice(rows, ui.page, perPage());
   const read = state.indices.has(c.id);
   const sums = sumKnown(rows, 'size');
-  return card(`Indices on ${c.name}`, !read ? notReadText(c)
-    : h('span', { title: [`Size of the matching indices: ${sums.sum === null ? 'not reported' : bytes(sums.sum)}`, notCounted(sums)].filter(Boolean).join('; ') },
-        `${num(rows.length)} matching of ${num(all.length)} listed · hidden (.) indices not listed${sums.missing ? ` · ${num(sums.missing)} without a size` : ''}`),
-    h('div#idx-table', buildTable(c, slice.rows, rows), idxPager(slice)),
+  // Kept between draws (keptCard, and the holder and search row in it): a poll that changed the
+  // rows redraws them, not the search box someone is typing in.
+  const holder = mount(idxHolder(), buildTable(c, slice.rows, rows), idxPager(slice));
+  const shell = keptCard(built, 'ix-table', `Indices on ${c.name}`, !read ? notReadText(c)
+    : `${num(rows.length)} matching of ${num(all.length)} listed · hidden (.) indices not listed${sums.missing ? ` · ${num(sums.missing)} without a size` : ''}`,
+    holder,
     [h('span#idx-meta.muted', { style: { fontSize: '11.5px' } },
        read ? `${num(slice.first)}–${num(slice.last)} of ${num(rows.length)} matching` : ''),
-     h('button.btn.sm', { onclick: () => download(`indices-${c.id}-${new Date().toISOString().slice(0, 10)}.csv`,
-        // the rows matching now: the card is kept between redraws while it reads the same
-        toCsv(rowsFor(c).map((r) => ({ index: r.index, source: r.source || '', day: r.day || '', health: r.health, status: r.status,
+     h('button.btn.sm', { onclick: () => { const cc = cluster(); if (cc) download(`indices-${cc.id}-${new Date().toISOString().slice(0, 10)}.csv`,
+        // the rows matching now, of the cluster on screen: the button is kept between redraws while it reads the same
+        toCsv(rowsFor(cc).map((r) => ({ index: r.index, source: r.source || '', day: r.day || '', health: r.health, status: r.status,
           pri: r.pri, rep: r.rep, docs: r.docs, deleted: r.deleted, size_bytes: r.size, primary_bytes: r.priSize,
           // Empty figures above are not reported; this says why.
           figures: figureWhy(r),
-          created: r.created ? new Date(r.created).toISOString() : '' }))), 'text/csv'), disabled: !read }, 'Export CSV')]);
+          created: r.created ? new Date(r.created).toISOString() : '' }))), 'text/csv'); }, disabled: !read }, 'Export CSV')]);
+  const subEl = shell.firstChild.children[1];
+  const subTitle = read ? [`Size of the matching indices: ${sums.sum === null ? 'not reported' : bytes(sums.sum)}`, notCounted(sums)].filter(Boolean).join('; ') : '';
+  if (subEl.title !== subTitle) subEl.title = subTitle;
+  return shell;
 }
 
 /* ------------------------- live + snapshot search ------------------------- */

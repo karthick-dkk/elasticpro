@@ -213,6 +213,36 @@ export function diskUse(rows) {
 }
 
 /**
+ * The node whose disk is fullest, over `_cat/allocation` rows: its used ÷ total when both are
+ * reported, else its `disk.percent`. `{name, percent}`, or null when no node reported one. The one
+ * definition the Clusters hover view, Nodes & shards and the disk cell's tooltip read.
+ */
+export function fullestNode(rows) {
+  let best = null;
+  for (const r of rows || []) {
+    if (!r) continue;
+    const total = byteCount(r['disk.total']), used = byteCount(r['disk.used']);
+    const raw = r['disk.percent'];
+    const p = total > 0 && used !== null ? (used / total) * 100
+      : raw !== '' && raw !== null && raw !== undefined ? Number(raw) : NaN;
+    if (Number.isFinite(p) && (!best || p > best.percent)) best = { name: r.node, percent: p };
+  }
+  return best;
+}
+
+/**
+ * The cluster disk ring (Clusters › Cluster disk, Nodes & shards › Disk & dangling indices), one
+ * definition: `u` (diskUse), `known` (total, used and free all reported), `drawn` (known, and the
+ * index data too: the ring's three parts), `inUse` (used ÷ total, %, or null) and `fullest`.
+ * Not known is not drawn — a free space not reported is never a zero slice.
+ */
+export function diskRing(rows) {
+  const u = diskUse(rows);
+  const known = !!u.total && u.used !== null && u.free !== null;
+  return { u, known, drawn: known && u.notIndices !== null, inUse: known ? (u.used / u.total) * 100 : null, fullest: fullestNode(rows) };
+}
+
+/**
  * The answer of `GET /_dangling`: the indices, and how many nodes answered and did not. Null when
  * it is not one; "none" is only ever said of a list Elasticsearch sent.
  */
@@ -231,4 +261,16 @@ export function danglingProblem(status, message) {
   if (status === 403) return { why: message, fix: 'Give the cluster account the Elasticsearch cluster privilege "manage": listing dangling indices needs it.' };
   if (status === 400 || status === 404 || status === 405) return { why: `Elasticsearch did not accept GET /_dangling (${message})`, fix: 'The list exists from Elasticsearch 7.9 on. On an older cluster, look in the data path on each node.' };
   return { why: message, fix: 'Try again; if it stays, run GET /_dangling in the REST console to see the whole answer.' };
+}
+
+/**
+ * When the next refresh goes: `everyMs` after the reading on screen was taken, plus a little, so
+ * it never lands just inside the core's minimum gap between two reads of a cluster (30 s at
+ * least). A tick that did was handed the same reading back, and with a 30 s interval every other
+ * tick read nothing new: "read 70 s ago". Never sooner than `everyMs`, at most 3 s later.
+ */
+export function tickDelay(everyMs, readAt, now = Date.now()) {
+  if (!readAt) return everyMs;
+  const due = readAt + everyMs + 1500 - now;
+  return Math.min(everyMs + 3000, Math.max(everyMs, due));
 }
