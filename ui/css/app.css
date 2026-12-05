@@ -723,7 +723,7 @@ table.cl-tbl > tbody > tr.cl-detail-row > td { white-space: normal; }
 /* Unreachable clusters are rows in the table. One line above it points at the Alerts page,
    where the reasons, Retry and Diagnose are. Tints are mixed from the theme's own status
    colours, so they follow every theme. */
-/* A pinned hover view that had to close says so in the list (0.3.107 review), until ✕. */
+/* A pinned hover view that had to close says so in the list (0.3.106 review), until ✕. */
 .cl-hv-closed { display: flex; align-items: center; gap: 8px; margin: 0 0 6px; padding: 4px 10px; font-size: 12px;
   color: var(--text-secondary); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius); }
 .cl-hv-closed > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
@@ -3594,7 +3594,7 @@ html.ov-fit .app > .app-foot { flex: none; }
 .cm-head-pill .pill { font-size: 11px; }
 
 /* ------------------------------ Nodes & shards: the board ------------------------------ */
-/* One cluster on one screen (pages/shards.js; board 2A, 0.3.107 — Clusters › Overview merged in;
+/* One cluster on one screen (pages/shards.js; board 2A, 0.3.106 — Clusters › Overview merged in;
    docs/HANDBOOK.md "Nodes & shards"). The window is the board from 1280 px up: html and body stop
    scrolling, the board is a grid whose last row (the tabbed panel) takes what is left and scrolls
    inside itself. Below 1280 px the rows stack and the page scrolls as any other. Tokens only. */
@@ -3672,7 +3672,7 @@ html.ov-fit .page.ns-page { flex: 1 1 auto; min-height: 0; display: flex; flex-d
 }
 
 /* ------------------------------ Clusters: the hover view ------------------------------ */
-/* A row's details float just under it (pages/overview.js; board 3B, 0.3.107), over the rows below:
+/* A row's details float just under it (pages/overview.js; board 3B, 0.3.106), over the rows below:
    the list never moves. Fixed to the window, so a redraw of the list never removes it; at most as
    tall as the room it has, scrolling inside. */
 .cl-hover { position: fixed; z-index: 60; overflow: auto; overscroll-behavior: contain; background: var(--surface-1); border: 1px solid var(--border-strong);
@@ -3699,7 +3699,7 @@ tr.cl-row.open > td { background: var(--accent-soft); }
 @media (max-width: 900px) { .cl-hover .cl-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
 /* ------------------------------ Reports › Overview: Daily volume ring ------------------------------ */
-/* Every cluster its own slice (reports/overview.js; board 4, 0.3.107). */
+/* Every cluster its own slice (reports/overview.js; board 4, 0.3.106). */
 .rp-dvw { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .rp-dv-total { font-size: 12px; color: var(--text-secondary); }
 .rp-dv { width: 100%; height: auto; max-height: 340px; display: block; }

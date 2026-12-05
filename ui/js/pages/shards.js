@@ -1,5 +1,5 @@
 /**
- * Page — Nodes & shards: one cluster on one screen (0.3.107: Clusters › Overview merged in;
+ * Page — Nodes & shards: one cluster on one screen (0.3.106: Clusters › Overview merged in;
  * docs/HANDBOOK.md "Nodes & shards"; the approved boards 1, 2A and 2A phone of 2026-12-03).
  *
  *   1  the cluster (name, type · tags, version; its address; the open-alerts badge and health) ·

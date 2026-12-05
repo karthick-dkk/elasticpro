@@ -74,7 +74,7 @@ disagree, this file wins and the difference is a bug in one of them: fix it.
   not final is counted beside the figure. A row's 7-day average and month over fewer days say
   "3/7 d". The CSV and xlsx end with *Yesterday final*, *7-day avg days measured*, *Month days
   measured* and *Not measured because*.
-- Two cards (0.3.107, board 4). **Daily volume** is a ring of event_logsize over the period
+- Two cards (0.3.106, board 4). **Daily volume** is a ring of event_logsize over the period
   chosen (7 d / 30 d / Month, 30 d by default): every cluster is its own slice — no "N others" —
   coloured by the cluster (a hash of its id over the series colours), never by its rank, so a
   cluster keeps its colour from one day to the next. The eight largest are named on leader lines;

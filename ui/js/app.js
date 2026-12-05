@@ -97,14 +97,14 @@ import { registerPages } from './core/page-labels.js';
 const PAGES = [
   // Order is the order of a shift: what is wrong, then what it is wrong on, then the
   // things you reach for to fix it, then the things you only change deliberately.
-  // The page menu (board of 2026-11-05; 0.3.107 board 2A: Nodes & shards after Clusters): Alerts ·
+  // The page menu (board of 2026-11-05; 0.3.106 board 2A: Nodes & shards after Clusters): Alerts ·
   // Clusters · Nodes & shards · Indices · Log Delay · REST · Snapshots · Reports · Jobs · Config-Management.
   { id: 'alerts',    label: 'Alerts',         icon: '⚠', mod: pAlerts,    multi: true,  minRole: 'user' },
   // `path`: its address is #/clusters; the id stays `overview`, so every navigateTo('overview'),
-  // focus and #/overview still land here. The list only (0.3.107): its Overview section is part of
+  // focus and #/overview still land here. The list only (0.3.106): its Overview section is part of
   // Nodes & shards now, and #/clusters/overview[/<id>] opens that (reports/route.js movedPath).
   { id: 'overview',  label: 'Clusters',       icon: '▦', mod: pOverview,  multi: true,  minRole: 'guest', path: 'clusters' },
-  // One cluster on one screen (0.3.107, Clusters › Overview merged in): the page says so through
+  // One cluster on one screen (0.3.106, Clusters › Overview merged in): the page says so through
   // `singleCluster`, so the chooser offers no "All clusters" here and the shell lends it one.
   { id: 'shards',    label: 'Nodes & shards', icon: '☷', mod: pShards,    multi: true,  minRole: 'user' },
   { id: 'indices',   label: 'Indices',        icon: '≡', mod: pIndices,   multi: false, minRole: 'user' },

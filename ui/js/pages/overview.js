@@ -1,7 +1,7 @@
 /**
  * Page — Clusters: the list of every cluster (or the one chosen in the top bar), one row each, and
- * each row's details in the hover view (0.3.107, board 3B): rest the pointer on a row, or press it.
- * Clusters › Overview, the page's other section until 0.3.107, is part of Nodes & shards.
+ * each row's details in the hover view (0.3.106, board 3B): rest the pointer on a row, or press it.
+ * Clusters › Overview, the page's other section until 0.3.106, is part of Nodes & shards.
  */
 
 import { h, svg, mount, reconcile } from '../lib/dom.js';
@@ -955,7 +955,7 @@ function trackHeadHeight() {
 /* ---------------------------------- the rows ---------------------------------- */
 
 /**
- * One cluster's row. Its details are the hover view (board 3B, 0.3.107 — it replaced the details
+ * One cluster's row. Its details are the hover view (board 3B, 0.3.106 — it replaced the details
  * row that opened inside the list): rest the pointer on a row for half a second and a panel floats
  * just under it, over the rows below, so the list does not move. A click on the row, its ▸, Enter
  * on the ▸ or a tap pins it; Esc, ✕ or a click elsewhere closes it. One at a time. A cluster that

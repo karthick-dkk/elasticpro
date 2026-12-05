@@ -1,6 +1,6 @@
 /**
  * One cluster on one screen — the Nodes & shards board (pages/shards.js draws it; it was Clusters ›
- * Overview until 0.3.107). What the board's cards are drawn from, as plain data: the node and index
+ * Overview until 0.3.106). What the board's cards are drawn from, as plain data: the node and index
  * facts, the order of the tables, this cluster's open alerts, the rates, SLM, ILM and log delay
  * lines. Pure — no DOM, no state — so tools/unit/cluster-overview.test.mjs holds the rules and
  * the page and the tests read ONE definition of each.

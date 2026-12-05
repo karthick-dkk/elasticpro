@@ -38,7 +38,7 @@ export const PAGE_ALIAS = Object.freeze({ volume: 'reports', logs: 'log-delay', 
  * An old address that now belongs to another page, as `[page, rest]`; null for any other.
  * `#/reports/log-delay/<view>` is the Log Delay page's `<view>`; `#/logs` opened the live tail,
  * which is the Log Delay page's Live logs. `#/clusters/overview[/<id>]` (and `#/overview/overview…`)
- * was Clusters › Overview, which is Nodes & shards since 0.3.107.
+ * was Clusters › Overview, which is Nodes & shards since 0.3.106.
  */
 export function movedPath(first, more) {
   if (first === 'reports' && more[0] === 'log-delay') return ['log-delay', more.slice(1)];
@@ -47,7 +47,7 @@ export function movedPath(first, more) {
   if (first === 'jobs' && more[0] === 'requests') return ['requests', more.slice(1)];
   if (first === 'settings' && more[0] === 'requests' && more[1] === 'centre') return ['requests', more.slice(2)];
   if (first === 'logs') return ['log-delay', more.length ? more : ['live']];
-  // Clusters › Overview is part of Nodes & shards (0.3.107): its addresses — bookmarks, Play, an
+  // Clusters › Overview is part of Nodes & shards (0.3.106): its addresses — bookmarks, Play, an
   // alert's link, the Zabbix-embedded menu — open that page, on the cluster they name.
   if ((first === 'clusters' || first === 'overview') && more[0] === 'overview') return ['shards', more.slice(1)];
   return null;

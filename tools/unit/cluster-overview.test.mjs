@@ -1,5 +1,5 @@
 /**
- * The Nodes & shards board's figures (core/cluster-overview.js; Clusters › Overview until 0.3.107):
+ * The Nodes & shards board's figures (core/cluster-overview.js; Clusters › Overview until 0.3.106):
  * the busiest-first order, the node and index facts, the tables' orders, this cluster's alerts,
  * the rate text. No DOM. (The old Overview addresses: tools/unit/reports-route.test.mjs.)
  */

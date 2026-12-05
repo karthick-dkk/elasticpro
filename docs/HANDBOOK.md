@@ -68,7 +68,7 @@ pressure, ILM and Backups (SLM), the repositories, and the five busiest nodes (n
 those are on Nodes & shards, as is every node: *All N nodes ›*). *Nodes & shards ›* in its head
 opens that cluster's page. Columns ▾ chooses what the view shows.
 
-**Nodes & shards** (`#/shards/<id>`; since 0.3.107 it also holds what Clusters › Overview showed —
+**Nodes & shards** (`#/shards/<id>`; since 0.3.106 it also holds what Clusters › Overview showed —
 `#/clusters/overview[/<id>]` and `#/overview/overview[/<id>]` land here) is one cluster on one
 screen. The top bar's chooser is the one cluster choice (no *All clusters* here; with the fleet
 chosen elsewhere it opens on the cluster last chosen), and an address that names a cluster moves the

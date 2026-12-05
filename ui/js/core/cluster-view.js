@@ -70,7 +70,7 @@ export const REPO_COLUMNS = [
   { id: 'actions', label: 'Actions' },
 ];
 export const NODE_COLUMNS = [
-  // The hover view's node table (board 3B, 0.3.107): no RAM, CPU, JDK or uptime columns (the owner);
+  // The hover view's node table (board 3B, 0.3.106): no RAM, CPU, JDK or uptime columns (the owner);
   // the disk is its bar, then Used, Free and Total as on Nodes & shards. A stored choice for a column
   // no longer here is ignored.
   { id: 'name', label: 'Node', fixed: true },
@@ -116,7 +116,7 @@ export function sanitizePrefs(raw) {
     if (!d[g] || typeof d[g] !== 'object') continue;
     for (const [k, v] of Object.entries(d[g])) if (typeof v === 'boolean') out.details[g][k] = v;
   }
-  // `expand` (open every row expanded) went with the expanded row in 0.3.107: a stored one is dropped.
+  // `expand` (open every row expanded) went with the expanded row in 0.3.106: a stored one is dropped.
   return out;
 }
 

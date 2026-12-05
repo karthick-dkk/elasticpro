@@ -124,7 +124,7 @@ export function visibleShards(rows, showHidden, indexFilter) {
  * being no Elasticsearch-defined line for those.
  */
 /**
- * The ONE definition of a node's usage levels (0.3.107: the Clusters hover view's node table had a
+ * The ONE definition of a node's usage levels (0.3.106: the Clusters hover view's node table had a
  * second one, NODE_LOAD_LEVELS, that disagreed — heap red at 90, disk amber at 85). Every node
  * table reads these through common.js usageBar. Heap turns red at the High alert's line
  * (alert-rules.js HEAP_HIGH_PERCENT), so a cell and the alert it raises agree.

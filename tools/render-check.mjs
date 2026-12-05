@@ -93,7 +93,7 @@ const LD_MOVED = [['reports/log-delay', 'fleet'], ['reports/log-delay/fixes', 'd
 const CONFIG_TABS = ['clusters/clusters', 'clusters/creds', 'clusters/trust', 'zabbix/zabbix', 'alerts/triggers',
   'requests/policy', 'reports/fields', 'reports/mail', 'reports/templates', 'play/play', 'system/defaults', 'system/file', 'system/backup'];
 const HOSTED = new Set(['automation', 'accounts']);
-// `shards`: Nodes & shards, one cluster on one screen (0.3.107: Clusters › Overview merged in); drawn on
+// `shards`: Nodes & shards, one cluster on one screen (0.3.106: Clusters › Overview merged in); drawn on
 // the first cluster, as the shell lends it one, and its address is #/shards/<cluster>.
 // `indices/docs/logstash-*`: Indices › Documents, the documents of every open logstash index (0.3.68),
 // drawn in place of the list from its own address.

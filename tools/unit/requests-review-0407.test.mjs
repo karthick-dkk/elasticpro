@@ -1,5 +1,5 @@
 /**
- * The 0.3.107 review (feat/requests-ui-0407): each finding has a test here that failed before its
+ * The 0.3.106 review (feat/requests-ui-0407): each finding has a test here that failed before its
  * fix. Nodes & shards' address, the Daily volume ring and Top 10 with a record that could not be
  * read, the one shard split, the hover view's keys, rebuilds and placement, and the heap line.
  */

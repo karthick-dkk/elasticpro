@@ -60,7 +60,7 @@ test('a fleet tile that covers some clusters says how many of how many, and why 
   assert.deepEqual(texts([row({ plan: { ulm: true, backupWhy: 'ulm' } })]).backups, { value: '—', detail: 'every cluster archives to S3 (ULM)' });
 });
 
-/* -------- Top 10 changes in the 7-day average (0.3.107, board 4: in place of "How long the free disk lasts") -------- */
+/* -------- Top 10 changes in the 7-day average (0.3.106, board 4: in place of "How long the free disk lasts") -------- */
 
 test('7-day average change: the last 7 finished days against the 7 before, in bytes a day and per cent', () => {
   // Days 1–7 (the last week) at 12 GB, days 8–14 at 10 GB: +2 GB a day, +20 %.
@@ -116,7 +116,7 @@ test('the change texts: ▲/▼ GB a day, the per cent, a dash without a base', 
   assert.equal(O.changePctText(null), '\u2013');
 });
 
-/* -------- Daily volume as a ring (0.3.107, board 4) -------- */
+/* -------- Daily volume as a ring (0.3.106, board 4) -------- */
 
 test('the ring: every cluster its own slice (never "N others"), largest first; no record is named apart, never a zero slice', () => {
   const rows = Array.from({ length: 12 }, (_, i) => row({ cluster: { id: `c${i}`, name: `c${i}` }, record: record(30, () => (i + 1) * GB) }));

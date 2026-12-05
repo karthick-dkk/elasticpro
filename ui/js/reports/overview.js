@@ -533,7 +533,7 @@ export function overviewSection(ctx) {
     banner,
     tiles(rows),
     h('div.grid.c2',
-      // Board 4 (0.3.107): a ring, every cluster its own slice; beside it the ten biggest changes in
+      // Board 4 (0.3.106): a ring, every cluster its own slice; beside it the ten biggest changes in
       // the 7-day average (the owner, 2026-12-04). "Disk lasts" stays in By cluster and on Capacity.
       card('Daily volume', 'event_logsize · share of each cluster', dailyVolume(rows),
         [periodSeg(ctx), h('button.linkish', { type: 'button', onclick: () => ctx.goSection('daily') }, 'Open daily ›')]),

@@ -102,7 +102,7 @@ async function go(id) {
 }
 /** A link pressed as a person would: the harness's anchor click() only captures downloads. */
 const press = (a) => a && a.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
-/** Nodes & shards (0.3.107): open one tab of the panel (nodes, shards, indices, tasks), if it is not open. */
+/** Nodes & shards (0.3.106): open one tab of the panel (nodes, shards, indices, tasks), if it is not open. */
 async function nsTab(id) {
   const t = doc.querySelector(`#view .ns-tabs [data-tab="${id}"]`);
   if (t && t.getAttribute('aria-selected') !== 'true') { press(t); await settleFor(200); }
@@ -322,7 +322,7 @@ await go('console');
 
 /* ---------------------------- charts start unfolded ---------------------------- */
 
-// Nodes & shards (0.3.107): one cluster, the board, and one panel of tabs — the node table on
+// Nodes & shards (0.3.106): one cluster, the board, and one panel of tabs — the node table on
 // Nodes, the shard table on Shards. What is checked is that the surface is actually there.
 await go('shards');
 {
@@ -340,7 +340,7 @@ await go('shards');
   for (const col of ['Index', 'Shard', 'Type', 'State', 'Node', 'Store', 'Unassigned reason']) {
     ok(heads.includes(col), `shards: the table has no "${col}" column, saw ${heads.join(', ')}`);
   }
-  // One cluster on the page (0.3.107), its shard table in the Shards tab.
+  // One cluster on the page (0.3.106), its shard table in the Shards tab.
   const shown = doc.querySelectorAll('#view .ns-shards').length;
   ok(shown === 1, `shards: ${shown} shard tables, expected the one cluster's`);
   const shardRows = [...doc.querySelectorAll('#view .ns-shards table.tbl tbody tr')].length;
@@ -622,7 +622,7 @@ await go('shards');
       headBox().checked = false; headBox().dispatchEvent(new window.Event('change', { bubbles: true })); await settleFor(250);
       ok(!/selected/.test(doc.body.textContent), 'shards: the second press did not clear the selection');
     }
-    // One Refresh per page, an icon, in the top bar (0.3.107): the shard table has none of its own.
+    // One Refresh per page, an icon, in the top bar (0.3.106): the shard table has none of its own.
     const reload = doc.getElementById('ns-refresh');
     ok(!doc.querySelector('#view button.refresh-btn') && !!reload && !doc.getElementById('view').contains(reload) && reload.textContent.trim() === '↻' && /^Refresh/.test(reload.title),
       `shards: Refresh is not one icon-only button in the top bar (${reload && reload.textContent.trim()})`);
@@ -796,7 +796,7 @@ await go('overview');
   }
 }
 
-/* ------------- the hover view (board 3B, 0.3.107): four boxes, five cards, nodes; the health list opens on hover ------------- */
+/* ------------- the hover view (board 3B, 0.3.106): four boxes, five cards, nodes; the health list opens on hover ------------- */
 // Pinned here with the row's ▸. The mock cluster is yellow (one index with an unassigned replica).
 {
   await go('overview');
@@ -1904,7 +1904,7 @@ await go('reports');
     ok(tiles.includes(k), `reports overview: no "${k}" tile`);
   }
   ok(!!panel('Daily volume') && !!panel('Top 10 changes in the 7-day average') && !panel('How long the free disk lasts'), 'reports overview: the Daily volume / Top 10 changes cards are not the two drawn (board 4)');
-  // Board 4 (0.3.107): Daily volume is a ring, every cluster its own slice (never "others"), each named on hover.
+  // Board 4 (0.3.106): Daily volume is a ring, every cluster its own slice (never "others"), each named on hover.
   {
     const dv = panel('Daily volume');
     const slices = dv ? [...dv.querySelectorAll('svg.rp-dv path.rp-dv-slice')] : [];
@@ -2357,7 +2357,7 @@ await go('settings');
   ok(!doc.querySelector('#view .cm'), 'late loader: Config-Management was painted over the Clusters page');
 }
 
-/* --------- Nodes & shards (board 2A, 0.3.107): one cluster on one screen, Clusters › Overview merged in --------- */
+/* --------- Nodes & shards (board 2A, 0.3.106): one cluster on one screen, Clusters › Overview merged in --------- */
 
 {
   const st = await load('core/state.js');
@@ -2887,7 +2887,7 @@ await go('overview');
     ok(jdkCell && /17\.0\.9/.test(jdkCell.getAttribute('title') || ''),
       'overview: the JDK cell should carry the per-version breakdown');
 
-    // The ▸ at the START of the row pins the hover view (board 3B, 0.3.107); it says whether its
+    // The ▸ at the START of the row pins the hover view (board 3B, 0.3.106); it says whether its
     // view is open (aria-expanded), is a real button (so Tab and Enter/Space reach it), and the
     // view opens on document.body — no row is added to the table, the list does not move.
     ok(![...firstRow.querySelectorAll('button')].some((b) => /Details/i.test(b.textContent)), 'overview: the per-row Details button is still there');
@@ -5901,7 +5901,7 @@ restoreConsole();
   ok(!!doc.querySelector('#topbar [aria-label^="Fleet health"], #topbar [aria-label^="Cluster health"]'), 'top bar: the health dot on the chooser is gone');
   const first = st.clusters()[0];
   if (first) {
-    // The old Clusters › Overview address lands on Nodes & shards (0.3.107), which keeps the bell.
+    // The old Clusters › Overview address lands on Nodes & shards (0.3.106), which keeps the bell.
     location.hash = `#/clusters/overview/${first.id}`; await settleFor(600);
     ok(/^#\/shards\//.test(location.hash) && !!bell(), `top bar: no bell on Nodes & shards, reached by the old Overview address (${location.hash})`);
     ok(!fleetPill(), `top bar: the fleet health pill is on Nodes & shards ("${fleetPill()}")`);
@@ -10428,7 +10428,7 @@ for (const id of ['snapshots', 'indices', 'shards', 'jobs', 'console']) {
   ok(!/🔒 read-only|✎ writes allowed|writes enabled \(config\)/.test(t), `${id}: the read-only / writes-allowed toggle is still drawn`);
 }
 
-/* ------- Nodes & shards (0.3.107): the board of one cluster, kept between pushes; the chooser and the address agree ------- */
+/* ------- Nodes & shards (0.3.106): the board of one cluster, kept between pushes; the chooser and the address agree ------- */
 {
   const st = await load('core/state.js');
   const view = () => doc.getElementById('view');
@@ -10651,7 +10651,7 @@ for (const id of ['snapshots', 'indices', 'shards', 'jobs', 'console']) {
     ok(st.state.selected === named, `clusters: after a link to ${named}, Reports shows ${st.state.selected}`);
     await go('overview');
   }
-  // The 0.3.107 review. Esc with a dialog, a menu or a popover over a pinned view is theirs, not the view's.
+  // The 0.3.106 review. Esc with a dialog, a menu or a popover over a pinned view is theirs, not the view's.
   const first = () => rowsUp()[0];
   const pinFirst = async () => {
     if (panel()) return;
