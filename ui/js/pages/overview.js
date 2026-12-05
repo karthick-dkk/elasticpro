@@ -1542,8 +1542,10 @@ function ensureLive(c) {
     if (s.status === 'fulfilled') { if (s.value) L.rateError = null; }
     else L.rateError = (s.reason && s.reason.message) || 'not readable';
     // The tasks every LIVE_EVERY; the next rate reading when the gap is over, if that is sooner —
-    // never sooner than LIVE_SECOND.
-    L.due = Math.min(L.at + LIVE_EVERY, Math.max(L.at + LIVE_SECOND, nextReadingAt(c.id)));
+    // never sooner than LIVE_SECOND. A rate read that failed waits the full LIVE_EVERY: a held
+    // reading would otherwise make the gap look over and ask again every LIVE_SECOND.
+    L.due = s.status === 'rejected' ? L.at + LIVE_EVERY
+      : Math.min(L.at + LIVE_EVERY, Math.max(L.at + LIVE_SECOND, nextReadingAt(c.id)));
     if (L.timer) clearTimeout(L.timer);
     L.timer = setTimeout(() => { L.timer = null; refill(); }, L.due - L.at);
     refill();

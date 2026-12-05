@@ -57,7 +57,8 @@ const MAIL_LEASE_MS: i64 = 15 * 60_000;
 /// wait doubles, up to `MARKER_RETRY_MAX_MS` (`marker_wait`).
 const MARKER_RETRY_MS: i64 = 5 * 60_000;
 /// The longest wait between two tries whose marker could not be written: a disk that keeps
-/// refusing makes at most twelve failed runs a day, each saying why, not 288.
+/// refusing makes, for each waiting mail, about sixteen failed runs in the first day (at 0, 5, 15,
+/// 35, 75 and 155 minutes, then every 2 hours) and twelve a day after, each saying why, not 288.
 const MARKER_RETRY_MAX_MS: i64 = 2 * 60 * 60_000;
 
 /// The wait after the `n`th try in a row whose marker could not be written (n ≥ 1): 5, 10, 20,
@@ -1505,8 +1506,9 @@ mod tests {
                file: file.into(), bytes: 3, mail: None, partial: false, until: None, late: false, rebuilt: false, levels: String::new() }
     }
 
-    /// 0.3.109: a marker that cannot be written makes the wait double, to two hours at most — at
-    /// most twelve failed runs a day, not 288 — and the words say how many times in a row.
+    /// 0.3.109: a marker that cannot be written makes the wait double, to two hours at most — about
+    /// sixteen failed runs in the first day and twelve a day after, per waiting mail, not 288 — and
+    /// the words say how many times in a row.
     #[test]
     fn a_marker_that_keeps_failing_waits_longer_each_time() {
         let mins: Vec<i64> = (1..=8).map(|n| marker_wait(n) / 60_000).collect();

@@ -3895,6 +3895,37 @@ await go('log-delay');
   }
 }
 
+/* ------------- 0.3.109: a Zabbix list that could not be read is said on Clusters, never a shorter list ------------- */
+
+{
+  const state = (await load('core/state.js')).state;
+  const was = state.zabbixList;
+  const note = () => doc.getElementById('view').querySelector('.cl-zbx-note');
+  try {
+    // An administrator: the detail from Zabbix and the fix.
+    state.zabbixList = { neverRead: true, detail: 'Not authorized.' };
+    await go('settings'); await go('overview');
+    const a = note();
+    ok(!!a && a.dataset.zbx === 'empty', `zabbix notice: no notice on Clusters for an empty list (${a && a.dataset.zbx})`);
+    ok(a && /no cluster that comes from Zabbix is listed/.test(a.textContent) && /Zabbix said: Not authorized\./.test(a.textContent) && /Config › Zabbix/.test(a.textContent),
+      `zabbix notice: the admin notice lacks the detail or the fix: ${a && a.textContent}`);
+    // Anyone else: a plain notice, no detail.
+    state.zabbixList = { neverRead: false, detail: null };
+    await go('settings'); await go('overview');
+    const u = note();
+    ok(!!u && u.dataset.zbx === 'stale', `zabbix notice: no notice on Clusters for a kept list (${u && u.dataset.zbx})`);
+    ok(u && /last sync that worked/.test(u.textContent) && !/Zabbix said/.test(u.textContent) && /An administrator can see why/.test(u.textContent),
+      `zabbix notice: the plain notice is wrong: ${u && u.textContent}`);
+    // Read again: the notice goes.
+    state.zabbixList = null;
+    await go('settings'); await go('overview');
+    ok(!note(), 'zabbix notice: the notice stays after the list was read');
+  } finally {
+    state.zabbixList = was;
+  }
+  await go('overview');
+}
+
 /* ------------- an alert hands over the cluster, not just the page ------------- */
 
 {
