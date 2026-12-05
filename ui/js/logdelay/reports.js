@@ -26,7 +26,7 @@ import { saveReportFile } from '../ui/report-jobs.js';
 import { ldHash } from '../core/logdelay-report.js';
 import {
   istDay, dmy, addDays, weekOf, weekText, monthTitle, monthStep, calendarGrid, canPick, pctText, ofText, minutesText, trendText,
-  COLUMNS, cellText, findRows, findClusters, niceMax, lineRuns, tickIndexes, lineStyle, DELAY_COLOUR, CRITICAL_COLOUR,
+  COLUMNS, cellText, findRows, findClusters, niceMax, countMax, loneIndexes, lineRuns, tickIndexes, lineStyle, DELAY_COLOUR, CRITICAL_COLOUR,
   STEPS, RANGES, MAX_LINES, ldrDay, ldrWeek, ldrTrend, ldrList, ldrFile, ldrGenerate, ldrXlsx, ldrReindex,
   mayGenerate, mayReindex, mailText, noneMeasured, clustersText, soFarText,
 } from '../core/logdelay-late.js';
@@ -86,6 +86,12 @@ function pill(built, until) {
     `✓ Built ${fmtDate(built.at)} IST`);
 }
 
+/** "20,000 of 23,412 rows shown here; the .xlsx has them all." — only when the page has fewer than there are. */
+function shownNote(shown, total, what) {
+  return typeof total === 'number' && total > shown
+    ? h('p.muted', { dataset: { ldr: 'shown' } }, `${shown.toLocaleString()} of ${total.toLocaleString()} ${what} shown here; the .xlsx has them all.`) : null;
+}
+
 function tile(label, value, sub, cls = '') {
   return h(`div.ldr-tile${cls}`, h('div.ldr-tile-label', label), h('div.ldr-tile-value', value === null || value === undefined ? '—' : String(value)), sub ? h('div.ldr-tile-sub.muted', sub) : null);
 }
@@ -94,9 +100,15 @@ function tile(label, value, sub, cls = '') {
  * The owner's eleven columns, in the owner's order (the .xlsx's too); the cluster is in the row's
  * tooltip and Find. A phone reads each row as a card (CSS).
  */
+/** A header: a field name may break after its underscores (src_<wbr>hostname), never inside a word. */
+function th(label) {
+  const parts = String(label).split('_');
+  return h('th', ...parts.flatMap((p, i) => (i < parts.length - 1 ? [`${p}_`, h('wbr')] : [p])));
+}
+
 function lateTable(rows) {
   return h('table.tbl.ldr-table',
-    h('thead', h('tr', ...COLUMNS.map(([label]) => h('th', label)))),
+    h('thead', h('tr', ...COLUMNS.map(([label]) => th(label)))),
     h('tbody', ...rows.map((r) => h('tr', { dataset: { level: r.level || '', cluster: r.cluster || '' }, title: `Cluster: ${r.clusterName || r.cluster}` },
       ...COLUMNS.map(([label, key]) => (key === 'delayMin' ? minCell(r.delayMin, r.level, label, r.otherTz) : h('td', { dataset: { label } }, cellText(r, key))))))));
 }
@@ -147,7 +159,7 @@ function footnote(before, levels) {
     'delay_min is the average of the day’s late readings of a device and log type, in minutes corrected for the device’s time zone (as the Live tab shows them). ',
     'A device whose logs carry another zone’s time that could not be corrected is a row of its own with its raw minutes — 330.059 is about 5 h 30 min. ',
     `Levels: ${levels || 'each cluster’s own (Settings › Log delay)'}. `,
-    'Days are IST (00:00–24:00); event_created is the event time of the day’s newest late reading, IST — — when that time came from a fallback field (when the log was stored). ',
+    'Days are IST (00:00–24:00); event_created is the event time of the day’s newest late reading, IST; it shows — when that time came from a fallback field (when the log was stored, not when the event happened). ',
     'A field not in the logs shows —.',
     before ? ` ${before.toLocaleString()} readings were stored before ElasticPro 0.3.106 read company, branch, device_ip, device and device_status: their rows show — for those fields.` : '');
 }
@@ -257,12 +269,12 @@ function datewise() {
   const none = noneMeasured(t);
   const tiles = h('div.ldr-tiles',
     tile(`Devices late on ${dmy(day)}${r.until ? ` · ${soFarText(r.until)}` : ''}`, none ? null : t.devicesLate,
-      none ? `no cluster measured · not known, never 0 · ${clustersText(t)}` : `of ${t.devicesMeasured.toLocaleString()} measured that day · ${clustersText(t)}`),
-    tile('Delay', t.delay, 'from the delay level to critical · average of the day’s late readings', '.ldr-tile-delay'),
-    tile('Critical', t.critical, t.criticalOtherTz ? `incl. ${t.criticalOtherTz} in another time zone (raw minutes)` : 'over the critical level', '.ldr-tile-crit'));
+      none ? `nothing measured · not known, never 0 · ${clustersText(t)}` : `of ${t.devicesMeasured.toLocaleString()} measured that day · ${clustersText(t)}`),
+    tile('Delay', none ? null : t.delay, none ? 'not measured' : 'from the delay level to critical · average of the day’s late readings', '.ldr-tile-delay'),
+    tile('Critical', none ? null : t.critical, none ? 'not measured' : t.criticalOtherTz ? `incl. ${t.criticalOtherTz} in another time zone (raw minutes)` : 'over the critical level', '.ldr-tile-crit'));
   const rows = findRows(r.rows, S.find);
   const slice = pageSlice(rows, S.page, PER_PAGE);
-  const capped = r.rowsTotal > r.rows.length ? h('p.muted', `${r.rows.length.toLocaleString()} of ${r.rowsTotal.toLocaleString()} rows shown here; the .xlsx has them all.`) : null;
+  const capped = shownNote(r.rows.length, r.rowsTotal, 'rows');
   const table = h('section.card.ldr-rows', { dataset: { ldr: 'rows' } },
     h('div.card-h', h('h3', `Late devices · ${dmy(day)}`), h('span.muted', 'one row per device and log type · longest delay first'),
       h('input.ldr-find#ldr-find-day', { type: 'search', placeholder: 'Find', 'aria-label': 'Find in the rows', value: S.find, oninput: (e) => { S.find = e.target.value; S.page = 0; S.repaint(); } })),
@@ -275,37 +287,46 @@ function datewise() {
 /* ------------------------------------ the graphs ------------------------------------ */
 
 /**
- * A line graph: `series` [{name, colour, dashed, values}], `labels` the x labels, `hover(i)` a
- * point's text. Bold lines (stroke 4, round joins); a gap where a value is unknown.
+ * A line graph: `series` [{name, colour, dashed, width, values}], `labels` the x labels, `hover(i)`
+ * a point's text. Bold lines (stroke 4, round joins; a series may be drawn wider, `width`, so a
+ * line under another with the same values still shows); a gap where a value is unknown; a value
+ * with no known neighbour is a visible dot (a one-point run has no line). `o.counts`: whole-number
+ * steps on the axis (devices, not 1.3 of one). The axis words are HTML laid over the drawing, so
+ * they keep their size at every width (the drawing scales; text in it would shrink to 5 px).
  */
 function lineGraph(series, labels, o = {}) {
-  const W = 640; const H = o.height || 180;
-  const max = niceMax(Math.max(0, ...series.flatMap((s) => s.values.filter((v) => typeof v === 'number'))), o.floor || 1);
-  const g = svg('svg', { viewBox: `0 0 ${W} ${H + 22}`, class: 'ldr-graph', role: 'img', 'aria-label': o.label || 'graph', preserveAspectRatio: 'none' });
+  const W = 640; const H = o.height || 180; const VH = H + 22;
+  const top = Math.max(0, ...series.flatMap((s) => s.values.filter((v) => typeof v === 'number')));
+  const max = o.counts ? countMax(top, o.floor || 4) : niceMax(top, o.floor || 1);
+  const g = svg('svg', { viewBox: `0 0 ${W} ${VH}`, class: 'ldr-graph', role: 'img', 'aria-label': o.label || 'graph', preserveAspectRatio: 'none' });
+  const axis = [];
+  const at = (x, y) => ({ left: `${(x / W) * 100}%`, top: `${(y / VH) * 100}%` });
   for (let i = 0; i <= 4; i++) {
     const y = H - (i * H) / 4;
     g.append(svg('line', { x1: 0, x2: W, y1: y, y2: y, class: 'ldr-grid' }));
-    g.append(svg('text', { x: 2, y: y - 2, class: 'ldr-axis' }, `${+(max * i / 4).toFixed(1)}${o.unit || ''}`));
+    const v = max * i / 4;
+    axis.push(h('span.ldr-ax.ldr-ax-y', { style: at(2, y) }, `${o.counts ? Math.round(v) : +v.toFixed(1)}${o.unit || ''}`));
   }
   for (const i of tickIndexes(labels.length, o.ticks || 8)) {
     const x = labels.length <= 1 ? W / 2 : (i * W) / (labels.length - 1);
-    g.append(svg('text', { x, y: H + 16, class: 'ldr-axis', 'text-anchor': i === 0 ? 'start' : i === labels.length - 1 ? 'end' : 'middle' }, labels[i]));
+    axis.push(h(`span.ldr-ax.ldr-ax-x${i === 0 ? '.start' : i === labels.length - 1 ? '.end' : ''}`, { style: at(x, H + 3) }, labels[i]));
   }
   series.forEach((s) => {
     for (const pts of lineRuns(s.values, W, H, max)) {
-      g.append(svg('polyline', { points: pts, fill: 'none', stroke: s.colour, 'stroke-width': 4, 'stroke-linejoin': 'round', 'stroke-linecap': 'round',
+      g.append(svg('polyline', { points: pts, fill: 'none', stroke: s.colour, 'stroke-width': s.width || 4, 'stroke-linejoin': 'round', 'stroke-linecap': 'round',
         'stroke-dasharray': s.dashed ? '10 7' : null, 'vector-effect': 'non-scaling-stroke' }));
     }
+    const lone = new Set(loneIndexes(s.values));
     s.values.forEach((v, i) => {
       if (typeof v !== 'number') return;
       const x = s.values.length <= 1 ? W / 2 : (i * W) / (s.values.length - 1);
-      const c = svg('circle', { cx: x, cy: H - (Math.max(0, v) / max) * H, r: 5, fill: s.colour, class: 'ldr-pt' });
+      const c = svg('circle', { cx: x, cy: H - (Math.max(0, v) / max) * H, r: lone.has(i) ? (s.width || 4) / 2 + 3 : 5, fill: s.colour, class: lone.has(i) ? 'ldr-pt lone' : 'ldr-pt' });
       c.append(svg('title', {}, o.hover ? o.hover(s, i) : `${labels[i]} · ${s.name} · ${v}`));
       g.append(c);
     });
   });
   const legend = h('div.ldr-legend', ...series.map((s) => h('span', h('i', { style: { color: s.colour, borderTopStyle: s.dashed ? 'dashed' : 'solid' } }), s.legend || s.name)));
-  return h('div.ldr-graph-wrap', g, legend);
+  return h('div.ldr-graph-wrap', h('div.ldr-plot', g, h('div.ldr-axes', { 'aria-hidden': 'true' }, ...axis)), legend);
 }
 
 function bigButton(open) {
@@ -379,11 +400,14 @@ function bigWeek(r) {
 
 function weekGraph(r, height) {
   const labels = r.days.map((d) => d.label);
-  const known = (d, k) => (d.clustersMeasured + (d.clustersPartly || 0) ? d[k] : null);
+  // A day with nothing measured is a gap, never 0 (`noneMeasured`: the core's one definition).
+  const known = (d, k) => (noneMeasured(d) ? null : d[k]);
+  const week = noneMeasured(r.tiles) ? null : r.tiles;
+  // Delay drawn first and wider: on a day Critical has the same count, its line lies on Delay's and both still show.
   return lineGraph([
-    { name: 'Delay', colour: DELAY_COLOUR, values: r.days.map((d) => known(d, 'delay')), legend: `Delay ${r.tiles.delay}` },
-    { name: 'Critical', colour: CRITICAL_COLOUR, values: r.days.map((d) => known(d, 'critical')), legend: `Critical ${r.tiles.critical}` },
-  ], labels, { label: 'devices late per day', height, floor: 4, hover: (s, i) => `${labels[i]} · ${s.name} ${s.values[i]}${r.days[i].notMeasured.length ? ` · no reading: ${r.days[i].notMeasured.join(', ')}` : ''}` });
+    { name: 'Delay', colour: DELAY_COLOUR, width: 8, values: r.days.map((d) => known(d, 'delay')), legend: `Delay ${week ? week.delay : 'not measured'}` },
+    { name: 'Critical', colour: CRITICAL_COLOUR, values: r.days.map((d) => known(d, 'critical')), legend: `Critical ${week ? week.critical : 'not measured'}` },
+  ], labels, { label: 'devices late per day', height, floor: 4, counts: true, hover: (s, i) => `${labels[i]} · ${s.name} ${s.values[i] ?? 'not measured'}${r.days[i].notMeasured.length ? ` · no reading: ${r.days[i].notMeasured.join(', ')}` : ''}` });
 }
 
 /* ------------------------------------ Weekly ------------------------------------ */
@@ -411,29 +435,31 @@ function weekly() {
   const none = noneMeasured(tl);
   const tiles = h('div.ldr-tiles',
     tile(`Devices late in the week${r.until ? ` · ${soFarText(r.until)}` : ''}`, none ? null : tl.devicesLate,
-      none ? `no cluster measured · not known, never 0 · ${clustersText(tl)}` : `of ${tl.devicesMeasured.toLocaleString()} measured · ${clustersText(tl)}`),
-    tile('Delay', tl.delay, 'devices whose highest level in the week was Delay', '.ldr-tile-delay'),
-    tile('Critical', tl.critical, tl.criticalOtherTz ? `devices critical at least once · incl. ${tl.criticalOtherTz} in another time zone (raw minutes)` : 'devices critical at least once in the week', '.ldr-tile-crit'));
+      none ? `nothing measured · not known, never 0 · ${clustersText(tl)}` : `of ${tl.devicesMeasured.toLocaleString()} measured · ${clustersText(tl)}`),
+    tile('Delay', none ? null : tl.delay, none ? 'not measured' : 'devices whose highest level in the week was Delay', '.ldr-tile-delay'),
+    tile('Critical', none ? null : tl.critical, none ? 'not measured' : tl.criticalOtherTz ? `devices critical at least once · incl. ${tl.criticalOtherTz} in another time zone (raw minutes)` : 'devices critical at least once in the week', '.ldr-tile-crit'));
   const graph = h('section.card.ldr-graph-card', h('div.card-h', h('h3', 'Day by day'), h('span.muted', 'devices late each IST day'), bigButton(() => bigWeek(r))), weekGraph(r, 180));
   const rows = findRows(r.byDay, S.weekFind);
   const slice = pageSlice(rows, S.weekPage, PER_PAGE);
   const byDay = h('section.card.ldr-rows', { dataset: { ldr: 'by-day' } },
     h('div.card-h', h('h3', `By day · ${weekText(week)}`), h('span.muted', `${r.rowsTotal.toLocaleString()} rows · one per device, log type and day`),
       h('input.ldr-find#ldr-find-week', { type: 'search', placeholder: 'Find', 'aria-label': 'Find in the rows', value: S.weekFind, oninput: (e) => { S.weekFind = e.target.value; S.weekPage = 0; S.repaint(); } })),
-    rows.length ? lateTable(slice.rows) : h('p.muted.ldr-empty', 'No device was late that week.'),
-    slice.pages > 1 ? pagerBar(slice, (p) => { S.weekPage = p; S.repaint(); }, { label: 'rows', dense: true }) : null);
+    rows.length ? lateTable(slice.rows) : h('p.muted.ldr-empty', r.byDay.length ? 'No row has that text.' : none ? 'Nothing was measured that week.' : 'No device was late that week.'),
+    slice.pages > 1 ? pagerBar(slice, (p) => { S.weekPage = p; S.repaint(); }, { label: 'rows', dense: true }) : null,
+    shownNote(r.byDay.length, r.rowsTotal, 'rows'));
   const ds = pageSlice(r.byDevice, S.devPage, PER_PAGE);
   const byDevice = h('section.card.ldr-rows', { dataset: { ldr: 'by-device' } },
     h('div.card-h', h('h3', 'By device · the week'), h('span.muted', `${r.devicesTotal.toLocaleString()} devices · most days late first`)),
     r.byDevice.length ? h('table.tbl.ldr-table',
-      h('thead', h('tr', ...['company', 'branch', 'log_type', 'zone', 'device_ip', 'src_hostname', 'device', 'device_status', 'Days late', 'Average delay_min (week)', 'Highest day delay_min', 'Highest on'].map((x) => h('th', x)))),
+      h('thead', h('tr', ...['company', 'branch', 'log_type', 'zone', 'device_ip', 'src_hostname', 'device', 'device_status', 'Days late', 'Average delay_min (week)', 'Highest day delay_min', 'Highest on'].map(th))),
       h('tbody', ...ds.rows.map((d) => h('tr', { dataset: { level: d.level || '' }, title: `Cluster: ${d.clusterName || d.cluster}` },
         ...['company', 'branch', 'logType', 'zone', 'deviceIp', 'srcHostname', 'device', 'deviceStatus'].map((k) => h('td', { dataset: { label: k } }, cellText(d, k))),
         h('td.num', { dataset: { label: 'Days late' } }, `${d.daysLate} of ${r.days.length}`),
         h('td.num', { dataset: { label: 'Average (week)' } }, minutesText(d.weekAvg)),
         minCell(d.highest, d.level, 'Highest day', d.otherTz),
         h('td', { dataset: { label: 'Highest on' } }, d.highestOn))))) : h('p.muted.ldr-empty', 'No device was late that week.'),
-    ds.pages > 1 ? pagerBar(ds, (p) => { S.devPage = p; S.repaint(); }, { label: 'devices', dense: true }) : null);
+    ds.pages > 1 ? pagerBar(ds, (p) => { S.devPage = p; S.repaint(); }, { label: 'devices', dense: true }) : null,
+    shownNote(r.byDevice.length, r.devicesTotal, 'devices'));
   return [controls, tiles, graph, byDay, byDevice, partlyCard(r.partly, 'that week'), notMeasuredCard(r.notMeasured, 'that week'), footnote(r.linesBeforeFields, r.levelsText)];
 }
 
@@ -444,7 +470,7 @@ function trend() {
   ask('trend', `${S.step}|${S.days}|${S.detail || ''}|${sc.join(',')}`, () => ldrTrend({ step: S.step, days: S.days, detail: S.detail, clusterIds: sc }));
   const res = S.res.trend;
   const controls = h('div.ldr-controls',
-    h('span.muted.ldr-def', { title: (res && res.levelsText) || '' }, 'delay % = devices late (by each cluster’s levels) ÷ devices measured, in that window'),
+    h('span.muted.ldr-def', { title: (res && res.levelsText) || '' }, 'delay % = devices late (as classed when measured, by each cluster’s levels then) ÷ devices measured, in that window'),
     h('span.ldr-ctl-label', 'Graph by'),
     h('div.ldr-steps', ...STEPS.map(([id, label]) => h('button.btn.sm', { type: 'button', dataset: { step: id }, 'aria-pressed': String(S.step === id), onclick: () => { S.step = id; S.repaint(); } }, label))),
     h('button.btn.sm', { type: 'button', dataset: { ldr: 'xlsx' }, disabled: !res || !res.ok, onclick: () => saveXlsx({ report: 'trend', step: S.step, days: S.days, scope: sc,
@@ -456,10 +482,10 @@ function trend() {
     h('div.card-h', h('h3', 'Delay % by cluster'), h('span.muted', `now, as of ${fmtDate(res.at)} IST · highest on the last day with data first · click a cluster for its details`),
       bigButton(() => bigView({ step: S.step, days: S.days, series: (res.series.clusters || []).map((c) => c.id), scope: sc }))),
     h('table.tbl.ldr-table',
-      h('thead', h('tr', ...['Cluster', 'Devices', 'Last 2 h', 'Last 6 h', 'Last 12 h', 'Today', 'This week', '8 days'].map((x) => h('th', x)))),
+      h('thead', h('tr', ...['Cluster', 'Devices', 'Last 2 h', 'Last 6 h', 'Last 12 h', 'Today', 'This week', '8 days'].map(th))),
       h('tbody', ...slice.rows.map((c) => h('tr.ldr-click', { dataset: { cluster: c.id, on: S.detail === c.id ? '1' : '0' }, tabindex: 0, onclick: () => open(c.id), onkeydown: (e) => { if (e.key === 'Enter') open(c.id); } },
         h('td', { dataset: { label: 'Cluster' } }, c.name, c.coverage === 'partly' ? h('span.ldr-pill.ldr-pill-partly', { dataset: { ldr: 'partly' }, title: `Partly measured today: ${c.runs || 'some tries failed'}` }, ' partly') : null),
-        h('td.num', { dataset: { label: 'Devices' }, title: c.devices === null || c.devices === undefined ? 'not read yet: open again shortly' : '' }, c.devices === null || c.devices === undefined ? 'pending' : String(c.devices)),
+        devicesCell(c),
         ...['h2', 'h6', 'h12', 'today', 'week'].map((k, i) => h('td.num', { dataset: { label: ['Last 2 h', 'Last 6 h', 'Last 12 h', 'Today', 'This week'][i] }, title: ofText(c[k]) }, pctText(c[k]))),
         h('td', { dataset: { label: '8 days', trend: c.trend || '' } }, trendText(c.trend)))))),
     slice.pages > 1 ? pagerBar(slice, (p) => { S.trendPage = p; S.repaint(); }, { label: 'clusters', dense: true }) : null);
@@ -473,6 +499,14 @@ function trend() {
   return [controls, table, graph, detail(res)];
 }
 
+/** Today's devices of a trend row: null is "not measured" when the cluster had no reading today, "pending" when not read yet — never 0. */
+function devicesCell(c) {
+  const known = c.devices !== null && c.devices !== undefined;
+  const dark = !known && c.coverage === 'not_measured';
+  return h('td.num', { dataset: { label: 'Devices' }, title: known ? '' : dark ? 'no reading today: not known, never 0' : 'not read yet: open again shortly' },
+    known ? String(c.devices) : dark ? 'not measured' : 'pending');
+}
+
 function detail(res) {
   const d = res.detail;
   if (!d) return null;
@@ -481,14 +515,14 @@ function detail(res) {
   const labels = Array.from({ length: 8 }, (_, i) => dmy(addDays(istDay(res.at), i - 7)).slice(0, 5));
   const top = d.topToday || [];
   return h('section.card.ldr-detail', { dataset: { ldr: 'detail' } },
-    h('div.card-h', h('h3', `${d.name} · details`), h('span.muted', `${row.devices ?? '—'} devices · ${d.lateToday} late today (${pctText(row.today)})`),
+    h('div.card-h', h('h3', `${d.name} · details`), h('span.muted', { title: typeof d.lateRowsToday === 'number' ? `${d.lateRowsToday} late rows (one per device and log type)` : null }, `${row.devices ?? '—'} devices · ${d.lateToday} devices late today (${pctText(row.today)})`),
       h('button.btn.ghost.sm', { type: 'button', 'aria-label': 'Close the details', onclick: () => { S.detail = null; S.repaint(); } }, '✕')),
     h('div.ldr-tiles', w('Last 2 h', row.h2), w('Last 6 h', row.h6), w('Last 12 h', row.h12), w('Today', row.today, `yesterday ${pctText(row.yesterday)}`), w('This week', row.week, `last week ${pctText(row.lastWeek)}`)),
     h('div.card-h', h('h4', 'Delay % per day'), bigButton(() => bigView({ step: 'day', days: 8, series: [d.id], scope: scope() }))),
     lineGraph([{ ...lineStyle(0), name: d.name, values: row.days || [] }], labels, { unit: ' %', height: 140 }),
     h('h4', 'Top devices by delay · today'),
     top.length ? h('table.tbl.ldr-table',
-      h('thead', h('tr', ...['src_hostname', 'log_type', 'zone', 'Average delay_min', 'Readings late', 'Late % of the day'].map((x) => h('th', x)))),
+      h('thead', h('tr', ...['src_hostname', 'log_type', 'zone', 'Average delay_min', 'Readings late', 'Late % of the day'].map(th))),
       h('tbody', ...top.slice(0, 10).map((r) => h('tr', { dataset: { level: r.level } },
         h('td', { dataset: { label: 'src_hostname' } }, r.srcHostname), h('td', { dataset: { label: 'log_type' } }, cellText(r, 'logType')),
         h('td', { dataset: { label: 'zone' } }, cellText(r, 'zone')), minCell(r.delayMin, r.level, 'Average', r.otherTz),
@@ -519,7 +553,7 @@ function all() {
   const schedules = h('section.card.ldr-sched', { dataset: { ldr: 'schedules' } },
     h('div.card-h', h('h3', 'Schedules')),
     h('table.tbl.ldr-table',
-      h('thead', h('tr', ...['Report', 'Covers', 'Built', 'Sent', 'State'].map((x) => h('th', x)))),
+      h('thead', h('tr', ...['Report', 'Covers', 'Built', 'Sent', 'State'].map(th))),
       h('tbody',
         h('tr', h('td', { dataset: { label: 'Report' } }, 'Weekly late devices'), h('td', { dataset: { label: 'Covers' } }, 'Thu 00:00 → Thu 00:00 IST'),
           h('td', { dataset: { label: 'Built' } }, `every Friday 01:00 IST, once the week is final${sch.weekly && sch.weekly.nextAt ? ` · next ${fmtDate(sch.weekly.nextAt)}` : ''}${failing(sch.weekly)}`),
@@ -549,7 +583,7 @@ function all() {
       h('label.muted', 'Show ', (() => { const s = h('select', { 'aria-label': 'Show', onchange: (e) => { S.show = e.target.value; S.repaint(); } },
         h('option', { value: 'all' }, 'All kinds'), h('option', { value: 'datewise' }, 'Date-wise'), h('option', { value: 'weekly' }, 'Weekly'), h('option', { value: 'log_delay' }, 'Log delay report')); s.value = S.show; return s; })())),
     listAll.length ? h('table.tbl.ldr-table',
-      h('thead', h('tr', ...['Report', 'Covers', 'Built', 'By', 'Late rows', 'Files'].map((x) => h('th', x)))),
+      h('thead', h('tr', ...['Report', 'Covers', 'Built', 'By', 'Late rows', 'Files'].map(th))),
       h('tbody', ...listAll.map((x) => h('tr', { dataset: { kept: x.kept ? '1' : '0' } },
         h('td', { dataset: { label: 'Report' } }, x.label), h('td', { dataset: { label: 'Covers' } }, x.covers),
         h('td', { dataset: { label: 'Built' } }, x.at ? fmtDate(x.at) : '—'), h('td', { dataset: { label: 'By' } }, x.by || ''),

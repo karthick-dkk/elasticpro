@@ -91,9 +91,14 @@ export function calendarGrid(ym, today, built = new Set()) {
 
 /* ----------------------------------- figures ----------------------------------- */
 
-/** A count's percentage as the core gave it: "no data" when nothing was measured — never 0 %. */
+/**
+ * A count's percentage as the core gave it: "no data" when nothing was measured — never 0 %;
+ * "still being read" when the count itself is not there yet (null: the core's read budget ran
+ * out, the answer says how many days are pending) — not the same as no data.
+ */
 export function pctText(c) {
-  return c && typeof c.pct === 'number' ? `${c.pct.toFixed(1)} %` : 'no data';
+  if (c === null || c === undefined) return 'still being read';
+  return typeof c.pct === 'number' ? `${c.pct.toFixed(1)} %` : 'no data';
 }
 /** `34 of 412`, or '' when nothing was measured. */
 export const ofText = (c) => (c && c.measured ? `${c.late} of ${c.measured}` : '');
@@ -137,6 +142,23 @@ export function niceMax(max, floor = 1) {
   const p = 10 ** Math.floor(Math.log10(m));
   for (const f of [1, 2, 2.5, 5, 10]) if (f * p >= m) return f * p;
   return 10 * p;
+}
+
+/**
+ * The top of a graph of counts (devices late): a whole number that splits into four whole steps,
+ * so the axis never reads 1.3 or 2.5 devices. At least `floor` (a multiple of 4).
+ */
+export function countMax(max, floor = 4) {
+  return Math.max(floor, Math.ceil(Math.max(0, Number(max) || 0) / 4) * 4);
+}
+
+/**
+ * The points of a line with no known neighbour on either side: drawn as a visible dot, since a
+ * one-point run has no line to show it (a lone day with data would otherwise be invisible).
+ */
+export function loneIndexes(values) {
+  const known = (i) => i >= 0 && i < values.length && typeof values[i] === 'number' && Number.isFinite(values[i]);
+  return values.map((_, i) => i).filter((i) => known(i) && !known(i - 1) && !known(i + 1));
 }
 
 /**
@@ -237,8 +259,13 @@ export function mailText(m) {
   }
 }
 
-/** No cluster had a reading: how many devices were late is not known — never 0. */
-export const noneMeasured = (t) => !t || (t.clustersMeasured || 0) + (t.clustersPartly || 0) === 0;
+/**
+ * Nothing was measured (no cluster had a reading, or none of its devices did): how many devices
+ * were late, Delay and Critical are not known — never 0. The core's one definition
+ * (`late::nothing_measured`, carried as `nothingMeasured` on the tiles and on each week day);
+ * an answer without it is not taken as measured.
+ */
+export const noneMeasured = (t) => !t || t.nothingMeasured !== false;
 
 /** "3 of 5 clusters measured, 1 partly" (late.rs `coverage`: one definition everywhere). */
 export function clustersText(t) {

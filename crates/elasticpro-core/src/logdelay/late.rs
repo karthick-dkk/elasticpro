@@ -240,6 +240,15 @@ pub fn level_of(minutes: f64, levels: &Levels) -> Level {
     if minutes > levels.critical_over { Level::Critical } else { Level::Delay }
 }
 
+/// Whether nothing was measured in a report's period (or one of its days): no cluster gave a
+/// reading, or none of its readings measured a device. Then how many devices were late is not
+/// known — never 0. The one definition the tiles, the day-by-day rows, the workbooks, the job's
+/// note, the mail and the page read (`Tiles::nothing_measured`, `WeekDay::nothing_measured`).
+/// `devices_measured` `None`: not recorded (a kept entry of 0.3.106), judged by the clusters only.
+pub fn nothing_measured(clusters_measured: u64, clusters_partly: u64, devices_measured: Option<u64>) -> bool {
+    clusters_measured + clusters_partly == 0 || devices_measured == Some(0)
+}
+
 /// Devices late ÷ devices measured, as a percentage; `None` when none was measured.
 pub fn delay_pct(late: u64, measured: u64) -> Option<f64> {
     (measured > 0).then(|| late as f64 * 100.0 / measured as f64)
@@ -648,8 +657,15 @@ pub fn not_measured_reason(f: &DayFacts) -> (String, Option<String>, Option<crat
     }
 }
 
-/// The delay and critical lines the report's figures are by, in words: one pair when every
-/// cluster has the same, else each cluster's.
+/// Which levels decide what, said once (the About sheets, the mail, the page's footnote): a
+/// reading's late or not is the state it was given when measured — by the levels in force then,
+/// never classed again — except another zone's raw minutes, which are held against the delay line
+/// now; a row's Delay or Critical is its delay_min against the critical line now.
+pub const LEVELS_WHEN: &str = "Late or not: each reading as it was classed when measured, by the levels in force then \
+(another zone's raw minutes: against the delay line now). Delay or Critical of a row: its delay_min against the levels now";
+
+/// The delay and critical lines the report's figures are by, in words (`LEVELS_WHEN` first): one
+/// pair when every cluster has the same, else each cluster's.
 pub fn levels_text(clusters: &[(&str, Levels)]) -> String {
     let n = |v: f64| if v.fract() == 0.0 { format!("{v:.0}") } else { format!("{v}") };
     let pair = |l: &Levels| format!("Delay from {} min, Critical over {} min", n(l.delay_from), n(l.critical_over));
@@ -657,11 +673,12 @@ pub fn levels_text(clusters: &[(&str, Levels)]) -> String {
     seen.dedup();
     seen.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
     seen.dedup();
-    match (seen.len(), clusters.first()) {
+    let now = match (seen.len(), clusters.first()) {
         (0, _) | (_, None) => "each cluster's own levels (Settings › Log delay)".into(),
         (1, Some((_, l))) => format!("{} (every cluster in the report)", pair(l)),
         _ => format!("each cluster's own levels: {}", clusters.iter().map(|(name, l)| format!("{name} {}–{} min", n(l.delay_from), n(l.critical_over))).collect::<Vec<_>>().join("; ")),
-    }
+    };
+    format!("{LEVELS_WHEN}: {now}")
 }
 
 /// One row of the owner's format.
@@ -734,6 +751,8 @@ pub struct Tiles {
     pub clusters_measured: u64,
     pub clusters_partly: u64,
     pub clusters: u64,
+    /// `nothing_measured`: devices late (and Delay, Critical) are not known — never 0.
+    pub nothing_measured: bool,
 }
 
 pub fn tiles_of(rows: &[Row]) -> Tiles {
@@ -819,6 +838,7 @@ pub fn day_report(day: NaiveDate, clusters: &[ClusterDay<'_>]) -> DayReport {
     tiles.clusters_measured = measured_clusters;
     tiles.clusters_partly = partly_clusters;
     tiles.clusters = clusters.len() as u64;
+    tiles.nothing_measured = nothing_measured(measured_clusters, partly_clusters, Some(measured_devices));
     let levels: Vec<(&str, Levels)> = clusters.iter().map(|c| (c.name, c.levels)).collect();
     DayReport { day: key, date: dmy(day), tiles, rows, not_measured, partly, per_cluster, lines_before_fields: before, levels_text: levels_text(&levels) }
 }
@@ -851,6 +871,10 @@ pub struct WeekDay {
     pub clusters_partly: u64,
     pub not_measured: Vec<String>,
     pub partly: Vec<String>,
+    /// Devices measured that day, and whether nothing was (`nothing_measured`): then the day's
+    /// counts are not known, never 0.
+    pub devices_measured: u64,
+    pub nothing_measured: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -904,6 +928,7 @@ pub fn week_report(thu: NaiveDate, days: &[Vec<ClusterDay<'_>>], measured_week: 
             day: r.day.clone(), date: r.date.clone(), label: short_day(d), devices_late: r.tiles.devices_late, delay: r.tiles.delay, critical: r.tiles.critical,
             clusters_measured: r.tiles.clusters_measured, clusters_partly: r.tiles.clusters_partly,
             not_measured: r.not_measured.iter().map(|n| n.name.clone()).collect(), partly: r.partly.iter().map(|n| n.name.clone()).collect(),
+            devices_measured: r.tiles.devices_measured, nothing_measured: r.tiles.nothing_measured,
         });
         by_day.extend(r.rows);
     }
@@ -997,6 +1022,7 @@ pub fn week_report(thu: NaiveDate, days: &[Vec<ClusterDay<'_>>], measured_week: 
     tiles.clusters_measured = clusters_measured;
     tiles.clusters_partly = clusters_partly;
     tiles.clusters = n as u64;
+    tiles.nothing_measured = nothing_measured(clusters_measured, clusters_partly, Some(measured_week));
     let levels: Vec<(&str, Levels)> = days.first().map(|l| l.iter().map(|c| (c.name, c.levels)).collect()).unwrap_or_default();
     WeekReport {
         week: thu.format("%Y-%m-%d").to_string(), label: week_label(thu), from: thu.format("%Y-%m-%d").to_string(),
@@ -1288,6 +1314,38 @@ mod tests {
         assert!(why.contains("past the 90 days"), "{why}");
         let (why, _, _) = not_measured_reason(&DayFacts { switches: Some(Switches { off: true, target: true, armed: true }), ..DayFacts::default() });
         assert!(why.contains("switched off") && why.contains("as recorded that day"), "{why}");
+    }
+
+    /// 0.3.107: a day (or week) with nothing measured carries it once — the tiles and each day of
+    /// the week — so nothing downstream writes 0 devices late; a cluster whose readings measured no
+    /// device (all silent) is nothing measured too.
+    #[test]
+    fn nothing_measured_is_carried_once_on_the_tiles_and_each_week_day() {
+        assert!(nothing_measured(0, 0, None));
+        assert!(nothing_measured(1, 0, Some(0)), "readings, but no device measured");
+        assert!(!nothing_measured(0, 1, Some(3)));
+        assert!(!nothing_measured(1, 0, None), "not recorded (0.3.106 entry): by the clusters");
+        let lv = Levels::default();
+        let empty = DayDigest::default();
+        let mut b = DigestBuilder::new(d("2026-12-03"), lv);
+        b.feed(&line("2026-12-03T05:00:00Z", "quiet", "silent", 3.0, None, json!({})));
+        let (silent, _) = b.finish(true);
+        let on = Some(Switches { target: true, armed: true, off: false });
+        let c = [ClusterDay { id: "c", name: "C", levels: lv, digest: &silent, facts: DayFacts { switches: on, ..DayFacts::default() }, event_fields: &[] }];
+        let r = day_report(d("2026-12-03"), &c);
+        assert_eq!((r.tiles.clusters_measured, r.tiles.devices_measured, r.tiles.nothing_measured), (1, 0, true));
+        let thu = d("2026-11-26");
+        let days: Vec<Vec<ClusterDay>> = (0..7).map(|_| vec![ClusterDay { id: "c", name: "C", levels: lv, digest: &empty,
+            facts: DayFacts { switches: on, ..DayFacts::default() }, event_fields: &[] }]).collect();
+        let w = week_report(thu, &days, 0);
+        assert!(w.tiles.nothing_measured && w.days.iter().all(|x| x.nothing_measured), "every day unmeasured");
+        assert_eq!(serde_json::to_value(&w.days[0]).unwrap()["nothingMeasured"], json!(true));
+    }
+
+    #[test]
+    fn the_levels_say_late_is_as_classed_when_measured() {
+        let t = levels_text(&[("A", Levels::default())]);
+        assert!(t.starts_with(LEVELS_WHEN) && t.contains("by the levels in force then") && t.contains("Delay from 30 min, Critical over 60 min"), "{t}");
     }
 
     #[test]

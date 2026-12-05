@@ -138,6 +138,9 @@ async fn the_reports_list_only_late_devices_name_the_unmeasured_and_keep_files_h
     assert_eq!(t["ok"], json!(true), "{t}");
     let idle = t["table"].as_array().unwrap().iter().find(|x| x["id"] == "idle").unwrap().clone();
     assert_eq!(idle["today"]["pct"], Value::Null, "{idle}");
+    // 0.3.107: no reading today is "not measured" (coverage), not pending and never 0 devices.
+    assert_eq!((idle["devices"].clone(), idle["coverage"].clone()), (Value::Null, json!("not_measured")), "{idle}");
+    assert_eq!(r["tiles"]["nothingMeasured"], json!(false));
     // The default graph: the highest on the last day with data — prod, though today has none.
     let prod = t["series"]["clusters"].as_array().unwrap().iter().find(|x| x["id"] == "prod").cloned().expect("prod in the default graph");
     let bad = c.handle(json!({ "type": "LOGDELAY_TREND", "session": &user, "step": "3h" })).await;
@@ -405,6 +408,21 @@ async fn the_schedule_builds_each_period_once_when_final_and_mails_it_once() {
     c3.ldr_tick_at(t2 + 2 * 60_000).await;
     c3.ldr_tick_at(t2 + 3 * 60_000).await;
     assert_eq!(mails().len(), 5, "the pending mail, once");
+
+    // 0.3.107: the mailed schedule switched off since the build — a pending mail is not sent; it
+    // is off, said why.
+    let sc = c.handle(json!({ "type": "REPORT_SCHEDULE_SET", "session": &s, "kind": "log_delay", "enabled": false, "to": ["noc@example.com"] })).await;
+    assert_eq!(sc["ok"], json!(true), "{sc}");
+    let mut idx: Value = serde_json::from_slice(&std::fs::read(&ip).unwrap()).unwrap();
+    let k = idx["kept"].as_array_mut().unwrap().iter_mut().find(|k| k["period"] == json!(newest)).unwrap();
+    k["mail"] = json!({ "status": "pending", "attempts": 1, "nextAt": null, "at": null, "to": 1, "error": null });
+    std::fs::write(&ip, serde_json::to_vec(&idx).unwrap()).unwrap();
+    c.ldr_tick_at(t2 + 4 * 60_000).await;
+    assert_eq!(mails().len(), 5, "not sent with its schedule off");
+    let l = reports(&c, &s).await;
+    let off = l["reports"].as_array().unwrap().iter().find(|r| r["period"] == json!(newest)).cloned().unwrap();
+    assert_eq!(off["mail"]["status"], json!("off"), "{off}");
+    assert!(off["mail"]["error"].as_str().unwrap().contains("switched off"), "{off}");
 }
 
 /// A reports list that cannot be read stops every write; it is rebuilt only by an admin, on purpose.
