@@ -524,7 +524,8 @@ async function loadRepoSizes() {
   if (!list.length) return;
   await runBounded(list, async (c) => {
     const g = await getRepoSizes(c.id, { sizeOnly: true });
-    if (!g.ok) return;
+    // Not read: the last answer stays; with none, "not known" with why — never "not measured".
+    if (!g.ok) { if (!repoSize.has(c.id) || repoSize.get(c.id).unread) repoSize.set(c.id, { unread: g.why }); return; }
     const m = repoSizeOf(g.store);
     if (!m.measured) { repoSize.delete(c.id); return; }
     // The size when whole; else "at least" (or nothing): never an older exact figure.

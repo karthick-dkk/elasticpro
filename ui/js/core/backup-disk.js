@@ -104,6 +104,49 @@ function daysText(days) {
   return `${r} day${r === 1 ? '' : 's'}`;
 }
 
+/**
+ * The words for `lastsDays`: "not known", "no free space" only when nothing is free, "less than a
+ * day" when some is free but less than a day's rate (lastsDays floors it to 0), else "about N days".
+ */
+export function lastsText(lasts, free) {
+  if (lasts === null || lasts === undefined) return 'not known';
+  if (free !== null && free !== undefined && free <= 0) return 'no free space';
+  if (lasts === 0) return 'less than a day';
+  return `about ${lasts} day${lasts === 1 ? '' : 's'}`;
+}
+
+/**
+ * The repositories the measured figure covers, against those registered now: `inFigure` (in both),
+ * `notIn` (registered now, not in the last Measure — added since), `gone` (in the last Measure, no
+ * longer registered). The figure is what the core kept at the end of the last Measure
+ * (store.size.repos); nothing measured: every registered repository is `notIn`, none `gone`.
+ */
+export function coveredRepos(store, repos) {
+  const names = ((repos || []).map((r) => (typeof r === 'string' ? r : r && r.name))).filter(Boolean);
+  if (!repoSizeOf(store).measured) return { inFigure: [], notIn: names, gone: [] };
+  const kept = Object.keys((store.size && store.size.repos) || {});
+  return {
+    inFigure: names.filter((n) => kept.includes(n)),
+    notIn: names.filter((n) => !kept.includes(n)),
+    gone: kept.filter((n) => !names.includes(n)),
+  };
+}
+
+/** "Not in the figure: new-repo (registered after the last Measure) · old-repo measured, no longer registered", or ''. */
+export function coveredText(cov) {
+  if (!cov) return '';
+  return [cov.notIn.length && cov.inFigure.length + cov.gone.length ? `Not in the figure: ${cov.notIn.join(', ')} (registered after the last Measure; Measure again to count ${cov.notIn.length === 1 ? 'it' : 'them'})` : '',
+    cov.gone.length ? `In the figure but no longer registered: ${cov.gone.join(', ')}` : ''].filter(Boolean).join(' · ');
+}
+
+/**
+ * The level of a backup used % (of backupCapacity), by the node disk's levels (`lines`, core/alert-tuning.js
+ * diskLines): one definition for Snapshots › Backup disk and Reports › Capacity. Null when the % is not known.
+ */
+export function backupLevel(usedPct, lines = {}) {
+  return usedPct === null || usedPct === undefined || !Number.isFinite(usedPct) ? null : diskLevel(usedPct, null, lines);
+}
+
 /** Whole days the free space lasts at `perDay`: null when either is not known or nothing is added; 0 when nothing is free. */
 export function lastsDays(free, perDay) {
   if (free === null || free === undefined || !isFinite(free)) return null;
@@ -125,7 +168,7 @@ export function backupDisk({ data, store = null, capacity = null, lines = {}, no
   const size = m.total;
   const free = size !== null && capacity !== null ? capacity - size : null;
   const usedPct = size !== null && capacity !== null && capacity > 0 ? (size / capacity) * 100 : null;
-  const level = usedPct === null ? null : diskLevel(usedPct, null, lines);
+  const level = backupLevel(usedPct, lines);
   const added = addedLastDays(data, sizesFrom(store).inc, now);
   const lasts = lastsDays(free, added.perDay);
   // The size only "at least": the free space is then at most capacity − that (owner 2026-12-04),

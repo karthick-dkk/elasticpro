@@ -235,3 +235,45 @@ test('the Every parameter sheet says what the size is and when it was measured',
   assert.equal(col.note(r), `${VOL.REPO_SIZE_DEFINITION} (measured 2026-12-01). ${VOL.REPO_SIZE_LIMIT}`);
   assert.equal(col.help, VOL.REPO_SIZE_INFO, 'the CSV/XLSX help is the ⓘ, one wording');
 });
+
+/* -------- 0.3.107 review fixes -------- */
+
+test('"lasts": no free space only when none is free; some free but under a day is "less than a day"', () => {
+  assert.equal(B.lastsText(null, 5), 'not known');
+  assert.equal(B.lastsText(0, 0), 'no free space');
+  assert.equal(B.lastsText(0, -3), 'no free space');
+  assert.equal(B.lastsText(B.lastsDays(5 * GiB, 10 * GiB), 5 * GiB), 'less than a day', 'free 5 GiB at 10 GiB a day: some is free');
+  assert.equal(B.lastsText(1, 100), 'about 1 day');
+  assert.equal(B.lastsText(12, 100), 'about 12 days');
+});
+
+test('the figure names the repositories it is of: added since the last Measure, and gone since', () => {
+  const d = dataOf({ days: 3 });
+  const store = storeOf(d, { bytes: 1500 });
+  const now = [{ name: 'daily' }, { name: 'added-later' }];
+  const cov = B.coveredRepos(store, now);
+  assert.deepEqual(cov, { inFigure: ['daily'], notIn: ['added-later'], gone: [] });
+  assert.match(B.coveredText(cov), /^Not in the figure: added-later \(registered after the last Measure/);
+  const gone = B.coveredRepos(store, [{ name: 'other' }]);
+  assert.deepEqual([gone.inFigure, gone.gone], [[], ['daily']]);
+  assert.match(B.coveredText(gone), /no longer registered: daily/);
+  assert.deepEqual(B.coveredRepos(null, now), { inFigure: [], notIn: ['daily', 'added-later'], gone: [] }, 'nothing measured: nothing is "in the figure"');
+  assert.equal(B.coveredText(B.coveredRepos(store, [{ name: 'daily' }])), '', 'the same repositories: nothing to say');
+});
+
+test('the backup used % has one level, the node disk\'s lines (Snapshots and Reports › Capacity)', () => {
+  assert.equal(B.backupLevel(null, LINES), null);
+  assert.equal(B.backupLevel(85, LINES), 'high');
+  assert.equal(B.backupLevel(95, LINES), 'critical');
+  assert.equal(B.backupLevel(50, LINES), null);
+  const d = dataOf({ days: 3 });
+  const f = B.backupDisk({ data: d, store: storeOf(d, { bytes: 85 }), capacity: 100, lines: LINES, now: NOW });
+  assert.equal(f.level, B.backupLevel(f.usedPct, LINES));
+});
+
+test('a Measure poll that gets no answer is asked again, not taken for the end of the Measure', async () => {
+  const answers = [{ ok: false, why: 'blip' }, { ok: true, store: { running: true } }, { ok: true, store: { running: false, queued: false } }];
+  let asked = 0, t = 0;
+  await RS.waitMeasured('c1', { sleepFn: async () => { t += 1000; }, now: () => t, poll: async () => answers[Math.min(asked++, answers.length - 1)] });
+  assert.equal(asked, 3, 'the failed poll did not end the wait');
+});

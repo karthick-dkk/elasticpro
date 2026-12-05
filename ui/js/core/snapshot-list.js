@@ -122,7 +122,9 @@ export function snapshotPage(snaps, { text = '', page = 0, perPage = SNAPSHOT_PA
  * how many days inside it the snapshot does not hold; `data_left_out_days` / `data_left_out`
  * older days it also holds before a long gap, not in the span; `data_note` says what is not counted.
  * `added_bytes` / `holds_in_all_bytes` are the measured incremental and total sizes (`sizes`:
- * `{repo, inc, total}` Maps keyed `repo/snapshot`), "not measured" or "running" when there is none.
+ * `{repo, inc, total, failed}` Maps keyed `repo/snapshot`, `unread` why the kept sizes could not be
+ * read), "not measured" or "running" when there is none, "not known" when it was asked and has no
+ * size or the sizes could not be read — never 0, and never "not measured" for what is not known.
  */
 export function snapshotCsvRows(snaps, listing = null, sizes = null) {
   const iso = (ms) => (ms ? new Date(Number(ms)).toISOString() : '');
@@ -130,7 +132,11 @@ export function snapshotCsvRows(snaps, listing = null, sizes = null) {
   // Measured bytes (core/repo-size.js sizesFrom, keyed `repo/snapshot`); not measured is said, never 0.
   const measured = (m, s) => {
     const k = sizes ? `${sizes.repo}/${s.id}` : '';
-    return sizes && m && m.has(k) ? m.get(k) : String(s.status || '').toUpperCase() === 'IN_PROGRESS' ? 'running' : 'not measured';
+    if (sizes && m && m.has(k)) return m.get(k);
+    if (String(s.status || '').toUpperCase() === 'IN_PROGRESS') return 'running';
+    if (sizes && sizes.unread) return `not known: ${sizes.unread}`;
+    if (sizes && sizes.failed && sizes.failed.has(k)) return 'not known';
+    return 'not measured';
   };
   return (snaps || []).map((s) => {
     const known = restorableIndices(s) !== null;

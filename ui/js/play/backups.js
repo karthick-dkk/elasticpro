@@ -69,12 +69,16 @@ function row(ctx, r, strip) {
   const repo = ctx.repoSize.get(c.id);
   // The core's size (REPO_SIZE_GET, core/volume.js repoSizeOf: the one Snapshots and Reports show); when it was measured, in its hover.
   // Not whole: "at least", as Snapshots › Backup disk says it, never a figure it no longer has.
+  // The figure is from the last Measure, not now: its age is printed under it, not only in its hover.
   const when = repo && repo.sizesAt ? `Measured ${ago(repo.sizesAt)}` : '';
-  const size = repo && typeof repo.bytes === 'number'
-    ? h('span', { title: when }, bytes(repo.bytes))
-    : repo && typeof repo.atLeast === 'number'
-      ? h('span', { title: `At least: ${repo.why || 'not every figure the size needs is known'}; Snapshots › Backup disk says why.${when ? ` ${when}.` : ''}` }, `≥ ${bytes(repo.atLeast)}`)
-      : unknown('not measured', 'Measured only when somebody presses Measure: Snapshots › Backup disk or Reports › Capacity');
+  const sizeAge = repo && repo.sizesAt ? h('small.pl-bkwhen', ago(repo.sizesAt)) : null;
+  const size = repo && repo.unread
+    ? unknown('not known', `The measurements kept on the server could not be read: ${repo.unread}`)
+    : repo && typeof repo.bytes === 'number'
+      ? h('span.pl-bksize', { title: when }, bytes(repo.bytes), sizeAge)
+      : repo && typeof repo.atLeast === 'number'
+        ? h('span.pl-bksize', { title: `At least: ${repo.why || 'not every figure the size needs is known'}; Snapshots › Backup disk says why.${when ? ` ${when}.` : ''}` }, `≥ ${bytes(repo.atLeast)}`, sizeAge)
+        : unknown('not measured', 'Measured only when somebody presses Measure: Snapshots › Backup disk or Reports › Capacity');
   if (state === 'ulm') {
     const k = clusterKind(c);
     return h('div.pl-bkrow', { dataset: { cluster: c.id } }, h('b', c.name), h('span.pl-bkwide', h('span.pl-pill.blue', `ULM${k.ulm.bucket ? ` · s3 ${k.ulm.bucket}` : ''}`),

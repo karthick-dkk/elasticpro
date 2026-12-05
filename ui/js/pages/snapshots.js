@@ -27,7 +27,7 @@ import { takeFocus, revealFocus } from '../core/focus.js';
 import { isOff, offText } from '../core/collection.js';
 import { listingTitle, listingEmptyText, repoOverview, openRepo, spanTitle, repoEmptyFacts } from '../core/snapshot-evidence.js';
 import { leftOutShort, leftOutText, repoSizeOf, repoMeasureText, repoMeasureLeft, repoMeasuredText, sameLocation, REPO_SIZE_INFO } from '../core/volume.js';
-import { backupDisk, capacityBytes, levelClass, whenText, objectStorage, RATE_DAYS } from '../core/backup-disk.js';
+import { backupDisk, capacityBytes, levelClass, whenText, objectStorage, RATE_DAYS, lastsText, coveredRepos, coveredText } from '../core/backup-disk.js';
 import { measureNow, getRepoSizes, waitMeasured, sizesFrom } from '../core/repo-size.js';
 import { diskLines } from '../core/alert-tuning.js';
 import { logMapButton } from '../ui/log-map.js';
@@ -390,7 +390,7 @@ function snapshotsView(c, repos, selected, snaps, listing) {
           title: 'Every snapshot that matches the search, in the order shown — all pages and all columns, not just this page',
           onclick: () => download(`snapshots-${c.id}-${selected}.csv`,
             toCsv(snapshotCsvRows(sortSnapshots(filterSnapshots(snaps, ui.q[c.id] || ''), sortOf()), listing,
-              { repo: selected, ...sizesFrom(sizesOf(c).store) })), 'text/csv'),
+              { repo: selected, ...sizesFrom(sizesOf(c).store), unread: sizesOf(c).why || null })), 'text/csv'),
         }, 'Export CSV'),
       ]));
 }
@@ -444,10 +444,21 @@ function sizesOf(c) {
     getRepoSizes(c.id).then((g) => {
       if (sized.get(c.id) !== e) return;
       Object.assign(e, { loading: false, store: g.ok ? g.store : null, why: g.ok ? '' : g.why || 'the measurements kept on the server could not be read' });
+      // A Measure already going (pressed elsewhere, or by the schedule): followed to its end, so
+      // the card does not stay on "Measuring…" until the page is opened again.
+      if (g.ok && (g.store.running || g.store.queued)) watch(c, e);
       bump();
     });
   }
   return e;
+}
+
+/** Follow one cluster's Measure to its end (one watch per cluster), then read the figure again. */
+function watch(c, e) {
+  if (e.watching) return;
+  e.watching = true;
+  waitMeasured(c.id, { going: () => onScreen() && sized.get(c.id) === e, onQueued: (q) => { e.queued = q; bump(); } })
+    .finally(() => { e.watching = false; if (sized.get(c.id) === e) sized.delete(c.id); bump(); });
 }
 
 /** Measure: the core measures this cluster's snapshots not measured yet and works the size out; the card follows it. */
@@ -461,9 +472,7 @@ async function measure(c) {
   }
   e.measuring = true; e.queued = false; bump();
   // Queued behind another cluster: said so, not "Measuring…".
-  await waitMeasured(c.id, { going: onScreen, onQueued: (q) => { e.queued = q; bump(); } });
-  sized.delete(c.id);
-  bump();
+  watch(c, e);
 }
 
 /** The not-known cell of a size: its short words, and why and what to do in its hover. */
@@ -487,7 +496,7 @@ function backupCard(c, d) {
   const running = e.measuring || !!(store && (store.running || store.queued));
   // Play's backups slide reads the same figure from the core (REPO_SIZE_GET): nothing to hand it.
   const sub = [repos.length > 1 ? `all ${repos.length} repositories together` : '',
-    e.loading ? 'reading the measurements…' : store ? whenText(store) : e.why,
+    e.loading ? 'reading the measurements…' : store ? whenText(store) : `the measurements could not be read: ${e.why}`,
     f.m.of ? `${num(f.m.counted)} of ${num(f.m.of)} snapshots` : ''].filter(Boolean).join(' · ');
   const off = isOff(c, 'snapshots');
   const label = queued ? 'Queued…' : running ? 'Measuring…' : f.state === 'part' && repoMeasureLeft(f.m) ? 'Measure the rest' : f.m.measured ? 'Measure again' : 'Measure';
@@ -506,6 +515,14 @@ function backupBody(c, d, f, e, lines) {
   const repoNames = (d.repos || []).map((r) => r.name);
   const added = f.added.bytes !== null ? ` · added ${bytes(f.added.bytes)} in the last ${RATE_DAYS} days` : '';
   if (e.loading) return line(h('span.muted', 'Reading the measured sizes…'));
+  // The kept measurements could not be read: not known — never "not measured yet".
+  if (!e.store && e.why && (f.state === 'notMeasured' || f.state === 'part')) {
+    return line(notMeasured(`Repository size not known: the measurements kept on the server could not be read (${e.why})`, 'Open the page again in a moment; nothing is lost on the server.'));
+  }
+  // The repositories the figure is of (the last Measure's), and those it is not.
+  const cov = coveredRepos(e.store, d.repos || []);
+  const inFigure = cov.inFigure.length ? cov.inFigure : repoNames;
+  const covNote = coveredText(cov) ? note(coveredText(cov)) : null;
   switch (f.state) {
     case 'unread': return line(h('span.muted', 'Not known: the repositories have not been read yet'));
     case 'none': return line(h('span.muted', 'No snapshot repository: nothing is backed up'));
@@ -514,20 +531,20 @@ function backupBody(c, d, f, e, lines) {
       : h('span', `Repository size not measured yet · Measure asks one request per snapshot${running}`));
     case 'part': {
       const most = f.freeAtMost === null ? ''
-        : `Free at most ${f.freeAtMost <= 0 ? 'none' : bytes(f.freeAtMost)}${f.lastsAtRate === null || f.freeAtMost <= 0 ? '' : ` · about ${plural(f.lastsAtRate, 'day')} at the current upload rate, before retention frees anything`}`;
+        : `Free at most ${f.freeAtMost <= 0 ? 'none' : bytes(f.freeAtMost)}${f.lastsAtRate === null || f.freeAtMost <= 0 ? '' : ` · ${lastsText(f.lastsAtRate, f.freeAtMost)} at the current upload rate, before retention frees anything`}`;
       return h('div',
         line(h('b', repoMeasureText(f.m, bytes)), running),
         most ? line(h('span', { title: `Capacity − the "at least" size: the free space can only be less. The days: that free space filled at the last ${RATE_DAYS} days' upload rate, before retention frees anything.` }, most)) : null,
-        note(`${f.freeAtMost === null ? 'Free, used % and "lasts" stay blank' : 'Used % and the bar stay blank'} while the size is only "at least": a lower bound is not the size.`));
+        note(`${f.freeAtMost === null ? 'Free, used % and "lasts" stay blank' : 'Used % and the bar stay blank'} while the size is only "at least": a lower bound is not the size.`), covNote);
     }
     case 'noCapacity': return h('div',
-      line(h('b', bytes(f.size)), ` in ${plural(f.repos, 'repository', 'repositories')}${added}${running}`),
-      note(`Free space not known: Elasticsearch does not report the disk behind a repository. Set backupCapacity in Edit cluster (for example 2.5 TB) to see used, free and how long it lasts.`));
+      line(h('b', bytes(f.size)), ` in ${inFigure.length > 3 ? plural(inFigure.length, 'repository', 'repositories') : inFigure.join(', ')}${added}${running}`),
+      note(`Free space not known: Elasticsearch does not report the disk behind a repository. Set backupCapacity in Edit cluster (for example 2.5 TB) to see used, free and how long it lasts.`), covNote);
     case 'object': {
-      const where = (d.repos || []).map((r) => (r.location ? `${r.name} (bucket ${r.location})` : r.name)).join(', ');
+      const where = (d.repos || []).filter((r) => inFigure.includes(r.name)).map((r) => (r.location ? `${r.name} (bucket ${r.location})` : r.name)).join(', ');
       return h('div',
         line(h('b', bytes(f.size)), ` in ${where}${added}${running}`),
-        note('Object storage has no disk to fill; no bar unless backupCapacity is set (a quota or budget).'));
+        note('Object storage has no disk to fill; no bar unless backupCapacity is set (a quota or budget).'), covNote);
     }
     default: break;
   }
@@ -536,7 +553,7 @@ function backupBody(c, d, f, e, lines) {
   const word = f.level === 'critical' ? 'Critical · ' : f.level === 'high' ? 'High · ' : f.level === 'warning' ? 'Warning · ' : '';
   const levels = [Number.isFinite(lines.warning) ? `Warning ${lines.warning} %` : '', Number.isFinite(lines.high) ? `High ${lines.high} %` : '',
     Number.isFinite(lines.critical) ? `Critical ${lines.critical} %` : ''].filter(Boolean).join(' · ');
-  const title = `Used ${pct.toFixed(1)} % of backupCapacity (${bytes(f.capacity)}): ${bytes(f.size)} in ${repoNames.join(', ')}. ${levels}, the node disk's levels.`;
+  const title = `Used ${pct.toFixed(1)} % of backupCapacity (${bytes(f.capacity)}): ${bytes(f.size)} in ${inFigure.join(', ')}. ${levels}, the node disk's levels.`;
   const ticks = [lines.warning, lines.high, lines.critical].filter(Number.isFinite);
   const lastsWhy = f.free !== null && f.free <= 0 ? 'the repositories are over the capacity'
     : f.added.perDay === null ? (f.added.why || 'the last 7 days\' rate is not known')
@@ -548,12 +565,13 @@ function backupBody(c, d, f, e, lines) {
       statTile('Free', f.free <= 0 ? 'none' : bytes(f.free), f.free < 0 ? `over by ${bytes(-f.free)}` : 'capacity − repository size'),
       tileTitled(statTile(`Added, last ${RATE_DAYS} days`, f.added.bytes === null ? 'not known' : bytes(f.added.bytes),
         f.added.perDay !== null ? `about ${bytes(f.added.perDay)} a day` : f.added.why), [f.added.note, f.added.perDay === null ? f.added.why : ''].filter(Boolean).join(' · ')),
-      statTile('Free space lasts', f.lasts === null ? 'not known' : f.lasts === 0 ? 'no free space' : `about ${plural(f.lasts, 'day')}`, lastsWhy)),
+      statTile('Free space lasts', lastsText(f.lasts, f.free), lastsWhy)),
     h('div.bk-bar',
       h('div.bk-bar-head', h(`span.bk-used.${levelClass(f.level)}`, `${word}Used ${Math.round(pct)} %${running}`), h('span.muted', levels)),
       h('div.disk-bar.bk-disk', { role: 'img', title, 'aria-label': title },
         h(`i.disk-fill.${levelClass(f.level)}`, { style: { width: `${Math.min(100, Math.max(1.5, pct))}%` } }),
-        ...ticks.map((t) => h('i.disk-tick', { style: { left: `${Math.min(100, t)}%` }, title: `${t} %` })))));
+        ...ticks.map((t) => h('i.disk-tick', { style: { left: `${Math.min(100, t)}%` }, title: `${t} %` })))),
+    covNote);
 }
 
 /* ------------------------------ log availability ------------------------------ */
@@ -620,10 +638,12 @@ function openedRepoLine(c, d, repos, selected) {
   if (!r) return null;
   const e = sizesOf(c);
   const m = repoSizeOf(e.store, r.name);
-  const size = m.total !== null ? bytes(m.total) : m.measured ? repoMeasureText(m, bytes) : '';
+  // The size with its age (when it was measured, by whom): a figure from the last Measure, not now.
+  const size = m.total !== null ? bytes(m.total) : m.measured ? repoMeasureText(m, bytes) : !e.loading && e.why ? 'size not known: the measurements could not be read' : '';
+  const when = m.measured ? repoMeasuredText(m) : '';
   const twin = sameLocation(repos).get(r.name);
   return h('span.muted.bk-repo-line', { style: { fontSize: '12px' } },
-    [r.type, r.location, twin ? `same location as ${twin}` : '', size].filter(Boolean).join(' · '));
+    [r.type, r.location, twin ? `same location as ${twin}` : '', size, when].filter(Boolean).join(' · '));
 }
 
 /** The strip and what it says: days in the server's zone, today not judged, unread days not called missing. */
@@ -736,6 +756,7 @@ function tileTitled(tile, title) {
  */
 function repoSizeCell(d, r, l, sz, unknown, notKnown, twin = '') {
   if (sz.loading) return notMeasured('…', 'Reading the measured sizes');
+  if (!sz.store && sz.why) return notMeasured('not known', `The measurements kept on the server could not be read: ${sz.why}`);
   const m = repoSizeOf(sz.store, r.name);
   if (!m.measured) return !l.rows ? unknown(notKnown) : notMeasured('not measured', `Not measured yet. ${MEASURE_FIX}`);
   const same = twin ? ` Same location as ${twin}: counted once on Backup disk.` : '';
@@ -822,6 +843,7 @@ function snapTable(c, repo, snaps, { searching = false, sort = DEFAULT_SNAPSHOT_
     const k = `${repo}/${s.id}`;
     if (String(s.status || '').toUpperCase() === 'IN_PROGRESS') return h('td.num', notMeasured('running', 'Measured once it has finished: a running snapshot is still growing'));
     if (sz.loading) return h('td.num', notMeasured('…', 'Reading the measured sizes'));
+    if (!sz.store && sz.why) return h('td.num', notMeasured('not known', `The measurements kept on the server could not be read: ${sz.why}`));
     if (map.has(k)) return h('td.num', bytes(map.get(k)));
     if (per.failed.has(k)) return h('td.num', notMeasured('not known', `It could not be measured: ${per.failed.get(k)}. ${MEASURE_FIX}`));
     return h('td.num', notMeasured('not measured', `Not measured yet. ${MEASURE_FIX}`));

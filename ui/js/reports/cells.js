@@ -30,9 +30,12 @@ export const runwayLevel = (d) => (d === null || !Number.isFinite(d) ? 'na' : d 
  * A used / total bar with the bold percentage beside it and "4.75 TB of 5.20 TB, 0.45 TB
  * avail" after it (docs/REPORTS.md, Live disk): red over 90 %, amber over 80 %, blue below.
  */
-export function diskBar(used, total, { what = 'disk' } = {}) {
+export function diskBar(used, total, { what = 'disk', level: given } = {}) {
   const pct = total > 0 ? (used / total) * 100 : 0;
-  const level = pct > 90 ? 'crit' : pct > 80 ? 'warn' : 'ok';
+  // `level` given (a word of core/alert-tuning.js diskLevel: the caller's one definition, e.g.
+  // core/backup-disk.js backupLevel): its colour; else the bar's own 80 / 90.
+  const level = given !== undefined ? (given === 'critical' ? 'crit' : given === 'high' || given === 'warning' ? 'warn' : 'ok')
+    : pct > 90 ? 'crit' : pct > 80 ? 'warn' : 'ok';
   const free = Math.max(0, total - used);
   const label = `${bytes(used)} of ${bytes(total)}, ${bytes(free)} avail`;
   return h('div.rp-disk', { role: 'img', 'aria-label': `${what}: ${pct.toFixed(0)} percent used, ${label}` },
