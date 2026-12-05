@@ -266,7 +266,7 @@ const fn mailed(id: &'static str, name: &'static str, kind: ReportKind) -> Descr
 pub static REGISTRY: [Descriptor; 16] = [
     Descriptor {
         id: LOGDELAY_MEASURE, name: "Log delay measurement", kind: JobKind::Automatic, owner: Owner::Core,
-        schedule: "every everyHours while armed (Config-Management › Data › Scheduled log delay, DELAY_SINK_SET); a failing run backs off; the timer's run spreads its clusters over the first quarter of the interval (at most 10 min)",
+        schedule: "every few hours while armed, as the scheduled log delay sets it (Config-Management › Data › Scheduled log delay, DELAY_SINK_SET); a failing run backs off; the timer's run spreads its clusters over the first quarter of the interval (at most 10 min)",
         next_run: NextRun::DelaySink, priority: Priority::High, pausable: true, requests: req(1, 4), report: None, cluster_scoped: false, admin_details: false,
     },
     Descriptor {
@@ -310,7 +310,7 @@ pub static REGISTRY: [Descriptor; 16] = [
     },
     Descriptor {
         id: HOUSEKEEPING, name: "Housekeeping", kind: JobKind::Automatic, owner: Owner::Core,
-        schedule: "every ELASTICPRO_HOUSEKEEPING_MINUTES (0 switches the timer off)",
+        schedule: "every so many minutes, as the server's ELASTICPRO_HOUSEKEEPING_MINUTES sets it (0 switches the timer off)",
         next_run: NextRun::Housekeeping, priority: Priority::Low, pausable: true, requests: req(1, 1), report: None, cluster_scoped: false, admin_details: true,
     },
     Descriptor {
