@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.111
+
+Ships Zabbix modules **2.1.22** (deploy/zabbix/MODULES_REF): **the modules never delete a host, a user or a user group in Zabbix.** Removing a client, a server or a role, merging a twin or moving the ULM bucket now sets the hosts to *Not monitored* and tags them `elasticpro:removed` (date and reason), with their items, triggers and history kept; adding them again takes the same hosts back. Turning a client's DL alert routing off disables its trigger action and its DL user group and user instead of deleting them; turning it on again re-enables the same ones. A host removed this way is counted nowhere (Clients, widgets, reports). A test in the modules project fails the build if a host, user or user-group delete comes back. Delete a host or user in Zabbix by hand if you want it gone.
+
+Upgrade the modules with one command on the Zabbix server: `sudo bash zabbix-modules-install.sh --upgrade`.
+
 ## 0.3.110
 
 Fixes from the code review of 0.3.109. Same theme: **what the page says is what is so now** — a notice that follows the sync, a cluster called missing only when it is, and no retry time that nothing will keep.
