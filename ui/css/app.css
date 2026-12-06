@@ -699,7 +699,7 @@ table.cl-tbl > tbody > tr.cl-detail-row > td { white-space: normal; }
 .cl-detail-loc { overflow-wrap: anywhere; min-width: 120px; }
 .cl-end { padding: 10px 14px; border-top: 1px solid var(--grid); color: var(--text-muted); text-align: center; font-size: 12px; }
 
-/* A cluster's name opens its menu: reads as a name, behaves as a button. */
+/* A cluster's name opens its hover view (0.3.112; it was a menu): reads as a name, behaves as a button. */
 .cl-name-td { max-width: 300px; }
 .cl-name {
   display: inline-flex; align-items: center; gap: 5px; max-width: 100%;
@@ -710,8 +710,11 @@ table.cl-tbl > tbody > tr.cl-detail-row > td { white-space: normal; }
 .cl-name:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 /* Never squeezed below its own length by the other columns (a wide table scrolls instead);
    only a name longer than this is cut, and the tooltip has it whole. */
-.cl-name-t { flex: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 215px; } /* name, caret and type badge within .cl-name-td's 300 px */
-.cl-caret { font-size: 10px; color: var(--text-muted); flex: none; }
+.cl-name-t { flex: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 230px; } /* name and type badge within .cl-name-td's 300 px */
+/* The hover view's switch beside the Find box (0.3.112): lit when on. */
+.cl-hvt { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 8px; white-space: nowrap; color: var(--text-secondary); }
+.cl-hvt.on { color: var(--accent); background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 35%, var(--border)); }
+.cl-hvt > svg { flex: none; }
 /* CI / DI / On-Prem beside the name (core/cluster-kind.js). A label, not a state: neutral. */
 .cl-type { display: inline-block; margin-left: 4px; padding: 0 5px; border: 1px solid var(--border); border-radius: var(--radius-sm);
   font-size: 10px; font-weight: 650; line-height: 15px; color: var(--text-secondary); background: var(--surface-2); vertical-align: middle; white-space: nowrap; }
@@ -1016,9 +1019,25 @@ a.arow-cluster:hover { text-decoration: underline; }
 .ns-r2 .ns-compact .ns-pressure { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .ns-r2 .ns-disk-dangling { flex-basis: 100%; }
 .ns-r2 .ns-disk-dangling .ns-nodes { overflow-x: auto; }
-/* A third of the width: the UUID moves into the index name's tooltip, so the "i" with the fix stays in view. */
-.ns-r2 .ns-disk-dangling .ns-nodes th:nth-child(2), .ns-r2 .ns-disk-dangling .ns-nodes td:nth-child(2) { display: none; }
+/* The UUID is in the index name's tooltip (no column), so the "i" with the fix stays in view; the card
+   lists DANGLING_CAP of them in rows a little shorter than the node table's, and Show all opens the rest
+   in a dialog (pages/shards.js danglingDialog, 0.3.112): the row never grows to fit a long list. */
 .ns-r2 .ns-disk-dangling .ns-nodes .ns-name { max-width: 120px; }
+.ns-r2 .ns-disk-dangling .ns-nodes table.tbl td { height: 24px; }
+.ns-r2 .ns-disk-dangling .ns-nodes table.ns-dangling-few td:first-child { width: 100%; max-width: 0; }
+.ns-r2 .ns-disk-dangling .ns-nodes table.ns-dangling-few .ns-name { max-width: 100%; display: block; }
+/* The ring and its legend side by side in a quarter of the row: label and figure, the share in the row's tooltip. */
+.ns-r2 .ns-disk { gap: 6px 12px; flex-wrap: wrap; }
+.ns-r2 .ns-disk-legend { flex: 1 1 130px; min-width: 0; gap: 2px; }
+.ns-r2 .ns-disk-legend > div { grid-template-columns: 10px minmax(0, 1fr) auto; gap: 6px; }
+.ns-r2 .ns-disk-legend > div > span.muted { display: none; }
+.ns-r2 .ns-disk-dangling .ns-dangling { min-height: 22px; }
+/* Its head: the "i" stays on the title's line and the figures go under them, so a narrow quarter does not spend a line on the "i" alone. */
+.ns-r2 > .card[data-focus="dangling"] > header > .sub { order: 2; flex-basis: 100%; }
+.ns-disk-dangling .ns-dangling-all-btn { margin-left: auto; height: 22px; padding: 0 8px; font-size: 11.5px; }
+/* The dialog: the whole name where there is room, cut with … (tooltip whole) on a phone. */
+.ns-dangling-all .ns-name { max-width: min(360px, 46vw); }
+.ns-dangling-all table.tbl td:nth-child(3) { white-space: normal; overflow-wrap: anywhere; }
 /* Narrow card heads wrap instead of clipping their control (Allocation ▾, the pressure pill). */
 .ns-r2 > .card > header { flex-wrap: wrap; row-gap: 4px; }
 .ns-r2 > .card > header .sub { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -3578,6 +3597,7 @@ tr.jb-focus td { background: var(--accent-soft); }
 .ld .ld-vhead b { color: var(--text-primary); }
 .ld-fixpop { position: fixed; z-index: 60; width: 340px; max-width: calc(100vw - 16px); max-height: calc(100vh - 16px); overflow: auto; background: var(--surface-1); color: var(--text-primary); border: 1px solid var(--border-strong); border-radius: var(--radius-sm); box-shadow: var(--shadow); padding: 10px 12px; display: grid; gap: 8px; font-size: 12.5px; }
 .ld-fixpop[hidden] { display: none; }
+.ld-fixpop.over-modal { z-index: 110; }
 .ld-fixpop-h { display: flex; gap: 8px; align-items: baseline; }
 .ld-fixpop-h b { font-size: 13px; }
 .ld-fixpop-x { margin-left: auto; border: 0; background: none; font-size: 17px; line-height: 1; color: var(--text-muted); padding: 0 2px; cursor: pointer; }
@@ -3709,7 +3729,7 @@ html.ov-fit .page.ns-page { flex: 1 1 auto; min-height: 0; display: flex; flex-d
 /* A row's details float just under it (pages/overview.js; board 3B, 0.3.106), over the rows below:
    the list never moves. Fixed to the window, so a redraw of the list never removes it; at most as
    tall as the room it has, scrolling inside. */
-.cl-hover { position: fixed; z-index: 60; overflow: auto; overscroll-behavior: contain; background: var(--surface-1); border: 1px solid var(--border-strong);
+.cl-hover { position: fixed; z-index: 60; overflow: hidden auto; overscroll-behavior: contain; background: var(--surface-1); border: 1px solid var(--border-strong);
   border-radius: var(--radius); box-shadow: 0 10px 28px rgba(0, 0, 0, .18); padding: 8px 10px 10px; }
 .cl-hover.pinned { border-color: var(--accent); }
 .cl-hover:focus { outline: none; }
@@ -3720,8 +3740,17 @@ html.ov-fit .page.ns-page { flex: 1 1 auto; min-height: 0; display: flex; flex-d
 .cl-hv-age { font-size: 11.5px; white-space: nowrap; }
 .cl-hv-sp { flex: 1 1 auto; }
 .cl-hv-pin[aria-pressed="true"] { color: var(--accent); font-weight: 650; }
+/* The actions that were the name's menu (0.3.112): Edit and the cluster's pages, one row with Pin and ✕. */
+.cl-hv-acts { display: inline-flex; align-items: center; gap: 12px; white-space: nowrap; margin-right: 4px; }
+.cl-hv-edit { height: 24px; padding: 0 8px; }
+.cl-hv-down { display: flex; align-items: center; gap: 8px; padding: 6px 10px; font-size: 12.5px; color: var(--text-secondary);
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+/* The not-green list floats over the view, fixed under its button (pages/overview.js placeProblems): it never makes the view scroll. */
+.cl-hover .cl-hp-pop { position: fixed; top: auto; left: auto; z-index: 61; }
 /* The four boxes, two by two; content never spills out of a box. */
 .cl-hover .cl-strip { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+/* The view is 92 % of the window (0.3.112): the four boxes go in one line where it is wide enough. */
+@media (min-width: 1200px) { .cl-hover .cl-strip { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
 .cl-hover .cl-box { height: 34px; min-width: 0; overflow: hidden; }
 .cl-hover .cl-box-v { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cl-hover .cl-box-v > * { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -3736,6 +3765,7 @@ tr.cl-row.open > td { background: var(--accent-soft); }
 @media (max-width: 520px) {
   .cl-hv-h { flex-wrap: wrap; row-gap: 2px; }
   .cl-hv-name { flex: 1 1 100%; }
+  .cl-hv-acts { flex-wrap: wrap; white-space: normal; row-gap: 4px; }
   .cl-hover .cl-strip, .cl-hover .cl-cards { grid-template-columns: minmax(0, 1fr); }
   .cl-hover .cl-dl { flex-wrap: wrap; }
   .cl-hover .cl-dc { margin-left: auto; white-space: nowrap; }

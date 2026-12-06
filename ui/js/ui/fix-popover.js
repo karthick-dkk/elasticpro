@@ -76,6 +76,8 @@ function open(btn) {
     document.body.appendChild(pop);
   }
   pop.setAttribute('aria-label', spec.label);
+  // An "i" inside a dialog (Nodes & shards › Show all dangling indices): the popover over the dialog, not behind its backdrop.
+  pop.classList.toggle('over-modal', !!(btn.closest && btn.closest('.modal-overlay')));
   let got;
   try { got = spec.items(); } catch (e) { got = Promise.reject(e); }
   if (got && typeof got.then === 'function') {

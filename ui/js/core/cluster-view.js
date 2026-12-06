@@ -117,7 +117,27 @@ export function sanitizePrefs(raw) {
     for (const [k, v] of Object.entries(d[g])) if (typeof v === 'boolean') out.details[g][k] = v;
   }
   // `expand` (open every row expanded) went with the expanded row in 0.3.106: a stored one is dropped.
+  // The hover view's switch (0.3.112): kept only when it was set; unset is on.
+  if (typeof raw.hover === 'boolean') out.hover = raw.hover;
   return out;
+}
+
+/* ------------------------------ the hover view's switch ------------------------------ */
+
+/**
+ * Whether resting the pointer on a row opens its hover view (0.3.112, the owner: a switch beside
+ * the Find box, on by default, kept per person). Off, only a click opens it — the name, the row or
+ * its ▸ — as the pinned view; the keyboard is unchanged.
+ */
+export function hoverViewOn(prefs) {
+  return sanitizePrefs(prefs).hover !== false;
+}
+
+/** The same preferences with the switch turned to `on`. */
+export function setHoverView(prefs, on) {
+  const p = sanitizePrefs(prefs);
+  p.hover = !!on;
+  return p;
 }
 
 /** The storage key: one per signed-in user, case-insensitive like the account names. */

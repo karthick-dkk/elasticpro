@@ -19,12 +19,12 @@ import { compareNames } from '../lib/cluster-order.js';
 import { compareSortValues, ariaSort as ariaSortOf, sortArrow } from '../core/sort.js';
 import { tableSort } from '../lib/table-sort.js';
 import { readPrefs, writePrefs, resolveColumns, visibleColumns, setColumnShown, moveColumn, moveColumnBy,
-         renameColumn, resetColumns, MAX_NAME, detailItems, detailShown, setDetailShown } from '../core/cluster-view.js';
+         renameColumn, resetColumns, MAX_NAME, detailItems, detailShown, setDetailShown, hoverViewOn, setHoverView } from '../core/cluster-view.js';
 import { nodeRoles, roleKind, taskSummary, slmForRepo,
          healthCounts, shardAllocation } from '../core/cluster-detail.js';
 import { privilegeHint } from '../core/es-tasks.js';
 import { restoreSnapshotDialog } from '../ui/snapshot-dialogs.js';
-import { rowMenu, popover, ICON, toast } from '../ui/menu.js';
+import { popover, ICON, toast } from '../ui/menu.js';
 import { roleMayWrite, roleMayManageClusters } from '../core/writes.js';
 import { editCluster, editClusterKind, editZabbixCluster, rawClusterOf } from '../ui/config-editor.js';
 import { credentialsKeptOnServer } from '../core/server-credentials.js';
@@ -543,38 +543,45 @@ async function openEditor(c) {
   if (raw && await editCluster(raw)) draw();
 }
 
-/* -------------------------------- the name menu -------------------------------- */
+/* -------------------------------- the name -------------------------------- */
 
 /**
- * A cluster's name opens what you can do with it: edit it, or go to its nodes, its
- * repositories or its live log with it already selected (ep:navigate with the cluster, so
- * a single-cluster page opens on THIS one, not on whichever is first).
+ * A cluster's name opens its hover view, pinned (0.3.112, the owner: the menu that hung off the
+ * name — Edit, Nodes, Repo, Live logs — overlapped the hover view; its actions are in the view's
+ * head now, hoverActions). No caret: it is not a menu. A cluster that is not answering has no hover
+ * view of its own, so its name opens the head alone, with Edit (hoverContent).
  */
-function nameMenu(c) {
-  const items = () => {
-    const edit = !mayEdit() ? null
-      // A Zabbix cluster (hosted): everything but its address is set here and kept in ElasticPro.
-      : c.source === 'zabbix' && credentialsKeptOnServer()
-        ? { label: 'Edit', icon: ICON.edit, note: 'cluster settings', title: `From Zabbix — host ${(c.zabbix && c.zabbix.host) || ''}; the address stays Zabbix's`,
-            onClick: async () => { if (await editZabbixCluster(c)) draw(); } }
-      : c.source === 'zabbix' ? { label: 'Edit', icon: ICON.edit, note: 'in Zabbix', disabled: true,
-          title: `Managed in Zabbix — host ${(c.zabbix && c.zabbix.host) || ''}` }
-      : !rawClusterOf(c) ? { label: 'Edit', icon: ICON.edit, note: 'cluster settings', disabled: true, title: 'Not in the config file' }
-      : { label: 'Edit', icon: ICON.edit, note: 'cluster settings', onClick: () => openEditor(c) };
-    return [
-      { hint: c.name },
-      edit,
-      canOpenPage('shards') ? { label: 'Nodes', icon: '☷', note: 'Nodes & shards', onClick: () => navigateTo('shards', null, { cluster: c.id }) } : null,
-      canOpenPage('snapshots') ? { label: 'Repo', icon: '↻', note: 'Snapshots', onClick: () => navigateTo('snapshots', { view: 'summary' }, { cluster: c.id }) } : null,
-      canOpenPage('log-delay') ? { label: 'Live logs', icon: '▶', note: 'Log Delay › Live logs', onClick: () => navigateTo('log-delay', { view: 'live', cluster: c.id }, { cluster: c.id }) } : null,
-    ];
-  };
-  return rowMenu(items, {
-    trigger: 'button.cl-name',
-    label: [h('span.cl-name-t', c.name), h('span.cl-caret', { 'aria-hidden': 'true' }, '▾')],
-    title: `${c.url}${c.tags && c.tags.length ? '\n' + c.tags.join(', ') : ''}`,
-    menuLabel: `Actions for ${c.name}`,
-  });
+function nameButton(c) {
+  return h('button.cl-name', { type: 'button', 'aria-haspopup': 'dialog',
+    title: `${c.url}${c.tags && c.tags.length ? '\n' + c.tags.join(', ') : ''}\nOpen its details: Edit, Nodes & shards, Snapshots, Live logs`,
+    onclick: (e) => { e.stopPropagation(); togglePin(c.id, { focus: true, from: 'name' }); } }, h('span.cl-name-t', c.name));
+}
+
+/**
+ * Edit, as the name menu had it: a Zabbix cluster (hosted) is edited here, all but its address; one
+ * from Zabbix otherwise is managed there; one not in the config file cannot be; and a role that may
+ * not change clusters sees none. Pressing it pins the view first, so the pointer going to the dialog
+ * does not close it (and the idle close waits for the dialog, hoverIdle).
+ */
+function editButton(c) {
+  if (!mayEdit()) return null;
+  const btn = (label, attrs) => h('button.btn.sm.cl-hv-edit', { type: 'button', ...attrs }, h('span', { 'aria-hidden': 'true' }, ICON.edit), ` ${label}`);
+  const run = (fn) => async () => { pinOpen(); await fn(); };
+  if (c.source === 'zabbix' && credentialsKeptOnServer()) {
+    return btn('Edit', { title: `Edit the cluster settings · from Zabbix, host ${(c.zabbix && c.zabbix.host) || ''}; the address stays Zabbix's`,
+      onclick: run(async () => { if (await editZabbixCluster(c)) draw(); }) });
+  }
+  if (c.source === 'zabbix') return btn('Managed in Zabbix', { disabled: true, title: `Managed in Zabbix — host ${(c.zabbix && c.zabbix.host) || ''}` });
+  if (!rawClusterOf(c)) return btn('Edit', { disabled: true, title: 'Not in the config file' });
+  return btn('Edit', { title: 'Edit the cluster settings', onclick: run(() => openEditor(c)) });
+}
+
+/** The head's actions: Edit, and the cluster's pages with it already chosen — each only where the role may go. */
+function hoverActions(c) {
+  return [editButton(c),
+    pageLink('Nodes & shards', 'shards', null, c, { title: `${c.name} on one screen: nodes, shards, indices, tasks` }),
+    pageLink('Snapshots', 'snapshots', { view: 'summary' }, c, { title: `${c.name}'s repositories and snapshots` }),
+    pageLink('Live logs', 'log-delay', { view: 'live', cluster: c.id }, c, { title: `Log Delay › Live logs for ${c.name}` })];
 }
 
 /**
@@ -630,7 +637,7 @@ function healthFlag(r) {
  * missing from the file, or the other way round.
  */
 const CELLS = {
-  name: (r) => h('td.cl-name-td', nameMenu(r.c), typeBadge(r.c)),
+  name: (r) => h('td.cl-name-td', nameButton(r.c), typeBadge(r.c)),
   version: (r) => h('td.mono', versionOf(r.d) || '–'),
   // The JVM the nodes run on. A cluster mid-upgrade has more than one, and saying "mixed"
   // with the breakdown on hover beats picking whichever node answered first.
@@ -806,6 +813,7 @@ function summaryCard(rows, all) {
   paintSearchBox(box, all, rows);
   const boxAt = shell.querySelector('.cl-searchbox');
   if (boxAt !== box) boxAt.replaceWith(box);
+  paintHoverToggle(shell.querySelector('#cl-hover-toggle'));
   paintAges();
   let fresh = false;
   const block = built.get('summary-table', [ui.sort, ui.dir, colSig, rows.length === 0, emptyText].join('|'), () => {
@@ -831,6 +839,8 @@ function buildCard() {
   const shell = h('section.card.cl-summary',
     h('header',
       h('h2', 'Cluster summary'),
+      // Beside the Find box, on its left: the box grows to the right when it opens.
+      hoverToggle(),
       h('span.cl-searchbox'),
       h('div.cl-tools', { title: 'Table options' },
         // Adding a cluster is an operator's job as much as an admin's (core: CLUSTER_SAVE);
@@ -843,6 +853,39 @@ function buildCard() {
         isSnapshotMode() ? null : refreshButton(() => { sizeStores.clear(); return refreshAll({ force: true, selected: true }); }, { title: 'read every cluster on screen again', id: 'cl-refresh' }))),
     h('div.body', h('div.cl-tbl-holder'), h('div.cl-end')));
   return shell;
+}
+
+/**
+ * The hover view's switch, beside the Find box (0.3.112, the owner): on by default, kept per person
+ * with the rest of the page's layout (core/cluster-view.js hoverViewOn). Off: resting the pointer on
+ * a row opens nothing; a click on the name or the row (or its ▸, or Enter) opens the view pinned.
+ */
+function hoverToggle() {
+  return h('button#cl-hover-toggle.btn.sm.ghost.cl-hvt', { type: 'button', 'aria-pressed': 'true',
+    onclick: () => {
+      const on = !hoverViewOn(currentPrefs());
+      savePrefs(setHoverView(prefs, on));
+      if (!on) {
+        clearTimeout(hv.dwell); hv.dwell = null; hv.dwellId = null;
+        if (hv.id && !hv.pinned) closeHover();
+      }
+      paintHoverToggle(host && host.querySelector('#cl-hover-toggle'));
+      if (!prefsSaved) toast('The browser would not keep this choice (a private window?): it lasts until the page is closed', 'warn', 4000, { key: 'cl-hvt' });
+    } },
+  svg('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.6, 'stroke-linejoin': 'round', 'aria-hidden': 'true' },
+    svg('rect', { x: 1.5, y: 2, width: 13, height: 8, rx: 1.5 }), svg('path', { d: 'M8.5 7.5 L8.5 14.5 L10.3 12.8 L11.6 15.2 L12.8 14.6 L11.6 12.3 L14 12 Z', fill: 'currentColor' })),
+  h('span.cl-hvt-l', 'Hover view'));
+}
+/** The switch as the signed-in person has it: pressed, lit and its tooltip. In place. */
+function paintHoverToggle(btn) {
+  if (!btn) return;
+  const on = hoverViewOn(currentPrefs());
+  if (btn.getAttribute('aria-pressed') !== String(on)) btn.setAttribute('aria-pressed', String(on));
+  btn.classList.toggle('on', on);
+  const title = on
+    ? 'Hover view on: resting the pointer on a cluster opens its details. Press to turn it off; then a click on the name or the row opens them. Kept for you in this browser.'
+    : 'Hover view off: click a cluster\'s name or row to open its details. Press to open them by resting the pointer too. Kept for you in this browser.';
+  if (btn.title !== title) btn.title = title;
 }
 
 /** The refresh button names how old the data is in its tooltip and label (the icon carries no text). */
@@ -1010,12 +1053,40 @@ function rowNodes(r, byCluster, cols) {
 export const HOVER_DWELL_MS = 500;
 export const HOVER_GRACE_MS = 250;
 /**
+ * The open view closes this long after the last pointer move, press, key, wheel or touch anywhere on
+ * the page (0.3.112, the owner: "auto close after 15 s of inactivity"), pinned or not. A pointer
+ * resting still is inactive. A dialog opened from the view (Edit) holds it open until it is closed.
+ */
+export const HOVER_IDLE_MS = 15000;
+/** The view at most this wide, and this share of the window (0.3.112: "a little bigger"). */
+export const HOVER_MAX_W = 1500;
+export const HOVER_VW = 0.92;
+/** At or below this window width (a phone) the view is a panel the width of the window, under the top bar. */
+export const HOVER_PHONE_W = 520;
+
+/**
+ * The idle close, apart from the page (pure but for the timer it is handed): `poke()` on every bit
+ * of activity starts the wait again; when it runs out, `busy()` true (a dialog is open) waits once
+ * more, otherwise `onIdle()`. `stop()` when the view closes.
+ */
+export function idleCloser(ms, onIdle, busy = () => false, T = { set: (f, t) => setTimeout(f, t), clear: (x) => clearTimeout(x) }) {
+  let timer = null;
+  const fire = () => { timer = null; if (busy()) { arm(); return; } onIdle(); };
+  const arm = () => { if (timer !== null) T.clear(timer); timer = ms > 0 ? T.set(fire, ms) : null; };
+  return { poke: arm, stop: () => { if (timer !== null) T.clear(timer); timer = null; }, get armed() { return timer !== null; } };
+}
+/** Tests (behaviour-check, flicker-check) set the wait; 0 turns the idle close off. Back to HOVER_IDLE_MS with no argument. */
+let idleMs = HOVER_IDLE_MS;
+export function setHoverIdleMs(ms = HOVER_IDLE_MS) { idleMs = Math.max(0, Number(ms) || 0); if (hv.idle) { hv.idle.stop(); hv.idle = null; } if (hv.el) armIdle(); }
+
+/**
  * The one open panel: whose it is, whether it is pinned, the element (on document.body, fixed, so
  * the list never moves and a redraw of the list never removes it) and what it was last filled
  * from. `dwell` is the half-second wait for a row the pointer rests on; nothing is read for a
- * row until it has passed (no storm of requests as the pointer crosses the list).
+ * row until it has passed (no storm of requests as the pointer crosses the list). `down`: opened
+ * on a cluster that is not answering — the head alone, with Edit (its name is the only way in).
  */
-const hv = { id: null, pinned: false, el: null, body: null, sig: '', print: '', prints: null, dwell: null, dwellId: null, close: null };
+const hv = { id: null, pinned: false, down: false, from: null, el: null, body: null, sig: '', print: '', prints: null, dwell: null, dwellId: null, close: null, idle: null, at: '' };
 /** A pinned view that had to close (its row filtered out, its cluster gone quiet): said in the list until dismissed. */
 let hvClosed = null;
 const isOpen = (id) => hv.id === id;
@@ -1023,7 +1094,7 @@ const isOpen = (id) => hv.id === id;
 /** The ▸ and the row of the open cluster are marked; every other row is not. In place, nothing rebuilt. */
 function paintOpenMarks() {
   if (!host) return;
-  for (const tr of host.querySelectorAll('tr.cl-row')) {
+  for (const tr of host.querySelectorAll('tr.cl-row, tr.cl-row-down')) {
     const on = tr.dataset.cluster === hv.id;
     tr.classList.toggle('open', on);
     const b = tr.querySelector('button.cl-chev');
@@ -1035,16 +1106,49 @@ function paintOpenMarks() {
     }
   }
 }
-const rowEl = (id) => (host && id ? host.querySelector(`tr.cl-row[data-cluster="${cssId(id)}"]`) : null);
+const rowEl = (id) => (host && id ? host.querySelector(`tr.cl-row[data-cluster="${cssId(id)}"], tr.cl-row-down[data-cluster="${cssId(id)}"]`) : null);
 
-function openHover(id, { pinned = false, focus = false } = {}) {
+/* -- the idle close: activity anywhere on the page while the view is open -- */
+
+const ACTIVITY = ['pointermove', 'mousemove', 'pointerdown', 'mousedown', 'keydown', 'wheel', 'touchstart', 'click'];
+/** A dialog (Edit), or any modal, open over the page: the view waits for it. */
+const dialogOpen = () => !!document.querySelector('.modal-overlay, dialog[open]');
+function onActivity(e) {
+  if (!hv.idle) return;
+  if (e.type === 'pointermove' || e.type === 'mousemove') {
+    // A browser may send a move when the page changes under a pointer that did not move: not activity.
+    const at = `${e.screenX},${e.screenY},${e.clientX},${e.clientY}`;
+    if (at === hv.at) return;
+    hv.at = at;
+  }
+  hv.idle.poke();
+}
+function armIdle() {
+  if (hv.idle || !idleMs) { if (hv.idle) hv.idle.poke(); return; }
+  hv.idle = idleCloser(idleMs, () => { if (hv.id) closeHover(); }, dialogOpen);
+  for (const t of ACTIVITY) document.addEventListener(t, onActivity, { capture: true, passive: true });
+  hv.idle.poke();
+}
+function disarmIdle() {
+  if (!hv.idle) return;
+  hv.idle.stop(); hv.idle = null; hv.at = '';
+  for (const t of ACTIVITY) document.removeEventListener(t, onActivity, { capture: true, passive: true });
+}
+
+function openHover(id, { pinned = false, focus = false, from = null } = {}) {
   if (!host || !host.isConnected) return;
   clearTimeout(hv.dwell); hv.dwell = null; hv.dwellId = null;
   clearTimeout(hv.close); hv.close = null;
-  if (hv.id !== id) { closeHover(); hv.id = id; hv.sig = ''; hv.print = ''; hv.prints = null; }
+  if (hv.id !== id) {
+    closeHover(); hv.id = id; hv.sig = ''; hv.print = ''; hv.prints = null;
+    const row = rowEl(id);
+    hv.down = !!(row && row.classList.contains('cl-row-down'));
+  }
   // A pin is a new choice: the note about the last pinned one goes. A plain hover leaves it.
   if (pinned) hvClosed = null;
   hv.pinned = pinned || hv.pinned;
+  // What opened it with the keyboard's focus, so Esc and ✕ give the keyboard back there ('name' or the ▸).
+  if (focus) hv.from = from;
   if (!hv.el) {
     hv.body = h('div.cl-hv-body');
     hv.el = h('div#cl-hover.cl-hover', { role: 'dialog', 'aria-modal': 'false', tabIndex: -1,
@@ -1056,9 +1160,10 @@ function openHover(id, { pinned = false, focus = false } = {}) {
       } }, hv.body);
     document.body.append(hv.el);
     window.addEventListener('scroll', onScrollPlace, true);
-    window.addEventListener('resize', placeHover);
+    window.addEventListener('resize', onResizePlace);
   }
   hv.el.classList.toggle('pinned', hv.pinned);
+  armIdle();
   fillHover();
   paintOpenMarks();
   if (focus && hv.el) hv.el.focus({ preventScroll: true });
@@ -1066,19 +1171,28 @@ function openHover(id, { pinned = false, focus = false } = {}) {
 
 function closeHover({ restoreFocus = false } = {}) {
   clearTimeout(hv.close); hv.close = null;
+  disarmIdle();
   const id = hv.id;
   if (hv.el) {
     window.removeEventListener('scroll', onScrollPlace, true);
-    window.removeEventListener('resize', placeHover);
+    window.removeEventListener('resize', onResizePlace);
     hv.el.remove();
   }
-  hv.el = null; hv.body = null; hv.id = null; hv.pinned = false; hv.sig = ''; hv.print = ''; hv.prints = null;
+  const from = hv.from;
+  hv.el = null; hv.body = null; hv.id = null; hv.pinned = false; hv.down = false; hv.from = null; hv.sig = ''; hv.print = ''; hv.prints = null;
   paintOpenMarks();
   stopLiveForClosed();
   if (restoreFocus && id) {
-    const b = rowEl(id) && rowEl(id).querySelector('button.cl-chev');
+    const row = rowEl(id);
+    const b = row && ((from === 'name' && row.querySelector('button.cl-name')) || row.querySelector('button.cl-chev') || row.querySelector('button.cl-name'));
     if (b) b.focus({ preventScroll: true });
   }
+}
+
+/** Pin the open view now (Edit pressed in an unpinned one): the pointer may leave it for the dialog. */
+function pinOpen() {
+  if (!hv.el || hv.pinned) return;
+  hv.pinned = true; hv.el.classList.add('pinned'); hv.sig = ''; fillHover();
 }
 
 /** A pinned view closes for `why`, and the list says so (closedNote); the keyboard, if it was inside, goes to the note. */
@@ -1094,9 +1208,9 @@ function closePinned(name, why) {
 }
 
 /** Pin the row's details, or close them when they are already pinned. */
-function togglePin(id, { focus = false } = {}) {
+function togglePin(id, { focus = false, from = null } = {}) {
   if (hv.id === id && hv.pinned) { closeHover({ restoreFocus: focus }); return; }
-  openHover(id, { pinned: true, focus });
+  openHover(id, { pinned: true, focus, from });
 }
 
 function scheduleClose() {
@@ -1104,8 +1218,12 @@ function scheduleClose() {
   hv.close = setTimeout(() => { hv.close = null; if (!hv.pinned) closeHover(); }, HOVER_GRACE_MS);
 }
 
+/** Resting the pointer opens a row's view only with the switch on (hoverViewOn); off, a click does. */
+const hoverOn = () => hoverViewOn(prefs);
+
 /** The list's pointer: a row rested on opens after HOVER_DWELL_MS; leaving it (not for its panel) closes. */
 function onRowOver(e) {
+  if (!hoverOn()) return;
   const t = e.target instanceof Element ? e.target : null;
   const tr = t && t.closest('tr.cl-row');
   if (!tr || !host || !host.contains(tr)) return;
@@ -1116,7 +1234,7 @@ function onRowOver(e) {
   hv.dwellId = id;
   hv.dwell = setTimeout(() => {
     hv.dwell = null; hv.dwellId = null;
-    if (host && host.isConnected && rowEl(id)) openHover(id);
+    if (host && host.isConnected && rowEl(id) && hoverOn()) openHover(id);
   }, HOVER_DWELL_MS);
 }
 function onRowOut(e) {
@@ -1134,7 +1252,7 @@ function onDocDown(e) {
   if (!hv.id) return;
   const t = e.target instanceof Element ? e.target : null;
   if (!t) return;
-  if ((hv.el && hv.el.contains(t)) || t.closest(`tr.cl-row, ${OVER_VIEW}`)) return;
+  if ((hv.el && hv.el.contains(t)) || t.closest(`tr.cl-row, tr.cl-row-down, ${OVER_VIEW}`)) return;
   closeHover();
 }
 /**
@@ -1172,26 +1290,86 @@ function unwireHover() {
 }
 
 /**
- * Where the view goes (pure): just under its row, never over it; above it when there is no room
- * below and more above. `view` is the band the list is seen through — `top` under the sticky top bar
- * and column heads, `bottom` the window's foot — and the view stays inside it: taller than the room
- * it has, it scrolls inside (maxHeight is that room, never more). A row wholly outside the band
- * (scrolled under the heads, or below the window) hides the view: `{hidden: true}`, not closed.
- *   → { hidden: false, left, width, top, maxHeight, side: 'below' | 'above' }
+ * Where the view goes, and how wide (pure). `view` is the band the list is seen through — `top` under
+ * the sticky top bar and column heads, `bottom` the window's foot — and the view stays inside it.
+ * `need` is the height it wants. 0.3.112 (the owner: bigger, and all of it at once, no scrolling):
+ *   - as wide as HOVER_VW of the window, at most HOVER_MAX_W, centred; a phone (≤ HOVER_PHONE_W)
+ *     the window's width;
+ *   - just under its row when all of it fits there, else just over it when it fits there
+ *     (`side` 'below' | 'above');
+ *   - else over the row itself, as tall as it needs up to the whole band, kept by its row as far
+ *     as the band allows (`side` 'over'): what the band cannot hold is cut to its "All N ›" links
+ *     by fitHover, never scrolled.
+ * `maxHeight` is the room on that side (the band for 'over'). A row wholly outside the band (scrolled
+ * under the heads, or below the window) hides the view: `{hidden: true}`, not closed.
+ *   → { hidden: false, left, width, top, maxHeight, band, side }
  */
 export function hoverPlacement(rr, { vw, vh, top = 0, bottom = vh }, need) {
   const GAP = 3, EDGE = 8;
   if (rr.bottom <= top || rr.top >= bottom) return { hidden: true };
-  const width = Math.max(0, Math.min(1040, vw - 2 * EDGE));
-  const left = Math.max(EDGE, Math.min(rr.left + 28, vw - width - EDGE));
+  const phone = vw <= HOVER_PHONE_W;
+  const width = phone ? Math.max(0, vw - 2 * EDGE) : Math.max(0, Math.min(HOVER_MAX_W, Math.round(vw * HOVER_VW), vw - 2 * EDGE));
+  const left = Math.max(EDGE, Math.round((vw - width) / 2));
   const floor = Math.min(bottom, vh) - EDGE;
   const ceil = Math.max(top, 0) + EDGE;
+  const band = Math.max(0, floor - ceil);
   const below = Math.max(0, floor - (rr.bottom + GAP));
   const above = Math.max(0, (rr.top - GAP) - ceil);
-  const down = need <= below || below >= above;
-  const room = down ? below : above;
-  const height = Math.min(need, room);
-  return { hidden: false, left, width, top: down ? rr.bottom + GAP : rr.top - GAP - height, maxHeight: room, side: down ? 'below' : 'above' };
+  const base = { hidden: false, left, width, band };
+  if (need <= below) return { ...base, top: rr.bottom + GAP, maxHeight: below, side: 'below' };
+  if (need <= above) return { ...base, top: rr.top - GAP - need, maxHeight: above, side: 'above' };
+  const height = Math.min(need, band);
+  const at = Math.min(Math.max(ceil, Math.round(rr.top + rr.height / 2 - height / 2)), floor - height);
+  return { ...base, top: Math.max(ceil, at), maxHeight: band, side: 'over' };
+}
+
+/**
+ * How many rows of each long list fit (pure): `over` px too many, `lists` [{ id, shown, min, rowH }]
+ * in the order they give way. Rows go from the list with the most left above its `min`, one at a
+ * time, until the excess is gone or nothing can go. → { [id]: rows kept }
+ */
+export function fitRows(over, lists) {
+  const keep = Object.fromEntries(lists.map((l) => [l.id, l.shown]));
+  let left = over;
+  while (left > 0) {
+    const can = lists.filter((l) => keep[l.id] > l.min);
+    if (!can.length) break;
+    const l = can.reduce((a, b) => (keep[b.id] > keep[a.id] ? b : a));
+    keep[l.id]--;
+    left -= Math.max(1, l.rowH);
+  }
+  return keep;
+}
+
+/**
+ * The long lists in the view (the nodes, the repositories) shown as far as the room allows, each
+ * ending with its "All N ›" link (data-fit-more says how many are left out). In place: rows are
+ * hidden, not removed, so a kept part (fillHover) keeps its nodes. Measured twice at most.
+ */
+function fitHover(el, room) {
+  const lists = [...el.querySelectorAll('[data-fit]')];
+  for (const l of lists) for (const tr of l.querySelectorAll('tbody > tr[hidden]')) tr.hidden = false;
+  for (let pass = 0; pass < 2; pass++) {
+    const over = el.scrollHeight - room;
+    if (over <= 0) break;
+    const spec = lists.map((l) => {
+      const rows = [...l.querySelectorAll('tbody > tr')];
+      const shown = rows.filter((r) => !r.hidden);
+      return { id: l.dataset.fit, el: l, rows, shown: shown.length, min: Number(l.dataset.fitMin) || 1, rowH: (shown[0] && shown[0].offsetHeight) || 32 };
+    });
+    const keep = fitRows(over, spec);
+    for (const s of spec) s.rows.forEach((r, i) => { r.hidden = i >= keep[s.id]; });
+  }
+  for (const l of lists) {
+    const rows = [...l.querySelectorAll('tbody > tr')];
+    const shown = rows.filter((r) => !r.hidden).length;
+    const total = Number(l.dataset.fitTotal) || rows.length;
+    const more = l.querySelector('.cl-fit-more');
+    if (!more) continue;
+    const text = shown < total ? (l.dataset.fitWord || '{shown} of {total}').replace('{shown}', num(shown)).replace('{total}', num(total)) : '';
+    if (more.textContent !== text) more.textContent = text;
+    more.hidden = !text;
+  }
 }
 
 /** The page or the list scrolled: the view follows its row. A scroll inside the view itself is its own. */
@@ -1200,9 +1378,14 @@ function onScrollPlace(e) {
   if (hv.el && t && t.nodeType === 1 && hv.el.contains(t)) return;
   placeHover();
 }
+const onResizePlace = () => placeHover({ fit: true });
 
-/** The view placed by hoverPlacement, against the window under the top bar and the list's sticky heads. */
-function placeHover() {
+/**
+ * The view placed by hoverPlacement, against the window under the top bar and the list's sticky heads.
+ * `fit`: the content may have changed (fillHover, a resize): the long lists are fitted again — first
+ * whole, then cut to the band when neither side of the row holds all of it.
+ */
+function placeHover({ fit = false } = {}) {
   const el = hv.el;
   if (!el) return;
   const row = rowEl(hv.id);
@@ -1222,10 +1405,20 @@ function placeHover() {
   // The width first: the height it needs depends on it.
   el.style.left = `${Math.round(at.left)}px`;
   el.style.width = `${Math.round(at.width)}px`;
-  // Measuring needs the height let go; where the person had scrolled to inside the view is put back.
+  // Measuring needs the height let go; where the person had scrolled to inside the view (a phone) is put back.
   const kept = el.scrollTop;
   el.style.maxHeight = '';
-  const p = hoverPlacement(rr, view, el.scrollHeight || el.offsetHeight || 0);
+  // Its border is inside the height it is given (border-box) but not in scrollHeight.
+  const edge = Math.max(0, el.offsetHeight - el.clientHeight);
+  const need = () => (el.scrollHeight || 0) + edge;
+  if (fit) {
+    for (const tr of el.querySelectorAll('[data-fit] tbody > tr[hidden]')) tr.hidden = false;
+    const whole = need();
+    const w = hoverPlacement(rr, view, whole);
+    // Neither side holds all of it: cut the lists to the band rather than scroll.
+    if (w.side === 'over' && whole > w.band) fitHover(el, w.band - edge); else fitHover(el, Infinity);
+  } else if (need() > at.band) fitHover(el, at.band - edge);
+  const p = hoverPlacement(rr, view, need());
   el.style.maxHeight = `${Math.round(p.maxHeight)}px`;
   if (kept && el.scrollTop !== kept) el.scrollTop = kept;
   el.style.top = `${Math.round(p.top)}px`;
@@ -1292,14 +1485,15 @@ function fillHover() {
   if (!hv.el) return;
   const c = activeClusters().find((x) => x.id === hv.id);
   const r = c ? { c, d: state.data.get(c.id) || {}, cl: client(c.id) } : null;
-  if (!r || isDown(r) || !rowEl(hv.id)) {
+  if (!r || (isDown(r) && !hv.down) || !rowEl(hv.id)) {
     if (!hv.pinned) { closeHover(); return; }
     closePinned(c ? c.name : hv.id, !r ? 'the cluster is no longer listed' : isDown(r) ? 'the cluster stopped answering' : 'its row is no longer in the list');
     return;
   }
   // The repository sizes (sizeStoreFor) are drawn only here, never in the row: their read
   // redraws the view, not the row under it.
-  const sig = `${rowSig(r)}|${(sizeStores.get(c.id) || {}).rev || 0}|${hv.pinned}`;
+  const sig = `${rowSig(r)}|${(sizeStores.get(c.id) || {}).rev || 0}|${hv.pinned}|${mayEdit()}|${isDown(r)}`;
+  let changed = !hv.body.firstChild;
   if (sig !== hv.sig) {
     hv.sig = sig;
     hv.el.setAttribute('aria-label', `Details of ${c.name}`);
@@ -1314,6 +1508,7 @@ function fillHover() {
       && kids.every((k) => k.nodeType === 1) && parts.every((p) => p.nodeType === 1);
     if (print !== hv.print || !hv.body.firstChild) {
       hv.print = print;
+      changed = true;
       const mark = focusMark(hv.body);
       if (sameShape) {
         kids.forEach((k, i) => { if (prints[i] !== hv.prints[i]) parts[i].replaceWith(k); else agesInPlace([parts[i]], [k]); });
@@ -1329,7 +1524,7 @@ function fillHover() {
       agesInPlace([hv.body], kids);
     }
   }
-  placeHover();
+  placeHover({ fit: changed });
 }
 
 /** The line in the list that says a pinned view closed, and why; ✕ puts it away. */
@@ -1344,19 +1539,27 @@ function hoverContent(r) {
   const { c, d } = r;
   const shown = new Set(detailShown(prefs, 'tiles').map((x) => x.id));
   const sections = new Set(detailShown(prefs, 'sections').map((x) => x.id));
-  const L = shown.has('tasks') || shown.has('rate') ? ensureLive(c) : null;
   const read = datasetFreshness(c.id, 'health').ts;
+  // One row: the name, its age, the actions (0.3.112: they were the name's menu, which lay over this
+  // view), Pin and ✕.
   const head = h('div.cl-hv-h',
     h('b.cl-hv-name', { title: c.name }, c.name),
     h('span.muted.cl-hv-age', { title: read ? dt(read) : null }, `hover view · ${read ? `read ${ago(read)}` : 'not read yet'}`),
     h('span.cl-hv-sp'),
-    pageLink('Nodes & shards', 'shards', null, c, { title: `${c.name} on one screen: nodes, shards, indices, tasks` }),
+    h('span.cl-hv-acts', ...hoverActions(c)),
     h('button.btn.sm.ghost.cl-hv-pin', { type: 'button', 'aria-pressed': String(hv.pinned),
-      title: hv.pinned ? 'Pinned: stays open until ✕, Esc or a click elsewhere. Press to unpin.' : 'Pin: keep it open when the pointer leaves',
+      title: hv.pinned ? 'Pinned: stays open until ✕, Esc, a click elsewhere or 15 s without activity. Press to unpin.' : 'Pin: keep it open when the pointer leaves',
       onclick: () => { hv.pinned = !hv.pinned; hv.el.classList.toggle('pinned', hv.pinned); hv.sig = ''; fillHover(); } }, hv.pinned ? 'Pinned' : 'Pin'),
     h('button.btn.sm.ghost.cl-hv-x', { type: 'button', 'aria-label': `Close the details of ${c.name}`, title: 'Close (Esc)',
       onclick: () => closeHover({ restoreFocus: true }) }, '✕'));
+  // Not answering: nothing below the head is known; what is wrong, Retry and Diagnose are on Alerts.
+  if (isDown(r)) {
+    return [head, h('div.cl-hv-down', { role: 'note' }, h('i.cl-dot', { 'aria-hidden': 'true' }),
+      h('span', `${c.name} is not answering, so its nodes, disk and repositories are not known. Reasons, Retry and Diagnose are on `),
+      canOpenPage('alerts') ? h('a.cl-lnk', { href: '#/alerts', onclick: (e) => { e.preventDefault(); navigateTo('alerts'); } }, 'Alerts ›') : h('span', 'Alerts'))];
+  }
 
+  const L = shown.has('tasks') || shown.has('rate') ? ensureLive(c) : null;
   const boxes = [];
   if (shown.has('health')) boxes.push(healthBox(r));
   if (shown.has('url')) boxes.push(endpointBox(c, d));
@@ -1677,7 +1880,8 @@ function paintProblems(pop, c, health) {
   else if (P.error && P.rows === null) body.push(h('div.cl-hp-note', `Could not read the indices: ${P.error}`));
   else if (!P.rows.length) body.push(h('div.cl-hp-note', `No ${health} index listed — the cluster may have changed since the last refresh.`));
   else {
-    const shown = P.rows.slice(0, PROBLEM_MAX);
+    // As many as the window holds under the button (placeProblems), never more than were read.
+    const shown = P.rows.slice(0, Math.min(PROBLEM_MAX, Number(pop.dataset.rows) || PROBLEM_MAX));
     const trs = shown.map((x) => {
       const u = P.unassigned ? P.unassigned.get(x.index) : null;
       const why = P.unassigned || P.shardsError ? reasonFor(x.index, P.unassigned, P.explained) : null;
@@ -1690,13 +1894,38 @@ function paintProblems(pop, c, health) {
     });
     body.push(h('table.cl-hp-tbl', h('thead', h('tr', h('th', 'Index'), h('th', 'Health'), h('th.num', 'Primaries'), h('th.num', 'Replicas'), h('th', 'Unassigned'), h('th', 'Reason'))),
       h('tbody', trs)));
-    if (P.rows.length > shown.length) body.push(h('div.cl-hp-note', `+${P.rows.length - shown.length} more — open Indices for the rest`));
+    if (P.rows.length > shown.length) {
+      body.push(h('div.cl-hp-note', `+${P.rows.length - shown.length} more — `,
+        pageLink(`open Indices, health: ${health}`, 'indices', null, c, { focus: { health } }) || 'open Indices for the rest'));
+    }
   }
   pop.replaceChildren(
     h('div.cl-hp-head', h('b', `${Word} indices`),
       h('span.muted', P && P.rows ? `${P.rows.length} · ${health === 'red' ? 'a primary shard is unassigned' : 'every primary assigned, some replicas not'}` : ''),
       pageLink(`Open in Indices, health: ${health}`, 'indices', null, c, { focus: { health } })),
     ...body);
+}
+
+/**
+ * The list of indices that are not green, over the hover view (0.3.112): fixed to the window under
+ * its button, so it never makes the view scroll, and as many rows as fit between the button and the
+ * window's foot (at least three; "+N more — open Indices" says the rest).
+ */
+export const PROBLEM_ROW_H = 29;
+export function problemRows(spaceBelow, rowH = PROBLEM_ROW_H) {
+  // The pop's head (28), the table's head (26), the "+N more" line (34) and its border.
+  return Math.max(3, Math.floor((spaceBelow - 28 - 26 - 34 - 4) / rowH));
+}
+function placeProblems(btn, pop) {
+  const r = btn.getBoundingClientRect();
+  const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+  const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+  const w = Math.min(780, Math.round(vw * 0.8), vw - 16);
+  pop.style.left = `${Math.round(Math.max(8, Math.min(r.left, vw - w - 8)))}px`;
+  pop.style.top = `${Math.round(r.bottom + 2)}px`;
+  pop.style.width = `${w}px`;
+  pop.style.maxHeight = `${Math.max(0, Math.round(vh - r.bottom - 10))}px`;
+  pop.dataset.rows = String(problemRows(vh - r.bottom - 10));
 }
 
 function healthBox(r) {
@@ -1728,7 +1957,7 @@ function healthBox(r) {
     const P = problems.get(key);
     if (P && P.rows && L.btn) L.btn.textContent = problemButtonText(st, P.rows.length);
   };
-  const open = () => { loadProblems(c, st, repaint); paintProblems(pop, c, st); };
+  const open = () => { placeProblems(btn, pop); loadProblems(c, st, repaint); paintProblems(pop, c, st); };
   if (known) paintProblems(pop, c, st);
   // Hover and keyboard focus only: nothing is asked until the pointer or the keyboard gets here.
   const wrap = h('span.cl-hp', { dataset: { hp: key }, onmouseenter: open, onfocusin: open }, btn, pop);
@@ -1999,8 +2228,10 @@ function repoSection(c, d) {
     };
     return h('tr', ...cols.map((col) => cell[col.id]()));
   });
-  return h('div.cl-sec', { 'data-section': 'repo' },
-    secHead('Snapshot repositories', String(repos.length), h('span.cl-sec-links', logMapButton(c), snapshotsLink)),
+  // "3 of 9 shown": written by fitHover when the window holds fewer rows than there are repositories.
+  return h('div.cl-sec', { 'data-section': 'repo', dataset: { fit: 'repo', fitMin: '1', fitTotal: String(repos.length), fitWord: '{shown} of {total} shown' } },
+    secHead('Snapshot repositories', String(repos.length), h('span.muted.cl-sec-sub.cl-fit-more', { hidden: true }),
+      h('span.cl-sec-links', logMapButton(c), snapshotsLink)),
     table(cols.map((col) => ({ label: col.label, num: col.num })), trs));
 }
 
@@ -2008,8 +2239,11 @@ function repoSection(c, d) {
 /** The chip a node role takes: Elasticsearch's own name, coloured by what it does. */
 const roleChip = (role) => h(`span.cl-role.${roleKind(role)}`, role);
 
-/** The node rows the panel shows: the busiest; "All N nodes" is Nodes & shards. */
-export const HOVER_NODES = 5;
+/**
+ * The node rows the panel draws at most: the busiest. As many of them as the window holds are shown
+ * (fitHover, 0.3.112 — it was five, with room to spare on a large screen); "All N nodes" is Nodes & shards.
+ */
+export const HOVER_NODES = 40;
 
 /**
  * The panel's nodes (board 3B): the five busiest (CPU, then heap — the order Nodes & shards uses,
@@ -2061,9 +2295,10 @@ function nodesSection(c, d) {
     return h(`tr${data ? '.cl-data' : ''}${over ? '.over' : ''}`, ...cols.filter((col) => cell[col.id]).map((col) => cell[col.id]()));
   });
   const summary = nodesSummary(lists, all.some((n) => String(n.master || '').trim() === '*'));
-  const more = all.length > nodes.length ? `busiest ${nodes.length} of ${all.length}` : null;
-  return h('div.cl-sec', { 'data-section': 'nodes' },
-    secHead('Nodes', [summary, more].filter(Boolean).join(' · '),
+  // "busiest K of N": written by fitHover once it knows how many rows the window holds.
+  const more = all.length > nodes.length ? `busiest ${num(nodes.length)} of ${num(all.length)}` : '';
+  return h('div.cl-sec', { 'data-section': 'nodes', dataset: { fit: 'nodes', fitMin: '1', fitTotal: String(all.length), fitWord: 'busiest {shown} of {total}' } },
+    secHead('Nodes', summary, h('span.muted.cl-sec-sub.cl-fit-more', { hidden: !more }, more),
       h('span.cl-sec-links', pageLink(`All ${num(all.length)} node${all.length === 1 ? '' : 's'}`, 'shards', null, c, { focus: { section: 'nodes' } }))),
     table(cols.filter((col) => cell0.has(col.id)).map((col) => ({ label: col.label, num: col.num, title: col.id === 'heap' ? HEAP_TITLE : null })), trs));
 }

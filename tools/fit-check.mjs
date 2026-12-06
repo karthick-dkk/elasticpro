@@ -651,6 +651,13 @@ async function run(browserName, [vw, vh, framed]) {
 
     /* index-actions.js */
     const IDX = 'logstash-acme-2026.09.09';
+    /* shards.js: every dangling index (Show all N dangling indices, 0.3.112), long names on purpose */
+    dlg('Nodes & shards · All dangling indices', 'shards', async () => {
+      const e = await window.__env();
+      const indices = Array.from({ length: 33 }, (_, i) => ({ index_name: `logstash-frankfurt-production-firewall-${String(i).padStart(2, '0')}-2025.02.01`,
+        index_uuid: `zmM4e0JtBkeUjiHD-MihPQ${i}`, creation_date_millis: 1738368000000 + i * 864e5, node_ids: ['Qw8nZc4Hn3fullNodeId00', 'unknownNodeId999999'] }));
+      (await import('/js/pages/shards.js')).danglingDialog(e.c, { indices, answered: 3, failed: 0, at: Date.now() });
+    });
     dlg('Indices · Move a shard', 'indices', async (a) => { const e = await window.__env(); (await import('/js/ui/index-actions.js')).moveShardDialog(e.c, a.idx); }, { arg: { idx: IDX } });
     dlg('Indices · Settings (one)', 'indices', async (a) => { const e = await window.__env(); (await import('/js/ui/index-actions.js')).indexSettingsDialog(e.c, [a.idx]); }, { arg: { idx: IDX } });
     dlg('Indices · Settings (several)', 'indices', async (a) => { const e = await window.__env(); (await import('/js/ui/index-actions.js')).indexSettingsDialog(e.c, a.names); }, { arg: { names: NAMES } });
