@@ -25,7 +25,12 @@ export function modal(title, sub, bodyNodes, actions, { width = '640px', cls = '
     function done(v) { window.removeEventListener('keydown', onKey, true); overlay.remove(); resolve(v); }
     // On the window and in the capture phase, so Escape reaches the open dialog before any
     // page or menu handler can stop it on the way.
-    function onKey(e) { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(null); } }
+    // An "i" popover open over the dialog (ui/fix-popover.js, `over-modal`) takes Esc first: it closes alone.
+    function onKey(e) {
+      if (e.key !== 'Escape') return;
+      if (document.querySelector('.ld-fixpop.over-modal:not([hidden])')) return;
+      e.preventDefault(); e.stopPropagation(); done(null);
+    }
     window.addEventListener('keydown', onKey, true);
     const ctx = {
       done,

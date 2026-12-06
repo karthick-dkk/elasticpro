@@ -12,7 +12,8 @@ import { pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(import.meta.dirname, '../..');
 const imp = (p) => import(pathToFileURL(path.join(ROOT, p)).href);
-const { diskAgainstWatermarks: W, watermarks } = await imp('ui/js/core/disk-balance.js');
+const { diskAgainstWatermarks: W, watermarks, settingsRead, floodStage: floodStage0 } = await imp('ui/js/core/disk-balance.js');
+const await0 = { settingsRead };
 const { diskUseText } = await imp('ui/js/lib/fmt.js');
 
 const GB = 1024 ** 3;
@@ -67,10 +68,25 @@ test('settings never read: unknown, no thresholds, and it says which data would 
 });
 
 test('read and set nowhere: Elasticsearch’s documented 85 / 90 / 95 %', () => {
-  const w = W(disk(86), {});                                  // read, and the answer had nothing in it
+  const w = W(disk(86), { persistent: {}, transient: {}, defaults: {} });   // read, and no scope names them
   assert.deepEqual([w.known, w.low, w.high, w.flood, w.source, w.level], [true, 85, 90, 95, 'default', 'low']);
-  const w2 = W(disk(50), { persistent: {}, transient: {} });
+  const w2 = W(disk(50), { defaults: {} });
   assert.deepEqual([w2.known, w2.high, w2.source, w2.level], [true, 90, 'default', 'ok']);
+});
+
+test('an answer with no defaults scope was not read: unknown, never "set nowhere" (0.3.112)', () => {
+  // The old flat filter's {} — which the fleet cache can hand back after an upgrade — and any answer
+  // without include_defaults' `defaults` are not a reading of the cluster's settings.
+  const { settingsRead } = await0;
+  for (const s of [{}, { persistent: {}, transient: {} }, { persistent: { [K('high')]: '80%' } }, { defaults: null }]) {
+    assert.equal(settingsRead(s), false, JSON.stringify(s));
+    const w = W(disk(86), s);
+    assert.deepEqual([w.known, w.level, w.low, w.high, w.flood, w.source], [false, 'unknown', null, null, null, null], JSON.stringify(s));
+    assert.match(w.why, /have not been read/);
+    const f = floodStage0(s);
+    assert.equal(f.state, 'unknown', JSON.stringify(s));
+  }
+  assert.equal(settingsRead({ defaults: {} }), true);
 });
 
 test('read with include_defaults and not changed: the cluster’s own defaults, said as such', () => {
@@ -88,7 +104,7 @@ test('transient beats persistent beats the defaults', () => {
 });
 
 test('nested (non-flat) settings read the same', () => {
-  const s = { persistent: { cluster: { routing: { allocation: { disk: { watermark: { low: '60%', high: '70%' } } } } } } };
+  const s = { persistent: { cluster: { routing: { allocation: { disk: { watermark: { low: '60%', high: '70%' } } } } } }, defaults: {} };
   const w = W(disk(65), s);
   assert.deepEqual([w.low, w.high, w.level, w.source], [60, 70, 'low', 'set']);
 });

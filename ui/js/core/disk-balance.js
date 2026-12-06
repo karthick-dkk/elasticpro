@@ -78,6 +78,17 @@ function readWatermark(settings, name) {
   return null;
 }
 
+/**
+ * Whether `settings` is an answer to CLUSTER_SETTINGS_PATH at all — the one definition floodStage
+ * and diskAgainstWatermarks both ask. That request has include_defaults, so a real answer always
+ * carries a `defaults` scope. Anything else — null, or the `{}` the old flat filter got, which the
+ * fleet cache can hand back after an upgrade until it reads again — was not read: unknown, never
+ * "read and set nowhere".
+ */
+export function settingsRead(settings) {
+  return !!settings && typeof settings === 'object' && !!settings.defaults && typeof settings.defaults === 'object';
+}
+
 /** The setting the Disk watermark card names. */
 export const FLOOD_SETTING = 'cluster.routing.allocation.disk.watermark.flood_stage';
 /** How each scope reads on the card. */
@@ -94,7 +105,7 @@ export const SCOPE_WORDS = { transient: 'transient', persistent: 'persistent', d
  * as free space ("5gb"), which the card shows as set: "5gb free".
  */
 export function floodStage(settings) {
-  if (!settings || typeof settings !== 'object') {
+  if (!settingsRead(settings)) {
     return { state: 'unknown', setting: FLOOD_SETTING,
       why: 'The cluster\u2019s settings (_cluster/settings) have not been read yet.',
       fix: 'They are read with the cluster\u2019s policies: press \u21bb on this page, or allow the "policies" data for this cluster (Edit cluster \u203a Collection).' };
@@ -145,7 +156,7 @@ export function diskAgainstWatermarks(disk, settings) {
   const out = { percent, known: false, low: null, high: null, flood: null, source: null, level: 'unknown', label: 'unknown', why: null };
   const finish = () => { out.label = { ok: 'below low', low: 'above low', high: 'above high', unknown: 'unknown' }[out.level]; return out; };
 
-  if (!settings || typeof settings !== 'object') {
+  if (!settingsRead(settings)) {
     out.why = 'Watermark unknown: the cluster\u2019s settings (_cluster/settings, in the "policies" data) have not been read for this cluster. Read all fetches them.';
     return finish();
   }

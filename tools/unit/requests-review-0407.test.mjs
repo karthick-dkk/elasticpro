@@ -391,3 +391,17 @@ test('dangling indices: the card lists a few (DANGLING_CAP); the dialog lists al
   assert.equal(await shown, null);
   assert.equal(document.querySelector('.modal-overlay'), null);
 });
+
+test('the not-green list goes over its button when the room under it cannot hold three rows (0.3.112)', () => {
+  const r = (top) => ({ top, bottom: top + 22 });
+  const b = CO.problemPlacement(r(100), 800);
+  assert.deepEqual([b.side, b.top, b.rows], ['below', 124, CO.problemRows(800 - 122 - 10)]);
+  const a = CO.problemPlacement(r(700), 800);
+  assert.equal(a.side, 'above');
+  assert.equal(a.bottom, 800 - 700 + 2);
+  assert.equal(a.maxHeight, 690);
+  assert.ok(a.rows >= 3);
+  // Little room either side: the larger, and the list scrolls inside itself (app.css).
+  const t = CO.problemPlacement(r(60), 200);
+  assert.equal(t.side, 'below');
+});

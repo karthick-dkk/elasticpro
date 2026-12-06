@@ -5743,6 +5743,26 @@ restoreConsole();
         await go('overview');
         ok(badgeOf(target) === 'DI', `cluster type: after CLUSTER_META_SET the badge reads "${badgeOf(target)}", expected DI`);
       }
+      // A view left open across a save: the config read after it replaces the cluster object, and the
+      // head reads the same, so it is kept — its Edit must open on the cluster as it is now (0.3.112 review).
+      {
+        await menuItem('Edit');
+        const arr0 = st.state.config.clusters;
+        try {
+          st.state.config.clusters = arr0.map((x) => (x.id === target.id ? { ...x, tags: ['fresh-after-save'] } : x));
+          (await load('pages/overview.js')).onData(); await settleFor(200);
+          const e2 = [...doc.querySelectorAll('#cl-hover .cl-hv-acts button')].find((b) => /Edit/.test(b.textContent));
+          press(e2); await settleFor(300);
+          const d2 = doc.querySelector('.modal-overlay .modal');
+          const tags = d2 && d2.querySelector('#ce-tags');
+          ok(!!tags && /fresh-after-save/.test(tags.value), `hover view: Edit in a view kept across a save opened on the old cluster (tags "${tags ? tags.value : 'no dialog'}")`);
+          const cancel = d2 && [...d2.querySelectorAll('button')].find((b) => b.textContent === 'Cancel');
+          if (cancel) { press(cancel); await settleFor(150); }
+        } finally {
+          st.state.config.clusters = arr0;
+          doc.querySelectorAll('.modal-overlay').forEach((m) => m.remove());
+        }
+      }
     } finally {
       live.source = was.source; live.zabbix = was.zabbix;
     }

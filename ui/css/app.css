@@ -3754,6 +3754,8 @@ html.ov-fit .page.ns-page { flex: 1 1 auto; min-height: 0; display: flex; flex-d
   background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); }
 /* The not-green list floats over the view, fixed under its button (pages/overview.js placeProblems): it never makes the view scroll. */
 .cl-hover .cl-hp-pop { position: fixed; top: auto; left: auto; z-index: 61; }
+/* Room for fewer than three rows on either side: the list scrolls inside itself, never cut. */
+.cl-hover .cl-hp-pop { overflow-y: auto; overscroll-behavior: contain; }
 /* The four boxes, two by two; content never spills out of a box. */
 .cl-hover .cl-strip { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
 /* The view is 92 % of the window (0.3.112): the four boxes go in one line where it is wide enough. */
@@ -3769,10 +3771,13 @@ tr.cl-row.open > td { background: var(--accent-soft); }
 @media (max-width: 900px) { .cl-hover .cl-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 /* A phone (390 px): the name on a line of its own, one box and one card per row, so a pill, a
    legend's figure or a count is never cut or laid over its label. */
-@media (max-width: 520px) {
-  .cl-hv-h { flex-wrap: wrap; row-gap: 2px; }
-  .cl-hv-name { flex: 1 1 100%; }
+/* Narrower than the head's one row (about 800 px): it wraps, so Pin and ✕ are never cut by the view's edge. */
+@media (max-width: 800px) {
+  .cl-hv-h { flex-wrap: wrap; row-gap: 4px; }
   .cl-hv-acts { flex-wrap: wrap; white-space: normal; row-gap: 4px; }
+}
+@media (max-width: 520px) {
+  .cl-hv-name { flex: 1 1 100%; }
   .cl-hover .cl-strip, .cl-hover .cl-cards { grid-template-columns: minmax(0, 1fr); }
   .cl-hover .cl-dl { flex-wrap: wrap; }
   .cl-hover .cl-dc { margin-left: auto; white-space: nowrap; }

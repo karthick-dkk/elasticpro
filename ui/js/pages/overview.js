@@ -8,7 +8,7 @@ import { h, svg, mount, reconcile } from '../lib/dom.js';
 import { nodeCache, objId } from '../lib/keyed.js';
 import { bytes, num, pct, ago, dt, toCsv, download } from '../lib/fmt.js';
 import { ringGauge } from '../lib/charts.js';
-import { state, activeClusters, client, healthState, refreshAll, openAlertsNow, requestsFor, requestLoad, jvmSummary, clusterRev, askForPage, keepFresh, fleetMode, datasetFreshness } from '../core/state.js';
+import { state, clusters, activeClusters, client, healthState, refreshAll, openAlertsNow, requestsFor, requestLoad, jvmSummary, clusterRev, askForPage, keepFresh, fleetMode, datasetFreshness } from '../core/state.js';
 import { card, table, diskCell, lastSnapshotOf, snapshotCellFor, empty, usageBar, HEAP_TITLE } from './common.js';
 import { refreshButton } from '../lib/freshness.js';
 import { CLUSTER_TYPES, clusterKind, clusterKindRev } from '../core/cluster-kind.js';
@@ -567,15 +567,20 @@ function nameButton(c) {
 function editButton(c) {
   if (!mayEdit()) return null;
   const btn = (label, attrs) => h('button.btn.sm.cl-hv-edit', { type: 'button', ...attrs }, h('span', { 'aria-hidden': 'true' }, ICON.edit), ` ${label}`);
-  const run = (fn) => async () => { pinOpen(); await fn(); };
+  // The cluster as it is when pressed, not as it was when the head was built: the head is kept while
+  // it reads the same (fillHover), so after a save it would open the dialog on the values before it.
+  const run = (fn) => async () => { pinOpen(); await fn(latest(c)); };
   if (c.source === 'zabbix' && credentialsKeptOnServer()) {
     return btn('Edit', { title: `Edit the cluster settings · from Zabbix, host ${(c.zabbix && c.zabbix.host) || ''}; the address stays Zabbix's`,
-      onclick: run(async () => { if (await editZabbixCluster(c)) draw(); }) });
+      onclick: run(async (now) => { if (await editZabbixCluster(now)) draw(); }) });
   }
   if (c.source === 'zabbix') return btn('Managed in Zabbix', { disabled: true, title: `Managed in Zabbix — host ${(c.zabbix && c.zabbix.host) || ''}` });
   if (!rawClusterOf(c)) return btn('Edit', { disabled: true, title: 'Not in the config file' });
-  return btn('Edit', { title: 'Edit the cluster settings', onclick: run(() => openEditor(c)) });
+  return btn('Edit', { title: 'Edit the cluster settings', onclick: run((now) => openEditor(now)) });
 }
+
+/** The listed cluster with `c`'s id now (a config read or a save replaces the object), else `c`. */
+const latest = (c) => clusters().find((x) => x.id === c.id) || c;
 
 /** The head's actions: Edit, and the cluster's pages with it already chosen — each only where the role may go. */
 function hoverActions(c) {
@@ -1078,7 +1083,7 @@ export function idleCloser(ms, onIdle, busy = () => false, T = { set: (f, t) => 
 }
 /** Tests (behaviour-check, flicker-check) set the wait; 0 turns the idle close off. Back to HOVER_IDLE_MS with no argument. */
 let idleMs = HOVER_IDLE_MS;
-export function setHoverIdleMs(ms = HOVER_IDLE_MS) { idleMs = Math.max(0, Number(ms) || 0); if (hv.idle) { hv.idle.stop(); hv.idle = null; } if (hv.el) armIdle(); }
+export function setHoverIdleMs(ms = HOVER_IDLE_MS) { idleMs = Math.max(0, Number(ms) || 0); disarmIdle(); if (hv.el) armIdle(); }
 
 /**
  * The one open panel: whose it is, whether it is pinned, the element (on document.body, fixed, so
@@ -1425,6 +1430,11 @@ function placeHover({ fit = false } = {}) {
   if (kept && el.scrollTop !== kept) el.scrollTop = kept;
   el.style.top = `${Math.round(p.top)}px`;
   el.dataset.side = p.side;
+  // The not-green list open over the view moves with it (it is fixed to the window, not to the view).
+  for (const w of el.querySelectorAll('.cl-hp')) {
+    const pop = w.querySelector('.cl-hp-pop'), btn = w.querySelector('.cl-hp-btn');
+    if (pop && btn && w.matches(':hover, :focus-within')) placeProblems(btn, pop);
+  }
 }
 
 /**
@@ -1914,20 +1924,35 @@ function paintProblems(pop, c, health) {
  * window's foot (at least three; "+N more — open Indices" says the rest).
  */
 export const PROBLEM_ROW_H = 29;
-export function problemRows(spaceBelow, rowH = PROBLEM_ROW_H) {
-  // The pop's head (28), the table's head (26), the "+N more" line (34) and its border.
-  return Math.max(3, Math.floor((spaceBelow - 28 - 26 - 34 - 4) / rowH));
+/** The pop's head (28), the table's head (26), the "+N more" line (34) and its border. */
+const PROBLEM_CHROME = 28 + 26 + 34 + 4;
+export function problemRows(space, rowH = PROBLEM_ROW_H) {
+  return Math.max(3, Math.floor((space - PROBLEM_CHROME) / rowH));
+}
+/**
+ * Where the list goes (pure): under its button, or over it when the room under it cannot hold the
+ * head and three rows and there is more room above. `rect` is the button's; → { side, top | bottom,
+ * maxHeight, rows }. When neither side holds three rows the list scrolls inside itself (app.css).
+ */
+export function problemPlacement(rect, vh) {
+  const below = Math.max(0, vh - rect.bottom - 10), above = Math.max(0, rect.top - 10);
+  const least = PROBLEM_CHROME + 3 * PROBLEM_ROW_H;
+  if (below < least && above > below) return { side: 'above', bottom: Math.round(vh - rect.top + 2), maxHeight: Math.round(above), rows: problemRows(above) };
+  return { side: 'below', top: Math.round(rect.bottom + 2), maxHeight: Math.round(below), rows: problemRows(below) };
 }
 function placeProblems(btn, pop) {
   const r = btn.getBoundingClientRect();
   const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
   const vh = window.innerHeight || document.documentElement.clientHeight || 800;
   const w = Math.min(780, Math.round(vw * 0.8), vw - 16);
+  const p = problemPlacement(r, vh);
   pop.style.left = `${Math.round(Math.max(8, Math.min(r.left, vw - w - 8)))}px`;
-  pop.style.top = `${Math.round(r.bottom + 2)}px`;
+  pop.style.top = p.side === 'below' ? `${p.top}px` : 'auto';
+  pop.style.bottom = p.side === 'above' ? `${p.bottom}px` : 'auto';
   pop.style.width = `${w}px`;
-  pop.style.maxHeight = `${Math.max(0, Math.round(vh - r.bottom - 10))}px`;
-  pop.dataset.rows = String(problemRows(vh - r.bottom - 10));
+  pop.style.maxHeight = `${p.maxHeight}px`;
+  pop.dataset.side = p.side;
+  pop.dataset.rows = String(p.rows);
 }
 
 function healthBox(r) {
@@ -1986,7 +2011,7 @@ function bucketBox(c) {
   const zabbixKind = c.source === 'zabbix' && mayEdit() && roleMayWrite() && credentialsKeptOnServer();
   const edit = !k.ulm.bucket && (mayEditCluster(c) || zabbixKind)
     ? h('button.cl-lnk.cl-lnkbtn', { type: 'button', title: 'Set the bucket on the cluster (admins)',
-        onclick: async () => { if (zabbixKind ? await editClusterKind(c) : await openEditor(c)) draw(); } }, 'Set in Config ›')
+        onclick: async () => { const now = latest(c); if (zabbixKind ? await editClusterKind(now) : await openEditor(now)) draw(); } }, 'Set in Config ›')
     : null;
   return box('bucket', 'Log bucket (S3)',
     k.ulm.bucket ? h('span.mono', { title: `${k.ulm.bucket}: enriched and raw logs share this bucket.` }, k.ulm.bucket)
