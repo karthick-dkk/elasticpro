@@ -812,16 +812,18 @@ fn mail_held(m: &MailState) -> bool {
 /// list was asked to take the try back (`back`). Taken back: the list's state, with its wait. Not
 /// (0.3.110): no time is said, because none is known — the list still says "sending" and has not
 /// kept the try's count, so the try is given back only when the check after `MAIL_LEASE_MS`
-/// finds no marker for it (`ldr_mail_due`), and waits from then; "tried again at" five minutes on
-/// was false.
+/// finds no marker for it (`ldr_mail_due`), and waits from then; when that check cannot tell, it
+/// is "may have gone" and never sent again. "Tried again at" five minutes on was false.
 fn not_given_back(back: Result<Option<MailState>, String>, why: String, attempt: u32, not_tried: u32) -> MailState {
     let held = |error: String| MailState { status: MailStatus::Pending, attempts: attempt.saturating_sub(1), next_at: None, at: None, to: 0,
                                            error: Some(error), not_tried };
     match back {
         Ok(Some(m)) => m,
-        Err(e) => held(format!("{why}; the reports list could not take the try back either ({e}), so it stays \"sending\" there: \
-                                the check that runs once a try has been sending for {} minutes finds it never began and gives it \
-                                back, and it is tried again after its wait from then", MAIL_LEASE_MS / 60_000)),
+        // What the sweep then does turns on whether it can tell there is no marker: either is said.
+        Err(e) => held(format!("{why}; the reports list could not take the try back either ({e}), so it stays \"sending\" there \
+                                until the check that runs once a try has been sending for {} minutes: if that check finds no \
+                                send-once marker, the try never began and is given back, to be tried again after its wait; if it \
+                                cannot tell, the mail is not sent again (it may have gone)", MAIL_LEASE_MS / 60_000)),
         // The list no longer had this try as "sending": it was left as the list has it.
         Ok(None) => held(format!("{why}; the reports list had changed meanwhile, so the try was left as the list has it")),
     }
@@ -1548,7 +1550,9 @@ mod tests {
         let w = mail_words(&m);
         assert!(!w.contains("tried again at"), "{w}");
         assert!(w.starts_with("mail not tried (2 times in a row): the send-once marker could not be written"), "{w}");
-        assert!(w.contains("could not take the try back either (disk full)") && w.contains("15 minutes") && w.contains("never began"), "{w}");
+        assert!(w.contains("could not take the try back either (disk full)") && w.contains("15 minutes"), "{w}");
+        // Both ends of the check are said, since the run cannot know which it will be.
+        assert!(w.contains("if that check finds no send-once marker, the try never began and is given back") && w.contains("if it cannot tell, the mail is not sent again"), "{w}");
         assert!(mail_held(&m), "still a run that failed");
         let gone = not_given_back(Ok(None), why.clone(), 1, 1);
         assert_eq!((gone.next_at, gone.attempts), (None, 0));

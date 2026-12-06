@@ -261,7 +261,7 @@ pub struct Zabbix {
 pub struct ApiError {
     /// `dns`, `timeout`, `connection_refused`, `tls_untrusted`, `tls_pin_mismatch`,
     /// `tls_error`, `network`, `http_error`, `not_zabbix`, `auth`, `zabbix_error`,
-    /// `not_configured`.
+    /// `not_configured`, `refused` (a delete, never sent: `never_deletes`).
     pub kind: &'static str,
     pub message: String,
     /// The certificate presented, for the trust decision (`tls_*`).
@@ -284,6 +284,15 @@ impl ApiError {
         }
         v
     }
+}
+
+/// ElasticPro never deletes anything in Zabbix (0.3.110, the owner's rule). The core calls no
+/// such method and the paired sync role's allow-list is read-only; this refuses one anyway, before
+/// any request is sent: every `*.delete`, and `massremove` on hosts, users and user groups.
+fn never_deletes(method: &str) -> Option<ApiError> {
+    let m = method.trim().to_ascii_lowercase();
+    let refused = m.ends_with(".delete") || matches!(m.as_str(), "host.massremove" | "user.massremove" | "usergroup.massremove");
+    refused.then(|| ApiError::new("refused", format!("ElasticPro never deletes in Zabbix ({method})")))
 }
 
 impl Zabbix {
@@ -349,8 +358,11 @@ impl Zabbix {
     }
 
     async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        if let Some(e) = never_deletes(method) {
+            return Err(e.message);
+        }
         self.call_as(method, params, true).await.map_err(|e| match e.kind {
-            "zabbix_error" | "auth" => e.message,
+            "zabbix_error" | "refused" | "auth" => e.message,
             "not_zabbix" => format!("Zabbix API answered something that is not JSON: {}", e.message),
             _ => format!("Zabbix API unreachable: {}", e.message),
         })
@@ -358,6 +370,9 @@ impl Zabbix {
 
     /// One JSON-RPC call. `auth` false sends no token — `apiinfo.version` refuses one.
     async fn call_as(&self, method: &str, params: Value, auth: bool) -> Result<Value, ApiError> {
+        if let Some(e) = never_deletes(method) {
+            return Err(e);
+        }
         let url = self.url.as_deref().ok_or_else(|| ApiError::new("not_configured", "the Zabbix API address is not set"))?;
         // At most ZABBIX_CONCURRENCY calls open at once, from every Zabbix client this
         // process holds (the reader, the writer, one rebuilt by a link change).
@@ -715,6 +730,23 @@ fn zabbix_slots() -> &'static tokio::sync::Semaphore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 0.3.110: a delete is refused before any request: the Zabbix address listens, and nothing
+    /// connects to it.
+    #[tokio::test]
+    async fn a_delete_is_refused_and_never_sent() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let z = Zabbix::build(Some(format!("http://{}/api_jsonrpc.php", listener.local_addr().unwrap())), "t".into(), String::new(), true, None);
+        for method in ["host.delete", "user.delete", "usergroup.delete", "template.delete", "Host.Delete", "host.massremove", "user.massremove", "usergroup.massremove"] {
+            let e = z.call(method, json!([])).await.unwrap_err();
+            assert_eq!(e, format!("ElasticPro never deletes in Zabbix ({method})"));
+            let e = z.call_as(method, json!([]), true).await.unwrap_err();
+            assert_eq!((e.kind, e.message), ("refused", format!("ElasticPro never deletes in Zabbix ({method})")));
+        }
+        assert!(matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock), "a request reached Zabbix");
+        assert!(never_deletes("host.get").is_none() && never_deletes("host.create").is_none() && never_deletes("template.massremove").is_none());
+    }
 
     fn m(name: &str, value: &str, ty: &str) -> Value {
         json!({ "macro": name, "value": value, "type": ty })

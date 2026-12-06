@@ -3913,11 +3913,14 @@ await go('log-delay');
     try { body = init && init.body ? JSON.parse(init.body) : {}; } catch (_) { /* not ours */ }
     // Config › Zabbix reads the list itself (ZABBIX_CLUSTERS): a failing one while `zbxList` is set.
     if (body.type === 'ZABBIX_CLUSTERS' && zbxList) return stubReply(zbxList);
-    if (body.type !== 'FLEET_STATE' || !zl) return realFetch(input, init);
+    if (body.type !== 'FLEET_STATE') return realFetch(input, init);
     const r = await realFetch(input, init);
     const j = JSON.parse(await r.text());
-    return stubReply(j && j.ok ? { ...j, zabbixList: zl } : j);
+    // What the bridge itself sent, full and `since`: it must carry zabbixList for the page to follow.
+    if (j && j.ok) raw[body.since ? 'since' : 'full'] = j;
+    return stubReply(j && j.ok && zl ? { ...j, zabbixList: zl } : j);
   };
+  const raw = { full: null, since: null };
   const read = { configured: true, lastSync: Date.now() - 60000, listFailed: false, neverRead: false, error: null };
   const failing = (over) => ({ ...read, listFailed: true, ...over });
   try {
@@ -3944,6 +3947,14 @@ await go('log-delay');
     await go('settings'); await go('overview');
     ok(!note(), 'zabbix notice: the notice stays after the list was read');
 
+    // 0.3.110: the bridge's own FLEET_STATE answers carry it, full and `since` (not added by this check).
+    zl = null;
+    await st.syncFleet({ full: true }); await st.syncFleet();
+    for (const k of ['full', 'since']) {
+      ok(raw[k] && raw[k].zabbixList && typeof raw[k].zabbixList === 'object' && 'listFailed' in raw[k].zabbixList,
+        `zabbix notice: the bridge's ${k} FLEET_STATE carries no zabbixList: ${raw[k] && JSON.stringify(raw[k].zabbixList)}`);
+    }
+    zl = read;
     // 0.3.110: the page stays open (no go()) while the sync starts failing, with the same clusters:
     // the notice appears from the next FLEET_STATE — and goes again when the sync works again.
     const rows = () => doc.querySelectorAll('#view tr[data-cluster]').length;
