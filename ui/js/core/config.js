@@ -433,8 +433,14 @@ export function zabbixListProblem(res) {
   return { neverRead: res.neverRead === true || (res.neverRead === undefined && !res.lastSync), detail: typeof res.error === 'string' && res.error ? res.error : null };
 }
 
+/**
+ * The page a notice names, kept on one line (0.3.110: at 390 px it broke inside "Config ›
+ * Zabbix"): no-break spaces around the ›.
+ */
+const CFG_ZABBIX = 'Config\u00a0›\u00a0Zabbix';
+
 /** Where the Zabbix connection is set, named in every notice that the list could not be read. */
-export const ZABBIX_FIX = 'Check the Zabbix API address and token: Config › Zabbix (pair again), or ELASTICPRO_ZABBIX_API_URL and ELASTICPRO_ZABBIX_API_TOKEN_FILE on the server. The token’s user must be allowed to read hosts and templates.';
+export const ZABBIX_FIX = `Check the Zabbix API address and token: ${CFG_ZABBIX} (pair again), or ELASTICPRO_ZABBIX_API_URL and ELASTICPRO_ZABBIX_API_TOKEN_FILE on the server. The token’s user must be allowed to read hosts and templates.`;
 
 /**
  * The words for a Zabbix list that could not be read (zabbixListProblem), one definition for the
@@ -447,7 +453,9 @@ export function zabbixListText(p) {
   const what = p.neverRead
     ? 'No Zabbix sync has worked since the server started, so no cluster that comes from Zabbix is listed — they are missing, not removed.'
     : 'The clusters from Zabbix are the list from the last sync that worked; a cluster added or changed in Zabbix since is not shown.';
-  return { title, body: p.detail ? `${what} Zabbix said: ${p.detail}. ${ZABBIX_FIX}` : `${what} An administrator can see why in Config › Zabbix.` };
+  // Zabbix's own words often end in a full stop ("Not authorized."): not a second one after it.
+  const said = p.detail ? (/[.!?]$/.test(p.detail.trim()) ? p.detail.trim() : `${p.detail.trim()}.`) : '';
+  return { title, body: p.detail ? `${what} Zabbix said: ${said} ${ZABBIX_FIX}` : `${what} An administrator can see why in ${CFG_ZABBIX}.` };
 }
 
 /**

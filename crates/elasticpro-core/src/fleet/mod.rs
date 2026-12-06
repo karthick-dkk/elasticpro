@@ -699,6 +699,9 @@ impl Core {
         let ids = self.fleet_visible(caller);
         // The mode resolves against every cluster the core polls, not the caller's share.
         let known = self.all_specs().len();
+        // Whether the Zabbix cluster list could be read (0.3.110), on every answer, `since` or not:
+        // an open page follows the sync both ways without asking ZABBIX_CLUSTERS again.
+        let zabbix_list = self.zabbix_list_state(caller);
         let now = now_ms();
         let cfg = self.fleet.cfg.read().clone();
         let (paused_since, paused_until, paused_by) = {
@@ -758,6 +761,7 @@ impl Core {
             "automation": automation,
             "clusterIds": ids,
             "clusters": clusters,
+            "zabbixList": zabbix_list,
         });
         reply
     }

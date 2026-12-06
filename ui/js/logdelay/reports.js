@@ -661,7 +661,7 @@ function all() {
           // 0.3.109: built over a cluster not in the cluster list now (gone from the config, or a Zabbix
           // list that could not be read): its rows count it, the Date-wise page of that day cannot show it.
           x.notListed && x.notListed.length ? h('div.muted.ldr-notlisted', { dataset: { ldr: 'not-listed' },
-            title: 'The report was built when this cluster was in the list. Its late rows count it; the Date-wise and Weekly pages show only the clusters listed now, so they can read differently for the same days.' },
+            title: 'The report was built when this cluster was in the list. Its late rows count it; the Date-wise and Weekly pages cannot show a cluster that is not in the list, so they can read differently for the same days.' },
           `also covers ${notListedText(x.notListed)}`) : null),
         h('td', { dataset: { label: 'Built' } }, x.at ? fmtDate(x.at) : '—'), h('td', { dataset: { label: 'By' } }, x.by || ''),
         // A period with nothing measured has no late rows to count: "not measured", never 0.

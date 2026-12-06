@@ -808,6 +808,25 @@ fn mail_held(m: &MailState) -> bool {
     m.status == MailStatus::Pending && m.error.is_some()
 }
 
+/// A try whose send-once marker could not be written, as the run says it (`ldr_send`), once the
+/// list was asked to take the try back (`back`). Taken back: the list's state, with its wait. Not
+/// (0.3.110): no time is said, because none is known — the list still says "sending" and has not
+/// kept the try's count, so the try is given back only when the check after `MAIL_LEASE_MS`
+/// finds no marker for it (`ldr_mail_due`), and waits from then; "tried again at" five minutes on
+/// was false.
+fn not_given_back(back: Result<Option<MailState>, String>, why: String, attempt: u32, not_tried: u32) -> MailState {
+    let held = |error: String| MailState { status: MailStatus::Pending, attempts: attempt.saturating_sub(1), next_at: None, at: None, to: 0,
+                                           error: Some(error), not_tried };
+    match back {
+        Ok(Some(m)) => m,
+        Err(e) => held(format!("{why}; the reports list could not take the try back either ({e}), so it stays \"sending\" there: \
+                                the check that runs once a try has been sending for {} minutes finds it never began and gives it \
+                                back, and it is tried again after its wait from then", MAIL_LEASE_MS / 60_000)),
+        // The list no longer had this try as "sending": it was left as the list has it.
+        Ok(None) => held(format!("{why}; the reports list had changed meanwhile, so the try was left as the list has it")),
+    }
+}
+
 /// What the schedule's job says when a mail is off, failed or sent.
 fn mail_words(m: &MailState) -> String {
     match m.status {
@@ -1004,11 +1023,8 @@ impl Core {
                     m.error = Some(why.clone());
                     m.not_tried = not_tried;
                     Some(m.clone())
-                }).ok().flatten();
-                // The list could not take it back either: said all the same, as it stands.
-                let m = back.unwrap_or(MailState { status: MailStatus::Pending, attempts: attempt - 1, next_at: Some(next), at: None, to: 0,
-                                                   error: Some(why), not_tried });
-                return Some((k, m));
+                });
+                return Some((k, not_given_back(back, why, attempt, not_tried)));
             }
         }
         let which = k.kind;
@@ -1390,10 +1406,11 @@ impl Core {
                             "nextAt": hosted.then(|| Self::ldr_next_at(which.job())), "last": idx.last.get(which.key()), "mail": mail, "failing": failing })
                 };
                 // A person limited to some clusters sees the reports that are all theirs.
-                // The clusters known now: a report covering one that is not (gone from the config,
-                // or a Zabbix list that could not be read) says so, so its rows are not read against
-                // a Date-wise page that cannot show that cluster.
-                let known: std::collections::HashSet<String> = self.all_specs().into_iter().map(|s| s.id).collect();
+                // The clusters in the cluster list now: a report covering one that is not (gone from
+                // the config, or a Zabbix list that could not be read) says so, so its rows are not read
+                // against a Date-wise page that cannot show that cluster. Listed, not polled (0.3.110):
+                // a cluster switched off, or whose password could not be read, is in the list.
+                let known = self.listed_ids().await;
                 let list: Vec<Value> = idx.kept.iter().rev().filter(|k| may_see(&visible, k)).map(|k| {
                     let mut v = serde_json::to_value(k).unwrap_or(Value::Null);
                     v["notListed"] = json!(k.clusters.iter().filter(|c| !known.contains(*c)).collect::<Vec<_>>());
@@ -1518,6 +1535,26 @@ mod tests {
         let m = MailState { status: MailStatus::Pending, attempts: 0, next_at: None, at: None, to: 1, error: Some("x".into()), not_tried: 3 };
         assert_eq!(mail_words(&m), "mail not tried (3 times in a row): x");
         assert!(mail_held(&m));
+    }
+
+    /// 0.3.110: the marker could not be written and the list could not take the try back either:
+    /// the run says no time, because the try stays "sending" until the 15-minute check gives it
+    /// back. Taken back, the list's own state (its wait) is what is said.
+    #[test]
+    fn a_try_the_list_could_not_take_back_says_no_invented_time() {
+        let why = "the send-once marker could not be written (denied): nothing was sent".to_string();
+        let m = not_given_back(Err("disk full".into()), why.clone(), 3, 2);
+        assert_eq!((m.status, m.attempts, m.next_at, m.not_tried), (MailStatus::Pending, 2, None, 2));
+        let w = mail_words(&m);
+        assert!(!w.contains("tried again at"), "{w}");
+        assert!(w.starts_with("mail not tried (2 times in a row): the send-once marker could not be written"), "{w}");
+        assert!(w.contains("could not take the try back either (disk full)") && w.contains("15 minutes") && w.contains("never began"), "{w}");
+        assert!(mail_held(&m), "still a run that failed");
+        let gone = not_given_back(Ok(None), why.clone(), 1, 1);
+        assert_eq!((gone.next_at, gone.attempts), (None, 0));
+        assert!(!mail_words(&gone).contains("tried again at"));
+        let back = MailState { status: MailStatus::Pending, attempts: 2, next_at: Some(1_000), at: None, to: 1, error: Some(why.clone()), not_tried: 2 };
+        assert_eq!(not_given_back(Ok(Some(back)), why, 3, 2).next_at, Some(1_000), "taken back: the list's wait");
     }
 
     /// 0.3.108: a cluster with no reading today has no count of late devices today: null (the
