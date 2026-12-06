@@ -1035,9 +1035,16 @@ a.arow-cluster:hover { text-decoration: underline; }
 /* Its head: the "i" stays on the title's line and the figures go under them, so a narrow quarter does not spend a line on the "i" alone. */
 .ns-r2 > .card[data-focus="dangling"] > header > .sub { order: 2; flex-basis: 100%; }
 .ns-disk-dangling .ns-dangling-all-btn { margin-left: auto; height: 22px; padding: 0 8px; font-size: 11.5px; }
-/* The dialog: the whole name where there is room, cut with … (tooltip whole) on a phone. */
-.ns-dangling-all .ns-name { max-width: min(360px, 46vw); }
+/* The dialog: fixed columns, so a long name is cut with … (its tooltip has it whole, with the UUID)
+   and the dialog never scrolls sideways, a phone included; the node ids wrap. */
+.ns-dangling-all table.tbl { table-layout: fixed; width: 100%; }
+.ns-dangling-all table.tbl th:nth-child(2) { width: 88px; }
+.ns-dangling-all table.tbl th:nth-child(3) { width: 30%; }
+.ns-dangling-all table.tbl th:nth-child(4) { width: 36px; }
+.ns-dangling-all table.tbl td:first-child { overflow: hidden; }
+.ns-dangling-all .ns-name { display: block; max-width: 100%; }
 .ns-dangling-all table.tbl td:nth-child(3) { white-space: normal; overflow-wrap: anywhere; }
+@media (max-width: 520px) { .ns-dangling-all table.tbl td, .ns-dangling-all table.tbl th { padding-left: 4px; padding-right: 4px; } }
 /* Narrow card heads wrap instead of clipping their control (Allocation ▾, the pressure pill). */
 .ns-r2 > .card > header { flex-wrap: wrap; row-gap: 4px; }
 .ns-r2 > .card > header .sub { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -3262,7 +3262,10 @@ await go('overview');
         const dv = doc.getElementById('cl-hover');
         ok(!!dv && !!dv.querySelector('.cl-hv-edit') && !!dv.querySelector('.cl-hv-down') && !dv.querySelector('.cl-strip, .cl-cards, .cl-sec'),
           `unreachable: its name did not open the head alone with Edit (${dv ? dv.textContent.replace(/\s+/g, ' ').slice(0, 160) : 'nothing opened'})`);
-        if (dv) { doc.body.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await settleFor(120); }
+        // A redraw (a push from the core, or a save from Edit) does not close it: it was opened on a cluster already down.
+        (await load('pages/overview.js')).onData(); await settleFor(150);
+        ok(!!doc.getElementById('cl-hover') && !doc.querySelector('#view .cl-hv-closed'), 'unreachable: the head-only view closed on the next redraw');
+        if (doc.getElementById('cl-hover')) { doc.body.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await settleFor(120); }
         ok(A.children.length === headCells().length + 1, 'unreachable: the row has a different number of cells than the heads');
         const al = A.children[colAt('alerts')];
         ok(!!al.querySelector('a.cl-alink') && /^\d+ \u2192$/.test(al.textContent.trim()), `unreachable: its Alerts cell reads "${al.textContent.trim()}"`);

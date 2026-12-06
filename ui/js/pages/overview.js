@@ -465,7 +465,8 @@ function draw() {
   // A pinned view whose row is filtered out, or whose cluster stopped answering, closes — and says so.
   if (hv.id && hv.pinned) {
     const open = all.find((x) => x.c.id === hv.id);
-    const why = !open ? 'the cluster is no longer listed' : isDown(open) ? 'the cluster stopped answering'
+    // A view opened on a cluster that was already not answering (its head and Edit) stays: that is what it is for.
+    const why = !open ? 'the cluster is no longer listed' : isDown(open) && !hv.down ? 'the cluster stopped answering'
       : !rows.includes(open) ? 'its row is filtered out by the search or a filter' : null;
     if (why) leavePinned(open ? open.c.name : hv.id, why);
   }
@@ -1125,7 +1126,8 @@ function onActivity(e) {
 }
 function armIdle() {
   if (hv.idle || !idleMs) { if (hv.idle) hv.idle.poke(); return; }
-  hv.idle = idleCloser(idleMs, () => { if (hv.id) closeHover(); }, dialogOpen);
+  // The keyboard, if it was inside, goes back to what opened the view.
+  hv.idle = idleCloser(idleMs, () => { if (hv.id) closeHover({ restoreFocus: !!(hv.el && hv.el.contains(document.activeElement)) }); }, dialogOpen);
   for (const t of ACTIVITY) document.addEventListener(t, onActivity, { capture: true, passive: true });
   hv.idle.poke();
 }
