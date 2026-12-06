@@ -31,8 +31,18 @@ test('no sync since the start: the clusters from Zabbix are missing, and an admi
   assert.equal(t.title, 'The Zabbix cluster list could not be read');
   assert.match(t.body, /^No Zabbix sync has worked since the server started, so no cluster that comes from Zabbix is listed/);
   assert.match(t.body, /Zabbix said: Zabbix template\.get: Not authorized\./);
-  assert.match(t.body, /Config › Zabbix/);
+  assert.match(t.body, /Config\u00a0›\u00a0Zabbix/, 'the page named is kept on one line (no-break spaces)');
   assert.match(t.body, /ELASTICPRO_ZABBIX_API_TOKEN_FILE/);
+  // 0.3.110: Zabbix's words end in a full stop already: not a second one.
+  assert.ok(!/\.\./.test(t.body), t.body);
+});
+
+test('what Zabbix said gets one full stop, never two', () => {
+  const body = (detail) => C.zabbixListText({ neverRead: false, detail }).body;
+  assert.match(body('Not authorized.'), /Zabbix said: Not authorized\. Check/);
+  assert.match(body('Session terminated'), /Zabbix said: Session terminated\. Check/);
+  assert.match(body('Not authorized. '), /Zabbix said: Not authorized\. Check/);
+  for (const d of ['Not authorized.', 'Session terminated', 'Not authorized. ']) assert.ok(!/\.\./.test(body(d)), body(d));
 });
 
 test('anyone else is told the list could not be read, without the detail', () => {
@@ -40,7 +50,7 @@ test('anyone else is told the list could not be read, without the detail', () =>
   assert.deepEqual(user, { neverRead: true, detail: null });
   const t = C.zabbixListText(user);
   assert.ok(!/Zabbix said|ELASTICPRO_/.test(t.body), t.body);
-  assert.match(t.body, /An administrator can see why in Config › Zabbix/);
+  assert.match(t.body, /An administrator can see why in Config\u00a0›\u00a0Zabbix\.$/);
 });
 
 test('a sync that failed after one worked: the last list is shown, and says so', () => {

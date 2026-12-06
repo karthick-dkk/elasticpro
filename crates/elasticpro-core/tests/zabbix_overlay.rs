@@ -193,6 +193,23 @@ async fn zabbix_clusters_are_edited_in_elasticpro_and_the_edit_survives_every_sy
     assert_eq!(r["ok"], json!(true), "{r}");
     assert_eq!(row(&c, &oper, "102").await["enabled"], json!(false));
     assert_eq!(c.zabbix_sync().await["inUse"], json!(polled.as_u64().unwrap() - 1), "not polled");
+    // 0.3.110: Log Delay › Reports › All reports names a cluster as "not in the cluster list now" only
+    // when it is not: one switched off (es-dev) or whose password could not be read (es-prod) is
+    // listed, not polled — not named. One the list has no row for is.
+    let off_id = row(&c, &admin, "102").await["_id"].as_str().unwrap().to_string();
+    let no_pw_id = row(&c, &admin, "101").await["_id"].as_str().unwrap().to_string();
+    let day = (elasticpro_core::logdelay::late::ist_date(elasticpro_core::delay_sink::now_ms()) - chrono::Duration::days(3)).format("%Y-%m-%d").to_string();
+    let built = c.handle(json!({ "type": "LOGDELAY_REPORT_GENERATE", "session": &oper, "report": "datewise", "day": &day })).await;
+    assert_eq!(built["ok"], json!(true), "{built}");
+    let ip = data.join("logdelay-reports").join("index.json");
+    let mut idx: Value = serde_json::from_slice(&std::fs::read(&ip).unwrap()).unwrap();
+    let k = idx["kept"].as_array_mut().unwrap().last_mut().unwrap();
+    for id in [off_id.as_str(), no_pw_id.as_str(), "zbx-gone"] {
+        k["clusters"].as_array_mut().unwrap().push(json!(id));
+    }
+    std::fs::write(&ip, serde_json::to_vec(&idx).unwrap()).unwrap();
+    let l = c.handle(json!({ "type": "LOGDELAY_REPORT_LIST", "session": &admin })).await;
+    assert_eq!(l["reports"][0]["notListed"], json!(["zbx-gone"]), "{l}");
     save(&c, &oper, "102", json!({}), json!(["enabled"])).await;
 
     // --- the host disappears: its overlay is kept and shown nowhere; it applies when it returns.

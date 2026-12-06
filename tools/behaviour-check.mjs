@@ -3898,29 +3898,89 @@ await go('log-delay');
 /* ------------- 0.3.109: a Zabbix list that could not be read is said on Clusters, never a shorter list ------------- */
 
 {
-  const state = (await load('core/state.js')).state;
+  const st = await load('core/state.js');
+  const state = st.state;
   const was = state.zabbixList;
   const note = () => doc.getElementById('view').querySelector('.cl-zbx-note');
+  // 0.3.110: every FLEET_STATE says whether the list could be read (`zabbixList`), and the page
+  // follows it. The dev bridge has no Zabbix, so its answers say "not configured": while `zl` is
+  // set, every FLEET_STATE answer carries it instead — the same answer a failing sync gives.
+  const realFetch = globalThis.fetch;
+  let zl = null;
+  let zbxList = null;
+  globalThis.fetch = async (input, init) => {
+    let body = {};
+    try { body = init && init.body ? JSON.parse(init.body) : {}; } catch (_) { /* not ours */ }
+    // Config › Zabbix reads the list itself (ZABBIX_CLUSTERS): a failing one while `zbxList` is set.
+    if (body.type === 'ZABBIX_CLUSTERS' && zbxList) return stubReply(zbxList);
+    if (body.type !== 'FLEET_STATE') return realFetch(input, init);
+    const r = await realFetch(input, init);
+    const j = JSON.parse(await r.text());
+    // What the bridge itself sent, full and `since`: it must carry zabbixList for the page to follow.
+    if (j && j.ok) raw[body.since ? 'since' : 'full'] = j;
+    return stubReply(j && j.ok && zl ? { ...j, zabbixList: zl } : j);
+  };
+  const raw = { full: null, since: null };
+  const read = { configured: true, lastSync: Date.now() - 60000, listFailed: false, neverRead: false, error: null };
+  const failing = (over) => ({ ...read, listFailed: true, ...over });
   try {
-    // An administrator: the detail from Zabbix and the fix.
+    // An administrator: the detail from Zabbix and the fix — one full stop after Zabbix's words.
+    zl = failing({ neverRead: true, lastSync: null, error: 'Not authorized.' });
     state.zabbixList = { neverRead: true, detail: 'Not authorized.' };
     await go('settings'); await go('overview');
     const a = note();
     ok(!!a && a.dataset.zbx === 'empty', `zabbix notice: no notice on Clusters for an empty list (${a && a.dataset.zbx})`);
-    ok(a && /no cluster that comes from Zabbix is listed/.test(a.textContent) && /Zabbix said: Not authorized\./.test(a.textContent) && /Config › Zabbix/.test(a.textContent),
+    ok(a && /no cluster that comes from Zabbix is listed/.test(a.textContent) && /Zabbix said: Not authorized\. Check/.test(a.textContent) && /Config\u00a0›\u00a0Zabbix/.test(a.textContent),
       `zabbix notice: the admin notice lacks the detail or the fix: ${a && a.textContent}`);
+    ok(a && !/\.\./.test(a.textContent), `zabbix notice: a double full stop: ${a && a.textContent}`);
     // Anyone else: a plain notice, no detail.
+    zl = failing({ error: null });
     state.zabbixList = { neverRead: false, detail: null };
     await go('settings'); await go('overview');
     const u = note();
     ok(!!u && u.dataset.zbx === 'stale', `zabbix notice: no notice on Clusters for a kept list (${u && u.dataset.zbx})`);
-    ok(u && /last sync that worked/.test(u.textContent) && !/Zabbix said/.test(u.textContent) && /An administrator can see why/.test(u.textContent),
+    ok(u && /last sync that worked/.test(u.textContent) && !/Zabbix said/.test(u.textContent) && /An administrator can see why in Config\u00a0›\u00a0Zabbix\./.test(u.textContent),
       `zabbix notice: the plain notice is wrong: ${u && u.textContent}`);
     // Read again: the notice goes.
+    zl = read;
     state.zabbixList = null;
     await go('settings'); await go('overview');
     ok(!note(), 'zabbix notice: the notice stays after the list was read');
+
+    // 0.3.110: the bridge's own FLEET_STATE answers carry it, full and `since` (not added by this check).
+    zl = null;
+    await st.syncFleet({ full: true }); await st.syncFleet();
+    for (const k of ['full', 'since']) {
+      ok(raw[k] && raw[k].zabbixList && typeof raw[k].zabbixList === 'object' && 'listFailed' in raw[k].zabbixList,
+        `zabbix notice: the bridge's ${k} FLEET_STATE carries no zabbixList: ${raw[k] && JSON.stringify(raw[k].zabbixList)}`);
+    }
+    zl = read;
+    // 0.3.110: the page stays open (no go()) while the sync starts failing, with the same clusters:
+    // the notice appears from the next FLEET_STATE — and goes again when the sync works again.
+    const rows = () => doc.querySelectorAll('#view tr[data-cluster]').length;
+    const before = rows();
+    zl = failing({ error: 'Not authorized.' });
+    await st.syncFleet();
+    const n = await waitFor(note, 'zabbix notice: did not appear on an open Clusters page when the sync started failing', 10000);
+    ok(!n || (n.dataset.zbx === 'stale' && /Zabbix said: Not authorized\. Check/.test(n.textContent)), `zabbix notice: the notice that appeared is wrong: ${n && n.textContent}`);
+    ok(rows() === before, `zabbix notice: the cluster rows changed (${before} → ${rows()})`);
+    zl = { ...read, lastSync: Date.now() };
+    await st.syncFleet();
+    await waitFor(() => (note() ? null : doc.getElementById('view')), 'zabbix notice: stayed on an open Clusters page after the sync worked again', 10000);
+    ok(state.zabbixList === null, `zabbix notice: state.zabbixList not cleared on recovery (${JSON.stringify(state.zabbixList)})`);
+
+    // Config › Zabbix says it in the same words, "Zabbix" with its capital.
+    zbxList = { ok: true, configured: true, vault: true, clusters: [], lastSync: null, listFailed: true, neverRead: true, error: 'Not authorized.' };
+    await go('settings');
+    if (await openCfg('zabbix', 'zabbix')) {
+      const b = await waitFor(() => doc.querySelector('#view [data-zbx="failed"]'), 'zabbix notice: no banner on Config › Zabbix for a list that could not be read', 5000);
+      ok(!b || (/Last sync failed — the Zabbix cluster list could not be read/.test(b.textContent) && !/\.\./.test(b.textContent)),
+        `zabbix notice: the Config › Zabbix banner is wrong: ${b && b.textContent}`);
+    } else ok(false, 'zabbix notice: could not open Config › Zabbix');
   } finally {
+    zl = null;
+    zbxList = null;
+    globalThis.fetch = realFetch;
     state.zabbixList = was;
   }
   await go('overview');

@@ -804,7 +804,7 @@ files (90 days).
   - `schedules {datewise, weekly: {job, hosted, paused, nextAt, last, mail, failing {period, attempts, nextAt, error} | null}}`.
   - `reports [...index entry (mail, partial, until, late, rebuilt), fileKept, mayDownload, builtAtText, untilText]`, newest first, only those whose clusters the caller all sees. A rebuilt entry's clusters and figures are null.
   - `fileKept: false` means the file is gone (pruned or removed) and gets no Download.
-  - `notListed: [clusterId]` (0.3.109): the report's clusters that are no longer in the cluster list (a Zabbix host gone, or no sync since the start). The row says "also covers …" so All reports and Date-wise agree on what a file holds.
+  - `notListed: [clusterId]` (0.3.109): the report's clusters that are no longer in the cluster list (a Zabbix host gone, or no sync since the start). The row says "also covers …" so All reports and Date-wise agree on what a file holds. Since 0.3.110 "listed" means listed, not polled: a cluster switched off, or a Zabbix host whose password could not be read, is in the list (Config › Clusters, Config › Zabbix) and is not named.
   - `index_unreadable` when the list cannot be read.
 - `LOGDELAY_REPORT_FILE {id}` returns base64. The caller must see every cluster in the file. If the file is gone the answer is `file_gone`.
 - `LOGDELAY_REPORT_GENERATE {report, day|week}`: Operator. It builds and keeps the file, and returns `{report: entry}`.

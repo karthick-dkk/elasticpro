@@ -3,7 +3,7 @@ members = ["crates/elasticpro-core"]
 resolver = "2"
 
 [workspace.package]
-version = "0.3.109"
+version = "0.3.110"
 edition = "2021"
 license = "MIT"
 

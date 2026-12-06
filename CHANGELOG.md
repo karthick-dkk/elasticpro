@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.110
+
+Fixes from the code review of 0.3.109. Same theme: **what the page says is what is so now** — a notice that follows the sync, a cluster called missing only when it is, and no retry time that nothing will keep.
+
+- **Clusters: the Zabbix notice now follows the sync while the page is open.** In 0.3.109 the page read whether the Zabbix cluster list could be read once, at load, and again only when clusters were added or removed. A notice shown at load stayed after the sync worked again with the same clusters, and a page open before the sync began to fail never showed one. Every `FLEET_STATE` answer now carries the same fields as `ZABBIX_CLUSTERS` (`zabbixList`: `listFailed`, `neverRead`, `lastSync`, and `error` for an administrator only), built by one definition on the server. The page reads them through the one it already had (`zabbixListProblem`): the notice appears at the page's next read of the fleet (about a minute after the server's sync) when the sync starts failing, and goes when it works again. A sync that works again with nothing else changed redraws nothing.
+- **Log Delay › Reports › All reports: a cluster is called "not in the cluster list now" only when it is not.** 0.3.109 compared a report's clusters with the clusters the server polls. A Zabbix cluster switched off in ElasticPro, one whose password could not be read, or a config cluster switched off is not polled but is listed (Config › Clusters, Config › Zabbix), and was named all the same. The list is now every cluster the server polls, every row of the Zabbix sync, and every entry of the server's config file. "Gone from the config, or a Zabbix list that could not be read" is then the whole of it. The row's tooltip no longer says the Date-wise and Weekly pages "show only the clusters listed now" (they show only the clusters the server polls): it says they cannot show a cluster that is not in the list. Who may see and download a report is unchanged.
+- **Log Delay › Reports: no invented "tried again at" time.** When the send-once marker could not be written and the list could not take the try back either, the run said "tried again at HH:MM", five minutes on. The list still said "sending", so the try is given back only by the check that runs once a try has been sending for 15 minutes, and waits from then. The run now says what that check will do, with no time: "… the reports list could not take the try back either (…), so it stays "sending" there until the check that runs once a try has been sending for 15 minutes: if that check finds no send-once marker, the try never began and is given back, to be tried again after its wait; if it cannot tell, the mail is not sent again (it may have gone)". The run still ends Failed.
+
+- **ElasticPro never deletes anything in Zabbix.** It never did, and the paired sync role's allow-list is read-only; the core now also refuses, before any request is sent, every Zabbix method ending in `.delete` and `massremove` on hosts, users and user groups ("ElasticPro never deletes in Zabbix (host.delete)").
+
+Fixes from the browser review of 0.3.109:
+
+- **The Zabbix notice:** Zabbix's own words that end in a full stop ("Not authorized.") are no longer followed by a second one. Config › Zabbix's banner says "the Zabbix cluster list", with its capital. "Config › Zabbix" no longer breaks across two lines on a phone.
+
 ## 0.3.109
 
 Fixes from the code review of 0.3.108. Same theme: **a reading is what the cluster said, when it said it** — a copy is never a new reading, and a mail that never began is never called "may have gone".

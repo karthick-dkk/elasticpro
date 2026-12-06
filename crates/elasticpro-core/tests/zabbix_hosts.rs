@@ -135,6 +135,15 @@ async fn zabbix_hosts_become_clusters() {
     let user0 = zsession(&c, "uma", 1, &["ES vm-1"]).await;
     let l = c.handle(json!({ "type": "ZABBIX_CLUSTERS", "session": user0 })).await;
     assert_eq!((l["listFailed"].clone(), l["neverRead"].clone(), l["error"].clone()), (json!(true), json!(true), Value::Null), "{l}");
+    // 0.3.110: every FLEET_STATE says it too, so an open page follows the sync both ways — the same
+    // words as ZABBIX_CLUSTERS, why an administrator's only.
+    let f = c.handle(json!({ "type": "FLEET_STATE", "session": &admin0 })).await;
+    assert_eq!((f["zabbixList"]["listFailed"].clone(), f["zabbixList"]["neverRead"].clone(), f["zabbixList"]["configured"].clone()),
+               (json!(true), json!(true), json!(true)), "{f}");
+    assert!(f["zabbixList"]["error"].as_str().unwrap_or("").contains("Not authorized"), "{f}");
+    let seq0 = f["seq"].as_u64().unwrap();
+    let f = c.handle(json!({ "type": "FLEET_STATE", "session": &user0 })).await;
+    assert_eq!((f["zabbixList"]["listFailed"].clone(), f["zabbixList"]["error"].clone()), (json!(true), Value::Null), "{f}");
     templates_refused.store(false, Ordering::SeqCst);
 
     // --- a sync finds the hosts, and says which one is not a cluster yet
@@ -146,6 +155,11 @@ async fn zabbix_hosts_become_clusters() {
     let admin = zsession(&c, "sara", 3, &[]).await;
     let list = c.handle(json!({ "type": "ZABBIX_CLUSTERS", "session": admin })).await;
     assert_eq!((list["listFailed"].clone(), list["neverRead"].clone(), list["error"].clone()), (json!(false), json!(false), Value::Null), "a sync that worked clears it");
+    // A FLEET_STATE that asks only for what changed carries it as well.
+    let f = c.handle(json!({ "type": "FLEET_STATE", "session": &admin, "since": seq0 })).await;
+    assert_eq!((f["zabbixList"]["listFailed"].clone(), f["zabbixList"]["neverRead"].clone(), f["zabbixList"]["error"].clone()),
+               (json!(false), json!(false), Value::Null), "{f}");
+    assert!(f["zabbixList"]["lastSync"].is_u64(), "{f}");
     let vm1 = list["clusters"].as_array().unwrap().iter().find(|x| x["_id"] == "zbx-vm-1-cluster").unwrap().clone();
     assert_eq!(vm1["credential"], json!("vault"));
     assert_eq!(vm1["credentialOk"], json!(true));
@@ -246,4 +260,7 @@ async fn zabbix_hosts_become_clusters() {
     let l = c.handle(json!({ "type": "ZABBIX_CLUSTERS", "session": admin })).await;
     assert_eq!((l["listFailed"].clone(), l["neverRead"].clone()), (json!(true), json!(false)), "{l}");
     assert!(l["clusters"].as_array().unwrap().iter().any(|x| x["_id"] == "zbx-vm-1-cluster"), "the last list is kept: {l}");
+    // 0.3.110: the same clusters as before, and FLEET_STATE says the list failed all the same.
+    let f = c.handle(json!({ "type": "FLEET_STATE", "session": &admin, "since": seq0 })).await;
+    assert_eq!((f["zabbixList"]["listFailed"].clone(), f["zabbixList"]["neverRead"].clone()), (json!(true), json!(false)), "{f}");
 }

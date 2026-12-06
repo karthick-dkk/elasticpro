@@ -1612,6 +1612,23 @@ function applyFleetMeta(res) {
     // A stop begun, ended or lifted, here or by anybody: the top bar and the open page say so now.
     if (JSON.stringify(pauseSig(fleet.policy)) !== was) bus.emit('pause-changed');
   }
+  followZabbixList(res.zabbixList);
+}
+
+/**
+ * Whether the Zabbix cluster list could be read, as every FLEET_STATE says it (0.3.110): the
+ * Clusters page's notice follows the sync both ways while the page is open — it appears when the
+ * sync starts failing and goes when it works again, with the same clusters as before. Read
+ * through the one definition (config.js zabbixListProblem) and compared as that, so a sync that
+ * worked again (a new `lastSync`, same answer) redraws nothing. An answer without it (an older
+ * core) leaves what setConfig read alone.
+ */
+function followZabbixList(z) {
+  if (!z || typeof z !== 'object' || state.mode !== 'live') return;
+  const next = zabbixListProblem({ ok: true, ...z });
+  if (JSON.stringify(next) === JSON.stringify(state.zabbixList)) return;
+  state.zabbixList = next;
+  bus.emit('data');
 }
 
 /** A whole FLEET_STATE answer. */

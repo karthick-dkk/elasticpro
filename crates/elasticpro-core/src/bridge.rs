@@ -1042,6 +1042,39 @@ impl Core {
         out
     }
 
+    /// Every cluster in the cluster list now, polled or not (0.3.110): those the core reaches
+    /// (`all_specs`), every row of the Zabbix sync's view — one switched off in ElasticPro, or
+    /// whose password could not be read, is listed and not polled — and every entry of the
+    /// server's config file, switched off or not (the browser primes only those switched on).
+    pub(crate) async fn listed_ids(&self) -> std::collections::HashSet<String> {
+        let mut out: std::collections::HashSet<String> = self.all_specs().into_iter().map(|s| s.id).collect();
+        out.extend(self.zbx_sync.read().view.iter().filter_map(|v| v.get("_id").and_then(Value::as_str).map(String::from)));
+        if let Ok(raw) = self.read_config_file().await {
+            out.extend(crate::cluster_save::config_entries(&raw).iter().filter_map(|e| {
+                e.get("_id").and_then(Value::as_str).map(String::from)
+                    .or_else(|| e.get("name").and_then(Value::as_str).map(crate::cluster_save::cluster_id))
+            }));
+        }
+        out
+    }
+
+    /// Whether the Zabbix cluster list could be read, one definition for `ZABBIX_CLUSTERS` and
+    /// every `FLEET_STATE` answer (0.3.110: so an open page follows the sync both ways). That it
+    /// could not is everyone's to know (a cluster they see may be missing because of it); why is
+    /// an administrator's. `neverRead`: no sync has worked since the start — the list is kept in
+    /// memory only, so it is empty, not the last one.
+    pub(crate) fn zabbix_list_state(&self, caller: Option<&Caller>) -> Value {
+        let admin = caller.is_none_or(|c| c.role >= Role::Admin);
+        let z = self.zbx_sync.read();
+        json!({
+            "configured": self.zbx_api().configured(),
+            "lastSync": z.last_ok,
+            "error": if admin { json!(z.error) } else { Value::Null },
+            "listFailed": z.error.is_some(),
+            "neverRead": z.error.is_some() && z.last_ok.is_none(),
+        })
+    }
+
     /// The Zabbix sign-in, for tests and for the bridge binary's route.
     pub fn zabbix_sso(&self) -> &ZabbixSso {
         &self.zbx
@@ -5847,8 +5880,8 @@ impl Core {
             }
             v
         }).collect();
-        json!({
-            "ok": true, "configured": self.zbx_api().configured(), "vault": self.vault.configured(),
+        let mut out = json!({
+            "ok": true, "vault": self.vault.configured(),
             "useElasticProCredentials": z.options.use_elasticpro_credentials,
             "createHosts": z.options.create_hosts,
             "canCreateHosts": self.zbx_writer.configured(),
@@ -5856,20 +5889,20 @@ impl Core {
             "roleChanges": if admin { json!(z.role_changes) } else { json!([]) },
             "userListComplete": z.user_list_complete,
             "unverifiable": if admin { json!(z.unverifiable) } else { json!([]) },
-            "clusters": clusters, "lastSync": z.last_ok,
-            "error": if admin { json!(z.error) } else { Value::Null },
-            // That the list could not be read is everyone's to know (a cluster they see may be
-            // missing because of it); why is an administrator's. `neverRead`: no sync has worked
-            // since the start — the list is kept in memory only, so it is empty, not the last one.
-            "listFailed": z.error.is_some(),
-            "neverRead": z.error.is_some() && z.last_ok.is_none(),
+            "clusters": clusters,
             "skipped": if admin { json!(z.skipped) } else { json!([]) },
             "templates": if admin { json!(z.templates) } else { json!([]) },
             // Hosts held for review (zbx_conflicts): an administrator's of the whole fleet — they name
             // hosts and addresses whatever the caller's scope — so not for one limited to some.
             "held": if reviewer { json!(z.held) } else { json!([]) },
             "reviewNeeded": if reviewer { z.held.iter().filter(|e| e["state"] != json!("decided")).count() } else { 0 },
-        })
+        });
+        drop(z);
+        // Whether the list could be read: the one definition FLEET_STATE carries too.
+        if let (Some(o), Value::Object(s)) = (out.as_object_mut(), self.zabbix_list_state(caller)) {
+            o.extend(s);
+        }
+        out
     }
 
     /// `ZABBIX_CONFLICT_DECIDE {hostId, decision: "skip"|"update"|"keepBoth", fingerprint}` (admin, not
