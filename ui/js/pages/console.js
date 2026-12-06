@@ -94,7 +94,8 @@ const SNIPPETS = [
        '        "from_node": "node-1",\n        "to_node": "node-2"\n      }\n    }\n  ]\n}' },
 
   // ---------------------------------------------------------------- disk watermarks
-  { g: 'Disk watermarks', m: 'GET', p: '/_cluster/settings?include_defaults=true&flat_settings=true&filter_path=**.disk.watermark**' },
+  // Nested: with flat_settings=true a filter_path on these names matches nothing (core/disk-balance.js CLUSTER_SETTINGS_PATH).
+  { g: 'Disk watermarks', m: 'GET', p: '/_cluster/settings?include_defaults=true&filter_path=*.cluster.routing.allocation.disk.watermark' },
   { g: 'Disk watermarks', m: 'PUT', p: '/_cluster/settings', w: true,
     b: '{\n  "persistent": {\n    "cluster.routing.allocation.disk.watermark.low": "85%",\n' +
        '    "cluster.routing.allocation.disk.watermark.high": "90%",\n' +

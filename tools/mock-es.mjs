@@ -55,6 +55,7 @@
  */
 
 import http from 'node:http';
+import { clusterSettingsAnswer, flattenSettings, nestSettings } from './lib/mock-settings.mjs';
 
 /** `--ports 9300-9335` or `--ports 9300,9301`: a fleet of clusters, one per port. */
 function portsFromArgs(argv) {
@@ -78,6 +79,8 @@ const bind = process.env.MOCK_BIND || '127.0.0.1';
 const LATENCY_MS = Math.max(0, Number(process.env.MOCK_LATENCY_MS) || 0);
 const JITTER_MS = Math.max(0, Number(process.env.MOCK_JITTER_MS) || 0);
 const INDEX_COUNT = Math.max(0, Number(process.env.MOCK_INDEX_COUNT) || 0);
+/** How many dangling indices GET /_dangling lists (default one; the checks count on it). */
+const DANGLING = Math.max(1, Number(process.env.MOCK_DANGLING) || 1);
 const RATE_429 = Math.min(1, Math.max(0, Number(process.env.MOCK_429_RATE) || 0));
 const SEARCH_DELAY = (() => {
   const m = /^\s*(\d+)(?:\s*-\s*(\d+))?\s*$/.exec(String(process.env.MOCK_SEARCH_DELAY_MS || ''));
@@ -259,18 +262,19 @@ function catProject(url, rows) {
 // the operator deletes it again. That has been reported as a product bug. Deleting is the one
 // write this fixture honours. In memory only: restarting the mock brings both snapshots back,
 // which the index checks below rely on.
-/* PUT /_cluster/settings is remembered for shard allocation (`cluster.routing.allocation.enable`),
- * so the Nodes & shards switch reads back what it wrote; a null clears it, as Elasticsearch does. */
+/* PUT /_cluster/settings is remembered (flat keys, a null clears one, as Elasticsearch does), so the
+ * Nodes & shards allocation switch reads back what it wrote and a watermark set in REST shows on the
+ * Disk watermark card. GET answers as a real cluster does (tools/lib/mock-settings.mjs): nested
+ * unless flat_settings=true, filter_path applied — the old flat filter is `{}` there too. */
 const clusterSettings = { persistent: {}, transient: {} };
-const ALLOC_KEY = 'cluster.routing.allocation.enable';
 function putClusterSettings(body) {
   let b = null;
   try { b = JSON.parse(body || 'null'); } catch { return; }
   for (const scope of ['persistent', 'transient']) {
-    const block = b && b[scope];
-    if (!block || !(ALLOC_KEY in block)) continue;
-    if (block[ALLOC_KEY] === null) delete clusterSettings[scope][ALLOC_KEY];
-    else clusterSettings[scope][ALLOC_KEY] = String(block[ALLOC_KEY]);
+    for (const [k, v] of Object.entries(flattenSettings(b && b[scope]))) {
+      if (v === null) delete clusterSettings[scope][k];
+      else clusterSettings[scope][k] = v;
+    }
   }
 }
 const deletedSnapshots = new Set();
@@ -408,17 +412,9 @@ const routes = [
       'disk.total': '100000000000', 'disk.percent': '21', 'disk.indices': '18000000000' },
     { node: 'UNASSIGNED', shards: '2' },
   ])],
-  [(u) => u.startsWith('/_cluster/settings'), () => ({
-    persistent: { ...clusterSettings.persistent }, transient: { ...clusterSettings.transient },
-    defaults: {
-      'cluster.routing.allocation.disk.watermark.low': '85%',
-      'cluster.routing.allocation.disk.watermark.high': '90%',
-      'cluster.routing.allocation.disk.watermark.flood_stage': '95%',
-      'cluster.routing.allocation.enable': 'all',
-      'cluster.routing.rebalance.enable': 'all',
-      // flip either of these to 'none' to see the "left switched off" path
-    },
-  })],
+  // As a real cluster answers (tools/lib/mock-settings.mjs). PUT cluster.routing.allocation.enable or
+  // cluster.routing.rebalance.enable "none" to see the "left switched off" path.
+  [(u) => u.startsWith('/_cluster/settings'), ({ url }) => clusterSettingsAnswer(url, clusterSettings)],
   // Must agree with _cat/allocation above and with _cluster/health below: three nodes,
   // all data-bearing, and the same disk figures. They disagreed before — allocation said
   // three nodes at 91/55/21%, nodes said two at 80/70% — so the Nodes page contradicted
@@ -550,9 +546,12 @@ const routes = [
     settings: { path: { repo: ['/mnt/backups'] } } } } })],
   // Three nodes, with what the Zabbix jump-host template reads: heap, uptime, CPU, disk, the
   // thread pools that reject work. node-3 is the busy one.
-  // One dangling index, on node-3.
+  // One dangling index, on node-3 (MOCK_DANGLING=33: that many, for the card's cap and its Show all dialog).
   [(u) => u.startsWith('/_dangling'), () => ({ _nodes: { total: 3, successful: 3, failed: 0 }, cluster_name: 'mock',
-    dangling_indices: [{ index_name: 'logstash-old-2025.01.02', index_uuid: 'zmM4e0JtBkeUjiHD-MihPQ', creation_date_millis: 1735776000000, node_ids: ['Qw8nZc4Hn3fullNodeId00'] }] })],
+    dangling_indices: [{ index_name: 'logstash-old-2025.01.02', index_uuid: 'zmM4e0JtBkeUjiHD-MihPQ', creation_date_millis: 1735776000000, node_ids: ['Qw8nZc4Hn3fullNodeId00'] },
+      ...Array.from({ length: Math.max(0, DANGLING - 1) }, (_, i) => ({ index_name: `logstash-lost-2025.02.${String(i + 1).padStart(2, '0')}`,
+        index_uuid: `dangl${String(i).padStart(4, '0')}HD-MihPQxyz`, creation_date_millis: 1738368000000 + i * 86400000,
+        node_ids: [i % 2 ? 'Qw8nZc4Hn3fullNodeId00' : 'unknownNodeId9999'] }))] })],
   [(u) => u.startsWith('/_nodes/stats'), () => ({ nodes: Object.fromEntries([['n1', 'node-1', 41, 22], ['n2', 'node-2', 57, 35], ['n3', 'node-3', 88, 71]]
     .map(([id, name, heap, cpu]) => [id, { name, jvm: { mem: { heap_used_percent: heap }, uptime_in_millis: 864e6 },
       os: { cpu: { percent: cpu } }, fs: { total: { total_in_bytes: 1e12, available_in_bytes: 4e11 } },
@@ -1156,7 +1155,7 @@ function handle(req, res, url, body, port) {
       // "deleted it and it is still there" means the app, not the fixture. Everything else
       // stays a no-op.
       const bare = url.split('?')[0];
-      if (req.method === 'PUT' && bare === '/_cluster/settings') { putClusterSettings(body); return res.end(JSON.stringify({ acknowledged: true, persistent: clusterSettings.persistent, transient: clusterSettings.transient })); }
+      if (req.method === 'PUT' && bare === '/_cluster/settings') { putClusterSettings(body); return res.end(JSON.stringify({ acknowledged: true, persistent: nestSettings(clusterSettings.persistent), transient: nestSettings(clusterSettings.transient) })); }
       const sim = req.method === 'POST' && /^\/_index_template\/_simulate_index\/([^/]+)$/.exec(bare);
       if (sim) return res.end(JSON.stringify(simulateIndex(decodeURIComponent(sim[1]))));
       const tpl = /^\/_index_template\/([^_/][^/]*)$/.exec(bare);
