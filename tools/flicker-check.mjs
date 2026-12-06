@@ -82,7 +82,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  */
 const PAGES = [
   { id: 'alerts', search: '#alerts-search', hover: ['#view .al-row, #view tbody tr', '#view .seg-group button', '#view .pill'] },
-  { id: 'overview', search: '#clusters-search', setup: async (F) => { await F.evaluate(() => document.querySelector('#view .cl-searchbox button')?.click()); },
+  // The hover view closes after 15 s without activity (0.3.112): off here, or the pointer's 15 s rest would end in that close.
+  { id: 'overview', search: '#clusters-search', setup: async (F) => { await F.evaluate(async () => { (await import('/js/pages/overview.js')).setHoverIdleMs(0); document.querySelector('#view .cl-searchbox button')?.click(); }); },
     hover: ['#view tbody tr', '#view .pill', '#view .btn'] },
   { id: 'indices', search: '#idx-search', hover: ['#view tbody tr', '#view .pill', '#view .btn'] },
   { id: 'shards', search: '#view input[type=search]', hover: ['#view tbody tr', '#view .pill', '#view .btn'] },

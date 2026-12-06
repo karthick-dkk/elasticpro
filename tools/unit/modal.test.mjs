@@ -53,3 +53,19 @@ test('password fields ask browsers not to autofill, so no suggestion list eats E
   assert.equal(text('p', '', { type: 'password' }).getAttribute('autocomplete'), 'new-password');
   assert.equal(text('n', '').getAttribute('autocomplete'), 'off');
 });
+
+test('Escape with an "i" popover open over the dialog closes the popover, not the dialog (0.3.112)', async () => {
+  let close;
+  const p = modal('t', '', [], (ctx) => { close = () => ctx.done(null); return []; });
+  const pop = document.createElement('div');
+  pop.className = 'ld-fixpop over-modal';
+  document.body.append(pop);
+  document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  assert.equal(open(), 1, 'the dialog closed under its popover');
+  pop.hidden = true;                 // the popover's own Esc closed it
+  document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  assert.equal(open(), 0, 'with the popover gone, Esc closes the dialog');
+  assert.equal(await p, null);
+  pop.remove();
+  void close;
+});

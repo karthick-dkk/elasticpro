@@ -169,15 +169,64 @@ test('hover placement: under its row when there is room, above it when there is 
   assert.ok(a.top >= 90, 'not under the sticky heads');
 });
 
-test('hover placement: a short window clamps the view to the room there is; it scrolls inside', () => {
-  // 200 px window, heads to 100: 47 px below the row, 7 above. The old floor of 120 px ran 65 px off the window.
+test('hover placement: room on neither side: over its row, the whole band at most, never past the heads or the foot (0.3.112)', () => {
+  // 200 px window, heads to 100: 47 px below the row, 7 above. All of it cannot fit beside the row:
+  // the view goes over it, as tall as the band (84 px), and fitHover cuts the lists to that — it never scrolls.
   const p = CO.hoverPlacement(rect(110), { vw: 1280, vh: 200, top: 100, bottom: 200 }, 900);
-  assert.equal(p.side, 'below');
-  assert.ok(p.top + p.maxHeight <= 192, `ends at ${p.top + p.maxHeight}, past the window's 200 (8 px edge)`);
-  // Above: never reaches up under the heads.
-  const q = CO.hoverPlacement(rect(400), { vw: 1280, vh: 450, top: 100, bottom: 450 }, 1000);
-  assert.equal(q.side, 'above');
-  assert.ok(q.top >= 100, `starts at ${q.top}, under the heads that end at 100`);
+  assert.equal(p.side, 'over');
+  assert.equal(p.band, 84);
+  assert.equal(p.maxHeight, 84);
+  assert.ok(p.top >= 108 && p.top + Math.min(900, p.maxHeight) <= 192, `spans ${p.top}..${p.top + p.maxHeight}`);
+  // A mid-list row at 1366 x 768 (heads end at 130): neither 300 below nor 300 above holds 560 — over the row, centred on it.
+  const q = CO.hoverPlacement(rect(420), { vw: 1366, vh: 768, top: 130, bottom: 768 }, 560);
+  assert.equal(q.side, 'over');
+  assert.ok(q.top >= 138 && q.top + 560 <= 760, `spans ${q.top}..${q.top + 560}`);
+  assert.equal(q.top, Math.round(420 + 16 - 280), 'centred on its row while the band allows');
+  // Taller than the band: the band, top to foot.
+  const t = CO.hoverPlacement(rect(420), { vw: 1366, vh: 768, top: 130, bottom: 768 }, 2000);
+  assert.deepEqual([t.side, t.top, t.maxHeight], ['over', 138, 622]);
+});
+
+test('hover placement: 92 % of the window, at most 1500 px, centred; a phone the window\'s width (0.3.112)', () => {
+  const v = (vw) => CO.hoverPlacement(rect(200), { vw, vh: 800, top: 90, bottom: 800 }, 100);
+  assert.deepEqual([v(1366).width, v(1366).left], [Math.round(1366 * 0.92), Math.round((1366 - Math.round(1366 * 0.92)) / 2)]);
+  assert.equal(v(1920).width, 1500);
+  assert.equal(v(1920).left, 210);
+  assert.deepEqual([v(390).width, v(390).left], [374, 8]);
+});
+
+test('fitRows: rows go from the longest list first, never below each list\'s minimum', () => {
+  const lists = [{ id: 'repo', shown: 3, min: 1, rowH: 32 }, { id: 'nodes', shown: 12, min: 1, rowH: 32 }];
+  assert.deepEqual(CO.fitRows(0, lists), { repo: 3, nodes: 12 });
+  assert.deepEqual(CO.fitRows(32 * 5, lists), { repo: 3, nodes: 7 });
+  assert.deepEqual(CO.fitRows(32 * 11, lists), { repo: 2, nodes: 2 }, 'even once the nodes are down to the repositories');
+  assert.deepEqual(CO.fitRows(10_000, lists), { repo: 1, nodes: 1 }, 'never below the minimum: the rest is the "All N" link');
+  assert.deepEqual(CO.fitRows(20, lists), { repo: 3, nodes: 11 }, 'part of a row is a row');
+});
+
+test('idleCloser: activity starts the wait again; a dialog open holds it; stop ends it (0.3.112, HOVER_IDLE_MS)', () => {
+  assert.equal(CO.HOVER_IDLE_MS, 15000);
+  let now = 0; const due = new Map(); let seq = 0;
+  const T = { set: (f, ms) => { const id = ++seq; due.set(id, { f, at: now + ms }); return id; }, clear: (id) => due.delete(id) };
+  const tick = (ms) => { now += ms; for (const [id, t] of [...due]) if (t.at <= now) { due.delete(id); t.f(); } };
+  let closed = 0, dialog = false;
+  const I = CO.idleCloser(15000, () => { closed++; }, () => dialog, T);
+  I.poke();
+  tick(14000); assert.equal(closed, 0);
+  I.poke();                       // a pointer move at 14 s
+  tick(14000); assert.equal(closed, 0, 'the wait started again at the move');
+  tick(1000); assert.equal(closed, 1, '15 s after the last activity');
+  dialog = true; I.poke();
+  tick(15000); assert.equal(closed, 1, 'Edit open over it: not closed');
+  assert.equal(I.armed, true, 'and it waits again');
+  dialog = false; tick(15000); assert.equal(closed, 2, 'closed once the dialog is gone and 15 s passed');
+  I.poke(); I.stop(); tick(60000); assert.equal(closed, 2, 'stopped: nothing fires');
+  assert.equal(CO.idleCloser(0, () => { closed++; }, () => false, T).armed, false);
+});
+
+test('problemRows: the not-green list shows what fits under its button, at least three', () => {
+  assert.equal(CO.problemRows(600), Math.floor((600 - 92) / 29));
+  assert.equal(CO.problemRows(50), 3);
 });
 
 test('hover placement: a row scrolled under the sticky heads hides the view (not closed); a row in view shows it', () => {
@@ -324,4 +373,35 @@ test('not ranked: no daily record is its own clause, not one of "fewer than 14 c
   assert.match(n.text, /1 cluster has no daily record: y/);
   assert.match(n.text, /fewer than 14 complete days[^·]*z \(10 of 14\)/);
   assert.ok(!/fewer than 14 complete days[^·]*\by\b/.test(n.text), n.text);
+});
+
+/* ---- 0.3.112: Show all dangling indices ---- */
+
+test('dangling indices: the card lists a few (DANGLING_CAP); the dialog lists all, in the card\'s four columns', async () => {
+  assert.ok(NS.DANGLING_CAP >= 2 && NS.DANGLING_CAP <= 5, `the card lists ${NS.DANGLING_CAP}`);
+  const indices = Array.from({ length: 33 }, (_, i) => ({ index_name: `lost-${i}`, index_uuid: `u-${i}`, creation_date_millis: 1738368000000, node_ids: ['n1'] }));
+  const shown = NS.danglingDialog({ id: 'c1', name: 'prod' }, { indices, answered: 3, failed: 0, at: Date.now() });
+  const m = document.querySelector('.modal-overlay .modal');
+  assert.ok(m, 'no dialog');
+  assert.equal(m.querySelectorAll('tbody tr').length, 33);
+  assert.deepEqual([...m.querySelectorAll('thead th')].map((th) => th.textContent), ['Index', 'Created', 'On node', '']);
+  assert.match(m.querySelector('tbody tr .ns-name').title, /UUID u-0/, 'the UUID is in the name\'s tooltip, not a column');
+  assert.match(m.querySelector('h2').textContent, /Dangling indices · prod/);
+  [...m.querySelectorAll('.modal-foot button')].find((b) => b.textContent === 'Close').click();
+  assert.equal(await shown, null);
+  assert.equal(document.querySelector('.modal-overlay'), null);
+});
+
+test('the not-green list goes over its button when the room under it cannot hold three rows (0.3.112)', () => {
+  const r = (top) => ({ top, bottom: top + 22 });
+  const b = CO.problemPlacement(r(100), 800);
+  assert.deepEqual([b.side, b.top, b.rows], ['below', 124, CO.problemRows(800 - 122 - 10)]);
+  const a = CO.problemPlacement(r(700), 800);
+  assert.equal(a.side, 'above');
+  assert.equal(a.bottom, 800 - 700 + 2);
+  assert.equal(a.maxHeight, 690);
+  assert.ok(a.rows >= 3);
+  // Little room either side: the larger, and the list scrolls inside itself (app.css).
+  const t = CO.problemPlacement(r(60), 200);
+  assert.equal(t.side, 'below');
 });

@@ -133,6 +133,13 @@ pub fn note_listing(a: &mut Value) {
     }
 }
 
+/// The disk watermarks and the two allocation switches, every scope. The SAME path the browser asks
+/// (ui/js/core/disk-balance.js CLUSTER_SETTINGS_PATH; tools/unit/disk-watermark.test.mjs holds the two
+/// equal). Nested on purpose: `filter_path` matches one object key per segment, so with
+/// `flat_settings=true` the old `**.disk.watermark**` filter matched nothing and a real cluster
+/// answered `{}` (Elasticsearch 9.1.8, 0.3.112).
+pub const CLUSTER_SETTINGS_PATH: &str = "/_cluster/settings?include_defaults=true&filter_path=*.cluster.routing.allocation.disk.watermark,*.cluster.routing.allocation.enable,*.cluster.routing.rebalance.enable";
+
 /// Where the repository names come from, asked before every listing.
 pub const REPOS_PATH: &str = "/_snapshot?local=false";
 
@@ -233,7 +240,7 @@ impl Dataset {
                 q("ilm", "/_ilm/status".into(), t),
                 q("ilmPolicies", "/_ilm/policy".into(), t),
                 q("repoPaths", "/_nodes/settings?filter_path=nodes.*.settings.path.repo,nodes.*.name".into(), t),
-                q("clusterSettings", "/_cluster/settings?include_defaults=true&flat_settings=true&filter_path=**.disk.watermark**,**.allocation.enable,**.rebalance.enable".into(), t),
+                q("clusterSettings", CLUSTER_SETTINGS_PATH.into(), t),
             ],
             Dataset::IlmAssign => {
                 // The uuid too: without it an index with no policy has nothing left after the

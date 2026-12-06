@@ -69,6 +69,9 @@ const stubReply = (obj) => ({ ok: true, status: 200, headers: { get: () => null 
 /* ----------------------------- the app's own shell ----------------------------- */
 
 const app = await load('app.js');
+// The Clusters hover view closes after 15 s without activity (0.3.112). These checks wait on it far
+// longer than that without moving a pointer; the idle close is checked on its own, with a short wait.
+(await load('pages/overview.js')).setHoverIdleMs(0);
 {
   // Built here rather than through boot(), which would pull in the auth gate and config
   // loading — neither is what any of this is about.
@@ -438,6 +441,39 @@ await go('shards');
     press(dc().querySelector('table.tbl button.ld-ibtn'));
     ok(/Prepare the import in REST/.test((doc.querySelector('.ld-fixpop') || {}).textContent || ''), 'shards: a dangling index has no fix');
     press(doc.querySelector('.ld-fixpop-x'));
+    ok(!dc().querySelector('.ns-dangling-all-btn'), 'shards: one dangling index offers "Show all"');
+    // Many (0.3.112, the owner's 33): the card lists the first few, and "Show all 33 dangling indices"
+    // opens them all in a dialog with the same columns; the row beside it does not grow.
+    const stS = await load('core/state.js');
+    const SH = await load('pages/shards.js');
+    const cid = config.clusters.map((c) => c.id).find((id) => stS.danglingFor(id) && stS.danglingFor(id).indices.length === 1);
+    const was = stS.danglingFor(cid);
+    const many = { ...was, indices: Array.from({ length: 33 }, (_, i) => ({ index_name: `logstash-lost-${String(i).padStart(2, '0')}`, index_uuid: `u${i}`, creation_date_millis: 1738368000000 + i * 864e5, node_ids: ['nope'] })) };
+    try {
+      stS.setDangling(cid, many);
+      await go('shards'); await settleFor(200);
+      const rows = dc() ? dc().querySelectorAll('table.tbl tbody tr').length : -1;
+      ok(rows === SH.DANGLING_CAP, `shards: with 33 dangling indices the card lists ${rows} rows, not ${SH.DANGLING_CAP}`);
+      const all = dc() && dc().querySelector('.ns-dangling-all-btn');
+      ok(!!all && all.textContent === 'Show all 33 dangling indices', `shards: no "Show all 33 dangling indices" (${all && all.textContent})`);
+      if (all) {
+        press(all); await settleFor(150);
+        const m = doc.querySelector('.modal-overlay .modal');
+        const heads = m ? [...m.querySelectorAll('thead th')].map((th) => th.textContent) : [];
+        ok(!!m && m.querySelectorAll('tbody tr').length === 33 && heads.join('|') === 'Index|Created|On node|', `shards: the dialog lists ${m ? m.querySelectorAll('tbody tr').length : 0} rows under ${heads.join('|')}`);
+        // Its "i" prepares the request in REST, and the dialog does not stay over the console.
+        press(m && m.querySelector('tbody tr button.ld-ibtn'));
+        const pop = doc.querySelector('.ld-fixpop');
+        ok(!!pop && pop.classList.contains('over-modal'), 'shards: the dialog\'s "i" opens behind the dialog');
+        const prep = pop && [...pop.querySelectorAll('button')].find((b) => b.textContent === 'Prepare the import in REST');
+        press(prep); await settleFor(450);
+        ok(!doc.querySelector('.modal-overlay') && /#\/console/.test(window.location.hash), `shards: "Prepare the import in REST" from the dialog left it open or went to ${window.location.hash}`);
+      }
+    } finally {
+      stS.setDangling(cid, was);
+      doc.querySelectorAll('.modal-overlay').forEach((x) => x.remove());
+      await go('shards');
+    }
   }
 
   // Shard allocation: the 96 px ring with the total inside, three edge tiles (the unassigned one
@@ -3095,48 +3131,57 @@ await go('overview');
     ok(headNames().includes('Version') && headIds().includes('ilm'), 'overview: Reset did not restore the names and the hidden column');
   }
 
-  // A cluster's name opens its menu: Edit (an admin), Nodes, Repo, Live log, each going
-  // to the right page with that cluster selected.
+  // A cluster's name opens its hover view, pinned (0.3.112: no menu on the name any more); the view's
+  // head has Edit (an admin), Nodes & shards, Snapshots and Live logs, each going to the right page
+  // with that cluster selected.
   {
     const target = config.clusters[config.clusters.length - 1];
     const trigger = () => [...summary().querySelectorAll('button.cl-name')].find((b) => b.textContent.includes(target.name));
-    const openMenu = async () => { press(trigger()); await settleFor(100); return doc.querySelector('.menu-pop'); };
-    let menu = await openMenu();
-    ok(!!menu, 'overview: clicking a cluster name opened no menu');
-    if (menu) {
-      const labels = [...menu.querySelectorAll('button[role=menuitem]')].map((b) => b.children[1].textContent);
-      for (const l of ['Edit', 'Nodes', 'Repo', 'Live logs']) ok(labels.includes(l), `overview: the name menu has no "${l}" (has ${labels.join(', ')})`);
-      ok(trigger().getAttribute('aria-expanded') === 'true', 'overview: the name does not say its menu is open');
-      ok(doc.activeElement && menu.contains(doc.activeElement), 'overview: the menu did not take the keyboard');
-      key('ArrowDown'); ok(doc.activeElement !== menu.querySelector('button'), 'overview: ArrowDown did not move in the menu');
-      key('Escape'); await settleFor(80);
-      ok(!doc.querySelector('.menu-pop'), 'overview: Escape did not close the name menu');
-      ok(doc.activeElement === trigger(), 'overview: Escape did not hand the keyboard back to the name');
+    const view = () => doc.getElementById('cl-hover');
+    const openView = async () => {
+      const v0 = view();
+      if (!(v0 && v0.getAttribute('aria-label') === `Details of ${target.name}`)) { press(trigger()); await settleFor(250); }
+      return view();
+    };
+    const acts = (v) => (v ? [...v.querySelectorAll('.cl-hv-h .cl-hv-acts a, .cl-hv-h .cl-hv-acts button')] : []);
+    const act = (v, label) => acts(v).find((b) => b.textContent.replace('\u270e', '').trim() === label);
+    let v = await openView();
+    ok(!!v && v.classList.contains('pinned') && v.getAttribute('aria-label') === `Details of ${target.name}`, 'overview: clicking a cluster name did not open its hover view, pinned');
+    ok(!doc.querySelector('.menu-pop') && !trigger().querySelector('.cl-caret') && !/\u25be/.test(trigger().textContent), 'overview: the name still opens a menu or shows a caret');
+    if (v) {
+      for (const l of ['Edit', 'Nodes & shards \u203a', 'Snapshots \u203a', 'Live logs \u203a']) ok(!!act(v, l), `overview: the hover view's head has no "${l}" (has ${acts(v).map((b) => b.textContent.trim()).join(', ')})`);
+      const head = v.querySelector('.cl-hv-h');
+      ok(!!head.querySelector('.cl-hv-pin') && !!head.querySelector('.cl-hv-x'), 'overview: Pin and \u2715 are not in the same head row as the actions');
+      ok(doc.activeElement === v, 'overview: the name did not move the keyboard into the view');
+      key('Escape'); await settleFor(120);
+      ok(!view() && doc.activeElement === trigger(), 'overview: Esc did not close the view and hand the keyboard back to the name');
     }
     const go2 = async (label) => {
       await go('overview');
       st.state.selected = 'all';
-      const m = await openMenu();
-      const item = m && [...m.querySelectorAll('button[role=menuitem]')].find((b) => b.children[1].textContent === label);
-      press(item); await settleFor(450);
+      const item = act(await openView(), label);
+      // Cancelable, as a browser's is: the link's own href (#/log-delay) must not win over where it navigates.
+      if (item) item.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+      await settleFor(450);
     };
-    await go2('Nodes');
-    ok(window.location.hash === `#/shards/${encodeURIComponent(target.id)}` && st.state.selected === target.id, `name menu → Nodes: at ${window.location.hash}, selected ${st.state.selected}`);
-    await go2('Repo');
-    ok(/#\/snapshots$/.test(window.location.hash) && st.state.selected === target.id, `name menu → Repo: at ${window.location.hash}, selected ${st.state.selected}`);
-    ok(!!panel('Repositories') && !doc.querySelector('input[aria-label="Search snapshots"]'), 'name menu → Repo: the repositories view is not the one open');
+    await go2('Nodes & shards \u203a');
+    ok(window.location.hash === `#/shards/${encodeURIComponent(target.id)}` && st.state.selected === target.id, `hover view → Nodes & shards: at ${window.location.hash}, selected ${st.state.selected}`);
+    await go2('Snapshots \u203a');
+    ok(/#\/snapshots$/.test(window.location.hash) && st.state.selected === target.id, `hover view → Snapshots: at ${window.location.hash}, selected ${st.state.selected}`);
+    ok(!!panel('Repositories') && !doc.querySelector('input[aria-label="Search snapshots"]'), 'hover view → Snapshots: the repositories view is not the one open');
     // Log Delay › Live logs, for that cluster (the page was Logs & Delay, #/logs, until 0.3.60).
-    await go2('Live logs');
-    ok(window.location.hash === `#/log-delay/live/${encodeURIComponent(target.id)}` && st.state.selected === target.id, `name menu → Live logs: at ${window.location.hash}, selected ${st.state.selected}`);
+    await go2('Live logs \u203a');
+    ok(window.location.hash === `#/log-delay/live/${encodeURIComponent(target.id)}` && st.state.selected === target.id, `hover view → Live logs: at ${window.location.hash}, selected ${st.state.selected}`);
     await go2('Edit');
     const dlg = doc.querySelector('.modal-overlay .modal');
-    ok(dlg && /Edit cluster/.test(dlg.textContent), 'name menu → Edit: the cluster editor did not open');
+    ok(dlg && /Edit cluster/.test(dlg.textContent), 'hover view → Edit: the cluster editor did not open');
+    ok(!!view() && view().classList.contains('pinned'), 'hover view → Edit: the view did not stay open, pinned, under the dialog');
     if (dlg) { const cancel = [...dlg.querySelectorAll('button')].find((b) => b.textContent === 'Cancel'); press(cancel); await settleFor(150); }
     // A role that may not change clusters is not offered Edit, nor "+ Add cluster".
     st.state.caller = { name: 'columns-check', role: 'user' };
     await go('overview');
-    menu = await openMenu();
-    ok(menu && ![...menu.querySelectorAll('button[role=menuitem]')].some((b) => b.children[1].textContent === 'Edit'), 'name menu: Edit offered to a role that cannot edit');
+    v = await openView();
+    ok(!!v && !act(v, 'Edit') && !v.querySelector('.cl-hv-edit'), 'hover view: Edit offered to a role that cannot edit');
     key('Escape'); await settleFor(60);
     ok(!doc.getElementById('cl-add'), 'overview: "+ Add cluster" offered to a user');
     // An operator is offered both (the core's CLUSTER_SAVE is theirs), but the dialog has
@@ -3145,9 +3190,9 @@ await go('overview');
     st.state.caller = { name: 'columns-check', role: 'operator' };
     await go('overview');
     ok(!!doc.getElementById('cl-add'), 'overview: no "+ Add cluster" for an operator');
-    menu = await openMenu();
-    const editItem = menu && [...menu.querySelectorAll('button[role=menuitem]')].find((b) => b.children[1].textContent === 'Edit');
-    ok(!!editItem, 'name menu: no Edit for an operator');
+    v = await openView();
+    const editItem = act(v, 'Edit');
+    ok(!!editItem && !editItem.disabled, 'hover view: no Edit for an operator');
     if (editItem) {
       press(editItem); await settleFor(300);
       const od = doc.querySelector('.modal-overlay .modal');
@@ -3164,7 +3209,8 @@ await go('overview');
         ok(still && /Save failed/.test(said), `operator: a refused CLUSTER_SAVE was not shown in the dialog (${said || 'closed'})`);
         const cancel = still && [...still.querySelectorAll('button')].find((b) => b.textContent === 'Cancel'); if (cancel) { press(cancel); await settleFor(150); }
       }
-    } else { key('Escape'); await settleFor(60); }
+    }
+    if (view()) { key('Escape'); await settleFor(60); }
     st.state.caller = { name: 'columns-check', role: 'admin' };
     st.state.selected = 'all';
   }
@@ -3209,7 +3255,17 @@ await go('overview');
           if (i > 0) ok(A.children[i].textContent.trim() === '\u2014', `unreachable: ${id} reads "${A.children[i].textContent.trim()}", expected a dash`);
         }
         ok(!A.querySelector('button.cl-chev'), 'unreachable: an unreachable row has an expand chevron');
-        ok(!!A.querySelector('button.cl-name'), 'unreachable: the name menu is gone from the row');
+        ok(!!A.querySelector('button.cl-name'), 'unreachable: the name is gone from the row');
+        // Its name is the way to Edit (0.3.112: the menu went): the view's head alone, with Edit and the way to Alerts.
+        A.querySelector('button.cl-name').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+        await settleFor(250);
+        const dv = doc.getElementById('cl-hover');
+        ok(!!dv && !!dv.querySelector('.cl-hv-edit') && !!dv.querySelector('.cl-hv-down') && !dv.querySelector('.cl-strip, .cl-cards, .cl-sec'),
+          `unreachable: its name did not open the head alone with Edit (${dv ? dv.textContent.replace(/\s+/g, ' ').slice(0, 160) : 'nothing opened'})`);
+        // A redraw (a push from the core, or a save from Edit) does not close it: it was opened on a cluster already down.
+        (await load('pages/overview.js')).onData(); await settleFor(150);
+        ok(!!doc.getElementById('cl-hover') && !doc.querySelector('#view .cl-hv-closed'), 'unreachable: the head-only view closed on the next redraw');
+        if (doc.getElementById('cl-hover')) { doc.body.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await settleFor(120); }
         ok(A.children.length === headCells().length + 1, 'unreachable: the row has a different number of cells than the heads');
         const al = A.children[colAt('alerts')];
         ok(!!al.querySelector('a.cl-alink') && /^\d+ \u2192$/.test(al.textContent.trim()), `unreachable: its Alerts cell reads "${al.textContent.trim()}"`);
@@ -5592,10 +5648,15 @@ restoreConsole();
   const badgeOf = (c) => { const r = rowOf(c); const b = r && r.querySelector('.cl-type'); return b ? b.textContent : null; };
   const target = config.clusters[0];
   const trigger = () => [...summary().querySelectorAll('button.cl-name')].find((b) => b.textContent.includes(target.name));
+  // Edit is in the hover view's head (0.3.112), which the name opens.
   const menuItem = async (label) => {
-    press(trigger()); await settleFor(120);
-    const m = doc.querySelector('.menu-pop');
-    return m && [...m.querySelectorAll('button[role=menuitem]')].find((b) => b.children[1].textContent === label);
+    // Opened afresh each time: the cluster may have been changed in place since (source: zabbix).
+    const x = doc.querySelector('#cl-hover .cl-hv-x');
+    if (x) { press(x); await settleFor(120); }
+    press(trigger()); await settleFor(250);
+    const v = doc.getElementById('cl-hover');
+    if (!v) problems.push(`cluster type: the name of ${target.name} opened no hover view (a view was open before: ${!!x})`);
+    return v && [...v.querySelectorAll('.cl-hv-acts a, .cl-hv-acts button')].find((b) => b.textContent.replace('\u270e', '').trim() === label);
   };
   // Who was signed in and what was selected go back afterwards: later cases depend on them.
   const before = { caller: st.state.caller, selected: st.state.selected };
@@ -5666,7 +5727,7 @@ restoreConsole();
     try {
       await go('overview');
       const item = await menuItem('Edit');
-      ok(item && /cluster settings/.test(item.textContent), 'cluster type: a Zabbix cluster offers no Edit to an admin (hosted)');
+      ok(item && !item.disabled && /from Zabbix, host zbx-host-1/.test(item.title), `cluster type: a Zabbix cluster offers no Edit to an admin (hosted) (${item ? `${item.textContent} · ${item.title} · disabled ${item.disabled}` : 'no Edit'})`);
       press(item); await settleFor(300);
       dlg = doc.querySelector('.modal-overlay .modal');
       ok(dlg && dlg.querySelector('#ce-type-di') && dlg.querySelector('#ce-name') && dlg.querySelector('#ce-url') && dlg.querySelector('#ce-url').readOnly,
@@ -5681,6 +5742,26 @@ restoreConsole();
         ok(!doc.querySelector('.modal-overlay .modal'), 'cluster type: the Zabbix cluster dialog stayed open after a good save');
         await go('overview');
         ok(badgeOf(target) === 'DI', `cluster type: after CLUSTER_META_SET the badge reads "${badgeOf(target)}", expected DI`);
+      }
+      // A view left open across a save: the config read after it replaces the cluster object, and the
+      // head reads the same, so it is kept — its Edit must open on the cluster as it is now (0.3.112 review).
+      {
+        await menuItem('Edit');
+        const arr0 = st.state.config.clusters;
+        try {
+          st.state.config.clusters = arr0.map((x) => (x.id === target.id ? { ...x, tags: ['fresh-after-save'] } : x));
+          (await load('pages/overview.js')).onData(); await settleFor(200);
+          const e2 = [...doc.querySelectorAll('#cl-hover .cl-hv-acts button')].find((b) => /Edit/.test(b.textContent));
+          press(e2); await settleFor(300);
+          const d2 = doc.querySelector('.modal-overlay .modal');
+          const tags = d2 && d2.querySelector('#ce-tags');
+          ok(!!tags && /fresh-after-save/.test(tags.value), `hover view: Edit in a view kept across a save opened on the old cluster (tags "${tags ? tags.value : 'no dialog'}")`);
+          const cancel = d2 && [...d2.querySelectorAll('button')].find((b) => b.textContent === 'Cancel');
+          if (cancel) { press(cancel); await settleFor(150); }
+        } finally {
+          st.state.config.clusters = arr0;
+          doc.querySelectorAll('.modal-overlay').forEach((m) => m.remove());
+        }
       }
     } finally {
       live.source = was.source; live.zabbix = was.zabbix;
@@ -10756,6 +10837,65 @@ for (const id of ['snapshots', 'indices', 'shards', 'jobs', 'console']) {
     doc.body.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true })); await settleFor(150);
     ok(!panel(), 'pin: a press elsewhere on the page did not close the view');
   }
+  // The Hover view switch beside the Find box (0.3.112): on by default; off, resting opens nothing and a
+  // click still opens the view pinned; the choice is kept per person, in this browser.
+  {
+    const tg = () => doc.getElementById('cl-hover-toggle');
+    const CV = await load('core/cluster-view.js');
+    const who = (st.state.caller && st.state.caller.name) || 'local';
+    ok(!!tg() && tg().getAttribute('aria-pressed') === 'true' && /Hover view/.test(tg().textContent), `hover switch: not beside the Find box, or not on by default (${tg() && tg().getAttribute('aria-pressed')})`);
+    ok(!!tg() && tg().closest('header') === doc.querySelector('#view .cl-searchbox').closest('header'), 'hover switch: not in the card head with the Find box');
+    tg().click(); await settleFor(150);
+    ok(tg().getAttribute('aria-pressed') === 'false', 'hover switch: pressing it did not turn it off');
+    const kept = JSON.parse(window.localStorage.getItem(CV.prefsKey(who)) || '{}');
+    ok(kept.hover === false, `hover switch: off was not kept for ${who} (${JSON.stringify(kept.hover)})`);
+    over(cellOf(idA)); await settleFor(700);
+    ok(!panel(), 'hover switch: off, resting on a row still opened its view');
+    out(cellOf(idA));
+    cellOf(idA).click(); await settleFor(250);
+    ok(!!panel() && panel().classList.contains('pinned'), 'hover switch: off, a click on the row did not open the view pinned');
+    if (panel()) { panel().querySelector('.cl-hv-x').click(); await settleFor(120); }
+    const nm = rowOf(idA).querySelector('button.cl-name');
+    nm.click(); await settleFor(250);
+    ok(!!panel() && panel().classList.contains('pinned'), 'hover switch: off, a click on the name did not open the view pinned');
+    if (panel()) { panel().querySelector('.cl-hv-x').click(); await settleFor(120); }
+    // Read again as the page opens: still off.
+    await go('overview');
+    ok(tg().getAttribute('aria-pressed') === 'false', 'hover switch: off did not survive the page opening again');
+    tg().click(); await settleFor(150);
+    ok(tg().getAttribute('aria-pressed') === 'true' && JSON.parse(window.localStorage.getItem(CV.prefsKey(who)) || '{}').hover === true, 'hover switch: on again was not kept');
+    over(cellOf(idA)); await settleFor(650);
+    ok(!!panel() && !panel().classList.contains('pinned'), 'hover switch: on again, resting on a row did not open its view');
+    out(cellOf(idA), doc.body); await settleFor(400);
+  }
+  // Idle close (0.3.112): the open view goes after HOVER_IDLE_MS without activity, pinned or not; a key
+  // or a move puts the wait back; a dialog open over it holds it. Tried with a short wait.
+  {
+    ok(ov.HOVER_IDLE_MS === 15000, `hover: the idle close is ${ov.HOVER_IDLE_MS} ms, not 15 s`);
+    ov.setHoverIdleMs(400);
+    try {
+      cellOf(idA).click(); await settleFor(150);
+      ok(!!panel(), 'idle: no pinned view to wait on');
+      await settleFor(150);
+      doc.dispatchEvent(new window.MouseEvent('mousemove', { bubbles: true, clientX: 11, clientY: 22, screenX: 11, screenY: 22 }));
+      await settleFor(250);
+      ok(!!panel(), 'idle: a pointer move did not put the wait back');
+      doc.dispatchEvent(new window.MouseEvent('mousemove', { bubbles: true, clientX: 11, clientY: 22, screenX: 11, screenY: 22 }));
+      await settleFor(300);
+      ok(!panel(), 'idle: a move that did not move (the page changed under a still pointer) kept the view open');
+      cellOf(idA).click(); await settleFor(150);
+      const M = await load('ui/modal.js');
+      M.modal('Idle check', '', [doc.createTextNode('over the view')], () => []);
+      await settleFor(700);
+      ok(!!panel(), 'idle: a dialog open over the view did not hold it');
+      doc.querySelectorAll('.modal-overlay').forEach((m) => m.remove());
+      await settleFor(700);
+      ok(!panel(), 'idle: the view did not close once the dialog was gone');
+    } finally {
+      ov.setHoverIdleMs(0);
+      if (panel()) { panel().querySelector('.cl-hv-x').click(); await settleFor(120); }
+    }
+  }
   // Everything the old row offered is still reachable: the ILM / SLM cells pin the view; the view's
   // links open Nodes & shards on that cluster.
   {
@@ -10792,14 +10932,13 @@ for (const id of ['snapshots', 'indices', 'shards', 'jobs', 'console']) {
     if (row) { row.querySelector('td:nth-child(4)').click(); await settleFor(250); }
   };
   {
-    // Real layers, opened the way a person opens them: a ui/modal.js dialog, the row's name menu, the
+    // Real layers, opened the way a person opens them: a ui/modal.js dialog, the
     // Columns panel; and a native <dialog open>, which stops nothing, so the page itself must leave Esc to it.
     const M = await load('ui/modal.js');
     const esc = () => (doc.activeElement && doc.activeElement !== doc.body ? doc.activeElement : doc.body)
       .dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
     const layers = [
       ['a dialog', '.modal-overlay', async () => { M.modal('Esc check', '', [doc.createTextNode('over the view')], () => []); }],
-      ['the name menu', '.menu-pop', async () => { const b = first() && first().querySelector('button.cl-name'); if (b) b.click(); }],
       ['the Columns panel', '.pop.cl-cols', async () => { const b = doc.getElementById('cl-columns'); if (b) b.click(); }],
       ['a native dialog', 'dialog[open]', async () => { const d = doc.createElement('dialog'); d.setAttribute('open', ''); d.className = 'esc-check'; doc.body.append(d); }],
     ];
@@ -12059,6 +12198,6 @@ if (problems.length) {
   for (const p of problems) console.error('  ✗ ' + p);
   process.exit(1);
 }
-console.log('ok: strip, console, shards, the Clusters page (columns, name menu, unreachable rows, Overview button, alerts link), Reports (sections, Columns menu, Storage plan, Measure size, exports), Indices › Summary (day buttons, Columns / Rows, tag1 chips, the "i", CSV, empty record), Indices › Log availability (tiles, band, day map and its range menu, the day panel, comments, families) and the ▦ dialog, hand-off, refresh, snapshots, tasks, toasts, accounts split and pinned Zabbix roles, the log-delay preflight, a quiet Config page, Config › Volume fields, report jobs and the Reports pill, the mailed report and the mail server, the Request Centre and the redraw gate, the request policy, the coverage bar, the Tasks panel and the console tabs, template management, the Alerts page grouped by cluster with merged repeats, cluster type (badge, Type filter, edit dialog to file keys and CLUSTER_META_SET), Go to, playbooks and the bell, and the default credential (no password asked for a new cluster, promote, never replaced unticked), and Config › Play (links, revoke, exclusion, locked fields, watch rules), and Config › History store (gated switch, test, arm, delay destination), and Play (slides, keys, zoom, takeover, exclusion, display link, an older core), and Reports (Planning recalculates, the backup target, Based on a cluster, CSV; plan templates save and delete; which indices count), and Reports › Log delay (fleet, cluster, device, fixes: links, filters, unknown not zero) with its settings (levels, fields, the report generator), and Edit cluster › Collection (switches, hours, only what is off saved), and Jobs (a switched-off skip in amber, strip, running now kept while it moves, the governor and allocations when reported, up next, sorting with unknowns last, history pages, settings an administrator\'s, Create job checks, refusals in words)');
+console.log('ok: strip, console, shards, the Clusters page (columns, the name and the hover view head, the Hover view switch, idle close, unreachable rows, Overview button, alerts link), Reports (sections, Columns menu, Storage plan, Measure size, exports), Indices › Summary (day buttons, Columns / Rows, tag1 chips, the "i", CSV, empty record), Indices › Log availability (tiles, band, day map and its range menu, the day panel, comments, families) and the ▦ dialog, hand-off, refresh, snapshots, tasks, toasts, accounts split and pinned Zabbix roles, the log-delay preflight, a quiet Config page, Config › Volume fields, report jobs and the Reports pill, the mailed report and the mail server, the Request Centre and the redraw gate, the request policy, the coverage bar, the Tasks panel and the console tabs, template management, the Alerts page grouped by cluster with merged repeats, cluster type (badge, Type filter, edit dialog to file keys and CLUSTER_META_SET), Go to, playbooks and the bell, and the default credential (no password asked for a new cluster, promote, never replaced unticked), and Config › Play (links, revoke, exclusion, locked fields, watch rules), and Config › History store (gated switch, test, arm, delay destination), and Play (slides, keys, zoom, takeover, exclusion, display link, an older core), and Reports (Planning recalculates, the backup target, Based on a cluster, CSV; plan templates save and delete; which indices count), and Reports › Log delay (fleet, cluster, device, fixes: links, filters, unknown not zero) with its settings (levels, fields, the report generator), and Edit cluster › Collection (switches, hours, only what is off saved), and Jobs (a switched-off skip in amber, strip, running now kept while it moves, the governor and allocations when reported, up next, sorting with unknowns last, history pages, settings an administrator\'s, Create job checks, refusals in words)');
 // The pages leave auto-refresh timers and a live tail running; nothing here waits on them.
 process.exit(0);

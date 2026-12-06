@@ -12,7 +12,8 @@ import { pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(import.meta.dirname, '../..');
 const imp = (p) => import(pathToFileURL(path.join(ROOT, p)).href);
-const { diskAgainstWatermarks: W, watermarks } = await imp('ui/js/core/disk-balance.js');
+const { diskAgainstWatermarks: W, watermarks, settingsRead, floodStage: floodStage0 } = await imp('ui/js/core/disk-balance.js');
+const await0 = { settingsRead };
 const { diskUseText } = await imp('ui/js/lib/fmt.js');
 
 const GB = 1024 ** 3;
@@ -67,10 +68,25 @@ test('settings never read: unknown, no thresholds, and it says which data would 
 });
 
 test('read and set nowhere: Elasticsearch’s documented 85 / 90 / 95 %', () => {
-  const w = W(disk(86), {});                                  // read, and the answer had nothing in it
+  const w = W(disk(86), { persistent: {}, transient: {}, defaults: {} });   // read, and no scope names them
   assert.deepEqual([w.known, w.low, w.high, w.flood, w.source, w.level], [true, 85, 90, 95, 'default', 'low']);
-  const w2 = W(disk(50), { persistent: {}, transient: {} });
+  const w2 = W(disk(50), { defaults: {} });
   assert.deepEqual([w2.known, w2.high, w2.source, w2.level], [true, 90, 'default', 'ok']);
+});
+
+test('an answer with no defaults scope was not read: unknown, never "set nowhere" (0.3.112)', () => {
+  // The old flat filter's {} — which the fleet cache can hand back after an upgrade — and any answer
+  // without include_defaults' `defaults` are not a reading of the cluster's settings.
+  const { settingsRead } = await0;
+  for (const s of [{}, { persistent: {}, transient: {} }, { persistent: { [K('high')]: '80%' } }, { defaults: null }]) {
+    assert.equal(settingsRead(s), false, JSON.stringify(s));
+    const w = W(disk(86), s);
+    assert.deepEqual([w.known, w.level, w.low, w.high, w.flood, w.source], [false, 'unknown', null, null, null, null], JSON.stringify(s));
+    assert.match(w.why, /have not been read/);
+    const f = floodStage0(s);
+    assert.equal(f.state, 'unknown', JSON.stringify(s));
+  }
+  assert.equal(settingsRead({ defaults: {} }), true);
 });
 
 test('read with include_defaults and not changed: the cluster’s own defaults, said as such', () => {
@@ -88,7 +104,7 @@ test('transient beats persistent beats the defaults', () => {
 });
 
 test('nested (non-flat) settings read the same', () => {
-  const s = { persistent: { cluster: { routing: { allocation: { disk: { watermark: { low: '60%', high: '70%' } } } } } } };
+  const s = { persistent: { cluster: { routing: { allocation: { disk: { watermark: { low: '60%', high: '70%' } } } } } }, defaults: {} };
   const w = W(disk(65), s);
   assert.deepEqual([w.low, w.high, w.level, w.source], [60, 70, 'low', 'set']);
 });
@@ -107,4 +123,76 @@ test('disk use is written once: "56 % · 156 of 279 GB"', () => {
   assert.equal(diskUseText(disk(5, 512 * 1024 ** 2, 100 * GB)), '5 % · 512 MB of 100 GB', 'units differ: both said');
   assert.equal(diskUseText(null), '');
   assert.equal(diskUseText({ percent: NaN }), '');
+});
+
+/* ---- 0.3.112: the settings request a real cluster answers, and the fixture that hid it ---- */
+
+import fs from 'node:fs';
+const { floodStage, allocationSettings, CLUSTER_SETTINGS_PATH } = await imp('ui/js/core/disk-balance.js');
+const MS = await imp('tools/lib/mock-settings.mjs');
+const fixture = (n) => JSON.parse(fs.readFileSync(path.join(ROOT, 'tools/unit/fixtures', n), 'utf8'));
+/** The request every reader was fed until 0.3.112: `{}` on a real cluster. */
+const OLD_PATH = '/_cluster/settings?include_defaults=true&flat_settings=true&filter_path=**.disk.watermark**,**.allocation.enable,**.rebalance.enable';
+
+test('one definition: the browser and the core ask the same settings path, and it is the nested one', () => {
+  const rs = fs.readFileSync(path.join(ROOT, 'crates/elasticpro-core/src/fleet/catalogue.rs'), 'utf8');
+  const m = /pub const CLUSTER_SETTINGS_PATH: &str = "([^"]+)";/.exec(rs);
+  assert.ok(m, 'catalogue.rs has no CLUSTER_SETTINGS_PATH');
+  assert.equal(m[1], CLUSTER_SETTINGS_PATH, 'catalogue.rs and disk-balance.js ask different paths');
+  assert.ok(/q\("clusterSettings", CLUSTER_SETTINGS_PATH/.test(rs), 'the policies dataset does not ask CLUSTER_SETTINGS_PATH');
+  assert.doesNotMatch(CLUSTER_SETTINGS_PATH, /flat_settings/, 'filter_path cannot match flat keys');
+  const st = fs.readFileSync(path.join(ROOT, 'ui/js/core/state.js'), 'utf8');
+  assert.match(st, /cl\.json\('GET', CLUSTER_SETTINGS_PATH\)/, 'state.js asks its own copy of the path');
+  // Nowhere in the UI is the broken form asked again.
+  for (const f of ['ui/js/core/state.js', 'ui/js/core/disk-balance.js', 'ui/js/pages/console.js', 'ui/js/pages/shards.js']) {
+    assert.doesNotMatch(fs.readFileSync(path.join(ROOT, f), 'utf8'), /flat_settings=true&filter_path=\*\*/, `${f} asks flat_settings with a ** filter`);
+  }
+});
+
+test('the real Elasticsearch 9.1.8 answer (defaults only): flood stage 95 %, reported default; not the max_headroom', () => {
+  const real = fixture('es91-cluster-settings-defaults.json');
+  const f = floodStage(real);
+  assert.deepEqual([f.state, f.raw, f.percent, f.scope, f.free], ['set', '95%', 95, 'defaults', false]);
+  const w = W(disk(87), real);
+  assert.deepEqual([w.known, w.low, w.high, w.flood, w.source, w.level], [true, 85, 90, 95, 'reported-default', 'low']);
+  const a = allocationSettings(real);
+  assert.deepEqual([a.allocation, a.allocationSource, a.rebalance, a.rebalanceSource, a.known], ['all', 'defaults', 'all', 'defaults', true]);
+});
+
+test('the real answer with flood_stage set persistent: "persistent", and the defaults\' object of children is no value', () => {
+  // With flood_stage persistent, 9.1.8 sends defaults…watermark.flood_stage as {"frozen": …}: never "[object Object]".
+  const real = fixture('es91-cluster-settings-persistent-flood.json');
+  assert.equal(typeof real.defaults.cluster.routing.allocation.disk.watermark.flood_stage, 'object', 'the fixture is the shape that matters');
+  const f = floodStage(real);
+  assert.deepEqual([f.state, f.raw, f.percent, f.scope, f.scopeText], ['set', '93%', 93, 'persistent', 'persistent']);
+  // Only the object in any scope: the scope does not mention it, and nothing is made up.
+  const only = { defaults: { cluster: { routing: { allocation: { disk: { watermark: { flood_stage: { frozen: '95%' } } } } } } } };
+  assert.equal(floodStage(only).state, 'unset');
+  assert.equal(W(disk(50), only).flood, 95, 'falls back to the documented default, as before');
+});
+
+test('the mock answers as a real cluster: the old request is {}, the new one nested', () => {
+  const none = { persistent: {}, transient: {} };
+  assert.deepEqual(MS.clusterSettingsAnswer(OLD_PATH, none), {}, 'the old flat filter matches nothing on Elasticsearch');
+  const now = MS.clusterSettingsAnswer(CLUSTER_SETTINGS_PATH, none);
+  assert.deepEqual(now, fixture('es91-cluster-settings-defaults.json'), 'the mock\'s answer is the real 9.1.8 one');
+  // Set persistent, as the PUT stores it: the same shape as the real answer, defaults without the key.
+  const set = { persistent: MS.flattenSettings({ 'cluster.routing.allocation.disk.watermark.flood_stage': '93%', 'cluster.routing.allocation.disk.watermark.flood_stage.max_headroom': '100GB' }), transient: {} };
+  const ans = MS.clusterSettingsAnswer(CLUSTER_SETTINGS_PATH, set);
+  assert.deepEqual(ans, fixture('es91-cluster-settings-persistent-flood.json'));
+  assert.equal(floodStage(ans).scope, 'persistent');
+  // flat_settings=true without a filter: flat keys, as before.
+  const flat = MS.clusterSettingsAnswer('/_cluster/settings?include_defaults=true&flat_settings=true', none);
+  assert.equal(flat.defaults['cluster.routing.allocation.disk.watermark.flood_stage'], '95%');
+  // The allocation switch's own read (es.js allocationEnable): nested, transient and persistent kept apart.
+  const sw = MS.clusterSettingsAnswer('/_cluster/settings?include_defaults=true&filter_path=*.cluster.routing.allocation.enable',
+    { persistent: MS.flattenSettings({ cluster: { routing: { allocation: { enable: 'none' } } } }), transient: {} });
+  assert.deepEqual(sw, { persistent: { cluster: { routing: { allocation: { enable: 'none' } } } } });
+});
+
+test('nestSettings is Elasticsearch\'s: a value with children keeps them as dotted siblings', () => {
+  assert.deepEqual(MS.nestSettings({ 'a.b': '1', 'a.b.c': '2', 'a.d.e': '3', 'a.d.e.f': '4' }),
+    { a: { b: '1', 'b.c': '2', d: { e: '3', 'e.f': '4' } } });
+  assert.deepEqual(MS.applyFilterPath({ x: { 'a.b': 1, a: { b: 2 } } }, '*.a.b'), { x: { a: { b: 2 } } }, 'a dotted key is one key');
+  assert.deepEqual(MS.applyFilterPath({ x: { y: { z: 1 } }, q: 2 }, '**.z'), { x: { y: { z: 1 } } });
 });

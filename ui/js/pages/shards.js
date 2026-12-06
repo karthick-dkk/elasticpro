@@ -52,7 +52,7 @@ import { explainInWords, explainBody } from '../core/shard-fixes.js';
 import { withFreshReads } from '../core/es.js';
 import { nodeFreeBytes, isDataNode } from '../core/cluster-boxes.js';
 import { nodeRoles, shardAllocation, shardSummary } from '../core/cluster-detail.js';
-import { floodStage } from '../core/disk-balance.js';
+import { floodStage, CLUSTER_SETTINGS_PATH } from '../core/disk-balance.js';
 import { clusterKind } from '../core/cluster-kind.js';
 import { openClusterAlerts } from '../core/alert-goto.js';
 import { unreachableReason } from '../core/alert-groups.js';
@@ -796,8 +796,8 @@ function watermarkCard(c, d) {
   const line = f.state === 'set' ? 'flood stage, the highest watermark' : f.state === 'unset' ? 'flood stage not reported' : 'flood stage not known';
   const scope = f.state === 'set' ? `${f.setting} · ${f.scopeText}` : f.setting;
   const help = f.state === 'set' ? null : infoButton({ id: c.name, head: 'disk watermark · not known', label: 'Why the flood stage is not shown', title: 'Why, and what would show it',
-    items: [{ title: f.state === 'unset' ? 'Not reported' : 'Not read', cause: f.why, fix: f.fix || 'Read the setting in REST: GET _cluster/settings?include_defaults=true&flat_settings=true',
-      actions: [inRest(c, 'GET', '/_cluster/settings?include_defaults=true&flat_settings=true', 'Open it in REST', 'Opens the request in the REST console')] }] });
+    items: [{ title: f.state === 'unset' ? 'Not reported' : 'Not read', cause: f.why, fix: f.fix || `Read the setting in REST: GET ${CLUSTER_SETTINGS_PATH.slice(1)}`,
+      actions: [inRest(c, 'GET', CLUSTER_SETTINGS_PATH, 'Open it in REST', 'Opens the request in the REST console')] }] });
   return h('section.card.ns-wm', { dataset: { card: 'watermark', state: f.state } },
     h('div.ns-small-h', h('b.ns-small-t', 'Disk watermark'), h('span.ns-spacer'), help || h('span.muted.ns-small-l', 'cluster setting')),
     h('div.ns-wm-v', { title: f.state === 'set' ? `${f.setting} = ${f.raw} (${f.scopeText})` : f.why }, value),
@@ -1382,16 +1382,59 @@ function diskCard(c, d) {
     fullest ? `fullest node ${fullest.name} ${pct(fullest.percent, 0, ' ')}` : null].filter(Boolean).join(' · ');
   return focusable(snug(card('Disk & dangling indices', sub,
     h('div.ns-disk',
-      ringGauge(drawn, { total: u.total || 0, size: 92, stroke: 16, centre: known ? pct(inUse, 0, '') : '–',
+      // 72 px, the legend beside it (0.3.112): the card stays about as tall as the three beside it.
+      ringGauge(drawn, { total: u.total || 0, size: 72, stroke: 13, centre: known ? pct(inUse, 0, '') : '–',
         label: parts.map((p) => `${p.label} ${p.value === null ? 'not known' : bytes(p.value)}`).join(', ') }),
-      h('div.ns-disk-legend', ...parts.map((p) => h('div',
+      h('div.ns-disk-legend', ...parts.map((p) => h('div', { title: `${p.label}: ${p.value === null ? 'not known' : `${bytes(p.value)}${share(p.value) ? ` · ${share(p.value)} of the cluster disk` : ''}`}` },
         h('i', { style: { background: p.color } }), h('span', p.label),
         h('b', p.value === null ? '–' : bytes(p.value)), h('span.muted', share(p.value))))),
       h('div.ns-disk-dangling', danglingBody(c, io))),
     [diskHelp(c)])), 'dangling');
 }
 
-/** The dangling line: none, the list, or why it is not known. */
+/**
+ * How many dangling indices the card lists before "Show all N dangling indices" (0.3.112, the owner:
+ * 33 of them stretched the card, and Shard allocation, Query pressure and Disk watermark beside it
+ * grew to its height and looked empty). The rest are in a dialog; the page never grows for them.
+ */
+export const DANGLING_CAP = 2;
+
+/** A node's name for a /_dangling node id (its whole id; _cat/nodes gives its first characters): only when exactly one node's id begins it. */
+function danglingNodeName(c) {
+  const nodes = (state.data.get(c.id) || {}).nodes || [];
+  return (id) => { const m = nodes.filter((n) => n.id && String(id).startsWith(n.id)); return m.length === 1 ? m[0].name : id; };
+}
+
+/**
+ * The dangling indices as a table — the ONE table the card and the Show all dialog both draw: Index
+ * (its UUID in the tooltip), Created, On node, and the "i" with the fix. `beforeRest` runs before an
+ * "i" opens the REST console (the dialog closes itself first, or it would stay over the console).
+ */
+function danglingTable(c, list, beforeRest = null, { few = false } = {}) {
+  const nameOf = danglingNodeName(c);
+  const on = (x) => (x.node_ids || []).map(nameOf).join(', ') || '–';
+  const rows = list.map((x) => h('tr',
+    h('td', h('span.ns-name', { title: `${x.index_name} · UUID ${x.index_uuid}${few ? ` · on ${on(x)}` : ''}` }, x.index_name)),
+    h('td.muted', x.creation_date_millis ? new Date(Number(x.creation_date_millis)).toISOString().slice(0, 10) : '–'),
+    few ? null : h('td', on(x)),
+    h('td', danglingHelp(c, x, beforeRest))));
+  // The card's few: no head and no On node column (in the name's tooltip, and in Show all), so the
+  // card stays about as tall as its neighbours.
+  return few ? h('div.tbl-wrap', h('table.tbl.ns-dangling-few', h('tbody', rows))) : table(['Index', 'Created', 'On node', ''], rows);
+}
+
+/** Every dangling index of the cluster, in a dialog (the card shows DANGLING_CAP of them). Fits a phone: no UUID column. */
+export function danglingDialog(c, dang = danglingFor(c.id)) {
+  const list = (dang && dang.indices) || [];
+  let close = null;
+  return modal(`Dangling indices · ${c.name}`,
+    `${num(list.length)} on the nodes' disks, not in the cluster state${dang && dang.at ? ` · checked ${ago(dang.at)}` : ''} · Elasticsearch does not report their size`,
+    [h('div.ns-nodes.ns-dangling-all', danglingTable(c, list, () => { if (close) close(null); }))],
+    (ctx) => { close = ctx.done; return [h('span', { style: { flex: '1' } }), h('button.btn', { type: 'button', onclick: () => ctx.done(null) }, 'Close')]; },
+    { width: '720px', cls: 'ns-dangling-dlg' });
+}
+
+/** The dangling line: none, the first DANGLING_CAP and Show all, or why it is not known. */
 function danglingBody(c, io) {
   const dang = danglingFor(c.id);
   const line = (...kids) => h('div.ns-dangling', h('span', 'Dangling indices: '), ...kids);
@@ -1403,32 +1446,28 @@ function danglingBody(c, io) {
   const asked = `${dang.answered === null ? '' : `${num(dang.answered)} node${dang.answered === 1 ? '' : 's'} answered · `}checked ${ago(dang.at)}`;
   const missing = dang.failed ? h('b', { style: { color: 'var(--warning-ink)' } }, ` · ${num(dang.failed)} node${dang.failed === 1 ? '' : 's'} did not answer, so there may be more`) : null;
   if (!dang.indices.length) return line(h('b', dang.failed ? 'none found' : 'none'), missing, h('span.muted', ` · ${asked}`));
-  // /_dangling gives a node's whole id, _cat/nodes its first characters: a name is shown only when
-  // exactly one node's id begins it.
-  const nodes = (state.data.get(c.id) || {}).nodes || [];
-  const nameOf = (id) => { const m = nodes.filter((n) => n.id && String(id).startsWith(n.id)); return m.length === 1 ? m[0].name : id; };
+  const n = dang.indices.length;
+  // Show all sits on the count's line (at the right where there is room), the first few under it.
+  const all = n > DANGLING_CAP ? h('button.btn.sm.ns-dangling-all-btn', { type: 'button', 'aria-haspopup': 'dialog',
+    title: `The ${num(n)} dangling indices in a dialog, each with its fix`, onclick: () => danglingDialog(c, dang) }, `Show all ${num(n)} dangling indices`) : null;
   return h('div',
-    line(h('b', { style: { color: 'var(--critical-ink)' } }, `${num(dang.indices.length)} found`), missing, h('span.muted', ` · ${asked} · Elasticsearch does not report their size`)),
-    h('div.ns-nodes', table(['Index', 'UUID', 'Created', 'On node', ''], dang.indices.map((x) => h('tr',
-      h('td', h('span.ns-name', { title: `${x.index_name} · UUID ${x.index_uuid}` }, x.index_name)),
-      h('td.mono.muted.id', x.index_uuid),
-      h('td.muted', x.creation_date_millis ? new Date(Number(x.creation_date_millis)).toISOString().slice(0, 10) : '–'),
-      h('td', (x.node_ids || []).map(nameOf).join(', ') || '–'),
-      h('td', danglingHelp(c, x)))))));
+    line(h('b', { style: { color: 'var(--critical-ink)' } }, `${num(n)} found`), missing,
+      h('span.muted', { title: `${asked} · Elasticsearch does not report their size` }, ` · checked ${ago(dang.at)}`), all),
+    h('div.ns-nodes', danglingTable(c, dang.indices.slice(0, DANGLING_CAP), null, { few: true })));
 }
 
-const inRest = (c, method, path, label, title) => h('button.btn.sm', { title, onclick: () => navigateTo('console', { method, path, body: '' }, { cluster: c.id }) }, label);
+const inRest = (c, method, path, label, title, before = null) => h('button.btn.sm', { title, onclick: () => { if (before) before(); navigateTo('console', { method, path, body: '' }, { cluster: c.id }); } }, label);
 
 /** The "i" of one dangling index: what it is, what importing and deleting do. Both are only prepared in REST. */
-function danglingHelp(c, x) {
+function danglingHelp(c, x, beforeRest = null) {
   const path = `/_dangling/${encodeURIComponent(x.index_uuid)}?accept_data_loss=true`;
   return infoButton({ id: `${c.name} · ${x.index_name}`, head: 'dangling index · recommended fix', label: `About dangling index ${x.index_name}`, title: 'What this is, and the recommended fix',
     items: [{
       title: 'On a node\'s disk, not in the cluster',
       cause: 'A node holds this index\'s data, but the cluster state does not list it: it was deleted while the node was away, or the node came from another cluster.',
       fix: 'Import it if its data is still wanted (it may be old or incomplete); delete it if not. A delete cannot be undone.',
-      actions: [inRest(c, 'POST', path, 'Prepare the import in REST', 'Opens the request in the REST console; nothing is sent until you run it'),
-        inRest(c, 'DELETE', path, 'Prepare the delete in REST', 'Opens the request in the REST console; nothing is sent until you run it')],
+      actions: [inRest(c, 'POST', path, 'Prepare the import in REST', 'Opens the request in the REST console; nothing is sent until you run it', beforeRest),
+        inRest(c, 'DELETE', path, 'Prepare the delete in REST', 'Opens the request in the REST console; nothing is sent until you run it', beforeRest)],
     }] });
 }
 

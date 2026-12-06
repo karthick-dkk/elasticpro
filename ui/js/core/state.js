@@ -14,7 +14,7 @@ import { alertHistory } from './alert-history.js';
 // Cyclic with field-volume.js, which needs client() from here. Safe because both sides
 // only touch the other inside functions, never while the modules are evaluating.
 import { fieldVolumeSpikes, clearFieldVolume } from './field-volume.js';
-import { diskBalance, balanceHeadline, primaryAction } from './disk-balance.js';
+import { diskBalance, balanceHeadline, primaryAction, CLUSTER_SETTINGS_PATH } from './disk-balance.js';
 import { DEFAULTS, authHeaderFor, loadZabbixClusters, mergeZabbixClusters, zabbixDrift, zabbixListProblem } from './config.js';
 import { isOff } from './collection.js';
 import { loadClusterMeta, slmExempt } from './cluster-kind.js';
@@ -716,9 +716,9 @@ async function fetchOverviewDirect(id, { withSnapshots = true } = {}) {
         // What the cluster actually enforces, as opposed to what the config says it should.
         settled(cl.ilmPolicies()),
         isOff(cl.c, 'ilm') ? skipped() : settled(cl.ilmPolicyOfIndices(cl.c.logIndexPattern || '*')),
-        // The real watermarks, so disk advice is not given against assumed thresholds.
-        settled(cl.json('GET', '/_cluster/settings?include_defaults=true&flat_settings=true' +
-          '&filter_path=**.disk.watermark**,**.allocation.enable,**.rebalance.enable')),
+        // The real watermarks, so disk advice is not given against assumed thresholds. The one
+        // path (disk-balance.js CLUSTER_SETTINGS_PATH), the same the core's fleet cache asks.
+        settled(cl.json('GET', CLUSTER_SETTINGS_PATH)),
       ])
     : Array.from({ length: 11 }, skipped);
 

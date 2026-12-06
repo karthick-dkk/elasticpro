@@ -10,6 +10,20 @@
  * than assuming Elasticsearch's defaults, which are routinely changed.
  */
 
+/**
+ * The one request for the settings everything here reads: the disk watermarks and the two
+ * allocation switches, in every scope (`include_defaults`). The hosted core asks the SAME path
+ * for its fleet cache (crates/elasticpro-core/src/fleet/catalogue.rs CLUSTER_SETTINGS_PATH;
+ * tools/unit/disk-watermark.test.mjs holds the two equal).
+ *
+ * Nested, never `flat_settings=true`: filter_path matches one object key per segment, and a flat
+ * key ("cluster.routing.allocation.disk.watermark.flood_stage") is one key, so the old request —
+ * `flat_settings=true` with the filter `**.disk.watermark**` — was answered `{}` on a real cluster (proven on
+ * Elasticsearch 9.1.8, 0.3.112) and every card said "flood stage not reported".
+ */
+export const CLUSTER_SETTINGS_PATH = '/_cluster/settings?include_defaults=true'
+  + '&filter_path=*.cluster.routing.allocation.disk.watermark,*.cluster.routing.allocation.enable,*.cluster.routing.rebalance.enable';
+
 /** Elasticsearch's defaults, used only when the cluster does not report its own. */
 const FALLBACK = { low: 85, high: 90, flood: 95 };
 
@@ -29,6 +43,9 @@ function pctSetting(v) {
   return null;
 }
 
+/** A setting's value: a string, number or boolean — never an object of its children, never null. */
+const scalar = (v) => typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean';
+
 /** Where the settings are read from, strongest first: transient beats persistent beats the defaults. */
 const SCOPES = ['transient', 'persistent', 'defaults'];
 
@@ -44,16 +61,32 @@ function readWatermark(settings, name) {
   for (const scope of SCOPES) {
     const s = settings[scope];
     if (!s || typeof s !== 'object') continue;
+    // Both shapes: flat keys (flat_settings=true, or a mock), and nested (what CLUSTER_SETTINGS_PATH
+    // gets). Nested, a setting that has children keeps them as dotted siblings ("flood_stage" beside
+    // "flood_stage.max_headroom"), but one that is NOT in this scope can come back as an object of its
+    // children only ("flood_stage": {"frozen": "95%"} in `defaults` once flood_stage is persistent):
+    // that is not a value, so the scope does not mention it.
     const direct = s[`cluster.routing.allocation.disk.watermark.${name}`];
     const nested = s.cluster && s.cluster.routing && s.cluster.routing.allocation
       && s.cluster.routing.allocation.disk && s.cluster.routing.allocation.disk.watermark;
-    const v = direct !== undefined ? direct : nested ? nested[name] : undefined;
-    if (v === undefined || v === null || v === '') continue;
+    const v = scalar(direct) ? direct : nested && typeof nested === 'object' ? nested[name] : undefined;
+    if (!scalar(v) || v === '') continue;
     const raw = String(v).trim();
     const value = pctSetting(raw);
     return { value, raw, source: scope, absolute: value === null && /^\d+(\.\d+)?\s*[a-z]+$/i.test(raw) };
   }
   return null;
+}
+
+/**
+ * Whether `settings` is an answer to CLUSTER_SETTINGS_PATH at all — the one definition floodStage
+ * and diskAgainstWatermarks both ask. That request has include_defaults, so a real answer always
+ * carries a `defaults` scope. Anything else — null, or the `{}` the old flat filter got, which the
+ * fleet cache can hand back after an upgrade until it reads again — was not read: unknown, never
+ * "read and set nowhere".
+ */
+export function settingsRead(settings) {
+  return !!settings && typeof settings === 'object' && !!settings.defaults && typeof settings.defaults === 'object';
 }
 
 /** The setting the Disk watermark card names. */
@@ -72,7 +105,7 @@ export const SCOPE_WORDS = { transient: 'transient', persistent: 'persistent', d
  * as free space ("5gb"), which the card shows as set: "5gb free".
  */
 export function floodStage(settings) {
-  if (!settings || typeof settings !== 'object') {
+  if (!settingsRead(settings)) {
     return { state: 'unknown', setting: FLOOD_SETTING,
       why: 'The cluster\u2019s settings (_cluster/settings) have not been read yet.',
       fix: 'They are read with the cluster\u2019s policies: press \u21bb on this page, or allow the "policies" data for this cluster (Edit cluster \u203a Collection).' };
@@ -104,8 +137,8 @@ export function watermarks(settings) {
  * Clusters page's bar and tick, its tooltip and its CSV all read.
  *
  * `disk` is state.data's `disk` (the cluster-wide figure: percent, used, total);
- * `settings` is the response of `_cluster/settings?include_defaults=true&flat_settings=true`
- * (data.clusterSettings), or null when it has not been read.
+ * `settings` is the answer to CLUSTER_SETTINGS_PATH (data.clusterSettings; flat keys are read
+ * too), or null when it has not been read.
  *
  * Unknown is not zero (CLAUDE.md), so thresholds are drawn only when they are known:
  *   - settings not read            -> unknown, and `why` names the data that would say;
@@ -123,7 +156,7 @@ export function diskAgainstWatermarks(disk, settings) {
   const out = { percent, known: false, low: null, high: null, flood: null, source: null, level: 'unknown', label: 'unknown', why: null };
   const finish = () => { out.label = { ok: 'below low', low: 'above low', high: 'above high', unknown: 'unknown' }[out.level]; return out; };
 
-  if (!settings || typeof settings !== 'object') {
+  if (!settingsRead(settings)) {
     out.why = 'Watermark unknown: the cluster\u2019s settings (_cluster/settings, in the "policies" data) have not been read for this cluster. Read all fetches them.';
     return finish();
   }
@@ -156,15 +189,15 @@ export function diskAgainstWatermarks(disk, settings) {
  */
 export function allocationSettings(settings) {
   const read = (key) => {
-    for (const scope of ['persistent', 'transient', 'defaults']) {
+    for (const scope of SCOPES) {
       const s = (settings || {})[scope];
       if (!s) continue;
       const flat = s[key];
-      if (flat !== undefined) return { value: String(flat), source: scope };
+      if (scalar(flat)) return { value: String(flat), source: scope };
       const parts = key.split('.');
       let cur = s;
-      for (const p of parts) { cur = cur && cur[p]; if (cur === undefined) break; }
-      if (cur !== undefined) return { value: String(cur), source: scope };
+      for (const p of parts) { cur = cur && typeof cur === 'object' ? cur[p] : undefined; if (cur === undefined) break; }
+      if (scalar(cur)) return { value: String(cur), source: scope };
     }
     return null;
   };
@@ -356,7 +389,8 @@ function suggestions({ verdict, allFull, aboveFlood, aboveHigh, fullest, empties
     add({
       title: 'Confirm rebalancing is switched on',
       why: 'A cluster left with rebalancing disabled after maintenance will stay skewed for ever.',
-      method: 'GET', path: '/_cluster/settings?include_defaults=true&flat_settings=true&filter_path=**.rebalance**,**.allocation.enable',
+      // Nested: with flat_settings=true this filter_path matches nothing on a real cluster (CLUSTER_SETTINGS_PATH).
+      method: 'GET', path: '/_cluster/settings?include_defaults=true&filter_path=*.cluster.routing.rebalance,*.cluster.routing.allocation.enable',
     });
     add({
       title: 'Re-enable allocation and rebalancing',

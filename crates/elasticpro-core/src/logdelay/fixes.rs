@@ -478,8 +478,7 @@ pub fn facts_from_cache(shards: Option<&Value>, policies: Option<&Value>, nodes:
                 }
             }
         }
-        let high = p.pointer("/clusterSettings/json").and_then(|cs| ["persistent", "transient", "defaults"].iter()
-            .find_map(|k| cs.get(k).and_then(|o| o.get("cluster.routing.allocation.disk.watermark.high")).and_then(Value::as_str).map(String::from)));
+        let high = p.pointer("/clusterSettings/json").and_then(|cs| high_watermark(cs).map(String::from));
         let pct = high.as_deref().and_then(|h| h.trim().strip_suffix('%')).and_then(|p| p.trim().parse::<f64>().ok());
         if let (Some(pct), Some(alloc)) = (pct, nodes.and_then(|n| n.pointer("/alloc/json")).and_then(Value::as_array)) {
             f.nodes_over_watermark = Some(alloc.iter().filter(|r| {
@@ -488,6 +487,21 @@ pub fn facts_from_cache(shards: Option<&Value>, policies: Option<&Value>, nodes:
         }
     }
     f
+}
+
+/// The high disk watermark out of a `_cluster/settings?include_defaults=true` answer
+/// (fleet catalogue CLUSTER_SETTINGS_PATH), in Elasticsearch's own order: transient over persistent
+/// over the defaults. Read flat (`cluster.routing.allocation.disk.watermark.high`) and nested
+/// (`cluster.routing.allocation.disk.watermark` → `high`), which is how the path asks for it. Only a
+/// string counts: a scope that holds `high` as an object of its children only (`{"max_headroom": …}`,
+/// when `high` itself is set in another scope) does not mention it.
+fn high_watermark(cs: &Value) -> Option<&str> {
+    const FLAT: &str = "cluster.routing.allocation.disk.watermark.high";
+    ["transient", "persistent", "defaults"].iter().find_map(|k| {
+        let scope = cs.get(k)?;
+        scope.get(FLAT).and_then(Value::as_str)
+            .or_else(|| scope.pointer("/cluster/routing/allocation/disk/watermark/high").and_then(Value::as_str))
+    })
 }
 
 #[cfg(test)]
@@ -700,6 +714,30 @@ mod tests {
         assert_eq!(f.snapshots, vec![(1000, 5000, "nightly".to_string())]);
         let none = facts_from_cache(None, None, None, 0, 10);
         assert_eq!((none.write_rejected, none.nodes_over_watermark, none.snapshots_known), (None, None, false));
+    }
+
+    #[test]
+    fn the_high_watermark_is_read_nested_as_elasticsearch_sends_it() {
+        // Elasticsearch 9.1.8's answer to CLUSTER_SETTINGS_PATH, with `high` set persistent: the
+        // defaults then hold `high` only as dotted siblings, and nested is the shape (0.3.112).
+        let cs = json!({
+            "persistent": { "cluster": { "routing": { "allocation": { "disk": { "watermark": { "high": "80%", "high.max_headroom": "150GB" } } } } } },
+            "defaults": { "cluster": { "routing": { "allocation": { "disk": { "watermark": { "flood_stage": "95%", "low": "85%", "high.max_headroom": "150GB" } } } } } } });
+        assert_eq!(high_watermark(&cs), Some("80%"));
+        // The defaults alone, nested: the reported default.
+        let d = json!({ "defaults": { "cluster": { "routing": { "allocation": { "disk": { "watermark": { "high": "90%", "high.max_headroom": "150GB" } } } } } } });
+        assert_eq!(high_watermark(&d), Some("90%"));
+        // Transient outranks persistent, as in Elasticsearch; a scope holding `high` only as an object of its children does not count.
+        let t = json!({ "transient": { "cluster.routing.allocation.disk.watermark.high": "70%" }, "persistent": { "cluster.routing.allocation.disk.watermark.high": "80%" } });
+        assert_eq!(high_watermark(&t), Some("70%"));
+        let o = json!({ "persistent": { "cluster": { "routing": { "allocation": { "disk": { "watermark": { "high": { "max_headroom": "1gb" } } } } } } },
+                        "defaults": { "cluster.routing.allocation.disk.watermark.high": "90%" } });
+        assert_eq!(high_watermark(&o), Some("90%"));
+        assert_eq!(high_watermark(&json!({})), None);
+        // And through the cache, the way the facts are read.
+        let policies = json!({ "clusterSettings": { "json": cs } });
+        let nodes = json!({ "alloc": { "json": [ { "node": "a", "disk.percent": "85" }, { "node": "b", "disk.percent": "40" } ] } });
+        assert_eq!(facts_from_cache(None, Some(&policies), Some(&nodes), 0, 10).nodes_over_watermark, Some(1));
     }
 
     #[test]

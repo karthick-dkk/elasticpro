@@ -57,16 +57,24 @@ below (click a row to load, *Run* to re-run).
 
 **Clusters** (`#/clusters`) is the list, and only the list: it shows every cluster whenever it is
 opened, whichever one is chosen for the other pages; a cluster picked in the top bar there narrows it.
-Resting the pointer on a row for half a second opens its **hover view** under the row (above it when
-there is no room below), over the list — the list never moves and the row is never covered. Nothing
-is read for a row until the half second has passed, so crossing the list asks nothing. A click on the
-row, its ▸ or a tap pins the view (*Pin* / ✕ in its head); Esc, ✕ or a click elsewhere closes it and
-the keyboard goes back to the row's ▸ (Enter on the ▸ opens it). One view is open at a time; while one
-is pinned, hovering other rows changes nothing. The view holds four boxes (health with the *N
-indices* list, address, jump host, log bucket), the cards Shard allocation, Cluster disk, Query
-pressure, ILM and Backups (SLM), the repositories, and the five busiest nodes (no RAM, CPU or uptime —
-those are on Nodes & shards, as is every node: *All N nodes ›*). *Nodes & shards ›* in its head
-opens that cluster's page. Columns ▾ chooses what the view shows.
+Resting the pointer on a row for half a second opens its **hover view** (the *Hover view* switch
+beside the search turns this off, kept per person in this browser; off, only a click opens it). The
+view is 92 % of the window wide (at most 1500 px) and never scrolls (0.3.112): it goes under the row,
+or over it, when all of it fits there, and otherwise covers the row and uses the height between the
+top bar and the window's foot, the nodes and repositories cut to as many rows as fit ("busiest 7 of
+40", "2 of 9 shown") beside their *All N nodes ›* / *Snapshots ›* links. On a phone it is a panel the
+window's width and may scroll. Nothing is read for a row until the half second has passed, so
+crossing the list asks nothing. A click on the row, its name, its ▸ or a tap pins the view (*Pin* / ✕
+in its head); Esc, ✕, a click elsewhere or 15 s with no pointer, key, wheel or touch activity
+(`HOVER_IDLE_MS`; not while a dialog opened from it is open) closes it, and the keyboard goes back to
+what opened it. One view is open at a time; while one is pinned, hovering other rows changes nothing.
+The view's head holds the actions that were the name's menu until 0.3.112: *Edit* (admins and
+operators; "Managed in Zabbix" for a Zabbix cluster the server does not keep), *Nodes & shards ›*,
+*Snapshots ›* and *Live logs ›*. A cluster that is not answering opens the head alone, with Edit. The
+view holds four boxes (health with the *N indices* list, address, jump host, log bucket), the cards
+Shard allocation, Cluster disk, Query pressure, ILM and Backups (SLM), the repositories, and the
+busiest nodes (no RAM, CPU or uptime — those are on Nodes & shards, as is every node: *All N nodes ›*).
+Columns ▾ chooses what the view shows.
 
 **Nodes & shards** (`#/shards/<id>`; since 0.3.106 it also holds what Clusters › Overview showed —
 `#/clusters/overview[/<id>]` and `#/overview/overview[/<id>]` land here) is one cluster on one
@@ -81,7 +89,10 @@ Indices facts. Second row: **Shard allocation** (assigned / moving / unassigned 
 (the cluster's own flood stage: its value, the setting's name and whether it is persistent,
 transient or the default — `core/disk-balance.js floodStage`; *not known* with the request that
 reads it when it was not read) and **Disk & dangling indices** (the cluster disk — every node's data
-path summed — as one ring, and the fullest node by name: two figures, named apart). Third row: four
+path summed — as one ring, and the fullest node by name: two figures, named apart; the first two
+dangling indices, and *Show all N dangling indices* for the rest in a dialog, so a long list never
+stretches the row — `pages/shards.js DANGLING_CAP`, 0.3.112; the settings are read with
+`disk-balance.js CLUSTER_SETTINGS_PATH`, nested, the one path the core's cache asks too). Third row: four
 small cards of one pattern (title and pill | link, the figure, one line): Search (with the searches
 running over a minute), Log delay devices, SLM and ILM. Below, one panel with four tabs — **Nodes**
 (busiest first, every column, data nodes tinted; the heap is amber from 75 % and red above 85 %, the
@@ -1540,8 +1551,8 @@ rename). A Zabbix cluster with no entry takes its type from the host tag `elasti
 (`CI`, `DI`, `On-Prem`), read on the sync's existing `host.get` (`selectTags`). Desktop: the
 cluster's own keys in the config file — `type: ci|di|onprem`, `ulm: true|false` or
 `ulm: {enabled, bucket}`, `slm: expected|none`; an older `logBucket` is still read as the bucket.
-Set in the Edit cluster dialog (*Cluster type*); a Zabbix cluster's name menu opens the same part
-alone. ULM and SLM follow the type until an admin changes them.
+Set in the Edit cluster dialog (*Cluster type*); a Zabbix cluster's Edit (in its hover view's head) opens the
+same part alone. ULM and SLM follow the type until an admin changes them.
 
 | Message | Role | Answer |
 |---|---|---|
