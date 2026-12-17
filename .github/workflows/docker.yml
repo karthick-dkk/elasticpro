@@ -269,7 +269,9 @@ jobs:
           DIGEST: ${{ steps.verified.outputs.digest }}
         run: |
           set -euo pipefail
-          cosign sign --yes "${REPO}@${DIGEST}"
+          # Annotations bind the signature to this repository and version: the same workflow
+          # signs three images, so a consumer checks image= and version= as well as the identity.
+          cosign sign --yes -a "image=${REPO}" -a "version=${VERSION}" "${REPO}@${DIGEST}"
           echo "signed ${REPO}@${DIGEST}"
       # GitHub artifact attestation (SLSA build provenance, Sigstore-signed), made in the job
       # that built the image, pushed to the registry beside it and listed on the repository's
@@ -409,7 +411,8 @@ jobs:
           DIGEST: ${{ steps.published.outputs.digest }}
         run: |
           set -euo pipefail
-          cosign sign --yes "${IMAGE}@${DIGEST}"
+          # Annotations bind the signature to this repository and version (see support-images).
+          cosign sign --yes -a "image=${IMAGE}" -a "version=${VERSION}" "${IMAGE}@${DIGEST}"
           echo "signed ${IMAGE}@${DIGEST}"
       - name: attest provenance
         uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0

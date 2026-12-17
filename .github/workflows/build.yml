@@ -256,10 +256,17 @@ jobs:
             ref="karthickdk02/${repo}:${VERSION}"
             while :; do
               digest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' 2>/dev/null | jq -r .digest || true)
+              # The same workflow signs three images: the signed payload must name THIS
+              # repository and THIS digest, and carry this image and version annotation,
+              # not merely the right signer.
               if [ "${digest#sha256:}" != "${digest:-x}" ] && \
-                 cosign verify "karthickdk02/${repo}@${digest}" \
+                 out=$(cosign verify "karthickdk02/${repo}@${digest}" \
                    --certificate-identity "$identity" \
-                   --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null 2>&1; then
+                   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+                   -a "image=karthickdk02/${repo}" -a "version=${VERSION}" 2>/dev/null) && \
+                 jq -e --arg r "index.docker.io/karthickdk02/${repo}" --arg d "$digest" \
+                   'all(.[]; .critical.identity."docker-reference" == $r and .critical.image."docker-manifest-digest" == $d)' \
+                   <<<"$out" >/dev/null; then
                 break
               fi
               [ $SECONDS -lt $deadline ] || { echo "::error::$ref was not published and signed by $identity within 100 minutes — see the docker workflow for this tag"; exit 1; }

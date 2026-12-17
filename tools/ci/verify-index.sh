@@ -6,9 +6,9 @@
 #
 # Why: signing "whatever the tag points to" signs whatever was pushed there last (time of check
 # vs time of use). This reads the tagged index ONCE, takes its SHA-256 from those exact bytes,
-# checks that its linux/amd64 and linux/arm64 manifests are the ones inside the sources (digest
-# references built and scanned earlier in this run, immutable by construction), and prints that
-# digest. The caller signs and attests `<repo>@<digest>`, which cannot change afterwards.
+# checks that the FULL set of manifests it lists (images and attestation manifests) is exactly
+# the set inside the sources (digest references built and scanned earlier in this run, immutable
+# by construction) and holds one linux/amd64 and one linux/arm64 image, and prints that digest. The caller signs and attests `<repo>@<digest>`, which cannot change afterwards.
 #
 # Needs: docker buildx, jq, sha256sum.
 set -euo pipefail
@@ -28,37 +28,37 @@ reported=$(docker buildx imagetools inspect "$tagged" --format '{{json .Manifest
   exit 1
 }
 
-# Platform manifest digest inside a source: an index (with attestation manifests beside the
-# image) or a plain image manifest.
-platform_digest() { # <ref> <arch>
-  local r
-  r=$(docker buildx imagetools inspect "$1" --raw)
-  if jq -e '.manifests' >/dev/null 2>&1 <<<"$r"; then
-    jq -r --arg a "$2" '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == $a) | .digest] | if length == 1 then .[0] else "" end' <<<"$r"
-  else
-    echo "${1##*@}"
-  fi
-}
-
-declare -A want=()
+# The FULL set of descriptors must match, attestation manifests (unknown/unknown) included,
+# and not by digest alone: an index could list the same digests under swapped platforms or with
+# different attestation links. Each descriptor is projected onto what decides what a client
+# pulls and what an attestation is attached to: digest, os, architecture, variant, and the
+# vnd.docker.reference.* annotations (which image an attestation manifest describes). Other
+# descriptor fields (size, media type, other annotations) are left out on purpose: buildx may
+# add annotations when it joins indexes, and size/media type are fixed by the digest anyway.
+# Every source must be an index (the builds here always push one, because of the provenance
+# and SBOM attestations); a plain manifest carries no platform in a descriptor and is refused.
+project='.manifests[] | {digest, platform: {os: .platform.os, architecture: .platform.architecture, variant: .platform.variant}, annotations: ((.annotations // {}) | with_entries(select(.key | startswith("vnd.docker.reference."))))}'
+want=$(mktemp); got=$(mktemp)
+trap 'rm -f "$raw" "$want" "$got"' EXIT
 for src in "$@"; do
   case "$src" in *@sha256:*) ;; *) echo "::error::source $src is not a digest reference" >&2; exit 1 ;; esac
-  for arch in amd64 arm64; do
-    d=$(platform_digest "$src" "$arch")
-    [ -n "$d" ] && want[$arch]=$d
-  done
-done
+  r=$(docker buildx imagetools inspect "$src" --raw)
+  jq -e '.manifests | type == "array"' >/dev/null 2>&1 <<<"$r" \
+    || { echo "::error::source $src is not an image index — refusing (no platform to compare)" >&2; exit 1; }
+  jq -cS "$project" <<<"$r"
+done | sort > "$want"
+jq -e '.manifests | type == "array"' "$raw" >/dev/null || { echo "::error::$tagged is not an image index — not signing" >&2; exit 1; }
+jq -cS "$project" "$raw" | sort > "$got"
 
+if ! cmp -s "$want" "$got"; then
+  echo "::error::$tagged does not list exactly the manifests this run built and scanned — not signing" >&2
+  diff "$want" "$got" | sed 's/^/  /' >&2 || true
+  exit 1
+fi
+# And it is the two-architecture image the stack needs.
 for arch in amd64 arm64; do
-  [ -n "${want[$arch]:-}" ] || { echo "::error::no linux/$arch image among the sources" >&2; exit 1; }
-  got=$(jq -r --arg a "$arch" '[.manifests[]? | select(.platform.os == "linux" and .platform.architecture == $a) | .digest] | if length == 1 then .[0] else "" end' "$raw")
-  [ "$got" = "${want[$arch]}" ] || {
-    echo "::error::$tagged linux/$arch is ${got:-missing}, but this run built and scanned ${want[$arch]} — not signing" >&2
-    exit 1
-  }
+  n=$(jq --arg a "$arch" '[.manifests[]? | select(.platform.os == "linux" and .platform.architecture == $a)] | length' "$raw")
+  [ "$n" = 1 ] || { echo "::error::$tagged has $n linux/$arch image(s), expected 1 — not signing" >&2; exit 1; }
 done
-# Nothing else may ride in the index: only the two images and their attestation manifests.
-extra=$(jq -r '[.manifests[]? | select(.platform.os != "unknown" and ((.platform.os == "linux" and (.platform.architecture == "amd64" or .platform.architecture == "arm64")) | not))] | length' "$raw")
-[ "$extra" = 0 ] || { echo "::error::$tagged carries $extra unexpected platform manifest(s) — not signing" >&2; exit 1; }
 
 echo "$digest"
