@@ -1,9 +1,10 @@
 name: images
 
-# The core image of a release, built while CI tests it: a release used to wait for CI and
-# then about ten minutes more for the same code to be compiled again. docker.yml takes
-# what is built here when the tag's source is exactly the source built (the git tree, so a
-# squash merge keeps it), and compiles as before when it is not.
+# The core image of a release pull request, built and scanned while CI tests it, so a broken
+# build or a HIGH/CRITICAL finding fails the pull request instead of the tag. Since 0.3.113
+# docker.yml no longer REUSES this image for the release: it is found by a mutable tag and
+# built by a pull-request workflow the pull request itself can edit, so it cannot be signed
+# as a release. docker.yml builds the core on the tag.
 #
 # Only for a pull request whose version has no tag yet, and only from this repository: a
 # fork's token cannot write packages. Pushed to GitHub's own registry, never to Docker Hub:
@@ -29,7 +30,7 @@ jobs:
       tag: ${{ steps.plan.outputs.tag }}
     steps:
       # The pull request merged into main, which is what a squash merge will hold.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - id: plan
         run: |
           set -euo pipefail
@@ -58,24 +59,60 @@ jobs:
           - { arch: amd64, runner: ubuntu-24.04 }
           - { arch: arm64, runner: ubuntu-24.04-arm }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: the same source as planned
         env:
           TAG: ${{ needs.plan.outputs.tag }}
         run: |
           [ "$(git rev-parse 'HEAD^{tree}')" = "${TAG%-*}" ] || { echo "::error::main moved since the plan"; exit 1; }
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: deploy/Dockerfile
           platforms: linux/${{ matrix.arch }}
           build-args: CARGO_BUILD_JOBS=4
-          provenance: false
+          # SLSA provenance (every build step, mode=max) and an SPDX SBOM ride along as
+          # attestation manifests. docker.yml publishes this index as it is, so the release
+          # image carries the record of the build that really produced it.
+          provenance: mode=max
+          sbom: true
           push: true
           tags: ghcr.io/${{ github.repository }}-build:${{ needs.plan.outputs.tag }}-${{ matrix.arch }}
+
+  # The release candidate's core image, scanned before anything is tagged: HIGH or CRITICAL
+  # fails this pull request (tools/ci/trivy.sh, accepted findings in .github/trivy/ignore.yaml).
+  # A new job name; the three above keep theirs. amd64 only: both legs are built from the same
+  # Dockerfile and the same Alpine packages.
+  scan:
+    name: scan prebuild image
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: trivy (SARIF at every severity, then fail on HIGH/CRITICAL)
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}-build:${{ needs.plan.outputs.tag }}-amd64
+          TRIVY_PLATFORM: linux/amd64
+        run: tools/ci/trivy.sh image "$IMAGE" "$PWD/trivy-core.sarif"
+      - name: upload to code scanning
+        if: ${{ always() && hashFiles('trivy-core.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          sarif_file: trivy-core.sarif
+          category: trivy-image-core-prebuild

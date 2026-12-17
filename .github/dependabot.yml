@@ -1,0 +1,39 @@
+# Dependency updates as reviewed pull requests (SOC 2 CC8.1, CIS Docker 4.x).
+# Every action in .github/workflows is pinned to a commit SHA with its tag in a comment;
+# Dependabot moves both together. Weekly, grouped so a week is one or two pull requests,
+# and every one of them runs the full CI and security.yml before anyone merges it.
+#
+# Not covered here (moved by hand, in a reviewed change): the scanner images pinned by digest
+# in tools/ci/trivy.sh and security.yml (Trivy, gitleaks), and the cargo-deny / cargo-about
+# versions in security.yml. docs/RELEASE-SIGNING.md, "Moving a pinned tool", says how.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly, day: monday }
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message: { prefix: "ci" }
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule: { interval: weekly, day: monday }
+    open-pull-requests-limit: 10
+    groups:
+      cargo-minor-patch:
+        update-types: [minor, patch]
+    commit-message: { prefix: "deps" }
+
+  # Base images of the core (deploy/Dockerfile) and of the nginx/Redis layers (deploy/images),
+  # pinned by digest: Dependabot proposes the new digest when upstream rebuilds.
+  - package-ecosystem: docker
+    directories: [/deploy, /deploy/images]
+    schedule: { interval: weekly, day: monday }
+    commit-message: { prefix: "images" }
+
+  # Test-only Node dependencies (jsdom), locked in tools/ci/package-lock.json.
+  - package-ecosystem: npm
+    directory: /tools/ci
+    schedule: { interval: weekly, day: monday }
+    commit-message: { prefix: "ci" }
