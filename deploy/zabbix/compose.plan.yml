@@ -15,10 +15,55 @@
 # throttled on their own: log delay every 15 minutes, the index list every 30 (--indices-every;
 # the same list the Indices page asks for, per cluster).
 services:
+  # One-shot, before the scraper: the state volume is handed to the node user (uid 1000). A new
+  # volume — and one a scraper from before 0.3.113 wrote, as root — belongs to root, and the
+  # scraper no longer runs as root. Root with the one capability that needs, and gone once run.
+  plan-scraper-init:
+    image: node:22-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498
+    user: "0"
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 16
+    entrypoint: ["chown", "-R", "1000:1000", "/app/state"]
+    volumes:
+      - plan-state:/app/state
+    network_mode: none
+    restart: "no"
+
   plan-scraper:
-    image: node:22-alpine
+    # Pinned by digest (the tag kept for people).
+    image: node:22-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498
     restart: unless-stopped
-    depends_on: [core]
+    depends_on:
+      core:
+        condition: service_started
+      plan-scraper-init:
+        condition: service_completed_successfully
+    # Hardened like the rest of the stack (docker-compose.yml, header): the image's node user,
+    # this install's group (it reads the token file and config/, both group-readable), a
+    # read-only root, no capabilities.
+    user: "node"
+    group_add:
+      - "${ELASTICPRO_GID:-1000}"
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    cpus: 0.5
+    cpu_shares: 256
+    # Healthy while the last run's output is fresh (5 minutes). The loop carries on over any
+    # error (`|| true`), so this is what says a scraper that runs but no longer writes — a state
+    # volume it cannot write, a token that stopped working — in `docker compose ps`.
+    healthcheck:
+      test: ["CMD-SHELL", "test -n \"$$(find /app/state/plan.json -mmin -5 2>/dev/null)\""]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 10m
     environment:
       # Every minute: alert states ride along, and a problem should not wait five.
       ELASTICPRO_INTERVAL: "60"

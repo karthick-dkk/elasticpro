@@ -9,7 +9,9 @@
 # finished image carries almost no OS surface at all. The crypto is `ring` throughout
 # (rustls and russh both select it here), so there is no OpenSSL to link against and the
 # musl build is a straight recompile rather than a port.
-FROM rust:1-alpine AS build
+# Both stages pinned by digest (the tag kept for people): a rebuild of the same commit pulls the
+# same compiler and the same base, and moving either is a reviewed one-line change.
+FROM rust:1-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS build
 # ring compiles C and assembly; musl-dev gives the linker its libc. Nothing else is
 # needed — no OpenSSL, no pkg-config, no cmake.
 RUN apk add --no-cache build-base musl-dev
@@ -25,7 +27,7 @@ ARG CARGO_BUILD_JOBS=2
 ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 RUN cargo build --release --locked -p elasticpro-core --features bridge --bin elasticpro-bridge
 
-FROM alpine:3.22
+FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
 # ca-certificates only: rustls-native-certs reads the system trust store, and nothing
 # else in the image needs a package. Deliberately no curl — it would pull libcurl and
 # OpenSSL back in, which is most of the CVE surface this base exists to avoid. The
