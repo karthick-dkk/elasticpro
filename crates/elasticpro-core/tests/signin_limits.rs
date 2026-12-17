@@ -136,18 +136,30 @@ async fn a_new_password_must_meet_the_rules_and_a_user_may_set_only_their_own_fe
     assert_eq!((bob["ok"].clone(), bob["caller"]["mustChange"].clone()), (json!(true), json!(true)), "{bob}");
     let bob_s = bob["session"].as_str().unwrap().to_string();
     let other = c.handle(json!({ "type": "LOGIN", "name": "bob", "password": PASSWORD })).await["session"].as_str().unwrap().to_string();
-    let r = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": bob_s, "name": "Admin", "password": "another-long-passphrase" })).await;
+    let r = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": bob_s, "name": "Admin", "password": "another-long-passphrase", "current": PASSWORD })).await;
     assert_eq!(r["ok"], json!(false), "never someone else's: {r}");
-    let r = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": bob_s, "name": "bob", "password": "elasticelastic" })).await;
+    let r = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": bob_s, "name": "bob", "password": "elasticelastic", "current": PASSWORD })).await;
     assert_eq!(r["ok"], json!(false), "the rules hold for one's own too: {r}");
-    let r = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": bob_s, "name": "bob", "password": "another-long-passphrase" })).await;
-    assert_eq!(r["ok"], json!(true), "their own fenced one: {r}");
+    // The current password, every time: a session fenced after it began (here the one from
+    // before) is no proof of who holds it.
+    for current in [None, Some(""), Some("not-the-password")] {
+        for s in [&bob_before, &bob_s] {
+            let mut m = json!({ "type": "USER_SET_PASSWORD", "session": s, "name": "bob", "password": "another-long-passphrase" });
+            if let Some(cur) = current {
+                m["current"] = json!(cur);
+            }
+            let r = c.handle(m).await;
+            assert_eq!(r["kind"], json!("bad_credentials"), "{current:?}: {r}");
+        }
+    }
+    let r = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": bob_s, "name": "bob", "password": "another-long-passphrase", "current": PASSWORD })).await;
+    assert_eq!(r["ok"], json!(true), "their own fenced one, with the current password: {r}");
     // The session that made the change stays, unfenced; every other session of theirs ends —
     // it is not un-fenced by a change it did not make.
     let me = c.caller_for_session(&bob_s).expect("the changing session stays");
     assert!(!me.must_change);
     assert!(c.caller_for_session(&other).is_none(), "another fenced session ends");
     assert!(c.caller_for_session(&bob_before).is_none(), "and so does the one from before");
-    let r = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": bob_s, "name": "bob", "password": "and-yet-another-passphrase" })).await;
+    let r = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": bob_s, "name": "bob", "password": "and-yet-another-passphrase", "current": "another-long-passphrase" })).await;
     assert_eq!(r["ok"], json!(false), "once only: the fence is gone now: {r}");
 }

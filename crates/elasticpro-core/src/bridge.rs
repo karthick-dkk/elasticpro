@@ -2593,6 +2593,19 @@ impl Core {
                     return json!({ "ok": false, "kind": "bad_request",
                                    "message": "set your own password first" });
                 }
+                // That was what a caller may ask for. Whether they may: below admin, only by
+                // proving the current password, every time — a session can be fenced after it
+                // began (an expired password, the public default fenced at start), so being
+                // fenced proves nothing about who holds the session. An admin may set anyone's
+                // password and so is not asked for their own.
+                if caller.is_some_and(|c| c.role != Role::Admin) {
+                    let current = msg.get("current").and_then(|v| v.as_str()).unwrap_or("");
+                    if current.is_empty() || self.users.verify(&me, current).is_err() {
+                        tracing::warn!(target: "audit", user = %me, "own password change refused: current password not proven");
+                        return json!({ "ok": false, "kind": "bad_credentials",
+                                       "message": "enter your current password to set a new one (after 5 wrong tries the account locks for 15 minutes)" });
+                    }
+                }
                 let password = msg.get("password").and_then(|v| v.as_str()).unwrap_or("");
                 let out = done(self.users.set_password(&name, password));
                 if out["ok"] == json!(true) {

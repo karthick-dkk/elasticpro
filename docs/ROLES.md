@@ -241,11 +241,18 @@ form. Refused for an account another system signs in (Zabbix, the identity provi
 `USER_LIST` rows carry `breakGlass`; the list carries `breakGlassAdmins` (the count able to
 sign in that way) and `identity` (the settings below).
 
-### `USER_SET_PASSWORD` for one's own fenced password (0.3.113)
+### `USER_SET_PASSWORD` for one's own fenced password (0.3.113) `{ name, password, current }`
 
 Still admin only for anyone else's password. A person of any role whose account must change
 its password (`mustChange`: the first sign-in, the public default, `PASSWORD_MAX_DAYS`) may
 set **their own**, and nothing else: their session is locked to that screen until they do.
+Two separate rules: what a fenced session may ask for (only this, only for itself), and who
+may change the password — below admin, only someone who proves the **current** password in
+`current`, every time (`bad_credentials` otherwise; wrong ones count toward the 15-minute
+lock), because a session can become fenced after it began and is then no proof of who holds
+it. When the change succeeds, the session it came from stays and is no longer fenced; every
+other session of that account ends. An administrator changing someone else's password ends
+all of that person's sessions.
 
 ## Identity-provider sign-in (0.3.113, docs/OIDC.md)
 
