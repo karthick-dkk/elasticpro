@@ -39,6 +39,7 @@ expected=(
   'install.sh'
   'deploy.sh'
   'docker-compose.yml'
+  "elasticpro-deploy-${version}.tar.gz"
   "sbom-elasticpro-core-${version}.spdx.json"
   "sbom-elasticpro-nginx-${version}.spdx.json"
   "sbom-elasticpro-redis-${version}.spdx.json"

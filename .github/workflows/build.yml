@@ -136,6 +136,10 @@ jobs:
           # from the release and checks them against SHA256SUMS.txt (and its signature) instead
           # of trusting whatever a raw URL serves (CIS F01 / SOC 2 S7).
           cp deploy/deploy.sh deploy/docker-compose.yml dist/
+          # The deploy bundle (the whole deploy/ tree but installation state) that install.sh
+          # and deploy.sh --upgrade install from: built from the tagged commit with git archive,
+          # reproducible byte for byte (tools/ci/deploy-bundle.sh).
+          tools/ci/deploy-bundle.sh "$VERSION" dist
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -167,7 +171,9 @@ jobs:
               stack, the default).
             - The Zabbix modules: `elasticpro-zabbix-modules-*.tar.gz`, its `.sha256`,
               and `zabbix-modules-install.sh`.
-            - `deploy.sh` and `docker-compose.yml` for the hosted stack.
+            - `elasticpro-deploy-<version>.tar.gz`: the deploy/ tree install.sh and
+              `deploy.sh --upgrade` install from (reproducible: tools/ci/deploy-bundle.sh),
+              plus `deploy.sh` and `docker-compose.yml` on their own.
             - An SPDX SBOM per image: `sbom-elasticpro-{core,nginx,redis}-<version>.spdx.json`.
             - `SHA256SUMS.txt` covering every file attached here, signed keylessly with
               Sigstore cosign: `SHA256SUMS.txt.sig`, `SHA256SUMS.txt.pem` and the offline
@@ -189,6 +195,7 @@ jobs:
             dist/install.sh
             dist/deploy.sh
             dist/docker-compose.yml
+            dist/elasticpro-deploy-*.tar.gz
 
   # Three things no single producer job can do: say whether the release ended up carrying
   # every asset, attach an SBOM of every image, and publish one checksum list covering all of
