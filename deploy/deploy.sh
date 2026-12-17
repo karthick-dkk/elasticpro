@@ -1717,6 +1717,11 @@ host_hygiene() {
 # (retire_volume_key); --rollback to a release before this one puts it back first (key_to_volume).
 KEY_DIR=secrets/cluster-secret
 KEY_FILE=$KEY_DIR/key
+# A compose file whose services MOUNT the key folder (a volume line, not a comment or a message that
+# names the path): only such a stack reads the key from $KEY_FILE. The one test, used everywhere.
+compose_mounts_key() {   # COMPOSE-FILE
+  grep -Eq '^[[:space:]]*-[[:space:]]*[^#[:space:]]*secrets/cluster-secret:/run/elasticpro-cluster-key(:ro)?[[:space:]]*(#.*)?$' "$1" 2>/dev/null
+}
 # The core (uid 999) reads the key and rewrites it on a rotation (SECRET_KEY_ROTATE). The FILE is
 # the only thing it can write here: the folder belongs to whoever runs deploy.sh (root, as root),
 # 0750, this install's group, so the core can never create, replace or link a name in it — and
@@ -1891,7 +1896,7 @@ retire_volume_key() {   # IMAGE auto|asked
 key_to_volume() {   # IMAGE COMPOSE-FILE-TO-RUN
   local vol v state
   v=$(version_of "$1")
-  if grep -q 'cluster-secret' "$2" 2>/dev/null && [ -n "$v" ] && ! older "$v" 0.3.113; then return 0; fi
+  if compose_mounts_key "$2" && [ -n "$v" ] && ! older "$v" 0.3.113; then return 0; fi
   [ -s "$KEY_FILE" ] || return 0
   vol=$(data_volume || true); [ -n "$vol" ] || return 0
   key_file_ok || fail "$KEY_FILE is not a plain file in a folder only $(id -un) can write — not read; the older core needs the key put back into $vol first${KTV_DONE:- — nothing changed}"
@@ -2391,7 +2396,7 @@ if [ -n "$UPGRADE" ]; then
   SNAP_IMAGE=$CURRENT; docker image inspect "$SNAP_IMAGE" >/dev/null 2>&1 || SNAP_IMAGE=$REG/elasticpro-core:$TARGET
   # The key first, so the snapshot can leave it out when $KEY_FILE holds the same one (data_snapshot).
   KEYFILE_RUNS=0
-  if grep -q 'cluster-secret' "${COMPOSE_NEW:-$COMPOSE}"; then ensure_cluster_key "$SNAP_IMAGE"; KEYFILE_RUNS=1; fi
+  if compose_mounts_key "${COMPOSE_NEW:-$COMPOSE}"; then ensure_cluster_key "$SNAP_IMAGE"; KEYFILE_RUNS=1; fi
   data_snapshot "$SNAP_IMAGE" "$KEYFILE_RUNS"
   BACKUP=.env.bak-$(date +%Y%m%d-%H%M%S)
   run cp .env "$BACKUP"
@@ -2440,7 +2445,7 @@ if [ -n "$UPGRADE" ]; then
     sync_nginx
     if edge_healthy; then
       say "✓ ElasticPro $TARGET is running and healthy"
-      ! grep -q 'cluster-secret' "$COMPOSE" || retire_volume_key "$REG/elasticpro-core:$TARGET" auto
+      ! compose_mounts_key "$COMPOSE" || retire_volume_key "$REG/elasticpro-core:$TARGET" auto
       scraper_check
       scraper_tidy
       say "  .env before this upgrade: $BACKUP${COMPOSE_BACKUP:+   ·   $COMPOSE before: $COMPOSE_BACKUP}${NGINX_BACKUP:+   ·   $NGINX_CONF before: $NGINX_BACKUP}   ·   undo: deploy/deploy.sh --rollback"
@@ -2485,7 +2490,7 @@ fi
 
 # --- 4. switch --------------------------------------------------------------------------
 # The cluster-secrets key out of the data volume, when this compose file reads it from secrets/.
-! grep -q 'cluster-secret' "$COMPOSE" || ensure_cluster_key "$IMAGE"
+! compose_mounts_key "$COMPOSE" || ensure_cluster_key "$IMAGE"
 [ "$IMAGE" = "$CURRENT" ] || env_set ELASTICPRO_IMAGE_PREVIOUS "$CURRENT"
 env_set ELASTICPRO_IMAGE "$IMAGE"
 # This deploy moves the core alone; --rollback must not also undo an older upgrade's nginx,
@@ -2506,7 +2511,7 @@ say "== waiting for the core's health check (up to ${TIMEOUT}s)"
 if wait_healthy; then
   say "✓ core healthy on $IMAGE"
   sync_nginx
-  ! grep -q 'cluster-secret' "$COMPOSE" || retire_volume_key "$IMAGE" auto
+  ! compose_mounts_key "$COMPOSE" || retire_volume_key "$IMAGE" auto
   say "  .env before this deploy: $BACKUP   ·   undo: deploy/deploy.sh --rollback"
   # This deploy restarts the core alone, so a db container the compose file no longer has stays.
   ! db_leftover || say "! a db container (PostgreSQL) is still there, but deploy/$COMPOSE no longer has the service — ElasticPro never used it. docker compose up -d --remove-orphans removes it (its db-data volume is kept)."

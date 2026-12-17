@@ -111,9 +111,13 @@ release() {
   case " ${2:-} " in *" worker "*) ;; *) sed -i.bak 's/^  worker:/  worker_was_not_here_yet:/' "$f" ;; esac
   rm -f "$f.bak"
   mkdir -p "$(dirname "$f")/nginx"
-  # From before the unprivileged edge (0.3.113) when $2 has `old`: no hardening, nginx on 443.
+  # From before the unprivileged edge (0.3.113) when $2 has `old`: no hardening, nginx on 443, and
+  # nothing 0.3.113 added to the core's mounts (the cluster-secrets key folder, the TLS chain) — so
+  # a --rollback to it is a rollback to a core that reads its key only from the data volume.
   if case " ${2:-} " in *" old "*) true ;; *) false ;; esac; then
-    sed -i.bak '/no-new-privileges/d' "$f"; rm -f "$f.bak"
+    sed -i.bak -e '/no-new-privileges/d' -e '/^[[:space:]]*- [^#]*secrets\/cluster-secret:\/run\/elasticpro-cluster-key/d' \
+      -e '/^[[:space:]]*- [^#]*tls\/fullchain.pem:\/run\/elasticpro-tls/d' "$f"; rm -f "$f.bak"
+    ! grep -q 'cluster-secret:/run/elasticpro-cluster-key' "$f" || { echo "fixture: the old release still mounts the key folder" >&2; exit 1; }
     sed -E 's/listen([[:space:]]+)8443/listen\1443/' deploy/nginx/nginx.conf > "$(dirname "$f")/nginx/nginx.conf"
   else
     cp deploy/nginx/nginx.conf "$(dirname "$f")/nginx/nginx.conf"
@@ -836,6 +840,10 @@ cfg OIDC_ISSUER_URL=https://idp.example.com/realms/ep OIDC_CLIENT_ID=elasticpro 
 [ $RC = 0 ] && [ ! -e "$C/nginx/auth/oidc-ui.inc" ] && ! grep -q '^COMPOSE_PROFILES=.*oidc' "$C/.env" \
   && case $OUT in *"break-glass: OIDC_ISSUER_URL is set but PROXY_AUTH_HEADER=false"*"LOCAL_LOGIN=break-glass-only"*) true ;; *) false ;; esac \
   && ok "break-glass (PROXY_AUTH_HEADER=false, OIDC_* kept): single sign-on off, said, and LOCAL_LOGIN=break-glass-only warned about" || bad "break-glass (rc $RC): $OUT"
+case $LOG in *"--profile oidc rm -sf oauth2-proxy"*) ok "  … and oauth2-proxy is removed" ;; *) bad "break-glass left oauth2-proxy running: $LOG" ;; esac
+# Single sign-on on again, so the next run turns it off from on (break-glass already removed oauth2-proxy).
+cfg OIDC_ISSUER_URL=https://idp.example.com/realms/ep OIDC_CLIENT_ID=elasticpro OIDC_REDIRECT_URL=https://ep.example.com/oauth2/callback PROXY_AUTH_HEADER=true PROXY_AUTH_GROUPS_HEADER=X-Auth-Groups
+[ $RC = 0 ] && [ -e "$C/nginx/auth/oidc-ui.inc" ] && ok "single sign-on on again (PROXY_AUTH_HEADER=true)" || bad "OIDC back on (rc $RC): $OUT"
 cfg
 [ $RC = 0 ] && [ ! -e "$C/nginx/auth/oidc-ui.inc" ] && ! grep -q '^COMPOSE_PROFILES=.*oidc' "$C/.env" && ! grep -q '^OIDC_' "$C/.env" \
   && case $LOG in *"--profile oidc rm -sf oauth2-proxy"*) true ;; *) false ;; esac \
@@ -880,7 +888,12 @@ RC=0; OUT=$(cd "$C" && PATH="$T/bin:$PATH" SHIM_LOG="$T/shim.log" ./deploy.sh --
 # core's key; added to this copy's example so the run knows it.)
 grep -q '^PROXY_AUTH_GROUPS_HEADER=' "$C/config.txt.example" || printf 'PROXY_AUTH_GROUPS_HEADER=\n' >> "$C/config.txt.example"
 cphdr() {
-  cp deploy/config.txt.example "$C/config.txt"; printf 'PROXY_AUTH_GROUPS_HEADER=%s\n' "$1" >> "$C/config.txt"
+  # The example has the key (since 0.3.113): set it there, never a second line (refused as set twice).
+  if grep -q '^PROXY_AUTH_GROUPS_HEADER=' deploy/config.txt.example; then
+    awk -v v="$1" '/^PROXY_AUTH_GROUPS_HEADER=/{print "PROXY_AUTH_GROUPS_HEADER=" v; next} {print}' deploy/config.txt.example > "$C/config.txt"
+  else
+    cp deploy/config.txt.example "$C/config.txt"; printf 'PROXY_AUTH_GROUPS_HEADER=%s\n' "$1" >> "$C/config.txt"
+  fi
   RC=0; OUT=$(cd "$C" && PATH="$T/bin:$PATH" SHIM_LOG="$T/shim.log" ./deploy.sh --apply-config 2>&1) || RC=$?
 }
 cphdr X-IdP-Groups

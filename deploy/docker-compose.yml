@@ -129,7 +129,7 @@ services:
       # keeps it 0750, owned by the install's user), so the core can write the key and nothing
       # else here — no new name, no link. The worker mounts it read-only.
       - ./secrets/cluster-secret:/run/elasticpro-cluster-key
-      # The certificate nginx serves — the public chain only, never tls/privkey.pem — so the core
+      # The certificate nginx serves — the public chain only, never the private key — so the core
       # can say when it expires (the TLS-expiry alert, compliance.rs). A file mount follows the
       # inode: after renewing the certificate, recreate the core too (deploy.sh does on every run).
       - ./tls/fullchain.pem:/run/elasticpro-tls/fullchain.pem:ro
