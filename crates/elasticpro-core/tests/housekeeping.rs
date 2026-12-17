@@ -308,7 +308,12 @@ async fn rotated_activity_logs_older_than_the_keep_days_go_when_asked() {
     put(&dir.join("activity.jsonl.1"), 10, 5 * D);
     put(&dir.join("activity.jsonl.2"), 10, 60 * D);
     put(&dir.join("activity.jsonl.bak"), 10, 600 * D);
-    // Off by default: size rotation alone, as it always was.
+    // On by default since 0.3.113: a year. Nothing rotated here is that old.
+    let r = c.handle(json!({ "type": "HOUSEKEEPING_RUN", "session": admin })).await;
+    assert_eq!(job(&r["run"], "activity-log")["items"], json!(0), "{r}");
+    assert!(dir.join("activity.jsonl.2").exists());
+    // 0: size rotation alone, as before 0.3.113.
+    c.set_housekeeping_config(Config { activity_keep_days: 0, ..Config::default() });
     let r = c.handle(json!({ "type": "HOUSEKEEPING_RUN", "session": admin })).await;
     assert!(job(&r["run"], "activity-log")["skipped"].as_str().unwrap().contains("by size only"));
     assert!(dir.join("activity.jsonl.2").exists());

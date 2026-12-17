@@ -13,7 +13,7 @@ anywhere except the bounded caches below (aggregate figures, index and node list
 |---|---|---|
 | `/app/data` | the data volume: settings, accounts, caches, backups | a Docker volume |
 | `ELASTICPRO_CLUSTER_SECRET_KEY_FILE` (`/run/elasticpro-key/cluster_secret.key`) | the key every secret at rest is sealed under | `deploy/secrets/` on the host, **not** the data volume |
-| `ACTIVITY_LOG` (default `/app/data/activity.jsonl`) | the activity log, hash-chained | the data volume, or a volume of its own when deploy sets one |
+| `ACTIVITY_LOG` (default `/app/activity/activity.jsonl` when `/app/activity` exists, else `/app/data/activity.jsonl`) | the activity log, hash-chained, mode 0640 | a volume of its own at `/app/activity` (hosted), else the data volume |
 | `/run/elasticpro-tls/fullchain.pem` | the certificate nginx serves (public), read for its expiry date | `deploy/tls/fullchain.pem`, read-only; the private key is never mounted into the core |
 | Redis (hosted, optional) | a copy of the fleet cache for other tools on the box | the `redis` service |
 | `BACKUP_EXPORT_DIR` (optional) | copies of kept backups, off this host | an NFS/SMB mount the operator provides |

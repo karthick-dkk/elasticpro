@@ -1605,10 +1605,14 @@ impl Core {
                         "covers": self.activity.coverage(), "log": self.activity.status() })
             }
             // Re-check the live activity log's hash chain now (docs/ACTIVITY-LOG.md "Tamper evidence").
-            "ACTIVITY_VERIFY" => match { let me = self.clone(); tokio::task::spawn_blocking(move || me.activity_verify_now()).await.ok().flatten() } {
-                Some(v) => json!({ "ok": true, "verify": v.to_json(), "log": self.activity.status() }),
-                None => json!({ "ok": false, "kind": "not_configured", "message": "there is no activity log file to check (ACTIVITY_LOG is off)" }),
-            },
+            "ACTIVITY_VERIFY" => {
+                let me = self.clone();
+                let checked = tokio::task::spawn_blocking(move || me.activity_verify_now()).await.ok().flatten();
+                match checked {
+                    Some(v) => json!({ "ok": true, "verify": v.to_json(), "log": self.activity.status() }),
+                    None => json!({ "ok": false, "kind": "not_configured", "message": "there is no activity log file to check (ACTIVITY_LOG is off)" }),
+                }
+            }
             // The cluster-secrets key: its id and source, and rotation (key_rotation.rs).
             "SECRET_KEY_ROTATE" | "SECRET_KEY_STATUS" => self.secret_key_msg(&t, caller.as_ref()).await,
             "LOGIN" => self.login(&msg),

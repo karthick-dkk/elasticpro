@@ -98,8 +98,24 @@ the server so that what it did itself never looks like tampering:
 | `dropped` | after the queue was full | `lost`: how many events are missing from the file (the Accounts page and stdout still have them) |
 | `write_error` | after a write failed (disk full) | `lost`: how many; a torn half line before it is reported as torn, not as an edit |
 
-What a chain does not catch: lines cut off the **end** of the file. That is what the off-host copy
-is for — compare its last event with the file's.
+**What the check refuses besides an edited, removed or inserted line:**
+
+- a file whose head was cut: its first chained line continues from a hash that is not in the
+  file, and is not a `start` or `rotation` anchor;
+- a file that does not continue from the rotated file before it (`continuesPrevious: false`):
+  the head was cut, or the file was replaced by another (a fresh log starts from zero);
+- unchained lines anywhere except before a chain whose first line is a `start` anchor from
+  zero hash (what a version before 0.3.113 wrote, before its first start);
+- a file with lines and no chain at all.
+
+**What a chain does not catch.** The hash is a plain SHA-256, not keyed: someone who can write
+the file can rewrite **all** of it — every line after the one they changed, re-hashed — and the
+chain verifies. Lines cut off the **end** of the file are not detectable from the file either.
+Both are what the off-host copy is for: ship the file as it is written (see Forwarding) to a
+host the ElasticPro host cannot write to, and compare. A keyed chain (HMAC) would need a key the
+log writer holds and an attacker with file access does not; inside one container the two are
+the same person, so it is not offered. The file's own protection is its mode (0640 in
+`/app/activity`, a directory of its own) and the volume it sits on.
 
 **Checking it.** An administrator sends `ACTIVITY_VERIFY` (no arguments). The answer
 `{ok, verify: {ok, lines, chained, anchors, lost, torn, firstBroken?: {line, reason}, lastHash,
@@ -112,7 +128,7 @@ curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"type":"ACTIVITY_VERIFY"}' https://<elasticpro>/bridge | jq .verify
 ```
 
-Offline, on a copy (`docker compose cp core:/app/data/activity.jsonl .`, or a file the forwarder
+Offline, on a copy (`docker compose cp core:/app/activity/activity.jsonl .`, or a file the forwarder
 kept), with nothing but Python:
 
 ```python
@@ -160,12 +176,14 @@ The simplest is stdout: every event is on the core container's log (`ACTIVITY_LO
 on), so a Docker log driver or a forwarder reading container logs ships it with no mount. Keep
 it 12 months.
 
-To ship the file instead: in `deploy/docker-compose.yml` the data directory is the `core-data`
-volume at `/app/data`, so the file is `/app/data/activity.jsonl` in the core container (or the
-path `ACTIVITY_LOG` names). Give the
-forwarder read-only access to that volume, for example by adding
-`core-data:/var/log/elasticpro:ro` to a Filebeat or Fluent Bit service in the same
-compose project (declare `core-data` as the existing volume). Alternatively set
+To ship the file instead: since 0.3.113 the file is `/app/activity/activity.jsonl` in the core
+container — a directory of its own (mode 2750, setgid), on a volume of its own, never next to the
+files in `/app/data` that hold secrets — or the path `ACTIVITY_LOG` names. The core picks
+`/app/activity` by itself when that directory exists; otherwise it stays at
+`/app/data/activity.jsonl`. Files there are written 0640, so a forwarder that runs with the
+directory's group can read them and nothing else. Give the forwarder read-only access to that
+volume, for example by mounting it at `/var/log/elasticpro:ro` in a Filebeat or Fluent Bit service
+in the same compose project (declare it as the existing volume). Alternatively set
 `ELASTICPRO_ACTIVITY_LOG` to a path on a bind mount.
 
 Filebeat:

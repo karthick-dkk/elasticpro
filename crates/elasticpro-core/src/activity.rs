@@ -84,10 +84,9 @@ const POLLS: &[&str] = &[
     "PING", "FLEET_STATE", "EVENTS_TICKET", "WHOAMI", "REQUEST_STATS", "NOTIFY_LIST",
     "POLICY_GET", "TUNNELS", "ZABBIX_METRICS", "SILENCE_LIST", "CLUSTER_DATASET", "BADGE",
     "ENABLE_NET_ERRORS", "ACTIVITY_LIST", "PINS", "OPEN_APP",
-    // The Request Centre's housekeeping card reads this on a timer. A manual run is not a
-    // poll, but it writes its own event (with the counts) when it finishes, so the exchange
-    // is not recorded a second time when it went through.
-    "HOUSEKEEPING_GET", "HOUSEKEEPING_RUN",
+    // The Request Centre's housekeeping card reads this on a timer. (A manual run is a change:
+    // since 0.3.113 it is recorded as the exchange too, besides the event with its counts.)
+    "HOUSEKEEPING_GET",
     // A Play wall asks for its state each minute, and reads the shared measurements.
     "PLAY_STATE", "ACK_LIST", "PLAY_SHARE_GET", "LOGDELAY_BOARD",
     // Opening Planning reads the templates.
@@ -108,6 +107,10 @@ const POLLS: &[&str] = &[
     "REPO_SIZE_GET",
 ];
 
+/// Changes that record their own event when they go through (`housekeeping_run`, with what it
+/// removed): the exchange adds nothing then. Refused or failed, the exchange is recorded.
+pub const SELF_RECORDED: &[&str] = &["HOUSEKEEPING_RUN"];
+
 /// Message types that change something: each one, when it is not a read, also gets the short
 /// `audit` line on stdout (derived from its activity event — [`ActivityEvent::emit_audit_line`]).
 /// Moved here from the hosted bridge in 0.3.113 so there is one list.
@@ -115,6 +118,34 @@ pub const CHANGES: &[&str] = &["ES", "WRITE_UNLOCK", "TRUST_CERT", "UNTRUST_CERT
     "UNTRUST_HOSTKEY", "CONFIG_WRITE", "FILE_WRITE", "CLUSTER_SAVE", "ZABBIX_CLUSTER_SAVE", "ZABBIX_CONFLICT_DECIDE",
     "AUTOMATIONS_SAVE", "FORGET", "ZABBIX_ROLEMAP_SET", "CREDENTIAL_SET", "CREDENTIAL_CLEAR", "CREDENTIAL_PROMOTE",
     "ZABBIX_LINK_SET", "ZABBIX_PAIR_BEGIN", "ZABBIX_UNPAIR", "HOUSEKEEPING_RUN", "SECRET_KEY_ROTATE"];
+
+/// Messages that only read. An explicit list (0.3.113): anything **not** on it, on [`POLLS`] or
+/// on [`SIGN_INS`] counts as a change, so a message type added later is refused by
+/// `ACTIVITY_LOG_FAIL=closed` until it is listed here — fail closed, never open. The test
+/// `every_message_type_is_a_read_or_a_change` holds it to auth.rs `required_role`.
+pub const READS: &[&str] = &[
+    "ACK_LIST", "ACTIVITY_LIST", "ACTIVITY_VERIFY", "BACKUP_DOWNLOAD", "BACKUP_PREVIEW", "BACKUP_STATUS",
+    "CLUSTER_META_GET", "CONFIG_HISTORY", "CONFIG_READ", "CONFIG_VIEW", "CREDENTIAL_STATUS", "DATA_ROUTING_GET",
+    "DATA_ROUTING_STATUS", "DELAY_SINK_GET", "HEALTH_HISTORY", "HISTORY_QUERY", "HISTORY_STORE_GET",
+    "HISTORY_STORE_TEST", "HOSTS_QUERY", "JOB_RUN_DETAIL", "JOB_SETTINGS_GET", "JOBS_LIST", "KEY_LIST",
+    "LOGDELAY_BOARD", "LOGDELAY_CLUSTER", "LOGDELAY_DEVICE", "LOGDELAY_FIXES", "LOGDELAY_LOGTYPE",
+    "LOGDELAY_REPORT_DAY", "LOGDELAY_REPORT_FILE", "LOGDELAY_REPORT_LIST", "LOGDELAY_REPORT_WEEK",
+    "LOGDELAY_REPORT_XLSX", "LOGDELAY_SEARCH", "LOGDELAY_SETTINGS_GET", "LOGDELAY_SUMMARY", "LOGDELAY_TREND",
+    "LOGMAP_NOTE_LIST", "MAIL_SETTINGS_GET", "MAIL_TEST", "OPEN", "PLAN_TEMPLATES_GET", "PLAY_CONFIG_GET",
+    "PLAY_LINK_LIST", "PLAY_SHARE_GET", "PLAY_STATE", "PREFS_GET", "QUERY_LIST", "REFRESH", "REPORT_DOWNLOAD",
+    "REPORT_JOBS", "REPORT_SCHEDULE_GET", "REPO_SIZE_GET", "REQUEST_COST", "REQUEST_LOG", "REQUEST_STATS",
+    "SECRET_KEY_STATUS", "SLOW_SEARCHES", "SNAPSHOT_RUNNING", "SYSTEM_HEALTH", "TOKEN_LIST", "TUNNEL_RECONNECT",
+    "USER_LIST", "USER_LOGINS", "VAULT_GET", "VOLUME_BREAKDOWN", "VOLUME_DAILY", "VOLUME_FIELDS_CHECK",
+    "VOLUME_LAYOUT_GET", "VOLUME_MONTHLY", "VOLUME_MONTHLY_ALL", "VOLUME_PATTERN_CHECK", "ZABBIX_CLUSTERS",
+    "ZABBIX_LINK_GET", "ZABBIX_LINK_TEST", "ZABBIX_ROLEMAP_GET", "ZABBIX_ROLEMAP_PREVIEW", "ZABBIX_SYNC_PREVIEW",
+    "ZABBIX_USERS",
+];
+
+/// Signing in and out, and the per-page session set-up: never refused while the log cannot be
+/// written (an administrator locked out could not fix the disk); still recorded in the ring and
+/// on stdout. `PRIME` hands the page's cluster list to the core on every load.
+pub const SIGN_INS: &[&str] = &["LOGIN", "LOGOUT", "SSO_EXCHANGE", "SSO_ZABBIX", "BOOTSTRAP_ADMIN", "PLAY_EXCHANGE",
+    "TUNNEL_SECRET", "PRIME"];
 
 /// Sign-ins and token changes: their `audit` line is the one the account handlers used to write
 /// themselves (message `login` / `login refused` / `api token created` / `api token revoked`).
@@ -169,24 +200,20 @@ fn category(action: &str) -> &'static str {
 /// change, and every configuration change. A read, a poll and a sign-in are never refused: a
 /// sign-in refused would lock out the administrator who has to fix the disk, and it is still
 /// recorded in the ring and on stdout.
+///
+/// Fail closed: a change is anything not explicitly a read ([`READS`], [`POLLS`]) or a sign-in
+/// ([`SIGN_INS`]); [`CHANGES`] is checked first, so a type on both is a change.
 pub fn refuses_when_unwritable(msg: &Value) -> bool {
     let t = msg.get("type").and_then(Value::as_str).unwrap_or("");
-    if t.is_empty() || POLLS.contains(&t) {
-        return false;
-    }
     if t == "ES" {
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("GET");
         let path = msg.get("path").and_then(Value::as_str).unwrap_or("");
         return !crate::guard::is_read(method, path);
     }
-    let a = t.to_ascii_lowercase();
-    // Reads among the iam/configuration names.
-    let read = a.ends_with("_get") || a.ends_with("_list") || a.ends_with("_status") || a.ends_with("_preview")
-        || a.ends_with("_view") || a.ends_with("_logins") || a.ends_with("_test") || a == "config_history" || a == "activity_verify";
-    if read {
-        return false;
+    if CHANGES.contains(&t) {
+        return true;
     }
-    CHANGES.contains(&t) || matches!(category(&a), "iam" | "configuration")
+    !(READS.contains(&t) || POLLS.contains(&t) || SIGN_INS.contains(&t))
 }
 
 fn clip(s: &str, max: usize) -> String {
@@ -215,7 +242,9 @@ impl ActivityEvent {
     ) -> Option<ActivityEvent> {
         let t = msg.get("type").and_then(Value::as_str).unwrap_or("");
         let ok = reply.get("ok").and_then(Value::as_bool).unwrap_or(false);
-        if t.is_empty() || (ok && POLLS.contains(&t)) {
+        // CHANGES first: a change is recorded even if it is also polled — except one that
+        // writes its own event when it went through (with its counts).
+        if t.is_empty() || (ok && ((POLLS.contains(&t) && !CHANGES.contains(&t)) || SELF_RECORDED.contains(&t))) {
             return None;
         }
         let s = |k: &str| msg.get(k).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty());
@@ -830,8 +859,27 @@ pub fn verify_text(text: &str, file: &str, previous_last: Option<&str>) -> Verif
                 }
                 match expected {
                     None => {
+                        // Where the chain starts decides whether the file is whole at its head.
                         r.continues_previous = previous_last.map(|l| l == p);
                         r.starts_from = Some(p.clone());
+                        let anchor = anchor_facts(line).map(|(why, _)| why);
+                        let zero = p == ZERO_HASH;
+                        if r.legacy > 0 && !(zero && anchor.as_deref() == Some("start")) {
+                            // Unchained lines may only be what an older version wrote before the
+                            // first start of this one, and that start begins from zero.
+                            r.first_broken = Some((n, "unchained lines come before a chain that does not begin with a start from zero (lines inserted at the head)".into()));
+                            break;
+                        }
+                        if r.continues_previous == Some(false) {
+                            r.first_broken = Some((n, "the file does not continue from the previous file's last line (its head was cut, or the file was replaced)".into()));
+                            break;
+                        }
+                        if !zero && r.continues_previous.is_none() && anchor.is_none() {
+                            // Continuing from something that is not here, and not a line the
+                            // server writes when it starts or rotates: the head was cut.
+                            r.first_broken = Some((n, "the first line continues from a line that is not here and is not a start or rotation (its head was cut)".into()));
+                            break;
+                        }
                     }
                     Some(e) if *e != p => {
                         r.first_broken = Some((n, "prev_hash does not match the line before (a line was removed, inserted or reordered)".into()));
@@ -860,6 +908,11 @@ pub fn verify_text(text: &str, file: &str, previous_last: Option<&str>) -> Verif
             }
         }
         i += 1;
+    }
+    if r.first_broken.is_none() && r.chained == 0 && r.legacy > 0 {
+        // Every start since 0.3.113 writes a chained anchor: a file with lines and no chain was
+        // written before it — or replaced by one that was not written by this server.
+        r.first_broken = Some((1, "no line carries the chain (written before 0.3.113, or replaced)".into()));
     }
     r.ok = r.first_broken.is_none();
     r.last_hash = prev;
@@ -1288,6 +1341,40 @@ mod tests {
     }
 
     #[test]
+    fn every_message_type_is_a_read_or_a_change() {
+        // Every type auth.rs knows: each is either on an explicit read list (or a sign-in), or a
+        // change — and every name that looks like a read is on the list, so a read is never
+        // refused by fail-closed for want of a listing.
+        let src = include_str!("auth.rs");
+        let body = &src[src.find("pub fn required_role").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let types: std::collections::BTreeSet<&str> = body.split('"').skip(1).step_by(2)
+            .filter(|t| t.len() > 1 && t.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+            .collect();
+        assert!(types.len() > 150, "parsed only {} types", types.len());
+        let looks_read = |t: &str| ["_GET", "_LIST", "_STATUS", "_PREVIEW", "_VIEW", "_LOGINS", "_TEST", "_STATE", "_DOWNLOAD",
+                                     "_HISTORY", "_BOARD", "_SEARCH", "_SUMMARY", "_DETAIL", "_CHECK"].iter().any(|s| t.ends_with(s));
+        for t in &types {
+            let msg = json!({ "type": t, "method": "GET", "path": "/" });
+            let listed_read = READS.contains(t) || POLLS.contains(t) || SIGN_INS.contains(t);
+            if looks_read(t) && !CHANGES.contains(t) {
+                assert!(listed_read, "{t} looks like a read: list it in READS (or POLLS)");
+            }
+            if *t != "ES" {
+                assert_eq!(refuses_when_unwritable(&msg), CHANGES.contains(t) || !listed_read, "{t}");
+            }
+        }
+        for t in READS.iter().chain(POLLS).chain(SIGN_INS) {
+            assert!(!CHANGES.contains(t), "{t} is both a read and a change");
+        }
+        // A type nobody listed is a change: refused while the log cannot be written.
+        assert!(refuses_when_unwritable(&json!({ "type": "SOMETHING_NEW_SET" })));
+        assert!(refuses_when_unwritable(&json!({ "type": "HOUSEKEEPING_RUN" })), "a change, though a timer reads its sibling");
+        assert!(!refuses_when_unwritable(&json!({ "type": "ES", "method": "POST", "path": "/l/_search" })));
+        assert!(refuses_when_unwritable(&json!({ "type": "ES", "method": "DELETE", "path": "/l" })));
+    }
+
+    #[test]
     fn polls_that_succeed_are_not_recorded() {
         for t in POLLS {
             assert!(ev(json!({ "type": t }), None, json!({ "ok": true })).is_none(), "{t}");
@@ -1553,6 +1640,51 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_head_a_replaced_file_and_lines_without_the_chain_are_all_named() {
+        let d = tmp("headcut");
+        let p = d.join(FILE_NAME);
+        let log = ActivityLog::new(cfg(Some(p.clone()), 1 << 20, 1));
+        for i in 0..5 { log.record(es(&format!("u{i}"))); }
+        log.flush();
+        drop(log);
+        let good = std::fs::read_to_string(&p).unwrap();
+        let lines: Vec<&str> = good.lines().collect();
+        assert_eq!(lines.len(), 6, "a start anchor and five events");
+        let text = |ls: &[&str]| ls.join("\n") + "\n";
+        let broken_at = |t: &str, prev: Option<&str>| verify_text(t, "x", prev).first_broken.map(|b| b.0);
+        // Whole: fine, with or without the previous file's last hash being unknown.
+        assert!(verify_text(&good, "x", None).ok);
+        // Head cut: the first two lines gone; the new first line continues from a line that is
+        // not here and is no start or rotation.
+        assert_eq!(broken_at(&text(&lines[2..]), None), Some(1));
+        // A deleted middle line.
+        let mut mid = lines.clone();
+        mid.remove(3);
+        assert_eq!(broken_at(&text(&mid), None), Some(4));
+        // Replaced: a fresh file that starts from zero where the rotated file before it ended
+        // with a real hash.
+        let rotated_last = unchain(lines[5]).unwrap().1;
+        assert_eq!(broken_at(&good, Some(&rotated_last)), Some(1), "a start from zero after a rotated file is a replacement");
+        let v = verify_text(&good, "x", Some(&rotated_last));
+        assert_eq!(v.continues_previous, Some(false));
+        // Replaced by a file with no chain at all.
+        assert_eq!(broken_at("{\"user\":{\"name\":\"a\"}}\n{\"user\":{\"name\":\"b\"}}\n", None), Some(1));
+        // Unchained lines after the chain had begun.
+        let mut after = lines.clone();
+        after.push("{\"user\":{\"name\":\"ghost\"}}");
+        assert_eq!(broken_at(&text(&after), None), Some(7));
+        // Unchained lines before a chain that does not begin with a start from zero: put in front.
+        let mut front = vec!["{\"old\":1}"];
+        front.extend_from_slice(&lines[2..]);
+        assert_eq!(broken_at(&text(&front), None), Some(2));
+        // Unchained lines before a start from zero: what an older version wrote. Fine.
+        let mut older = vec!["{\"old\":1}"];
+        older.extend_from_slice(&lines);
+        assert!(verify_text(&text(&older), "x", None).ok);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
     fn a_rotation_starts_the_new_file_with_an_anchor_that_continues_the_old_one() {
         let d = tmp("rotchain");
         let p = d.join(FILE_NAME);
@@ -1602,7 +1734,9 @@ mod tests {
         assert!(v.ok, "{v:?}");
         assert_eq!(v.torn, 1);
         // A writer whose file cannot be opened counts what it could not write, then says so.
+        // (A plain file where its directory belongs: no directory can be made there.)
         let gone = d.join("later");
+        std::fs::write(&gone, "").unwrap();
         let q = gone.join(FILE_NAME);
         let shared = Arc::new(Shared::default());
         let mut w = Writer::new(cfg(Some(q.clone()), 1 << 20, 1), q.clone(), shared.clone());
@@ -1610,6 +1744,7 @@ mod tests {
         w.line(&es("lost").to_json().to_string());
         assert_eq!(shared.write_failed.load(Ordering::Relaxed), 1);
         assert!(shared.failing.load(Ordering::Relaxed));
+        std::fs::remove_file(&gone).unwrap();
         std::fs::create_dir_all(&gone).unwrap();
         w.line(&es("back").to_json().to_string());
         assert!(!shared.failing.load(Ordering::Relaxed));
@@ -1621,7 +1756,9 @@ mod tests {
     #[test]
     fn fail_closed_refuses_changes_but_never_reads_or_sign_ins_while_the_file_is_unwritable() {
         let d = tmp("closed");
-        let mut c = cfg(Some(d.join("missing-dir").join(FILE_NAME)), 1 << 20, 1);
+        // Under a plain file: no directory can be made there, so the log cannot be written.
+        std::fs::write(d.join("blocker"), "").unwrap();
+        let mut c = cfg(Some(d.join("blocker").join(FILE_NAME)), 1 << 20, 1);
         c.fail_closed = true;
         let log = ActivityLog::new(c);
         log.record(es("x"));
@@ -1640,7 +1777,7 @@ mod tests {
         assert!(!refused(json!({ "type": "ACTIVITY_VERIFY" })));
         assert_eq!(log.security_figures()["refusedAuditUnwritable"], 5);
         // Open (the default) never refuses.
-        let open_log = ActivityLog::new(cfg(Some(d.join("missing-dir").join(FILE_NAME)), 1 << 20, 1));
+        let open_log = ActivityLog::new(cfg(Some(d.join("blocker").join(FILE_NAME)), 1 << 20, 1));
         open_log.record(es("x"));
         open_log.flush();
         assert!(!open_log.refuse(&json!({ "type": "USER_ADD" })));
