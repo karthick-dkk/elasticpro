@@ -36,6 +36,13 @@ async fn idp_people_get_accounts_with_mapped_roles_and_only_break_glass_admins_u
     assert_eq!(c.caller_for_proxy_request("alice@corp", Some("ep-ops")).unwrap().role, Role::Operator);
     assert_eq!(c.caller_for_proxy_request("alice@corp", Some("")).unwrap().role, Role::Guest);
     assert_eq!(c.caller_for_proxy_user("alice@corp").unwrap().role, Role::Guest, "the name-only re-check sees the same");
+    // X-Auth-User carries the e-mail address, and the whole address is the account name: the
+    // same address in another case (or with spaces around it) is the same one account; the same
+    // local part at another domain is another person.
+    let dana = c.caller_for_proxy_request("Dana.Smith@Example.com", Some("ep-view")).expect("an e-mail address");
+    assert_eq!(dana.name, "Dana.Smith@Example.com");
+    assert_eq!(c.caller_for_proxy_request("  dana.smith@example.COM ", Some("ep-view")).unwrap().name, dana.name, "one account, whatever the case");
+    assert_eq!(c.caller_for_proxy_request("dana.smith@other.example", Some("ep-ops")).unwrap().role, Role::Operator);
     // A local account's name is never an IdP person's, whatever their groups.
     assert!(c.caller_for_proxy_request("Admin", Some("ep-admins")).is_none());
     assert!(c.caller_for_proxy_request("admin", Some("ep-admins")).is_none(), "nor in another case");
@@ -50,6 +57,9 @@ async fn idp_people_get_accounts_with_mapped_roles_and_only_break_glass_admins_u
     assert_eq!(list["breakGlassAdmins"], json!(0), "{list}");
     let made = list["users"].as_array().unwrap().iter().find(|u| u["name"] == json!("alice@corp")).expect("alice's row");
     assert_eq!(made["source"], json!("proxy"), "{made}");
+    let danas = list["users"].as_array().unwrap().iter()
+        .filter(|u| u["name"].as_str().is_some_and(|n| n.to_ascii_lowercase().starts_with("dana.smith@"))).count();
+    assert_eq!(danas, 2, "two addresses, two accounts — not three: {list}");
     // Flagging is for local accounts only.
     let r = c.handle_as(json!({ "type": "USER_SET_BREAK_GLASS", "name": "alice@corp", "breakGlass": true }), Some(boss.clone())).await;
     assert_eq!(r["ok"], json!(false), "{r}");
