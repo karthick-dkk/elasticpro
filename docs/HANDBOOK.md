@@ -1817,7 +1817,8 @@ rotation is about to drop. Before the old key leaves the file, the stores that k
 are read again — `cluster-secrets.json`, `mail.json`, `history-store.json`, `zabbix-link.json`,
 `worker/token`, each with any copy beside it whose name begins with the store's
 (`cluster-secrets.json.bak`), every file under `keys/` and everything in the backup directory (of
-a backup, only its `credentials`); if one still holds a well-formed value under the old key's id,
+a backup — a `.epbak` file with `format: elasticpro-backup` and `sections` — only its
+`credentials`; any other file there, a copied store included, whole); if one still holds a well-formed value under the old key's id,
 the old key stays (`key_rotation_failed`, naming the files) and the next rotation finishes.
 Nothing else is read — not the activity log, notes or anything a person's words reach — so a
 login name typed as `enc:v1:key:…` cannot keep an old key in use. Text that only begins like a
