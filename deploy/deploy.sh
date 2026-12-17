@@ -235,8 +235,8 @@ COMPOSE_NEW=; COMPOSE_BACKUP=
 
 # --- verified release files (0.3.113) --------------------------------------------------------
 # The target release's own files (deploy.sh, docker-compose.yml, nginx.conf) come from its
-# release ASSETS and must match its SHA256SUMS.txt; that list is checked against the release's
-# signature when there is one and a verifier is installed. ELASTICPRO_RELEASE_URL (raw files)
+# release ASSETS and must match its SHA256SUMS.txt; that list must carry the release workflow's
+# signature for that tag (FIRST_SIGNED_VERSION below). ELASTICPRO_RELEASE_URL (raw files)
 # serves only to compare the files here with the ones older releases shipped, unless
 # --allow-unverified says the target's may come from there too.
 REPO=karthick-dkk/elasticpro
@@ -244,32 +244,56 @@ ASSETS_URL=${ELASTICPRO_RELEASE_ASSETS_URL:-https://github.com/$REPO/releases/do
 # The key for the minisign path (deploy/release-signing.pub). The file shipped until the release
 # owner makes the real key pair is a placeholder: it verifies nothing and is never a pass.
 SIGNING_PUB=release-signing.pub
-COSIGN_IDENTITY="^https://github\\.com/$REPO/\\.github/workflows/"
 COSIGN_ISSUER=https://token.actions.githubusercontent.com
+# Releases from this one on are signed (SHA256SUMS.txt.bundle, cosign keyless, by the release
+# workflow). For them — and for any release once cosign or minisign is installed here — a missing,
+# unfetchable or unverifiable signature refuses the release, unless --allow-unverified.
+FIRST_SIGNED_VERSION=0.3.113
 fetch() { curl -fsSL --max-time 30 "$1" -o "$2" 2>/dev/null && [ -s "$2" ]; }
 sha_of() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
+# 0 when VERSION is at or after the first signed release.
+signed_era() { ! older "${1#v}" "$FIRST_SIGNED_VERSION"; }
+# The release workflow's certificate for exactly that tag: a signed list from another release
+# (replayed to bring back an older, vulnerable file) does not verify as this one.
+cosign_identity() {   # VERSION
+  printf '^https://github\\.com/%s/\\.github/workflows/[^@]+@refs/tags/v%s$' \
+    "$(printf '%s' "$REPO" | sed 's/\./\\./g')" "$(printf '%s' "${1#v}" | sed 's/\./\\./g')"
+}
+has_verifier() { command -v cosign >/dev/null 2>&1 || command -v minisign >/dev/null 2>&1; }
+# The bundle every signed release lists, named with its version: the list must be THIS release's.
+deploy_bundle() { printf 'elasticpro-deploy-%s.tar.gz' "${1#v}"; }
 SIG_NOTE=
-# Checks DIR/SHA256SUMS.txt against the release's signature, if it has one. Fails (nothing
-# changed) when a signature is there, a verifier is installed and it does not verify.
+# No signature that can be checked. Before the first signed release and with no verifier here:
+# the checksum alone, said so. Otherwise it stops — unless --allow-unverified, said loudly.
+sig_missing() {   # VERSION WHY
+  if has_verifier || signed_era "$1"; then
+    if [ "$ALLOW_UNVERIFIED" = 1 ]; then SIG_NOTE="NOT VERIFIED — $2 (--allow-unverified)"; return 0; fi
+    fail "the $1 SHA256SUMS.txt: $2 — refusing every file of that release, nothing changed (--allow-unverified to take it anyway)"
+  fi
+  SIG_NOTE="checksum only — $2 ($1 predates signed releases)"
+}
+# Checks DIR/SHA256SUMS.txt against the release's signature. Fails (nothing changed) when a
+# signature is there and does not verify, and as sig_missing says when it cannot be checked.
 sums_signature() {   # DIR VERSION
-  local d=$1 v=$2 base="$ASSETS_URL/v$2/SHA256SUMS.txt"
+  local d=$1 v=$2 base="$ASSETS_URL/v$2/SHA256SUMS.txt" id
+  id=$(cosign_identity "$v")
   if fetch "$base.bundle" "$d/SHA256SUMS.txt.bundle"; then
     if command -v cosign >/dev/null 2>&1; then
-      cosign verify-blob --bundle "$d/SHA256SUMS.txt.bundle" --certificate-identity-regexp "$COSIGN_IDENTITY" \
+      cosign verify-blob --bundle "$d/SHA256SUMS.txt.bundle" --certificate-identity-regexp "$id" \
         --certificate-oidc-issuer "$COSIGN_ISSUER" "$d/SHA256SUMS.txt" >/dev/null 2>&1 \
-        || fail "the $v SHA256SUMS.txt does not verify against its cosign signature — refusing every file of that release, nothing changed"
-      SIG_NOTE="signature verified (cosign)"; return 0
+        || fail "the $v SHA256SUMS.txt does not verify against the release workflow's signature for v$v — refusing every file of that release, nothing changed"
+      SIG_NOTE="signed by the release workflow for v$v (cosign)"; return 0
     fi
-    SIG_NOTE="checksum only — the release is signed, but cosign is not installed here to check it"; return 0
+    sig_missing "$v" "it is signed, but cosign is not installed here to check it (https://docs.sigstore.dev/cosign/system_config/installation/)"; return 0
   fi
   if fetch "$base.sig" "$d/SHA256SUMS.txt.sig" && fetch "$base.pem" "$d/SHA256SUMS.txt.pem"; then
     if command -v cosign >/dev/null 2>&1; then
       cosign verify-blob --signature "$d/SHA256SUMS.txt.sig" --certificate "$d/SHA256SUMS.txt.pem" \
-        --certificate-identity-regexp "$COSIGN_IDENTITY" --certificate-oidc-issuer "$COSIGN_ISSUER" "$d/SHA256SUMS.txt" >/dev/null 2>&1 \
-        || fail "the $v SHA256SUMS.txt does not verify against its cosign signature — refusing every file of that release, nothing changed"
-      SIG_NOTE="signature verified (cosign)"; return 0
+        --certificate-identity-regexp "$id" --certificate-oidc-issuer "$COSIGN_ISSUER" "$d/SHA256SUMS.txt" >/dev/null 2>&1 \
+        || fail "the $v SHA256SUMS.txt does not verify against the release workflow's signature for v$v — refusing every file of that release, nothing changed"
+      SIG_NOTE="signed by the release workflow for v$v (cosign)"; return 0
     fi
-    SIG_NOTE="checksum only — the release is signed, but cosign is not installed here to check it"; return 0
+    sig_missing "$v" "it is signed, but cosign is not installed here to check it"; return 0
   fi
   if fetch "$base.minisig" "$d/SHA256SUMS.txt.minisig"; then
     if [ -s "$SIGNING_PUB" ] && ! grep -qi placeholder "$SIGNING_PUB" && command -v minisign >/dev/null 2>&1; then
@@ -277,9 +301,9 @@ sums_signature() {   # DIR VERSION
         || fail "the $v SHA256SUMS.txt does not verify against $SIGNING_PUB (minisign) — refusing every file of that release, nothing changed"
       SIG_NOTE="signature verified (minisign, $SIGNING_PUB)"; return 0
     fi
-    SIG_NOTE="checksum only — the release is signed, but minisign or a real $SIGNING_PUB is not here to check it"; return 0
+    sig_missing "$v" "it is signed (minisign), but minisign or a real $SIGNING_PUB is not here to check it"; return 0
   fi
-  SIG_NOTE="checksum only — the release publishes no signature"
+  sig_missing "$v" "its signature (SHA256SUMS.txt.bundle) could not be fetched"
 }
 # The release's checksum list, fetched once and its signature checked. 1: there is none.
 release_sums() {   # VERSION
@@ -291,6 +315,12 @@ release_sums() {   # VERSION
   mkdir -p "$d"
   if ! fetch "$ASSETS_URL/v$1/SHA256SUMS.txt" "$d/SHA256SUMS.txt"; then : > "$d/none"; return 1; fi
   sums_signature "$d" "$1"
+  # A signed release's list names its own deploy bundle, version and all: a list that does not is
+  # some other release's (or none), whatever signed it.
+  if signed_era "$1" && ! awk -v n="$(deploy_bundle "$1")" '$2 == n || $2 == "*" n { f=1 } END { exit !f }' "$d/SHA256SUMS.txt"; then
+    if [ "$ALLOW_UNVERIFIED" = 1 ]; then SIG_NOTE="$SIG_NOTE; NOT VERIFIED — it does not list $(deploy_bundle "$1") (--allow-unverified)"
+    else fail "the $1 SHA256SUMS.txt does not list $(deploy_bundle "$1") — it is not that release's list; refusing every file of it, nothing changed"; fi
+  fi
   say "   $1 release files: $SIG_NOTE"
   : > "$d/ok"
 }
@@ -367,21 +397,30 @@ self_update() {   # TARGET NOW
   exec env ELASTICPRO_SELF_UPDATED="$target" ELASTICPRO_SELF_VERIFIED="$target" bash "./$SELF" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
 }
 # A script put in place by an older one (0.3.112's fetched the raw file, unverified): it checks
-# its own bytes against the release's SHA256SUMS.txt before doing anything. A mismatch puts the
-# previous script back and stops; no checksum list stops too, unless --allow-unverified.
+# its own bytes against the release's SHA256SUMS.txt (and that list's signature) before doing
+# anything. Anything short of a match puts the previous script back and stops, saying which it
+# was: no list, a list whose signature fails, a list without deploy.sh, or different bytes.
 self_check() {
-  local v=${ELASTICPRO_SELF_UPDATED:-} want got rc=0
+  local v=${ELASTICPRO_SELF_UPDATED:-} want="" got why
   [ -n "$v" ] || return 0
   [ "${ELASTICPRO_SELF_VERIFIED:-}" != "$v" ] || return 0
-  release_sums "$v" || rc=$?
-  if [ "$rc" = 0 ]; then
+  [ -n "$CFG_TMP" ] || CFG_TMP=$(mktemp -d)
+  # In a subshell: a refused signature must still put the previous script back.
+  ( release_sums "$v" ) || true
+  if [ -f "$CFG_TMP/sums-$v/none" ]; then
+    why="the $v release publishes no SHA256SUMS.txt ($ASSETS_URL/v$v/) to check it against"
+  elif [ ! -f "$CFG_TMP/sums-$v/ok" ]; then
+    why="the $v SHA256SUMS.txt was refused (its signature, above)"
+  else
     want=$(awk -v n="$SELF" '$2 == n || $2 == "*" n { print $1; exit }' "$CFG_TMP/sums-$v/SHA256SUMS.txt")
     got=$(sha_of "$SELF")
-    [ -n "$want" ] && [ "$got" = "$want" ] && { say "== deploy.sh: this script matches the $v SHA256SUMS.txt"; return 0; }
+    if [ -z "$want" ]; then why="the $v SHA256SUMS.txt does not list $SELF"
+    elif [ "$got" = "$want" ]; then say "== deploy.sh: this script matches the $v SHA256SUMS.txt"; return 0
+    else why="it does not match the $v SHA256SUMS.txt (want $want, got $got)"; fi
   fi
-  if [ "$ALLOW_UNVERIFIED" = 1 ]; then say "! deploy.sh: NOT VERIFIED against the $v release (--allow-unverified)"; return 0; fi
+  if [ "$ALLOW_UNVERIFIED" = 1 ]; then say "! deploy.sh: NOT VERIFIED against the $v release — $why (--allow-unverified)"; return 0; fi
   if [ -f "$SELF.previous" ]; then cp -p "$SELF.previous" "$SELF"; fi
-  fail "this deploy.sh (put in place by the previous one for $v) does not match the $v SHA256SUMS.txt — the previous deploy.sh is back and nothing changed. Check the download path, or run again with --allow-unverified"
+  fail "this deploy.sh (put in place by the previous one for $v) is not verified: $why — the previous deploy.sh is back and nothing changed. Check the download path, or run again with --allow-unverified"
 }
 has_worker() { grep -Eq '^  worker:[[:space:]]*(#.*)?$' "$1"; }
 # The PostgreSQL service compose files had until it left the stack (nothing ever connected to it).
@@ -1124,6 +1163,8 @@ render_extra() {   # REL — the text of nginx/REL; nothing when it should not e
       # A variable upstream is looked up per request (resolver in nginx.conf), so nginx starts
       # and serves the sign-in error even while oauth2-proxy is down.
       # A location with its own proxy_set_header inherits none from the server, hence the full list.
+      # /oauth2/auth has NO exemption: every browser request, whatever Authorization it carries,
+      # is checked by oauth2-proxy. The one way past it is @bridge_token below, for /bridge only.
       printf '%s\n' "$FRAGMENT_HEADER" \
         'location /oauth2/ {' \
         '  set $ep_oidc oauth2-proxy:4180;' \
@@ -1136,8 +1177,6 @@ render_extra() {   # REL — the text of nginx/REL; nothing when it should not e
         '}' \
         'location = /oauth2/auth {' \
         '  internal;' \
-        '  # An API token (Bearer) is checked by the core itself; only browser sessions sign in here.' \
-        '  if ($http_authorization ~* "^Bearer ") { return 202; }' \
         '  set $ep_oidc oauth2-proxy:4180;' \
         '  proxy_pass http://$ep_oidc/oauth2/auth;' \
         '  proxy_pass_request_body off;' \
@@ -1147,22 +1186,48 @@ render_extra() {   # REL — the text of nginx/REL; nothing when it should not e
         '  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;' \
         '  proxy_set_header X-Forwarded-Proto https;' \
         '  proxy_set_header X-Forwarded-Host $host;' \
-        '  proxy_set_header X-Forwarded-Uri $uri;' \
+        '  proxy_set_header X-Forwarded-Uri $request_uri;' \
         '}' \
+        '# Back to the start page after signing in: a fixed path, never a value from the request.' \
         'location @oidc_sign_in {' \
-        '  return 302 /oauth2/start?rd=$uri;' \
+        '  return 302 /oauth2/start?rd=%2F;' \
         '}' \
-        'location @oidc_api_401 {' \
-        '  default_type application/json;' \
-        "  return 401 '{\"ok\":false,\"kind\":\"proxy_sign_in\",\"message\":\"not signed in at the identity provider - reload the page\"}';" \
+        '# /bridge with an ElasticPro API token ($ep_api_token: exactly "Bearer elasticpro_" and 64' \
+        '# hex digits, nginx.conf): no identity-provider sign-in, but no browser session either. The' \
+        '# Cookie never reaches the core and no Set-Cookie comes back, so the token is the only' \
+        '# identity: the core accepts it or refuses the request, and LOGIN cannot mint a session here.' \
+        'location @bridge_token {' \
+        '  limit_req zone=bridge burst=2000 nodelay;' \
+        '  proxy_pass http://core;' \
+        '  proxy_read_timeout 120s;' \
+        '  proxy_http_version 1.1;' \
+        '  proxy_set_header Connection "";' \
+        '  proxy_set_header Host $host;' \
+        '  proxy_set_header X-Real-IP $remote_addr;' \
+        '  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;' \
+        '  proxy_set_header X-Forwarded-Proto https;' \
+        '  proxy_set_header X-Request-ID $request_id;' \
+        '  proxy_set_header X-Auth-User "";' \
+        '  proxy_set_header X-Auth-Groups "";' \
+        '  proxy_set_header Cookie "";' \
+        '  proxy_hide_header X-Auth-User;' \
+        '  proxy_hide_header X-Auth-Groups;' \
+        '  proxy_hide_header Set-Cookie;' \
         '}' ;;
     auth/oidc-ui.inc|auth/oidc-api.inc)
       oidc_on || return 0
-      printf '%s\n' "$FRAGMENT_HEADER" \
+      printf '%s\n' "$FRAGMENT_HEADER"
+      # /bridge only: a request with an API token goes to @bridge_token (above) before the sign-in
+      # check. Pages and the event stream never: every person signs in at the identity provider.
+      if [ "$1" = auth/oidc-api.inc ]; then
+        printf '%s\n' 'error_page 418 = @bridge_token;' 'if ($ep_api_token) { return 418; }'
+      fi
+      printf '%s\n' \
         'auth_request /oauth2/auth;' \
         'auth_request_set $ep_auth_user $upstream_http_x_auth_request_email;' \
         'auth_request_set $ep_auth_groups $upstream_http_x_auth_request_groups;'
-      if [ "$1" = auth/oidc-ui.inc ]; then printf '%s\n' 'error_page 401 = @oidc_sign_in;'; else printf '%s\n' 'error_page 401 = @oidc_api_401;'; fi ;;
+      # /bridge answers its 401 itself (@bridge_unauth, nginx.conf), as JSON.
+      [ "$1" = auth/oidc-api.inc ] || printf '%s\n' 'error_page 401 = @oidc_sign_in;' ;;
   esac
 }
 # The log forwarder's config (the logship profile): the activity log, tailed from where it stopped
@@ -1438,28 +1503,46 @@ prune_backups() {
     done
   done
 }
+# The group the containers are given (group_add in the compose file): ELASTICPRO_GID, else the
+# compose file's own default. Their only way into a file that "others" may not read.
+eff_gid() { printf '%s' "${GID_INSTALL:-1000}"; }
+HYG_SKIPPED=
+# Takes "others" away from a path only once its group is the containers' group: a path left in
+# another group (root's, an operator's) keeps its mode, and the run says which and why, instead of
+# a core or an nginx that cannot read its own config any more.
+tighten() {   # MODE PATH...
+  local m=$1 p g; shift
+  for p in "$@"; do
+    [ -e "$p" ] || continue
+    group_own "$p"
+    g=$(stat -c %g "$p" 2>/dev/null || stat -f %g "$p" 2>/dev/null || true)
+    if [ "$g" = "$(eff_gid)" ]; then chmod "$m" "$p" 2>/dev/null || true; else HYG_SKIPPED="$HYG_SKIPPED ${p%/}"; fi
+  done
+}
 host_hygiene() {
   [ "$DRY" != 1 ] || { say "  would: set this install's file modes (.env/config.txt 0640, secrets/ tls/ ssh/ 0750, keys 0440) and keep the last 5 backups"; return 0; }
   local d f
   GID_INSTALL=$(install_gid)
-  for f in .env "$CONFIG"; do [ ! -f "$f" ] || { group_own "$f"; chmod 0640 "$f" 2>/dev/null || true; }; done
-  for d in secrets tls ssh secrets/*/; do [ ! -d "$d" ] || chmod 0750 "${d%/}" 2>/dev/null || true; done
-  [ ! -d config ] || chmod o-rwx config 2>/dev/null || true
+  HYG_SKIPPED=
+  # .env is read by docker compose, as whoever runs it, never by a container.
+  [ ! -f .env ] || { group_own .env; chmod 0640 .env 2>/dev/null || true; }
+  [ ! -f "$CONFIG" ] || tighten 0640 "$CONFIG"
+  [ ! -d secrets ] || chmod 0750 secrets 2>/dev/null || true    # mounted by subfolder, never whole
+  for d in tls ssh secrets/*/; do [ ! -d "$d" ] || tighten 0750 "${d%/}"; done
+  [ ! -d config ] || tighten o-rwx config
   # The TLS key: nginx (uid 101) reads it through the group; nobody else.
-  for f in tls/privkey.pem tls/*.key; do
-    [ -f "$f" ] || continue
-    group_own "$f"; chmod g+r,g-wx,o-rwx "$f" 2>/dev/null || true
-  done
+  for f in tls/privkey.pem tls/*.key; do [ ! -f "$f" ] || tighten g+r,g-wx,o-rwx "$f"; done
   for f in tls/fullchain.pem tls/*.crt; do [ ! -f "$f" ] || group_own "$f"; done
-  [ ! -d tls ] || group_own tls
   # nginx's own files and folders, group-readable for uid 101.
   for d in nginx/allow-ui nginx/allow-host nginx/rate-exempt nginx/auth; do mkdir -p "$d" 2>/dev/null || true; done
-  group_own nginx nginx/allow-ui nginx/allow-host nginx/rate-exempt nginx/auth
-  chmod 0750 nginx nginx/allow-ui nginx/allow-host nginx/rate-exempt nginx/auth 2>/dev/null || true
+  tighten 0750 nginx nginx/allow-ui nginx/allow-host nginx/rate-exempt nginx/auth
   for f in nginx/nginx.conf nginx/htpasswd nginx/*/*.conf nginx/*/*.names nginx/*/*.server nginx/*/*.inc; do
-    [ -f "$f" ] || continue
-    group_own "$f"; chmod g+r,o-rwx "$f" 2>/dev/null || true
+    [ ! -f "$f" ] || tighten g+r,o-rwx "$f"
   done
+  if [ -n "$HYG_SKIPPED" ]; then
+    say "! left readable by others, because their group is not $(eff_gid) — the group the containers run with (ELASTICPRO_GID in .env):$HYG_SKIPPED"
+    say "  To close that: chgrp -R $(eff_gid) on them (or set ELASTICPRO_GID in .env to their group), then deploy again."
+  fi
   prune_backups
 }
 
@@ -1490,6 +1573,17 @@ ensure_cluster_key() {   # IMAGE — one that is on this machine, to read the vo
   if ! ( umask 077; : > "$tmp" ) 2>/dev/null; then
     say "! cannot write in $KEY_DIR (Docker makes a missing mount folder as root) — the cluster-secrets key stays in the data volume for now; as root: chown $(id -u):$(id -g) $KEY_DIR, then deploy again"
     return 0
+  fi
+  if [ -z "$vol" ]; then
+    # A new key only when Docker says, without failing, that this project has no data volume: a
+    # project that cannot be told, or a Docker that cannot answer, is not "no volume".
+    local proj listed
+    proj=$(compose_project)
+    if [ -z "$proj" ] || ! listed=$(docker volume ls -q 2>/dev/null) || grep -qxF "${proj}_core-data" <<< "$listed"; then
+      rm -f "$tmp"
+      say "! could not tell whether this install has a data volume (project \"${proj:-?}\") — $KEY_FILE is not made; the core keeps its key where it is"
+      return 0
+    fi
   fi
   if [ -n "$vol" ]; then
     # Never a new key while the volume may hold the one its passwords are sealed with: any

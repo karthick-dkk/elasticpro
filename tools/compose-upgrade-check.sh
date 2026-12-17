@@ -46,7 +46,17 @@
 #      hardened stack is upgraded for real: compose file and nginx.conf replaced (an edited old
 #      nginx.conf refused), the new edge asked first (refused → nothing switched), a 0600 data
 #      snapshot, the cluster-secrets key moved out of the volume (0440), --rollback puts both
-#      files back and names the snapshot, --restore-data says what it would do.
+#      files back and names the snapshot, --restore-data says what it would do. The list's
+#      signature (a stand-in cosign that passes only a bundle made for that list AND that tag):
+#      missing, from another release, cosign absent, or a list not naming the release's deploy
+#      bundle → refused unless --allow-unverified. Single sign-on: no Bearer exemption at the sign-in
+#      check, an API token (exact format) reaches /bridge only, without cookies; rd fixed. The
+#      cluster-secrets key is not made when the project cannot be told. Paths outside the
+#      containers' group are left as they are, and named.
+#  13. tools/install.sh (0.3.113): installs the release's deploy bundle and nothing else, verified
+#      before unpacking (signed list for that tag, checksum, paths inside deploy/, no links);
+#      tampered, unsigned, no cosign → nothing installed; --allow-unverified takes the source
+#      archive, said so.
 #
 # The mirror's releases are made from today's deploy/docker-compose.yml: the target is it as
 # it is, an older release is it without the worker (and with the db it had then) and with its
@@ -118,7 +128,44 @@ release 9.5.0 "worker old" # before the hardened stack (section 11)
 
 # The target's release assets (0.3.113): what --upgrade puts in place comes from here, and must
 # match SHA256SUMS.txt. The raw mirror above only serves to compare with what releases shipped.
-sums() { ( cd "$T/assets/v$1" && sha256sum $(ls | grep -v '^SHA256SUMS') > SHA256SUMS.txt.new && mv SHA256SUMS.txt.new SHA256SUMS.txt ); }
+# Every signed release lists its deploy bundle (elasticpro-deploy-<v>.tar.gz) and signs the list:
+# here a stand-in bundle "signed:v<version>:<sha256 of the list>", which only the stand-in cosign
+# below accepts, and only for that tag.
+mkdir -p "$T/bundle-src/deploy"
+printf 'services: {}\n' > "$T/bundle-src/deploy/docker-compose.yml"
+printf '#!/usr/bin/env bash\necho BUNDLE-TRIAL-SETUP\nexit 3\n' > "$T/bundle-src/deploy/trial-setup.sh"
+chmod +x "$T/bundle-src/deploy/trial-setup.sh"
+# The stand-in cosign, on PATH for every run below (moved away where a test wants none): passes
+# verify-blob only for the release workflow's identity for exactly the tag the bundle was made for,
+# the Actions issuer, and the very list it was made from.
+mkdir -p "$T/cbin"
+cat > "$T/cbin/cosign" <<'EOF'
+#!/usr/bin/env bash
+[ "${1:-}" = verify-blob ] || exit 2; shift
+b= id= iss= blob=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --bundle|--signature) b=$2; shift 2 ;;
+    --certificate) shift 2 ;;
+    --certificate-identity-regexp) id=$2; shift 2 ;;
+    --certificate-oidc-issuer) iss=$2; shift 2 ;;
+    *) blob=$1; shift ;;
+  esac
+done
+[ "$iss" = https://token.actions.githubusercontent.com ] || exit 1
+tag=$(cut -d: -f2 "$b"); sha=$(cut -d: -f3 "$b")
+ve=$(printf '%s' "${tag#v}" | sed 's/\./\\./g')
+[ "$id" = "^https://github\\.com/karthick-dkk/elasticpro/\\.github/workflows/[^@]+@refs/tags/v${ve}\$" ] || exit 1
+[ "$(sha256sum "$blob" | cut -c1-64)" = "$sha" ] || exit 1
+EOF
+chmod +x "$T/cbin/cosign"
+export PATH="$T/cbin:$PATH"
+sign() { printf 'signed:v%s:%s' "$1" "$(sha256sum "$T/assets/v$1/SHA256SUMS.txt" | cut -c1-64)" > "$T/assets/v$1/SHA256SUMS.txt.bundle"; }
+sums() {
+  [ -e "$T/assets/v$1/elasticpro-deploy-$1.tar.gz" ] || tar -czf "$T/assets/v$1/elasticpro-deploy-$1.tar.gz" -C "$T/bundle-src" deploy
+  ( cd "$T/assets/v$1" && sha256sum $(ls | grep -v '^SHA256SUMS') > SHA256SUMS.txt.new && mv SHA256SUMS.txt.new SHA256SUMS.txt )
+  sign "$1"
+}
 mkdir -p "$T/assets/v9.9.0"
 cp "$T/mirror/v9.9.0/deploy/docker-compose.yml" "$T/assets/v9.9.0/docker-compose.yml"
 cp "$T/mirror/v9.9.0/deploy/nginx/nginx.conf" "$T/assets/v9.9.0/nginx.conf"
@@ -213,7 +260,7 @@ case "$1 ${2:-}" in
     case " $* " in
       *" --services "*) awk '/^services:/{f=1;next} /^[^ #]/{f=0} f && /^  [a-z_-]+:/{sub(/:.*/,"");sub(/^  /,"");print}' docker-compose.yml; [ "${SHIM_SCRAPER:-0}" = 0 ] || echo "$SHIM_SCRAPER" ;;
       *" -q "*) ;;
-      *) echo "name: shimproj" ;;
+      *) [ "${SHIM_NOPROJ:-0}" = 1 ] || echo "name: shimproj" ;;   # SHIM_NOPROJ=1: the project cannot be told
     esac ;;
   "compose ps")
     # SHIM_FRESH=1: no container of this project has ever existed (ps -a finds none).
@@ -375,6 +422,43 @@ selfrun env ELASTICPRO_SELF_UPDATED=9.9.0 ./deploy.sh --timeout 5 --upgrade=9.9.
 cp "$T/assets/v9.9.0/deploy.sh" "$S/deploy.sh"
 selfrun env ELASTICPRO_SELF_UPDATED=9.9.0 ./deploy.sh --timeout 5 --upgrade=9.9.0 --dry-run
 case $OUT in *"this script matches the 9.9.0 SHA256SUMS.txt"*) ok "one that matches says so and goes on" ;; *) bad "self check of a good script (rc $RC): $OUT" ;; esac
+case $OUT in *"9.9.0 release files: signed by the release workflow for v9.9.0 (cosign)"*) ok "the list's signature is checked, for that tag" ;; *) bad "no signature check said: $OUT" ;; esac
+# No list at all: the self check says that, not "does not match".
+mv "$T/assets/v9.9.0/SHA256SUMS.txt" "$T/sums.away"
+selfrun env ELASTICPRO_SELF_UPDATED=9.9.0 ./deploy.sh --timeout 5 --upgrade=9.9.0 --dry-run
+[ $RC != 0 ] && case $OUT in *"publishes no SHA256SUMS.txt"*) true ;; *) false ;; esac && ok "self check without a list says the list is missing" || bad "self check, no list (rc $RC): $OUT"
+cp "$T/assets/v9.9.0/deploy.sh" "$S/deploy.sh"; mv "$T/sums.away" "$T/assets/v9.9.0/SHA256SUMS.txt"; sums 9.9.0
+
+# The signature (0.3.113): from 0.3.113 on — and whenever cosign is installed — a list without a
+# signature that verifies for THIS tag is refused, nothing changed, unless --allow-unverified.
+sigrun() {   # what is wrong; then the checks
+  selfrun ./deploy.sh --timeout 5 --upgrade=9.9.0
+  moved=$(printf '%s\n' "$LOG" | grep -cE 'pull|up -d' || true)
+}
+rm -f "$T/assets/v9.9.0/SHA256SUMS.txt.bundle"
+sigrun
+[ $RC != 0 ] && [ "$moved" = 0 ] && case $OUT in *"its signature (SHA256SUMS.txt.bundle) could not be fetched"*"nothing changed"*) true ;; *) false ;; esac \
+  && ok "no signature: refused, nothing pulled or started" || bad "unsigned list (rc $RC, $moved): $OUT"
+selfrun ./deploy.sh --timeout 5 --upgrade=9.9.0 --dry-run --allow-unverified
+[ $RC = 0 ] && case $OUT in *"NOT VERIFIED — its signature"*"(--allow-unverified)"*) true ;; *) false ;; esac \
+  && ok "no signature with --allow-unverified: goes on, NOT VERIFIED said" || bad "unsigned + --allow-unverified (rc $RC): $OUT"
+sign 9.9.0; sed -i 's/^signed:v9\.9\.0:/signed:v9.8.0:/' "$T/assets/v9.9.0/SHA256SUMS.txt.bundle"
+sigrun
+[ $RC != 0 ] && [ "$moved" = 0 ] && case $OUT in *"does not verify against the release workflow's signature for v9.9.0"*) true ;; *) false ;; esac \
+  && ok "a signature made for another release (replayed) does not verify for this tag: refused" || bad "replayed signature (rc $RC, $moved): $OUT"
+sign 9.9.0
+mv "$T/cbin/cosign" "$T/cosign.away"
+sigrun
+[ $RC != 0 ] && [ "$moved" = 0 ] && case $OUT in *"cosign is not installed here"*) true ;; *) false ;; esac \
+  && ok "a signed release and no cosign here: refused, the way on named" || bad "no cosign (rc $RC, $moved): $OUT"
+mv "$T/cosign.away" "$T/cbin/cosign"
+mv "$T/assets/v9.9.0/elasticpro-deploy-9.9.0.tar.gz" "$T/bundle.away"
+( cd "$T/assets/v9.9.0" && sha256sum $(ls | grep -v '^SHA256SUMS') > SHA256SUMS.txt ); sign 9.9.0
+sigrun
+[ $RC != 0 ] && [ "$moved" = 0 ] && case $OUT in *"does not list elasticpro-deploy-9.9.0.tar.gz"*) true ;; *) false ;; esac \
+  && ok "a signed list that does not name this release's bundle: refused" || bad "list without the bundle (rc $RC, $moved): $OUT"
+mv "$T/bundle.away" "$T/assets/v9.9.0/elasticpro-deploy-9.9.0.tar.gz"; sums 9.9.0
+cmp -s "$S/deploy.sh" "$T/assets/v9.9.0/deploy.sh" && ok "and the script stayed as it was through all of them" || bad "a refused run changed deploy.sh"
 
 # --- 9. the first administrator on a fresh install (0.3.82) ------------------------------------
 echo "== deploy.sh on a fresh install: a random first-administrator password"
@@ -413,6 +497,15 @@ if [ "$(id -u)" = 0 ]; then want=600; else want=640; fi
 case $OUT in *"$PW"*) bad "the password was printed on stdout (captured logs would keep it)" ;; *) ok "the password is never printed on stdout" ;; esac
 case $OUT in *"made a random password for the first administrator"*) ok "it says it made one" ;; *) bad "no word that it made one: $OUT" ;; esac
 [ -n "$PW" ] && ! grep -rqF --exclude=initial_admin_password "$PW" "$F" && ok "and the password is in no other file here" || bad "the password is in another file"
+# The cluster-secrets key (0.3.113): new only when the project is known and has no data volume.
+[ "$(wc -c < "$F/secrets/cluster-secret/key" 2>/dev/null | tr -d ' ')" = 64 ] \
+  && ok "a fresh install (project known, no data volume) gets a new cluster-secrets key" || bad "no key on a fresh install: $OUT"
+F2=$T/noproj/deploy; mkdir -p "$T/noproj"; cp -R "$T/inst/deploy" "$F2"; cp Cargo.toml "$T/noproj/"
+rm -rf "$F2/secrets/cluster-secret"; cp deploy/docker-compose.yml "$F2/docker-compose.yml"; cp "$F/.env" "$F2/.env"
+RC=0; OUT=$(cd "$F2" && $NOTTY env PATH="$T/bin:$PATH" SHIM_LOG="$T/shim.log" SHIM_IMAGES="$T/images" SHIM_FRESH=1 SHIM_NOPROJ=1 SHIM_SEEDED=1 \
+  ./deploy.sh --timeout 5 --image karthickdk02/elasticpro-core:9.9.0 2>&1) || RC=$?
+[ ! -e "$F2/secrets/cluster-secret/key" ] && case $OUT in *"could not tell whether this install has a data volume"*) true ;; *) false ;; esac \
+  && ok "a project that cannot be told gets no new key (sealed passwords would be lost)" || bad "key made without a known project (rc $RC): $OUT"
 
 fresh env SHIM_FRESH=1 SHIM_SEEDED=1 ./deploy.sh --timeout 5 --image karthickdk02/elasticpro-core:9.9.0
 [ "$(head -1 "$PWF")" = "$PW" ] && ok "a second deploy keeps the file as it is (never regenerated)" || bad "the password file was replaced"
@@ -562,8 +655,8 @@ svc_facts() {
 }
 for cf in deploy/docker-compose.yml deploy/zabbix/compose.plan.yml deploy/zabbix/compose.scraper.yml; do
   while read -r name facts; do
-    # compose.plan.yml and compose.scraper.yml only add to `core` from the main file.
-    [ "$name" != core ] || [ "$cf" = deploy/docker-compose.yml ] || continue
+    # compose.plan.yml and compose.scraper.yml only add to `core` and `nginx` from the main file.
+    case $name in core|nginx) [ "$cf" = deploy/docker-compose.yml ] || continue ;; esac
     for want in capdrop ro nnp; do
       case " $facts " in *" $want "*) ;; *) bad "$cf: $name lacks ${want/capdrop/cap_drop: [ALL]}" ;; esac
     done
@@ -586,7 +679,9 @@ case $ls_vols in *core-data*) bad "logship mounts core-data (the core's credenti
 printf '%s\n' "$ls_vols" | grep -q -- '- activity-log:/app/activity:ro' && ok "logship mounts the activity-log volume, read-only" || bad "logship does not mount activity-log read-only"
 [ "$(printf '%s\n' "$ls_vols" | grep -cE '^      - [a-z-]+:/' || true)" = 2 ] && ok "and no named volume but activity-log and its own state" || bad "logship mounts other volumes: $ls_vols"
 for s in core worker; do
-  awk -v s="  $s:" '$0==s{f=1;next} f && /^  [a-z]/{f=0} f' deploy/docker-compose.yml | grep -q -- '- activity-log:/app/activity' \
+  # Into a variable first: `awk | grep -q` under pipefail fails when grep stops reading early.
+  blk=$(awk -v s="  $s:" '$0==s{f=1;next} f && /^  [a-z]/{f=0} f' deploy/docker-compose.yml)
+  printf '%s\n' "$blk" | grep -q -- '- activity-log:/app/activity' \
     && ok "$s writes the activity log in its own volume (/app/activity)" || bad "$s does not mount activity-log at /app/activity"
 done
 grep -q 'ELASTICPRO_ACTIVITY_LOG: ${ELASTICPRO_ACTIVITY_LOG:-/app/activity/activity.jsonl}' deploy/docker-compose.yml \
@@ -616,13 +711,21 @@ grep -q 'location ~ /\\.(?!well-known/)' "$N" && ok "nginx: dotfiles refused (bu
 grep -q 'include /etc/nginx/allow-host/\*.server;' "$N" && ok "nginx: reads the SNI default server deploy.sh renders" || bad "nginx: no allow-host/*.server include"
 grep -Eq '^[[:space:]]*listen[[:space:]]+8443 ssl;' "$N" && ok "nginx: listens on 8443 (unprivileged)" || bad "nginx: not on 8443"
 grep -q '"uri":"\$uri"' "$N" && ! grep -q '"\$request"' "$N" && ok "nginx: the access log has the path without the query (no ticket in logs)" || bad "nginx: the access log records the query"
+# An API token is exactly the core's format, case-sensitive; any other Bearer is refused at the edge.
+[ "$(grep -cF '"~^Bearer elasticpro_[0-9a-f]{64}$"' "$N")" = 2 ] && grep -qF '"~*^[[:space:]]*bearer([[:space:]]|$)" 1;' "$N" \
+  && ok "nginx: an API token is \"Bearer elasticpro_\" + 64 hex, case-sensitive; any other bearer, any case, is marked bad" || bad "nginx: the token maps"
+[ "$(grep -c 'if (\$ep_bearer_bad)     { return 401; }' "$N")" = 3 ] && ok "nginx: a bad bearer is refused on /, /events and /bridge" || bad "nginx: bad bearer not refused everywhere"
+grep -q 'error_page 401 = @bridge_unauth;' "$N" && grep -q 'location @bridge_unauth' "$N" && ok "nginx: /bridge answers 401 as JSON" || bad "nginx: /bridge 401"
+o2=$(awk '/^  oauth2-proxy:/{f=1;next} f && /^  [a-z]/{f=0} f' deploy/docker-compose.yml)
+case $o2 in *'OAUTH2_PROXY_SKIP_JWT_BEARER_TOKENS: "false"'*) ok "oauth2-proxy: a bearer token is never a sign-in" ;; *) bad "oauth2-proxy: SKIP_JWT_BEARER_TOKENS not false" ;; esac
+case $o2 in *'WHITELIST_DOMAINS:'*) bad "oauth2-proxy: a whitelist domain lets it redirect off this site" ;; *) ok "oauth2-proxy: redirects after sign-in stay on this site (no whitelist domains)" ;; esac
 
 # --- 12. the hardened stack (0.3.113): deploy.sh ------------------------------------------------
 echo "== deploy.sh 0.3.113: config.txt renders the edge, single sign-on and log shipping"
 C=$T/cfg/deploy
 mkdir -p "$T/cfg"; cp -R "$T/inst/deploy" "$C"; cp Cargo.toml "$T/cfg/"
 cp deploy/docker-compose.yml "$C/docker-compose.yml"
-printf 'ELASTICPRO_IMAGE=karthickdk02/elasticpro-core:9.9.0\n' > "$C/.env"
+printf 'ELASTICPRO_IMAGE=karthickdk02/elasticpro-core:9.9.0\nELASTICPRO_GID=1000\n' > "$C/.env"
 cp deploy/config.txt.example "$C/config.txt"
 cfg() {   # KEY=VALUE… then --apply-config, against the stand-in docker (nginx not running)
   local kv
@@ -652,9 +755,22 @@ cfg OIDC_ISSUER_URL=https://idp.example.com/realms/ep
   && [ ! -e "$C/nginx/auth/oidc-ui.inc" ] && ok "half a single sign-on setup is refused, every missing part named, nothing written" || bad "OIDC incomplete (rc $RC): $OUT"
 mkdir -p "$C/secrets/oidc"; printf '%s' not-a-real-secret > "$C/secrets/oidc/client_secret"
 cfg OIDC_ISSUER_URL=https://idp.example.com/realms/ep OIDC_CLIENT_ID=elasticpro OIDC_REDIRECT_URL=https://ep.example.com/oauth2/callback PROXY_AUTH_HEADER=true TRUSTED_PROXIES=172.16.0.0/12
-[ $RC = 0 ] && grep -q 'auth_request /oauth2/auth;' "$C/nginx/auth/oidc-ui.inc" && grep -q '@oidc_api_401' "$C/nginx/auth/oidc-api.inc" \
-  && grep -q 'return 202' "$C/nginx/auth/oidc-server.inc" && grep -q '^COMPOSE_PROFILES=.*oidc' "$C/.env" && grep -qx 'OIDC_CLIENT_ID=elasticpro' "$C/.env" \
+[ $RC = 0 ] && grep -q 'auth_request /oauth2/auth;' "$C/nginx/auth/oidc-ui.inc" && grep -q 'auth_request /oauth2/auth;' "$C/nginx/auth/oidc-api.inc" \
+  && grep -q '^COMPOSE_PROFILES=.*oidc' "$C/.env" && grep -qx 'OIDC_CLIENT_ID=elasticpro' "$C/.env" \
   && ok "single sign-on: nginx asks oauth2-proxy, the oidc profile is on, its settings in .env" || bad "OIDC on (rc $RC): $OUT"
+# 0.3.113 review: no Bearer exemption at the sign-in check; an API token (exact format) only on
+# /bridge, and there without cookies either way; the sign-in redirect is a fixed path.
+si=$C/nginx/auth/oidc-server.inc
+! grep -qE 'return 202|http_authorization' "$si" && ok "single sign-on: the sign-in check has no Authorization exemption" || bad "oidc-server.inc still exempts by header: $(cat "$si")"
+grep -qx 'error_page 418 = @bridge_token;' "$C/nginx/auth/oidc-api.inc" && grep -qx 'if ($ep_api_token) { return 418; }' "$C/nginx/auth/oidc-api.inc" \
+  && ! grep -q 'ep_api_token\|@bridge_token' "$C/nginx/auth/oidc-ui.inc" \
+  && ok "single sign-on: an API token skips it on /bridge only — never on pages or the event stream" || bad "token bypass placement: api=$(cat "$C/nginx/auth/oidc-api.inc") ui=$(cat "$C/nginx/auth/oidc-ui.inc")"
+tb=$(awk '/^location @bridge_token \{/{f=1} f{print} f&&/^\}/{exit}' "$si")
+case $tb in *'proxy_set_header Cookie "";'*'proxy_hide_header Set-Cookie;'*) ok "single sign-on: a token request carries no browser session in and gets none back" ;; *) bad "@bridge_token keeps cookies: $tb" ;; esac
+case $tb in *'X-Auth-User "";'*) ok "single sign-on: a token request sends the core no user name" ;; *) bad "@bridge_token X-Auth-User: $tb" ;; esac
+grep -qF 'return 302 /oauth2/start?rd=%2F;' "$si" && ! grep -q 'rd=\$uri' "$si" && ok "single sign-on: after sign-in, back to a fixed path (no request value in the redirect)" || bad "sign-in redirect: $(grep 302 "$si")"
+grep -q 'error_page 401 = @oidc_sign_in;' "$C/nginx/auth/oidc-ui.inc" && ! grep -q 'error_page 401' "$C/nginx/auth/oidc-api.inc" \
+  && ok "single sign-on: pages go to sign-in; /bridge answers its own JSON 401" || bad "401 handling"
 k=$C/secrets/oidc/cookie_secret
 [ "$(wc -c < "$k" | tr -d ' ')" = 32 ] && [ "$(stat -c %a "$k" 2>/dev/null || stat -f %Lp "$k")" = 440 ] && ok "a random cookie key, 0440" || bad "cookie key: $(ls -l "$k" 2>&1)"
 case $LOG in *"compose up -d oauth2-proxy"*) ok "oauth2-proxy is started" ;; *) bad "oauth2-proxy not started: $LOG" ;; esac
@@ -673,6 +789,18 @@ cfg 'LOGSHIP_TARGET=syslog+tcp://siem.example.com:514;rm'
 [ $RC != 0 ] && ok "a target with ; is refused" || bad "LOGSHIP_TARGET with ; accepted"
 m=$(stat -c %a "$C/.env" 2>/dev/null || stat -f %Lp "$C/.env"); [ "$m" = 640 ] && ok ".env is 0640 after a run" || bad ".env is $m"
 m=$(stat -c %a "$C/config.txt" 2>/dev/null || stat -f %Lp "$C/config.txt"); [ "$m" = 640 ] && ok "config.txt is 0640" || bad "config.txt is $m"
+[ "$(stat -c %g "$C/config.txt" 2>/dev/null || stat -f %g "$C/config.txt")" = 1000 ] && ok "in the containers' group (ELASTICPRO_GID)" || bad "config.txt group: $(ls -ln "$C/config.txt")"
+# As root, in a folder of root's group, with no ELASTICPRO_GID: the containers' group is the compose
+# default (1000), the files' is 0 — so "others" is not taken away, and the run says which and why.
+if [ "$(id -u)" = 0 ]; then
+  G=$T/grp/deploy; mkdir -p "$T/grp"; cp -R "$T/inst/deploy" "$G"; cp Cargo.toml "$T/grp/"; chgrp -R 0 "$G"
+  cp deploy/docker-compose.yml "$G/docker-compose.yml"; printf 'ELASTICPRO_IMAGE=karthickdk02/elasticpro-core:9.9.0\n' > "$G/.env"
+  cp deploy/config.txt.example "$G/config.txt"; chmod 0644 "$G/config.txt"
+  RC=0; OUT=$(cd "$G" && PATH="$T/bin:$PATH" SHIM_LOG="$T/shim.log" ./deploy.sh --apply-config 2>&1) || RC=$?
+  m=$(stat -c %a "$G/config.txt")
+  [ "$m" = 644 ] && case $OUT in *"left readable by others, because their group is not 1000"*"config.txt"*) true ;; *) false ;; esac \
+    && ok "files outside the containers' group keep their mode, and are named" || bad "group mismatch (mode $m, rc $RC): $OUT"
+fi
 for i in 1 2 3 4 5 6 7; do : > "$C/.env.bak-2026010${i}-000000"; done
 cfg
 [ "$(ls "$C"/.env.bak-* | wc -l | tr -d ' ')" -le 5 ] && ok "old .env backups are pruned to the last 5" || bad "backups not pruned: $(ls "$C"/.env.bak-*)"
@@ -742,5 +870,74 @@ case $OUT in *"--restore-data $snap"*) ok "--rollback names the data snapshot an
 hard --restore-data "$snap" --dry-run
 [ $RC = 0 ] && case $OUT in *"would: stop core worker, empty shimproj_core-data, unpack $snap"*) true ;; *) false ;; esac \
   && ok "--restore-data says what it would do" || bad "--restore-data dry run (rc $RC): $OUT"
+
+# --- 13. tools/install.sh (0.3.113): the release's deploy bundle, verified, and nothing else --------
+# A stand-in curl serves GitHub from $T: the API's release, the release assets (the same ones as
+# above) and the source archive. The bundle's trial-setup.sh says it ran and stops the install.
+echo "== tools/install.sh 0.3.113: the signed deploy bundle, verified before it is unpacked"
+mkdir -p "$T/ibin" "$T/archive/tags/src/elasticpro-9.9.0/deploy"
+cat > "$T/ibin/curl" <<'EOF'
+#!/usr/bin/env bash
+out= url=
+while [ $# -gt 0 ]; do case $1 in -o) out=$2; shift 2 ;; --max-time) shift 2 ;; -*) shift ;; *) url=$1; shift ;; esac; done
+gh=https://github.com/karthick-dkk/elasticpro
+case $url in
+  https://api.github.com/repos/karthick-dkk/elasticpro/releases/tags/*) f=$SHIM_NET/api-${url##*/}.json ;;
+  "$gh"/releases/download/*) f=$SHIM_NET/assets/${url#"$gh"/releases/download/} ;;
+  "$gh"/archive/refs/*) f=$SHIM_NET/archive/${url#"$gh"/archive/refs/} ;;
+  *) exit 22 ;;
+esac
+[ -f "$f" ] || exit 22
+if [ -n "$out" ]; then cp "$f" "$out"; else cat "$f"; fi
+EOF
+chmod +x "$T/ibin/curl"
+printf '{"tag_name": "v9.9.0"}\n' > "$T/api-v9.9.0.json"
+printf 'services: {}\n' > "$T/archive/tags/src/elasticpro-9.9.0/deploy/docker-compose.yml"
+printf '#!/usr/bin/env bash\necho ARCHIVE-TRIAL-SETUP\nexit 3\n' > "$T/archive/tags/src/elasticpro-9.9.0/deploy/trial-setup.sh"
+chmod +x "$T/archive/tags/src/elasticpro-9.9.0/deploy/trial-setup.sh"
+tar -czf "$T/archive/tags/v9.9.0.tar.gz" -C "$T/archive/tags/src" elasticpro-9.9.0
+n=0
+inst() {   # install.sh options…; a new --dir each time
+  n=$((n + 1)); ID=$T/idest$n; RC=0
+  OUT=$(PATH="$T/ibin:$T/bin:$PATH" SHIM_NET="$T" SHIM_LOG="$T/shim.log" bash tools/install.sh --version v9.9.0 --dir "$ID" -y "$@" 2>&1) || RC=$?
+}
+inst
+[ $RC != 0 ] && case $OUT in *"signed by the release workflow for v9.9.0 (cosign)"*"elasticpro-deploy-9.9.0.tar.gz matches"*BUNDLE-TRIAL-SETUP*) true ;; *) false ;; esac \
+  && [ -f "$ID/deploy/docker-compose.yml" ] && ok "install.sh: the signed bundle for that tag is checked, then unpacked, then run" || bad "install from the bundle (rc $RC): $OUT"
+case $OUT in *ARCHIVE-TRIAL-SETUP*) bad "install.sh also took the source archive: $OUT" ;; *) ok "install.sh: nothing but the bundle (no source archive)" ;; esac
+cp "$T/assets/v9.9.0/elasticpro-deploy-9.9.0.tar.gz" "$T/bundle.good"; printf 'x' >> "$T/assets/v9.9.0/elasticpro-deploy-9.9.0.tar.gz"
+inst
+[ $RC != 0 ] && [ ! -e "$ID/deploy" ] && case $OUT in *"does not match the v9.9.0 SHA256SUMS.txt — nothing installed"*) true ;; *) false ;; esac \
+  && ok "install.sh: a tampered bundle — nothing installed" || bad "tampered bundle (rc $RC): $OUT"
+cp "$T/bundle.good" "$T/assets/v9.9.0/elasticpro-deploy-9.9.0.tar.gz"
+sign 9.9.0; sed -i 's/^signed:v9\.9\.0:/signed:v9.8.0:/' "$T/assets/v9.9.0/SHA256SUMS.txt.bundle"
+inst
+[ $RC != 0 ] && [ ! -e "$ID/deploy" ] && case $OUT in *"does not verify against the release workflow's signature for v9.9.0"*) true ;; *) false ;; esac \
+  && ok "install.sh: a signature made for another release — nothing installed" || bad "replayed signature (rc $RC): $OUT"
+sign 9.9.0
+mv "$T/cbin/cosign" "$T/cosign.away"
+inst
+[ $RC != 0 ] && [ ! -e "$ID/deploy" ] && case $OUT in *"cosign is not installed here"*"nothing installed"*) true ;; *) false ;; esac \
+  && ok "install.sh: a signed release and no cosign — nothing installed, the way on named" || bad "no cosign (rc $RC): $OUT"
+mv "$T/cosign.away" "$T/cbin/cosign"
+rm -f "$T/assets/v9.9.0/SHA256SUMS.txt.bundle"
+inst
+[ $RC != 0 ] && [ ! -e "$ID/deploy" ] && case $OUT in *"SHA256SUMS.txt.bundle (its signature) could not be fetched"*) true ;; *) false ;; esac \
+  && ok "install.sh: no signature — nothing installed" || bad "unsigned (rc $RC): $OUT"
+inst --allow-unverified
+[ $RC != 0 ] && case $OUT in *"NOT VERIFIED"*"source archive"*ARCHIVE-TRIAL-SETUP*) true ;; *) false ;; esac \
+  && ok "install.sh --allow-unverified: the source archive, NOT VERIFIED said" || bad "--allow-unverified (rc $RC): $OUT"
+# A bundle with anything outside deploy/: refused before unpacking, signed list or not.
+mkdir -p "$T/evil/deploy"; cp -R "$T/bundle-src/deploy/." "$T/evil/deploy/"; printf 'x\n' > "$T/evil/outside.txt"
+tar -czf "$T/assets/v9.9.0/elasticpro-deploy-9.9.0.tar.gz" -C "$T/evil" deploy outside.txt; sums 9.9.0
+inst
+[ $RC != 0 ] && [ ! -e "$ID/deploy" ] && [ ! -e "$ID/outside.txt" ] && case $OUT in *"holds paths outside deploy/"*) true ;; *) false ;; esac \
+  && ok "install.sh: a bundle with paths outside deploy/ — nothing unpacked" || bad "bundle outside deploy/ (rc $RC): $OUT"
+rm -f "$T/assets/v9.9.0/elasticpro-deploy-9.9.0.tar.gz"; ln -s outside "$T/evil/deploy/link"
+tar -czf "$T/assets/v9.9.0/elasticpro-deploy-9.9.0.tar.gz" -C "$T/evil" deploy; sums 9.9.0
+inst
+[ $RC != 0 ] && [ ! -e "$ID/deploy" ] && case $OUT in *"holds links or special files"*) true ;; *) false ;; esac \
+  && ok "install.sh: a bundle with a link in it — nothing unpacked" || bad "bundle with a link (rc $RC): $OUT"
+cp "$T/bundle.good" "$T/assets/v9.9.0/elasticpro-deploy-9.9.0.tar.gz"; sums 9.9.0
 
 [ $fail = 0 ] && echo "ok" || { echo "FAILED"; exit 1; }

@@ -5,18 +5,18 @@
 # Recommended (0.3.113): download, verify, then run — nothing runs before it is checked.
 #
 #   V=0.3.113; U=https://github.com/karthick-dkk/elasticpro/releases/download/v$V
-#   curl -fsSLO "$U/install.sh" && curl -fsSLO "$U/SHA256SUMS.txt"
-#   sha256sum -c --ignore-missing SHA256SUMS.txt          # install.sh: OK
-#   # with cosign installed, the list itself too:
-#   curl -fsSLO "$U/SHA256SUMS.txt.bundle" && cosign verify-blob --bundle SHA256SUMS.txt.bundle \
-#     --certificate-identity-regexp '^https://github\.com/karthick-dkk/elasticpro/\.github/workflows/' \
+#   curl -fsSLO "$U/install.sh" && curl -fsSLO "$U/SHA256SUMS.txt" && curl -fsSLO "$U/SHA256SUMS.txt.bundle"
+#   cosign verify-blob --bundle SHA256SUMS.txt.bundle \
+#     --certificate-identity-regexp "^https://github\.com/karthick-dkk/elasticpro/\.github/workflows/[^@]+@refs/tags/v${V//./\\.}\$" \
 #     --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS.txt
+#   sha256sum -c --ignore-missing SHA256SUMS.txt          # install.sh: OK
 #   bash install.sh --version v$V --domains elasticpro.example.com
 #
-# The same checks then apply to what this script installs: the release's deploy.sh,
-# docker-compose.yml and nginx.conf must match its SHA256SUMS.txt (and its signature, when
-# cosign is here), or nothing is installed. --allow-unverified installs without the check
-# (a branch with --version main, or a release that publishes no SHA256SUMS.txt).
+# The same checks then apply to what this script installs, which is the release's deploy bundle
+# (elasticpro-deploy-<version>.tar.gz) and nothing else: listed in SHA256SUMS.txt, that list
+# signed by the release workflow for that very tag, all checked before anything is unpacked.
+# From 0.3.113 on this needs cosign on the host. --allow-unverified installs the source archive
+# without the check instead (a branch with --version main, an older release, no cosign).
 #
 # Quick, for a trial (the script itself is not verified this way):
 #
@@ -85,8 +85,9 @@ ElasticPro installer
   --domains LIST    The names (and addresses) people open ElasticPro by, comma-separated:
                     ALLOWED_DOMAINS in a new config.txt. Asked for on a terminal; without
                     one, this host's name and routable addresses.
-  --allow-unverified  Install even when the release's SHA256SUMS.txt cannot vouch for its
-                    deploy.sh, docker-compose.yml and nginx.conf (needed for --version main).
+  --allow-unverified  Install the source archive when the release's signed deploy bundle
+                    cannot be checked (needed for --version main, an older release, or a
+                    host without cosign). Says so loudly.
   --dry-run         Say what would happen; change nothing.
   -y, --yes         Do not ask before using sudo.
   -h, --help        This.
@@ -264,19 +265,92 @@ if [ "$MODE" = hosted ]; then
   fi
   if [ "$DRY" -eq 1 ]; then ok "dry run — would fetch ${REF} and run docker compose up"; exit 0; fi
 
+  # What gets installed (0.3.113): the release's deploy bundle, elasticpro-deploy-<version>.tar.gz,
+  # and nothing else from the network. It must be listed in the release's SHA256SUMS.txt and match
+  # it, and that list must carry the release workflow's signature for THIS tag (cosign, keyless:
+  # the certificate names .github/workflows/…@refs/tags/v<version>), so a list from another release
+  # cannot be replayed. All of it is checked BEFORE anything is unpacked. From 0.3.113 on — and for
+  # any release when cosign is installed — a missing or unfetchable signature stops the install;
+  # so does a missing cosign. --allow-unverified takes the source archive instead (a branch with
+  # --version main, an older release, a host without cosign), and says so.
+  FIRST_SIGNED_VERSION=0.3.113
+  BUNDLE="elasticpro-deploy-${REF#v}.tar.gz"
+  FROM_BUNDLE=0
+  shaof() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
+  # 0 when V is at or after the first signed release (a branch name is not a version: 1).
+  signed_era() {
+    case ${1#v} in [0-9]*.[0-9]*.[0-9]*) ;; *) return 1 ;; esac
+    [ "$(printf '%s\n%s\n' "$FIRST_SIGNED_VERSION" "${1#v}" | sort -V | head -1)" = "$FIRST_SIGNED_VERSION" ]
+  }
+  # The release workflow's certificate for exactly this tag, nothing looser.
+  cosign_identity() { printf '^https://github\\.com/%s/\\.github/workflows/[^@]+@refs/tags/v%s$' "$(printf '%s' "$REPO" | sed 's/\./\\./g')" "$(printf '%s' "${1#v}" | sed 's/\./\\./g')"; }
+  VERIFY_FAIL=""
+  # Fetches and checks the bundle into $VDIR. 0 verified; 1 not verifiable (VERIFY_FAIL says why).
+  # A bundle or a list that is THERE and does not verify stops the install outright.
+  verify_bundle() {
+    local assets="https://github.com/${REPO}/releases/download/${REF}" want must=0 e
+    if command -v cosign >/dev/null 2>&1 || signed_era "$REF"; then must=1; fi
+    curl -fsSL --max-time 60 "$assets/SHA256SUMS.txt" -o "$VDIR/SHA256SUMS.txt" 2>/dev/null && [ -s "$VDIR/SHA256SUMS.txt" ] \
+      || { VERIFY_FAIL="${REF} publishes no SHA256SUMS.txt"; return 1; }
+    if curl -fsSL --max-time 60 "$assets/SHA256SUMS.txt.bundle" -o "$VDIR/sums.bundle" 2>/dev/null && [ -s "$VDIR/sums.bundle" ]; then
+      if command -v cosign >/dev/null 2>&1; then
+        cosign verify-blob --bundle "$VDIR/sums.bundle" \
+          --certificate-identity-regexp "$(cosign_identity "$REF")" \
+          --certificate-oidc-issuer https://token.actions.githubusercontent.com "$VDIR/SHA256SUMS.txt" >/dev/null 2>&1 \
+          || die "the ${REF} SHA256SUMS.txt does not verify against the release workflow's signature for ${REF} — nothing installed"
+        ok "SHA256SUMS.txt: signed by the release workflow for ${REF} (cosign)"
+      else
+        VERIFY_FAIL="${REF} is signed, but cosign is not installed here to check it (https://docs.sigstore.dev/cosign/system_config/installation/)"; return 1
+      fi
+    elif [ "$must" = 1 ]; then
+      VERIFY_FAIL="the ${REF} SHA256SUMS.txt.bundle (its signature) could not be fetched"; return 1
+    else
+      info "SHA256SUMS.txt: checksum only (${REF} predates signed releases)"
+    fi
+    want=$(awk -v n="$BUNDLE" '$2 == n || $2 == "*" n { print $1; exit }' "$VDIR/SHA256SUMS.txt")
+    [ -n "$want" ] || { VERIFY_FAIL="the ${REF} SHA256SUMS.txt does not list $BUNDLE"; return 1; }
+    curl -fsSL --max-time 300 "$assets/$BUNDLE" -o "$VDIR/$BUNDLE" 2>/dev/null && [ -s "$VDIR/$BUNDLE" ] \
+      || { VERIFY_FAIL="$BUNDLE could not be fetched"; return 1; }
+    [ "$(shaof "$VDIR/$BUNDLE")" = "$want" ] || die "$BUNDLE does not match the ${REF} SHA256SUMS.txt — nothing installed"
+    # Only deploy/…, no absolute path, no .., no links: what is unpacked stays where it is put.
+    # Listed into variables first: `… | grep -q` under pipefail is false when grep stops early.
+    e=$(tar -tzf "$VDIR/$BUNDLE" 2>/dev/null) || die "$BUNDLE is not a readable archive — nothing installed"
+    if grep -qvE '^deploy(/|$)' <<< "$e" || grep -qE '(^|/)\.\.(/|$)' <<< "$e"; then
+      die "$BUNDLE holds paths outside deploy/ — nothing installed"
+    fi
+    e=$(tar -tvzf "$VDIR/$BUNDLE" 2>/dev/null) || die "$BUNDLE is not a readable archive — nothing installed"
+    if grep -qE '^[lhbcp]' <<< "$e"; then
+      die "$BUNDLE holds links or special files — nothing installed"
+    fi
+    ok "$BUNDLE matches the ${REF} SHA256SUMS.txt"
+    return 0
+  }
+  unverified() {
+    if [ "$ALLOW_UNVERIFIED" = 1 ]; then warn "NOT VERIFIED: $1 — installing the source archive instead (--allow-unverified)"; return 0; fi
+    die "$1 — nothing installed. Use a signed release (--version vX.Y.Z) with cosign installed, or --allow-unverified"
+  }
+
   if [ -f "$DEST/deploy/docker-compose.yml" ]; then
+    # A checkout that was already here is the operator's, and is not checked.
     info "using the checkout already at ${DEST}"
   else
     mkdir -p "$DEST"
-    step "Downloading ${REF}"
-    # A tag and a branch live at different paths, and only one of them exists.
-    for kind in tags heads; do
-      if curl -fsSL "https://github.com/${REPO}/archive/refs/${kind}/${REF}.tar.gz" \
-           | tar -xz -C "$DEST" --strip-components=1 2>/dev/null; then
-        GOT=1; break
-      fi
-    done
-    [ "${GOT:-0}" = 1 ] || die "could not download ${REF} as either a tag or a branch"
+    VDIR=$(mktemp -d); trap 'rm -rf "$VDIR"' EXIT
+    step "Downloading and verifying ${REF}"
+    if verify_bundle; then
+      tar -xzf "$VDIR/$BUNDLE" -C "$DEST" --no-same-owner || die "could not unpack $BUNDLE into $DEST"
+      FROM_BUNDLE=1
+    else
+      unverified "$VERIFY_FAIL"
+      # The source archive: a tag and a branch live at different paths, and only one of them exists.
+      for kind in tags heads; do
+        if curl -fsSL "https://github.com/${REPO}/archive/refs/${kind}/${REF}.tar.gz" \
+             | tar -xz -C "$DEST" --strip-components=1 --no-same-owner 2>/dev/null; then
+          GOT=1; break
+        fi
+      done
+      [ "${GOT:-0}" = 1 ] || die "could not download ${REF} as either a tag or a branch"
+    fi
   fi
 
   # Checked rather than assumed: deploy/ was added after the last stable tag, so an older
@@ -284,44 +358,6 @@ if [ "$MODE" = hosted ]; then
   # bare "cd: no such file or directory" forty lines further down.
   [ -f "$DEST/deploy/docker-compose.yml" ] || die \
     "${REF} has no deploy/ directory — the hosted stack is newer than that ref. Try --version main."
-
-  # The files that run as root-equivalent (deploy.sh, the compose file, the edge's config) must
-  # be the ones the release published (0.3.113): each matches its line in the release's
-  # SHA256SUMS.txt, whose signature is checked when cosign is installed. A mismatch removes the
-  # download and stops. A checkout that was already here is the operator's and is not checked.
-  if [ "${GOT:-0}" = 1 ]; then
-    ASSETS="https://github.com/${REPO}/releases/download/${REF}"
-    VDIR=$(mktemp -d); trap 'rm -rf "$VDIR"' EXIT
-    shaof() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
-    unverified() {
-      if [ "$ALLOW_UNVERIFIED" = 1 ]; then warn "NOT VERIFIED: $1 (--allow-unverified)"; return 0; fi
-      die "$1 — nothing installed. Use a published release (--version vX.Y.Z), or --allow-unverified"
-    }
-    if curl -fsSL "$ASSETS/SHA256SUMS.txt" -o "$VDIR/SHA256SUMS.txt" 2>/dev/null && [ -s "$VDIR/SHA256SUMS.txt" ]; then
-      if curl -fsSL "$ASSETS/SHA256SUMS.txt.bundle" -o "$VDIR/sums.bundle" 2>/dev/null && command -v cosign >/dev/null 2>&1; then
-        cosign verify-blob --bundle "$VDIR/sums.bundle" \
-          --certificate-identity-regexp "^https://github\\.com/${REPO}/\\.github/workflows/" \
-          --certificate-oidc-issuer https://token.actions.githubusercontent.com "$VDIR/SHA256SUMS.txt" >/dev/null 2>&1 \
-          || { rm -rf "${DEST:?}/deploy"; die "the ${REF} SHA256SUMS.txt does not verify against its signature — the download was removed, nothing installed"; }
-        ok "SHA256SUMS.txt: signature verified (cosign)"
-      else
-        info "SHA256SUMS.txt: checksum only (no signature checked — cosign is not installed, or the release has none)"
-      fi
-      for pair in deploy.sh:deploy/deploy.sh docker-compose.yml:deploy/docker-compose.yml nginx.conf:deploy/nginx/nginx.conf; do
-        name=${pair%%:*}; file=$DEST/${pair#*:}
-        want=$(awk -v n="$name" '$2 == n || $2 == "*" n { print $1; exit }' "$VDIR/SHA256SUMS.txt")
-        if [ -z "$want" ]; then unverified "the ${REF} SHA256SUMS.txt does not list $name"; continue; fi
-        if [ "$(shaof "$file")" != "$want" ]; then
-          rm -rf "${DEST:?}/deploy"
-          die "${pair#*:} does not match the ${REF} SHA256SUMS.txt — the download was removed, nothing installed"
-        fi
-      done
-      ok "deploy.sh, docker-compose.yml and nginx.conf match the ${REF} SHA256SUMS.txt"
-    else
-      unverified "${REF} publishes no SHA256SUMS.txt, so its files cannot be checked"
-    fi
-  fi
-
   cd "$DEST/deploy"
   step "Generating a self-signed certificate and a starter config"
   # Remembered before trial-setup.sh makes it: an install that already has a config.txt
@@ -360,9 +396,12 @@ if [ "$MODE" = hosted ]; then
 
   # The key that seals the cluster passwords Zabbix hands over, outside the data volume
   # (0.3.113): made here on a fresh install, 0440, this user's group (the core's).
-  CORE_VOL="$(docker compose config 2>/dev/null | sed -n 's/^name: *//p' | head -1)_core-data"
+  # Only when the project is known and Docker says, without failing, that it has no data volume:
+  # a new key beside a volume whose passwords were sealed with another would make them unreadable.
+  CORE_PROJ=$(docker compose config 2>/dev/null | sed -n 's/^name: *//p' | head -1)
   if [ -d secrets ] || mkdir -p secrets; then chmod 0750 secrets tls 2>/dev/null || true; fi
-  if [ ! -s secrets/cluster-secret/key ] && ! docker volume inspect "$CORE_VOL" >/dev/null 2>&1; then
+  if [ ! -s secrets/cluster-secret/key ] && [ -n "$CORE_PROJ" ] \
+     && CORE_VOLS=$(docker volume ls -q 2>/dev/null) && ! grep -qxF "${CORE_PROJ}_core-data" <<< "$CORE_VOLS"; then
     mkdir -p secrets/cluster-secret && chmod 0750 secrets/cluster-secret
     (umask 077; openssl rand -hex 32 | tr -d '\n' > secrets/cluster-secret/key) || die "could not make secrets/cluster-secret/key (openssl)"
     chgrp "$(id -g)" secrets/cluster-secret secrets/cluster-secret/key 2>/dev/null || true
@@ -414,6 +453,9 @@ if [ "$MODE" = hosted ]; then
     if docker manifest inspect "$candidate" >/dev/null 2>&1; then
       PUBLISHED="$candidate"
       ok "Found it — pulling instead of compiling"
+    elif [ "$FROM_BUNDLE" = 1 ]; then
+      # The verified bundle is the deploy folder, not the source: nothing to compile from.
+      die "no published image ${candidate} for this machine, and the release bundle carries no source to build from. Nothing was started: build the image elsewhere and set ELASTICPRO_IMAGE in $DEST/deploy/.env, or install the source archive with --allow-unverified"
     else
       info "none published for ${REF#v} — building from source instead"
     fi

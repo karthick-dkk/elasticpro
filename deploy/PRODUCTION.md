@@ -64,6 +64,13 @@ deploy/deploy.sh --image <registry>/elasticpro-core:0.1.0   # or run an image bu
 published version through `.env`, pulls them all before changing anything, and on an unhealthy
 core puts the previous `.env` back. An older version needs `--force`.
 
+From 0.3.113 on, the release's own files (`deploy.sh`, `docker-compose.yml`, `nginx.conf`) are taken
+only from its release assets, each checked against `SHA256SUMS.txt`, and that list against the
+release workflow's cosign signature for that very tag. **cosign must be installed on the host**
+(https://docs.sigstore.dev/cosign/system_config/installation/); without it, or without a signature
+that verifies, the upgrade stops with nothing changed. `--allow-unverified` goes on regardless and
+says NOT VERIFIED — use it only when you have checked the files another way.
+
 It backs up `.env`, builds `elasticpro-core:<version>-<commit>`, points `ELASTICPRO_IMAGE` at it,
 restarts only the core and waits for its health check. If the core is not healthy in time it
 switches back to the image that ran before, by itself, and exits with an error. `--dry-run` shows
@@ -413,7 +420,11 @@ not depend on ElasticPro being up; Zabbix keeps alerting while it is down.
 
 Off by default. With it, nginx asks oauth2-proxy (the `oidc` compose profile) who each person is
 before any page or API call reaches the core; your identity provider does the sign-in, with its own
-multi-factor rules. API tokens (`Authorization: Bearer`) are still checked by the core alone.
+multi-factor rules. The one exception is an ElasticPro API token (`Authorization: Bearer
+elasticpro_…`, exactly that format) on `/bridge`: nginx sends it to the core without the browser's
+cookies and passes no cookie back, so the core checks the token and nothing else, and no session
+can be made that way. Any other Bearer header is refused at the edge. Pages and the event stream
+always need the identity provider.
 
 1. Register an application at the identity provider: redirect URI
    `https://<your ElasticPro name>/oauth2/callback`, scopes `openid email profile`, a groups claim if

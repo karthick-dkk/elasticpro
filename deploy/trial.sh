@@ -14,7 +14,7 @@
 #      says worker_unavailable; the checkpoint survives and the collection finishes when the
 #      worker is back; the job names any cluster that failed
 # and, since 0.3.113 (deploy/PRODUCTION.md, Host baseline):
-#   9. HSTS, Permissions-Policy, nosniff, no version in Server, TLS 1.1 and dotfiles refused;
+#   9. HSTS, Permissions-Policy, nosniff, no version in Server, TLS 1.1, dotfiles and non-token Bearers refused;
 #      core, worker, nginx (and Redis) non-root, all capabilities dropped, read-only, no new
 #      privileges, a pids limit; nginx healthy; no Redis password on a command line; the log
 #      forwarder mounts only the activity log; with ALLOWED_DOMAINS=localhost an unknown TLS
@@ -311,6 +311,12 @@ case $srv in *[0-9]*) bad "the Server header names a version: $srv" ;; *) ok "th
 if curl -sk --tls-max 1.1 -o /dev/null "https://127.0.0.1:$LISTEN/" 2>/dev/null; then bad "TLS 1.1 accepted"; else ok "TLS 1.1 refused"; fi
 code=$(curl -sk -o /dev/null -w '%{http_code}' "https://127.0.0.1:$LISTEN/.git/config")
 [ "$code" = 404 ] && ok "dotfiles refused (/.git/config -> 404)" || bad "/.git/config -> $code"
+# A Bearer that is not an ElasticPro API token (lower case, or not the core's format) stops at the
+# edge: it never falls through to a session or a password (0.3.113).
+for h in 'bearer elasticpro_0000' 'Bearer junk' 'BEARER x'; do
+  code=$(curl -sk -o /dev/null -w '%{http_code}' -X POST "https://127.0.0.1:$LISTEN/bridge" -H "Authorization: $h" -H 'content-type: application/json' -d '{"type":"PING"}')
+  [ "$code" = 401 ] && ok "Authorization: ${h%% *} … that is not an API token -> 401 at the edge" || bad "Authorization: $h -> $code"
+done
 for svc in core worker nginx redis; do
   id=$(docker compose ps -q "$svc" 2>/dev/null); [ -n "$id" ] || continue
   facts=$(docker inspect "$id" --format '{{.Config.User}}|{{.HostConfig.CapDrop}}|{{.HostConfig.ReadonlyRootfs}}|{{.HostConfig.SecurityOpt}}|{{.HostConfig.PidsLimit}}')
@@ -340,7 +346,11 @@ if [ -f config.txt ] && [ -x deploy.sh ]; then
   cp -p config.txt config.txt.trial-saved
   sed -i.tmp 's|^ALLOWED_DOMAINS=.*|ALLOWED_DOMAINS=localhost|' config.txt && rm -f config.txt.tmp
   if ./deploy.sh --apply-config >/tmp/trial-apply.$$ 2>&1; then
-    code=$(curl -sk -o /dev/null -w '%{http_code}' --resolve "localhost:$LISTEN:127.0.0.1" "https://localhost:$LISTEN/")
+    # --apply-config may recreate nginx (and the core with it): wait for the edge to answer again.
+    for i in $(seq 1 30); do
+      code=$(curl -sk -o /dev/null -w '%{http_code}' --resolve "localhost:$LISTEN:127.0.0.1" "https://localhost:$LISTEN/" 2>/dev/null || true)
+      [ "$code" = 200 ] && break; sleep 2
+    done
     [ "$code" = 200 ] && ok "a listed name (localhost) is served" || bad "https://localhost -> $code"
     if curl -sk -o /dev/null --resolve "evil.example:$LISTEN:127.0.0.1" "https://evil.example:$LISTEN/" 2>/dev/null; then bad "an unknown TLS name was answered"
     else ok "an unknown TLS name is refused in the handshake"; fi
