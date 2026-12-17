@@ -157,12 +157,16 @@ async fn a_refused_value_is_a_failure_that_backs_off() {
     let c = core(&dir, Some(format!("{}/api_jsonrpc.php", z.url())), Some(TOKEN));
     let every = Duration::from_millis(80);
     c.start_zabbix_push_with(Some("ElasticPro".into()), None, every);
-    let first = calls(&z, 1).await.len();
-    assert_eq!(first, 1);
+    // Since 0.3.113 a round pushes two values: the figures, then the security figures
+    // (zbx_push::SECURITY_KEY). The back-off is about rounds, so the figures' calls are counted.
+    let rounds = |z: &TestServer| z.hits().iter().filter(|h| h.body.contains(elasticpro_core::zbx_push::MASTER_KEY)).count();
+    calls(&z, 2).await;
+    assert_eq!(rounds(&z), 1);
+    assert!(z.hits().iter().any(|h| h.body.contains(elasticpro_core::zbx_push::SECURITY_KEY)), "the security figures go in the same round");
     // After one failure the next try waits twice the interval: nothing in the first
     // interval after the failure.
     tokio::time::sleep(every).await;
-    assert_eq!(z.hits().len(), 1, "a failure backs off rather than retrying at the interval");
+    assert_eq!(rounds(&z), 1, "a failure backs off rather than retrying at the interval");
     let s = admin(&c).await;
     let st = push_status(&c, &s).await;
     assert!(st["failures"].as_u64().unwrap() >= 1, "{st}");
