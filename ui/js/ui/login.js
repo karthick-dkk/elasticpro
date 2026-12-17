@@ -25,7 +25,7 @@ import { h, mount } from '../lib/dom.js';
 import { bridge, setSession, setSignedIn } from '../core/transport.js';
 import { errorText } from '../core/error-codes.js';
 
-const MIN_PASSWORD = 10;   // must match auth::MIN_PASSWORD
+const MIN_PASSWORD = 14;   // auth::MIN_PASSWORD, the default; a longer configured minimum is the core's to refuse
 
 /**
  * What the core says about accounts on this build.

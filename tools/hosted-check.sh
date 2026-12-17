@@ -25,6 +25,23 @@ bad()  { echo "  ✗ $1"; fail=1; }
 # inside "$( )" brace-expands, and a check given its answer in pieces compared two of them.
 check(){ [ $# -eq 3 ] || { bad "$1 (check got $# args)"; return; }; if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (got '$2', want '$3')"; fi; }
 
+# The first administrator's password, as deploy.sh makes one on a fresh install: since 0.3.113 a
+# hosted core with no accounts and no such file refuses to start (proved first, below).
+PWF=$(mktemp); ADMIN_PW="hosted-check-admin-$RANDOM-$RANDOM"; printf '%s\n' "$ADMIN_PW" >"$PWF"
+
+echo "== hosted mode, no first-administrator password =="
+PR=$(free_port); OUTR=$(mktemp); DR=$(mktemp -d)
+set +e
+env -u ELASTICPRO_INITIAL_ADMIN_PASSWORD_FILE -u ELASTICPRO_INSECURE_DEFAULT_ADMIN ELASTICPRO_BIND=0.0.0.0 ELASTICPRO_DATA_DIR="$DR" \
+  "$BIN" ui "$PR" >"$OUTR" 2>&1
+RC=$?
+set -e
+check "a fresh install with no password file will not start" "$RC" "78"
+check "and says which file and script make one"     "$(grep -q 'refusing to start: .*ELASTICPRO_INITIAL_ADMIN_PASSWORD_FILE.*initial-admin.sh' "$OUTR" && echo yes || echo no)" "yes"
+check "and made no account"                         "$([ -e "$DR/users.json" ] && echo made || echo none)" "none"
+rm -rf "$OUTR" "$DR"
+export ELASTICPRO_INITIAL_ADMIN_PASSWORD_FILE="$PWF"
+
 echo "== hosted mode =="
 P=$(free_port); OUT=$(mktemp)
 # X-Auth-User counts only with PROXY_AUTH on and the proxy named; this instance plays the
@@ -197,7 +214,8 @@ RL=""; for _ in $(seq 1 12); do RL=$(code_of $PZ -d "$PB"); [ "$RL" = "429" ] &&
 check "pairing is rate limited"                "$RL" "429"
 # Nobody may frame an unpaired app; the core says so on every response.
 CSP=$(curl -s -D - -o /dev/null "http://127.0.0.1:$P/" | tr -d '\r' | awk -F': ' 'tolower($1)=="content-security-policy"{print $2}')
-check "frame-ancestors 'none' while unpaired"  "$CSP" "frame-ancestors 'none'"
+check "frame-ancestors 'none' while unpaired"  "${CSP##*; }" "frame-ancestors 'none'"
+check "the rest of the policy: self only"       "$(echo "$CSP" | grep -c "^default-src 'self'; script-src 'self'; style-src 'self';.*object-src 'none'; base-uri 'none'" || true)" "1"
 for _ in $(seq 1 25); do
   N=$(grep '"target":"audit"' "$OUT" | grep -c 'zabbix pairing refused' || true); [ "$N" -ge 3 ] && break; sleep 0.2
 done
@@ -217,7 +235,7 @@ check "pairing from outside the list is 403"   "$(code_of http://127.0.0.1:$P4/z
 check "sign-in from outside the list is 403"   "$(code_of http://127.0.0.1:$P4/sso/zabbix -d '{}')" "403"
 check "X-Real-IP inside it gets past the list" "$(code_of http://127.0.0.1:$P4/zabbix/pair -H 'x-real-ip: 10.99.4.5' -d '{}')" "401"
 CSP=$(curl -s -D - -o /dev/null "http://127.0.0.1:$P4/" | tr -d '\r' | awk -F': ' 'tolower($1)=="content-security-policy"{print $2}')
-check "the server's frame-ancestors wins"      "$CSP" "frame-ancestors https://zbx.example.com"
+check "the server's frame-ancestors wins"      "${CSP##*; }" "frame-ancestors https://zbx.example.com"
 kill $PID4; wait $PID4 2>/dev/null || true
 rm -f "$OUT4"    # the next section's trap replaces this one's: deleted here, not left behind
 
@@ -304,9 +322,10 @@ rm -f "$SH" "$SR"
 kill $PID3; wait $PID3 2>/dev/null || true
 
 echo "== hosted mode, sessions: an HttpOnly cookie, kept across a restart =="
-# Signed in once, a person stays signed in: no idle timeout, and a restart of the core keeps
-# the session. The browser carries it only as an HttpOnly cookie — never a token a script
-# can read or a page could store.
+# Signed in once, a person stays signed in until the session's limits (8 h unused, 24 h in all
+# by default), and a restart of the core keeps the session. The browser carries it only as an
+# HttpOnly cookie that lives as long as the session may — never a token a script can read or a
+# page could store.
 P5=$(free_port); OUT5=$(mktemp); D5=$(mktemp -d); JAR=$(mktemp)
 start5() { ELASTICPRO_BIND=0.0.0.0 ELASTICPRO_DATA_DIR="$D5" "$BIN" ui "$P5" >>"$OUT5" 2>&1 & PID5=$!; disown
            until curl -s -o /dev/null "http://127.0.0.1:$P5/"; do sleep 0.2; done; }
@@ -314,11 +333,11 @@ start5
 trap 'kill $PID $PID5 2>/dev/null || true; rm -rf "$OUT" "$OUT5" "$D5" "$JAR"' EXIT
 B5="http://127.0.0.1:$P5/bridge"
 HDR=$(curl -s -D - -o /tmp/ep-login.$$ -X POST "$B5" -H 'content-type: application/json' -c "$JAR" \
-        -d '{"type":"LOGIN","name":"Admin","password":"elastic"}' | tr -d '\r' | grep -i '^set-cookie:' || true)
+        -d "{\"type\":\"LOGIN\",\"name\":\"Admin\",\"password\":\"$ADMIN_PW\"}" | tr -d '\r' | grep -i '^set-cookie:' || true)
 check "login answers ok"                     "$(field ok </tmp/ep-login.$$)" "True"
 check "the reply carries no token"           "$(python3 -c 'import json,sys;print("session" in json.load(open(sys.argv[1])))' /tmp/ep-login.$$)" "False"
 rm -f /tmp/ep-login.$$
-case "$HDR" in *ep_session=*HttpOnly*Secure*SameSite=Strict*) ok "the session is an HttpOnly, Secure, SameSite=Strict cookie";;
+case "$HDR" in *ep_session=*HttpOnly*Secure*SameSite=Strict*Max-Age=86400*) ok "the session is an HttpOnly, Secure, SameSite=Strict cookie for 24 h";;
   *) bad "session cookie attributes (got '$HDR')";; esac
 TOK=$(awk '$6=="ep_session"{print $7}' "$JAR")
 cookie() { post "$B5" -H "cookie: ep_session=$TOK" "$@"; }

@@ -8185,17 +8185,17 @@ if (viaFleet) {
     ok(!!setOrder && JSON.stringify(setOrder.settings.fleetOrder) === '["disk","name"]', `play: the order save sent ${JSON.stringify(setOrder)}`);
     await closeAll(); await settleFor(300);
 
-    // New display link: permanent by default, the URL shown once.
+    // New display link: 90 days by default (permanent only when chosen), the URL shown once.
     sent.length = 0;
     ok(await pressIn(view(), /^New display link/), 'play: no New display link button');
     ok(!!modalEl(), 'play: the new link dialog did not open');
-    ok(doc.getElementById('pl-expires').value === 'permanent', `play: expiry defaults to ${doc.getElementById('pl-expires').value}`);
+    ok(doc.getElementById('pl-expires').value === '90', `play: expiry defaults to ${doc.getElementById('pl-expires').value}`);
     await pressIn(modalEl(), /^Create link$/);
     ok(!sent.some((m) => m.type === 'PLAY_LINK_CREATE'), 'play: a link was made without a name');
     type('pl-name', 'Floor 2');
     await pressIn(modalEl(), /^Create link$/);
     const created = sent.find((m) => m.type === 'PLAY_LINK_CREATE');
-    ok(!!created && created.name === 'Floor 2' && created.clusters === 'all' && created.expires === 'permanent' && created.allowFrom === undefined,
+    ok(!!created && created.name === 'Floor 2' && created.clusters === 'all' && created.expires === 90 && created.allowFrom === undefined,
       `play: create sent ${JSON.stringify(created)}`);
     ok(/^https:\/\/noc\.example\/#\/play\?display=SECRET\d+$/.test((doc.getElementById('pl-url') || {}).value || ''), 'play: the link URL is not shown');
     ok(/will not be shown again/.test(modalEl().textContent), 'play: no one-time note');

@@ -6,10 +6,9 @@
   <title>ElasticPro</title>
   <link rel="icon" href="icons/icon32.png">
   <link rel="stylesheet" href="css/app.css?v=2">
-  <!-- Inside Zabbix the theme is Zabbix's. Stamped here, before the first paint, from what
-       js/core/embed.js stored for this tab — otherwise each Zabbix page load flashed this
-       app's own saved theme first. Only a stored value is read; the mapping lives there. -->
-  <script>try { var t = new URLSearchParams(location.search).get('embed') === '1' && sessionStorage.getItem('elasticpro.embedTheme'); if (t) document.documentElement.setAttribute('data-theme', t); } catch (e) {}</script>
+  <!-- Inside Zabbix the theme is Zabbix's, stamped before the first paint (js/theme-boot.js:
+       a file, not an inline script, so the Content-Security-Policy needs no exception). -->
+  <script src="js/theme-boot.js"></script>
 </head>
 <body>
   <div id="root"></div>

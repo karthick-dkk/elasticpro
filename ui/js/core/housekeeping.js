@@ -50,6 +50,15 @@ export function everyText(minutes) {
  * Everything the card draws, from a status and the clock.
  * `status` null means "not read yet"; `{error}` means the core refused or lacks housekeeping.
  */
+/** The session rule the core applies (auth::SessionLimits: sessionIdleHours, sessionMaxHours). */
+export function sessionRule(status) {
+  const idle = status.sessionIdleHours;
+  const max = status.sessionMaxHours;
+  const total = max ? `; every session ${max} h after sign-in` : '';
+  if (idle == null) return `Zabbix-frame sessions unused for a day; sessions never end for being unused${total}`;
+  return `sessions unused for ${idle} h (Zabbix-frame ones also after a day)${total}`;
+}
+
 export function housekeepingView(status, now = Date.now()) {
   if (!status) return { state: 'loading', title: 'Loading…' };
   if (status.error || status.ok === false) {
@@ -68,7 +77,7 @@ export function housekeepingView(status, now = Date.now()) {
     rules: [
       `on-demand cache files untouched for ${status.cacheDays || 2} days`,
       `background cache files untouched for ${status.backgroundCacheDays || 7} days`,
-      status.sessionIdleDays > 0 ? `Zabbix-frame sessions unused for a day; ordinary sessions unused for ${status.sessionIdleDays} days (this signs people out)` : 'Zabbix-frame sessions unused for a day (other sessions never expire)',
+      sessionRule(status),
       status.activityKeepDays > 0 ? `rotated activity logs older than ${status.activityKeepDays} days` : null,
     ].filter(Boolean),
     nextRun: null,
