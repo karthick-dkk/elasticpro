@@ -118,8 +118,10 @@ the same person, so it is not offered. The file's own protection is its mode (06
 `/app/activity`, a directory of its own) and the volume it sits on.
 
 **Checking it.** An administrator sends `ACTIVITY_VERIFY` (no arguments). The answer
-`{ok, verify: {ok, lines, chained, anchors, lost, torn, firstBroken?: {line, reason}, lastHash,
-checkedAt}, log}` names the first line that breaks the chain. The core also checks once an hour
+`{ok, verify: {ok, file, lines, legacyLines, chained, anchors, statedLost, torn, firstBroken?:
+{line, reason}, startsFrom, continuesPrevious, lastHash, checkedAt}, log}` names the first line
+that breaks the chain (`continuesPrevious`: whether the file's first chained line follows the
+last line of `.1`; null when there is no `.1` to compare with). The core also checks once an hour
 when it pushes its security figures to Zabbix (item `elasticpro.security[audit_chain_ok]`). From
 the host, with an API token of an administrator:
 
@@ -150,7 +152,9 @@ else:
 ```
 
 Lines written before 0.3.113 carry no hash and are reported as not chained; the chain starts at
-the first `start` anchor.
+the first `start` anchor. The script checks edits and the links between lines only: it does not
+refuse a cut head, a replaced file or a missing link to `.1` the way `ACTIVITY_VERIFY` does —
+for those, compare the first line's `prev_hash` with the last `hash` of the file before it.
 
 Writing is done by a background thread fed through a queue of 10,000 lines, so a slow disk
 never slows a request. If the queue ever fills, further lines are dropped from the file

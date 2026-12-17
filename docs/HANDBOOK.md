@@ -1816,7 +1816,10 @@ it (a second or two) and is then sealed under the new key, so nothing is sealed 
 rotation is about to drop. Before the old key leaves the file, every file in the data directory
 and the backup directory is read again; if any still names the old key's id, the old key stays
 (`key_rotation_failed`, naming the files) and the next rotation finishes. Copies in
-`BACKUP_EXPORT_DIR` are left out of that check: they are meant to keep the old key.
+`BACKUP_EXPORT_DIR` are left out of that check: they are meant to keep the old key. A copy made
+by hand inside the data or backup directory (a `.bak`, an old `.epbak`) holds the old key in use
+until it is moved out — to `BACKUP_EXPORT_DIR`, or off the host together with the old key — so
+move it, then rotate again.
 
 ### Compliance mode (0.3.113)
 
