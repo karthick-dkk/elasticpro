@@ -76,9 +76,11 @@ async fn an_override_file_is_honoured_and_an_unusable_one_stops_the_start() {
     let c = Core::new_with_first_seed(Some(dir.0.clone()), Edition::Hosted, 1, FirstSeed::DefaultForTests);
     let r = c.handle(json!({ "type": "LOGIN", "name": "Admin", "password": DEFAULT_PASSWORD })).await;
     assert_eq!(r["caller"]["mustChange"], json!(false), "{r}");
+    let before = r["session"].as_str().unwrap().to_string();
     drop(c);
     let c = Core::new_with_first_seed(Some(dir.0.clone()), Edition::Hosted, 1, FirstSeed::Refuse);
     assert!(c.startup_refusal().is_none(), "an install with accounts starts as before");
+    assert!(c.caller_for_session(&before).is_none(), "a session the public default opened before the fence is ended");
     let r = c.handle(json!({ "type": "LOGIN", "name": "Admin", "password": DEFAULT_PASSWORD })).await;
     assert_eq!((r["ok"].clone(), r["caller"]["mustChange"].clone()), (json!(true), json!(true)), "{r}");
 }

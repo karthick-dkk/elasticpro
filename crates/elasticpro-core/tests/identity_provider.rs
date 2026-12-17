@@ -6,6 +6,7 @@
 mod support;
 
 use elasticpro_core::auth::{Edition, Role, DEFAULT_PASSWORD};
+use elasticpro_core::fleet::events::{EventsOwner, Reauth};
 use elasticpro_core::Core;
 use serde_json::json;
 use support::TempDir;
@@ -29,6 +30,12 @@ async fn idp_people_get_accounts_with_mapped_roles_and_only_break_glass_admins_u
     assert_eq!(bob.role, Role::Guest);
     // Re-read every request: a group taken away takes the role with it.
     assert_eq!(c.caller_for_proxy_request("alice@corp", Some("ep-view")).unwrap().role, Role::User);
+    // No groups (header absent or empty) is no groups: the default role, never the last one.
+    assert_eq!(c.caller_for_proxy_request("alice@corp", Some("ep-ops")).unwrap().role, Role::Operator);
+    assert_eq!(c.caller_for_proxy_request("alice@corp", None).unwrap().role, Role::Guest);
+    assert_eq!(c.caller_for_proxy_request("alice@corp", Some("ep-ops")).unwrap().role, Role::Operator);
+    assert_eq!(c.caller_for_proxy_request("alice@corp", Some("")).unwrap().role, Role::Guest);
+    assert_eq!(c.caller_for_proxy_user("alice@corp").unwrap().role, Role::Guest, "the name-only re-check sees the same");
     // A local account's name is never an IdP person's, whatever their groups.
     assert!(c.caller_for_proxy_request("Admin", Some("ep-admins")).is_none());
     assert!(c.caller_for_proxy_request("admin", Some("ep-admins")).is_none(), "nor in another case");
@@ -54,7 +61,30 @@ async fn idp_people_get_accounts_with_mapped_roles_and_only_break_glass_admins_u
     let r = c.handle_as(json!({ "type": "USER_SET_BREAK_GLASS", "name": "Admin", "breakGlass": false }), Some(alice)).await;
     assert_eq!(r["ok"], json!(false), "{r}");
 
-    for k in ["ELASTICPRO_PROXY_AUTH_GROUPS_HEADER", "ELASTICPRO_PROXY_AUTH_ROLE_MAP", "ELASTICPRO_PROXY_AUTH_DEFAULT_ROLE", "ELASTICPRO_LOCAL_LOGIN"] {
+    // Nobody unmapped is let in (DEFAULT_ROLE=none): someone whose groups stop mapping loses
+    // access in the account itself, so an open stream's name-only re-check refuses them too;
+    // and a stream lasts only as long as the proxy keeps vouching (REVALIDATE_MINUTES=1 here).
+    std::env::set_var("ELASTICPRO_PROXY_AUTH_DEFAULT_ROLE", "none");
+    std::env::set_var("ELASTICPRO_PROXY_AUTH_REVALIDATE_MINUTES", "1");
+    let dir2 = TempDir::new("idp-none");
+    let c = Core::new_with_rounds(Some(dir2.0.clone()), Edition::Hosted, 1);
+    assert_eq!(c.caller_for_proxy_request("carol@corp", Some("ep-view")).unwrap().role, Role::User);
+    let owner = EventsOwner { caller: None, reauth: Reauth::Proxy("carol@corp".into()) };
+    assert!(matches!(c.events_revalidate(&owner), Some(Some(_))), "vouched for just now");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    assert!(c.proxy_vouch_fresh("carol@corp", now + 30));
+    assert!(!c.proxy_vouch_fresh("carol@corp", now + 61), "past the limit the stream must reconnect");
+    assert!(!c.proxy_vouch_fresh("nobody@corp", now), "never vouched for");
+    assert!(c.caller_for_proxy_request("carol@corp", Some("marketing")).is_none(), "maps to nothing: refused");
+    assert!(c.caller_for_proxy_user("carol@corp").is_none(), "and the stored account says so");
+    assert!(c.events_revalidate(&owner).is_none(), "an open stream closes");
+    let back = Core::new_with_rounds(Some(dir2.0.clone()), Edition::Hosted, 1);
+    assert!(back.caller_for_proxy_user("carol@corp").is_none(), "kept across a restart");
+    assert_eq!(c.caller_for_proxy_request("carol@corp", Some("ep-view")).unwrap().role, Role::User, "mapped again: access back");
+    assert!(c.caller_for_proxy_user("carol@corp").is_some());
+
+    for k in ["ELASTICPRO_PROXY_AUTH_GROUPS_HEADER", "ELASTICPRO_PROXY_AUTH_ROLE_MAP", "ELASTICPRO_PROXY_AUTH_DEFAULT_ROLE", "ELASTICPRO_LOCAL_LOGIN",
+              "ELASTICPRO_PROXY_AUTH_REVALIDATE_MINUTES"] {
         std::env::remove_var(k);
     }
 }

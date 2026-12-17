@@ -438,15 +438,25 @@ async fn bridge(
     // A name in X-Auth-User counts only from the authenticating proxy the operator named —
     // and so do the IdP groups beside it (ELASTICPRO_PROXY_AUTH_GROUPS_HEADER, docs/OIDC.md).
     let from_proxy = app.proxy_auth && app.core.zabbix_link().peer_is_trusted_proxy(Some(peer.ip()));
-    let user = if from_proxy {
-        headers.get(USER_HEADER).and_then(|v| v.to_str().ok()).map(str::trim).filter(|u| !u.is_empty())
+    // Each header once: a second copy of either means a client's own got past the proxy, and
+    // the proxy's identity is refused outright (auth::one_header_value). A groups header that
+    // is absent or empty is "no groups" — the default role, or none — never the role before.
+    let (user, groups): (Option<&str>, Option<String>) = if from_proxy {
+        let all = |name: &str| -> Vec<&str> {
+            headers.get_all(name).iter().map(|v| v.to_str().unwrap_or("")).collect()
+        };
+        let user_values = all(USER_HEADER);
+        let group_values = app.core.proxy_groups_header().map(|h| all(&h)).unwrap_or_default();
+        match (elasticpro_core::auth::one_header_value(&user_values), elasticpro_core::auth::one_header_value(&group_values)) {
+            (Ok(u), Ok(g)) => (u.map(str::trim).filter(|u| !u.is_empty()), g.map(String::from)),
+            (u, g) => {
+                tracing::warn!(target: "audit", user_headers = user_values.len(), group_headers = group_values.len(),
+                               reason = u.err().or(g.err()).unwrap_or(""), "proxy identity refused");
+                (None, None)
+            }
+        }
     } else {
-        None
-    };
-    let groups: Option<String> = if from_proxy {
-        app.core.proxy_groups_header().and_then(|h| headers.get(h.as_str()).and_then(|v| v.to_str().ok()).map(String::from))
-    } else {
-        None
+        (None, None)
     };
 
     // An API token stands on its own: it is a secret this core issued and can revoke, so

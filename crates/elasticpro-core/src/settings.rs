@@ -73,6 +73,7 @@ const SPECS: &[Spec] = &[
     spec("PROXY_AUTH_ROLE_MAP", Kind::Text, To::Env("ELASTICPRO_PROXY_AUTH_ROLE_MAP")),
     spec("PROXY_AUTH_DEFAULT_ROLE", Kind::Enum(&["user", "guest", "none"]), To::Env("ELASTICPRO_PROXY_AUTH_DEFAULT_ROLE")),
     spec("LOCAL_LOGIN", Kind::Enum(&["on", "break-glass-only"]), To::Env("ELASTICPRO_LOCAL_LOGIN")),
+    spec("PROXY_AUTH_REVALIDATE_MINUTES", Kind::Int(1, 1440), To::Env("ELASTICPRO_PROXY_AUTH_REVALIDATE_MINUTES")),
     // sessions, passwords, API tokens (auth.rs, docs/SETTINGS.md "Sign-in rules")
     spec("SESSION_IDLE_HOURS", Kind::Int(0, 87_600), To::Env("ELASTICPRO_SESSION_IDLE_HOURS")),
     spec("SESSION_MAX_HOURS", Kind::Int(1, 8760), To::Env("ELASTICPRO_SESSION_MAX_HOURS")),

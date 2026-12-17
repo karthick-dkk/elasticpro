@@ -230,6 +230,10 @@ pub struct Core {
     startup_refusal: Option<String>,
     /// `--config <path>` or ELASTICPRO_CONFIG: a config file to offer when none is remembered.
     config_hint: Option<String>,
+    /// When the authenticating proxy last vouched for each name (lower case, unix seconds):
+    /// an event stream opened on the proxy's word closes once this is older than
+    /// `IdentityConfig::proxy_stream_secs` (`proxy_vouch_fresh`).
+    proxy_vouched: parking_lot::Mutex<HashMap<String, u64>>,
     /// The operator's write unlock. Session-only on purpose: never written to disk and
     /// never surviving a restart, so the app always starts read-only.
     writes_unlocked: std::sync::atomic::AtomicBool,
@@ -900,6 +904,8 @@ impl Core {
         // With no file a hosted core makes nothing and refuses to start; a file that cannot be
         // used stops the start too. See `auth::FirstSeed`.
         let mut startup_refusal = None;
+        // The public default fenced at this start: its sessions from before end (below).
+        let mut fenced_default = false;
         if edition.uses_accounts() && !batch_only {
             let override_file = std::env::var_os(auth::INITIAL_PASSWORD_ENV)
                 .filter(|v| !v.is_empty())
@@ -911,6 +917,7 @@ impl Core {
                 // public default: fenced, so that password signs in to a change-password screen
                 // and nothing else. Said out loud on every start until it is changed.
                 if seed.fences_default() && users.fence_default() {
+                    fenced_default = true;
                     tracing::warn!(target: "audit", user = auth::DEFAULT_USER,
                                    "the first account still had the public default password: it must now be changed at its next sign-in");
                 }
@@ -976,8 +983,14 @@ impl Core {
             sessions: {
                 let s = Sessions::open(auth_path("sessions.json"));
                 s.set_limits(auth::SessionLimits::from_env());
+                if fenced_default {
+                    // Sessions the public default opened before it was fenced: anyone holding
+                    // one got in with a password the whole world knows.
+                    s.end_all_for(auth::DEFAULT_USER);
+                }
                 s
             },
+            proxy_vouched: parking_lot::Mutex::new(HashMap::new()),
             tokens,
             keys: crate::vault_files::KeyStore::new(data_dir.as_deref()),
             history: crate::vault_files::ConfigHistory::new(data_dir.as_deref()),
@@ -1326,6 +1339,21 @@ impl Core {
     /// header, the older rule: `caller_for_proxy_user`. Every refusal and every account made
     /// is in the sign-in log, via `proxy`.
     pub fn caller_for_proxy_request(&self, name: &str, groups: Option<&str>) -> Option<Caller> {
+        let c = self.caller_for_proxy_request_inner(name, groups);
+        if let Some(c) = &c {
+            self.proxy_vouched.lock().insert(c.name.to_ascii_lowercase(), auth::now());
+        }
+        c
+    }
+
+    /// Whether the proxy vouched for this name recently enough for a stream opened on its word
+    /// to stay open (`IdentityConfig::proxy_stream_secs`, 15 minutes by default).
+    pub fn proxy_vouch_fresh(&self, name: &str, at: u64) -> bool {
+        let limit = self.users.identity().proxy_stream_secs;
+        self.proxy_vouched.lock().get(&name.trim().to_ascii_lowercase()).is_some_and(|t| at.saturating_sub(*t) < limit)
+    }
+
+    fn caller_for_proxy_request_inner(&self, name: &str, groups: Option<&str>) -> Option<Caller> {
         let id = self.users.identity();
         if id.groups_header.is_none() {
             return self.caller_for_proxy_user(name);
@@ -2568,11 +2596,18 @@ impl Core {
                 let password = msg.get("password").and_then(|v| v.as_str()).unwrap_or("");
                 let out = done(self.users.set_password(&name, password));
                 if out["ok"] == json!(true) {
-                    // The session in front of us is holding the old answer.
-                    self.sessions.clear_must_change(&name);
-                    // Everyone but the person doing it: changing your own password should
-                    // not sign you out of the screen you are standing at.
-                    if !name.eq_ignore_ascii_case(&me) {
+                    if name.eq_ignore_ascii_case(&me) {
+                        // Their own: the session they changed it from stays (and is no longer
+                        // fenced); every other session of theirs ends — whoever else holds one
+                        // was let in by the old password, and a fenced one must not be
+                        // un-fenced by a change it did not make.
+                        let mine = msg.get("session").and_then(|v| v.as_str());
+                        self.sessions.end_all_for_except(&name, mine);
+                        if let Some(tok) = mine {
+                            self.sessions.clear_must_change_of(tok);
+                        }
+                    } else {
+                        // Somebody else's: every session of theirs ends.
                         self.sessions.end_all_for(&name);
                     }
                     tracing::info!(target: "audit", user = %me, subject = %name, "password changed");

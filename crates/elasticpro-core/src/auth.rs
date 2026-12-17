@@ -1310,6 +1310,21 @@ impl LocalLogin {
 /// The source name of an account an authenticating proxy (an OIDC IdP) vouched for.
 pub const PROXY_SOURCE: &str = "proxy";
 
+/// `IdentityConfig::proxy_stream_secs` unset: 15 minutes.
+pub const PROXY_STREAM_MINUTES_DEFAULT: u64 = 15;
+
+/// The one value of an identity header the authenticating proxy sets, from all the values the
+/// request carried. `Ok(None)`: absent. `Err`: sent more than once — a proxy sets each once
+/// and overwrites what the client sent, so a second copy means something upstream let a
+/// client's own header through, and the identity is refused rather than one copy guessed at.
+pub fn one_header_value<'a>(values: &[&'a str]) -> Result<Option<&'a str>, &'static str> {
+    match values {
+        [] => Ok(None),
+        [one] => Ok(Some(one)),
+        _ => Err("identity header sent more than once"),
+    }
+}
+
 /// How people other than password accounts come in: the authenticating proxy's group header
 /// and role map, and whether a password still opens a local account (docs/OIDC.md).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1324,6 +1339,11 @@ pub struct IdentityConfig {
     /// `group=role` pairs (`ELASTICPRO_PROXY_AUTH_ROLE_MAP`, comma-separated); the highest role
     /// any of the person's groups maps to wins. Group names compare case-insensitively.
     pub role_map: Vec<(String, Role)>,
+    /// How long an event stream opened on the proxy's word stays open without the proxy
+    /// vouching for the name again (`ELASTICPRO_PROXY_AUTH_REVALIDATE_MINUTES`, 1-1440, default
+    /// 15). The stream has no headers to re-read; past this it closes and the page reconnects
+    /// through the proxy with a fresh identity.
+    pub proxy_stream_secs: u64,
     /// The role for a person none of whose groups is mapped (`ELASTICPRO_PROXY_AUTH_DEFAULT_ROLE`):
     /// `user` (read-only, the default), `guest`, or `none` — not signed in.
     pub default_role: Option<Role>,
@@ -1331,7 +1351,8 @@ pub struct IdentityConfig {
 
 impl Default for IdentityConfig {
     fn default() -> Self {
-        IdentityConfig { local_login: LocalLogin::On, groups_header: None, role_map: vec![], default_role: Some(Role::User) }
+        IdentityConfig { local_login: LocalLogin::On, groups_header: None, role_map: vec![], proxy_stream_secs: PROXY_STREAM_MINUTES_DEFAULT * 60,
+                         default_role: Some(Role::User) }
     }
 }
 
@@ -1376,7 +1397,15 @@ impl IdentityConfig {
                 }
             },
         };
-        IdentityConfig { local_login, groups_header, role_map, default_role }
+        let proxy_stream_secs = match val("ELASTICPRO_PROXY_AUTH_REVALIDATE_MINUTES").map(|v| v.parse::<u64>()) {
+            None => d.proxy_stream_secs,
+            Some(Ok(m)) if (1..=1440).contains(&m) => m * 60,
+            Some(_) => {
+                tracing::warn!(setting = "ELASTICPRO_PROXY_AUTH_REVALIDATE_MINUTES", "ignored: out of range (1-1440)");
+                d.proxy_stream_secs
+            }
+        };
+        IdentityConfig { local_login, groups_header, role_map, proxy_stream_secs, default_role }
     }
 
     /// The role these IdP groups give: the highest any of them maps to, else the default.
@@ -1403,6 +1432,7 @@ impl IdentityConfig {
             "groupsHeader": self.groups_header,
             "roleMap": self.role_map.iter().map(|(g, r)| serde_json::json!({ "group": g, "role": r.as_str() })).collect::<Vec<_>>(),
             "defaultRole": self.default_role.map_or("none", Role::as_str),
+            "proxyStreamMinutes": self.proxy_stream_secs / 60,
         })
     }
 }
@@ -1817,13 +1847,18 @@ impl UserStore {
     /// otherwise the role follows the groups at every request, and the file is written only
     /// when it changes. A local or Zabbix account with the same name is never taken over
     /// (`Exists`). Blocked, locked and No access are refused like anywhere else; a person
-    /// whose groups map to nothing gets no account and no access.
+    /// whose groups map to nothing gets no account and no access; one who had an account is
+    /// marked No access (unpinned: the next request that maps them clears it), so the name-only
+    /// re-check of an open stream (`Core::caller_for_proxy_user`) refuses them too.
     pub fn proxy_account(&self, name: &str, role: Option<Role>) -> Result<(Account, bool), AuthError> {
         let name = name.trim();
         if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
             return Err(AuthError::BadCredentials);
         }
-        let (out, write, made) = {
+        // Set when the groups now map to nothing: the account is marked No access (written
+        // below, with the lock released) and the request refused.
+        let mut denied = false;
+        let (out, write, made) = 'found: {
             let mut list = self.accounts.write();
             match list.iter_mut().find(|a| a.name.eq_ignore_ascii_case(name)) {
                 Some(a) => {
@@ -1842,9 +1877,25 @@ impl UserStore {
                     let mut changed = false;
                     if !a.role_pinned {
                         match role {
-                            None => return Err(AuthError::NoAccess),
-                            Some(r) if r != a.role => { a.role = r; changed = true; }
-                            Some(_) => {}
+                            // Mapped to nothing now: the account keeps no access until a request
+                            // maps it again, so a stream or a name-only re-check (which has no
+                            // groups to read) cannot go on with the old role.
+                            None => {
+                                denied = true;
+                                let newly = !a.no_access;
+                                a.no_access = true;
+                                break 'found (a.clone(), newly, false);
+                            }
+                            Some(r) => {
+                                if a.no_access {
+                                    a.no_access = false;
+                                    changed = true;
+                                }
+                                if r != a.role {
+                                    a.role = r;
+                                    changed = true;
+                                }
+                            }
                         }
                     }
                     (a.clone(), changed, false)
@@ -1889,7 +1940,17 @@ impl UserStore {
         } else if write {
             let _ = self.save();
         }
+        if denied {
+            return Err(AuthError::NoAccess);
+        }
         Ok((out, made))
+    }
+
+    /// The account's own `must_change` now (false for a name with no account): a session
+    /// carries the flag it was made with, and an account fenced since (`fence_default`, an
+    /// expired password) must be fenced in every session it already holds.
+    pub fn must_change_now(&self, name: &str) -> bool {
+        self.accounts.read().iter().any(|a| a.name.eq_ignore_ascii_case(name) && a.must_change)
     }
 
     /// The password rule in force.
@@ -3071,6 +3132,29 @@ impl Sessions {
 
     /// Every session for one account, gone. Used when an account is removed, disabled or
     /// demoted — otherwise the change does not take effect until they happen to log out.
+    /// Every session of `user` but the one behind `keep` (the person changing their own
+    /// password stays at the screen they are on; anywhere else they were signed in ends).
+    pub fn end_all_for_except(&self, user: &str, keep: Option<&str>) {
+        let keep = keep.filter(|t| !t.is_empty()).map(token_hash);
+        let before = self.map.read().len();
+        self.map.write().retain(|h, s| !s.user.eq_ignore_ascii_case(user) || keep.as_ref() == Some(h));
+        if self.map.read().len() != before {
+            self.save();
+        }
+    }
+
+    /// The forced change is over for this one session (the one that made it).
+    pub fn clear_must_change_of(&self, token: &str) {
+        if token.is_empty() {
+            return;
+        }
+        let h = token_hash(token);
+        let changed = self.map.write().get_mut(&h).is_some_and(|s| std::mem::replace(&mut s.must_change, false));
+        if changed {
+            self.save();
+        }
+    }
+
     pub fn end_all_for(&self, user: &str) {
         let before = self.map.read().len();
         self.map.write().retain(|_, s| !s.user.eq_ignore_ascii_case(user));
@@ -3736,6 +3820,41 @@ mod tests {
         let t = |n: &str| { let at = std::time::Instant::now(); let _ = s.verify(n, "whatever-password"); at.elapsed() };
         let (unknown, external) = (t("nobody-here"), t("ext@zabbix"));
         assert!(external * 4 >= unknown, "external {external:?} vs unknown {unknown:?}");
+    }
+
+    #[test]
+    fn an_identity_header_sent_twice_is_refused_not_guessed_at() {
+        assert_eq!(one_header_value(&[]), Ok(None));
+        assert_eq!(one_header_value(&["alice@corp"]), Ok(Some("alice@corp")));
+        assert!(one_header_value(&["alice@corp", "Admin"]).is_err());
+        assert!(one_header_value(&["", ""]).is_err(), "even two empty ones");
+        let id = IdentityConfig::from_lookup(|k| (k == "ELASTICPRO_PROXY_AUTH_REVALIDATE_MINUTES").then(|| "0".to_string()));
+        assert_eq!(id.proxy_stream_secs, 15 * 60, "out of range keeps the default");
+        let id = IdentityConfig::from_lookup(|k| (k == "ELASTICPRO_PROXY_AUTH_REVALIDATE_MINUTES").then(|| "5".to_string()));
+        assert_eq!(id.proxy_stream_secs, 300);
+    }
+
+    #[test]
+    fn a_proxy_account_whose_groups_stop_mapping_is_marked_no_access_until_they_map_again() {
+        let s = store();
+        let (a, made) = s.proxy_account("dora@corp", Some(Role::Operator)).unwrap();
+        assert!(made && a.role == Role::Operator);
+        assert_eq!(s.proxy_account("dora@corp", None).unwrap_err(), AuthError::NoAccess);
+        let d = s.list().into_iter().find(|a| a.name == "dora@corp").unwrap();
+        assert!(d.no_access && !d.role_pinned, "kept on the account, unpinned");
+        let (a, made) = s.proxy_account("dora@corp", Some(Role::User)).unwrap();
+        assert!(!made && a.role == Role::User && !a.no_access, "a mapped request clears it");
+    }
+
+    #[test]
+    fn a_self_service_change_keeps_only_the_session_that_made_it() {
+        let a = account("erin", Role::User);
+        let ss = Sessions::default();
+        let (mine, other) = (ss.begin(&a), ss.begin(&a));
+        ss.end_all_for_except("erin", Some(&mine));
+        assert!(ss.resolve(&mine).is_some() && ss.resolve(&other).is_none());
+        ss.end_all_for_except("erin", None);
+        assert!(ss.resolve(&mine).is_none(), "no session to keep: all end");
     }
 
     #[test]

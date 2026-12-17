@@ -20,33 +20,43 @@ browser ── nginx ── auth_request ──> oauth2-proxy ──> identity p
 | --- | --- | --- |
 | `PROXY_AUTH_HEADER` | `true` | believe `X-Auth-User` |
 | `TRUSTED_PROXIES` | nginx's address on the compose network | the headers count only from there; any other sender's are ignored |
-| `PROXY_AUTH_GROUPS_HEADER` | `X-Auth-Groups` | turns on identity-provider mode, below |
+| `PROXY_AUTH_GROUPS_HEADER` | `X-Auth-Groups` (the `oidc` profile's nginx); `X-Forwarded-Groups` if oauth2-proxy is the reverse proxy itself | turns on identity-provider mode, below |
 | `PROXY_AUTH_ROLE_MAP` | e.g. `ep-admins=admin, ep-operators=operator, ep-viewers=user` | your groups to ElasticPro roles |
 | `PROXY_AUTH_DEFAULT_ROLE` | `user` (default), `guest` or `none` | someone in none of the mapped groups; `none` keeps them out |
 | `LOCAL_LOGIN` | `break-glass-only` (recommended) | only flagged local administrators may use the password form |
+| `PROXY_AUTH_REVALIDATE_MINUTES` | `15` (default) | how long a live-update stream stays open without the proxy vouching for the person again |
 
 Full ranges and defaults: docs/SETTINGS.md.
 
 ## What the core does
 
-* **Header safety.** `X-Auth-User` and `X-Auth-Groups` are believed only when
+* **Header safety.** `X-Auth-User` and the groups header are believed only when
   `PROXY_AUTH_HEADER` is on and the request comes from an address in `TRUSTED_PROXIES`. nginx
-  overwrites both headers on every request (empty when the profile is off), so a browser
-  cannot supply its own. With `PROXY_AUTH_HEADER` on and `TRUSTED_PROXIES` unset, the core
-  logs a warning and ignores the header.
+  clears what the client sent and sets both headers on every proxied request — both group
+  header names, `X-Auth-Groups` and `X-Forwarded-Groups`, whichever is configured (empty when
+  the profile is off) — so a browser cannot supply its own. A request carrying either header
+  more than once is refused its proxy identity altogether (audit line "proxy identity
+  refused"): a second copy means something upstream let a client's header through. With
+  `PROXY_AUTH_HEADER` on and `TRUSTED_PROXIES` unset, the core logs a warning and ignores the
+  header.
 * **An account per person.** The first request from a new name makes an account for it
   (`source: "proxy"`; "identity provider" on the Accounts page) and writes an audit line.
   It has no password here. The name can never be a local or Zabbix account's: that request is
   refused, so a person at the identity provider cannot become `Admin` by name.
 * **The role, every request.** The highest role any of the person's groups maps to; none
-  mapped: `PROXY_AUTH_DEFAULT_ROLE` (`user` unless set; `admin` and `operator` are never
-  accepted as the default). Taken out of a group at the identity provider, the person has the
-  lower role at the next page load. An administrator can still set someone's role by hand on
+  mapped — or no groups header at all, or an empty one: `PROXY_AUTH_DEFAULT_ROLE` (`user`
+  unless set; `admin` and `operator` are never accepted as the default). No groups never means
+  "keep the last role". Taken out of a group at the identity provider, the person has the
+  lower role at the next page load; mapped to nothing with `PROXY_AUTH_DEFAULT_ROLE=none`, their
+  account is marked No access (until a later request maps them again), so nothing that checks
+  the name alone lets them in. An administrator can still set someone's role by hand on
   the Accounts page (it is then pinned), give them No access, block or lock them.
 * **Sessions.** A person signed in through the proxy has no ElasticPro session: every
   request carries the identity again, and the identity provider's session (oauth2-proxy's
-  cookie, 24 h by default with a refresh every hour) is the one that ends. Activity lines
-  carry `via: proxy`. Sessions from the password form, the Zabbix frame and Play display
+  cookie, 24 h by default with a refresh every hour) is the one that ends. The page's
+  live-update stream, which cannot re-read headers, closes once the proxy has not vouched for
+  the person for `PROXY_AUTH_REVALIDATE_MINUTES` (15 by default); the page reconnects through
+  the proxy, with a fresh identity. Activity lines carry `via: proxy`. Sessions from the password form, the Zabbix frame and Play display
   links record how they began (`password`, `zabbix`, `display`).
 * **MFA** is the identity provider's. ElasticPro has no second factor of its own; require it
   in the identity provider for the ElasticPro application.
