@@ -13,9 +13,12 @@
 //! backup is made or restored meanwhile. Everything else that seals a value and stores it holds
 //! the same lock shared (`KeyRing::sealing`), so it either finishes before the rotation starts
 //! — and the rotation seals it again — or starts after it, under the new key. Before the older
-//! keys are dropped, every file that may hold a sealed value is read again: if any still names
-//! a key being retired, the older keys are kept and the rotation reports it.
+//! keys are dropped, every store that keeps a sealed value (and any copy beside it, and the
+//! backups) is read again: if one still holds a well-formed value under a key being retired,
+//! the older keys are kept and the rotation reports it. Nothing else is read, so words a person
+//! typed (a login name in the activity log) cannot keep an old key in use.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -101,15 +104,15 @@ impl Core {
         // 8. nothing may still name a key about to be dropped
         let older = ring.older_ids();
         if !older.is_empty() {
-            let export = std::env::var(crate::backup::core::EXPORT_DIR_ENV).ok().filter(|v| !v.trim().is_empty()).map(std::path::PathBuf::from);
-            let dirs: Vec<&std::path::Path> = self.data_dir().into_iter().chain(self.backup.dir()).collect();
-            let still = files_naming_keys(&dirs, export.as_deref(), &older)
+            let export = std::env::var(crate::backup::core::EXPORT_DIR_ENV).ok().filter(|v| !v.trim().is_empty()).map(PathBuf::from);
+            let still = files_naming_keys(self.data_dir(), self.backup.dir(), export.as_deref(), &older)
                 .map_err(|e| format!("could not read every file to check that none still needs the older key ({e}); the older key is kept, \
                                       so everything still opens — fix the cause and rotate again"))?;
             if !still.is_empty() {
                 return Err(format!("{} file(s) still hold a value sealed under a key being retired, or under no named key ({}); the older key is kept, so everything \
-                                    still opens. A copy kept by hand (a .bak, an old backup) keeps the old key in use: move it out of the \
-                                    data and backup directories (to BACKUP_EXPORT_DIR, or off the host with the old key), then rotate again",
+                                    still opens. A copy of a store kept beside it by hand (cluster-secrets.json.bak) or in the backup \
+                                    directory keeps the old key in use: move it out (to BACKUP_EXPORT_DIR, or off the host with the old \
+                                    key), then rotate again",
                                    still.len(), still.iter().take(5).cloned().collect::<Vec<_>>().join(", ")));
             }
         }
@@ -173,24 +176,50 @@ impl Core {
     }
 }
 
-/// Files under `dirs` (recursively; `skip` and what is under it left out) that hold a value
-/// sealed under one of `kids` (`enc:v1:kid:<id>:`), or — when `kids` is not empty — a value
-/// sealed before key ids (`enc:v1:key:`), which may be under any of them. Every file is read
-/// whole, in pieces. Anything that cannot be listed or read, other than a file that went away
-/// meanwhile, is an error naming it: what was not read may still need an older key.
-pub fn files_naming_keys(dirs: &[&std::path::Path], skip: Option<&std::path::Path>, kids: &[String]) -> Result<Vec<String>, String> {
-    use std::io::Read as _;
+/// The stores under the data directory that keep a value sealed under the server's key — the
+/// cluster credentials, the mail and history store passwords, the Zabbix link, the worker
+/// token — besides the uploaded keys (`vault_files::KEYS_DIR`) and the backups.
+pub const SEALED_STORES: &[&str] = &[
+    crate::cluster_secrets::FILE, crate::report::mail::FILE, crate::history_store::FILE,
+    crate::zbx_link::LINK_FILE, crate::worker::TOKEN_FILE,
+];
+
+/// The files a value sealed under the server's key can be in: each of `SEALED_STORES` and any
+/// copy beside it (a name that begins with the store's, `cluster-secrets.json.bak`), every
+/// uploaded key, and everything in the backup directory; `skip` and what is under it left out.
+/// Nothing else is read — not the activity log, notes or anything else a person's words reach —
+/// so text that only looks sealed cannot keep an older key in use.
+pub fn sealed_store_files(data: Option<&Path>, backups: Option<&Path>, skip: Option<&Path>) -> Result<Vec<PathBuf>, String> {
     let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
-    let mut needles: Vec<Vec<u8>> = kids.iter().map(|k| format!("{}{k}:", crate::crypto::KID_PREFIX).into_bytes()).collect();
-    if !kids.is_empty() {
-        needles.push(crate::crypto::KEY_PREFIX.as_bytes().to_vec());
+    let skipped = |p: &Path| skip.is_some_and(|s| p.starts_with(s));
+    let mut files = vec![];
+    if let Some(d) = data {
+        for store in SEALED_STORES {
+            let at = d.join(store);
+            let (Some(dir), Some(base)) = (at.parent(), at.file_name().and_then(|b| b.to_str())) else { continue };
+            let entries = match std::fs::read_dir(dir) {
+                Ok(rd) => rd,
+                Err(e) if gone(&e) => continue,
+                Err(e) => return Err(format!("{}: {e}", dir.display())),
+            };
+            for e in entries {
+                let e = e.map_err(|e| format!("{}: {e}", dir.display()))?;
+                let p = e.path();
+                if e.file_name().to_str().is_some_and(|n| n.starts_with(base)) && !skipped(&p) {
+                    match e.file_type() {
+                        Ok(t) if t.is_file() => files.push(p),
+                        Ok(_) => {}
+                        Err(err) if gone(&err) => {}
+                        Err(err) => return Err(format!("{}: {err}", p.display())),
+                    }
+                }
+            }
+        }
     }
-    let longest = needles.iter().map(Vec::len).max().unwrap_or(0);
-    let mut found = vec![];
+    let mut stack: Vec<PathBuf> = data.map(|d| d.join(crate::vault_files::KEYS_DIR)).into_iter().chain(backups.map(Path::to_path_buf)).collect();
     let mut seen = std::collections::HashSet::new();
-    let mut stack: Vec<std::path::PathBuf> = dirs.iter().map(|d| d.to_path_buf()).collect();
     while let Some(d) = stack.pop() {
-        if skip.is_some_and(|s| d.starts_with(s)) || !seen.insert(d.clone()) {
+        if skipped(&d) || !seen.insert(d.clone()) {
             continue;
         }
         let entries = match std::fs::read_dir(&d) {
@@ -201,89 +230,154 @@ pub fn files_naming_keys(dirs: &[&std::path::Path], skip: Option<&std::path::Pat
         for e in entries {
             let e = e.map_err(|e| format!("{}: {e}", d.display()))?;
             let p = e.path();
-            let t = match e.file_type() {
-                Ok(t) => t,
-                Err(err) if gone(&err) => continue,
+            match e.file_type() {
+                Ok(t) if t.is_dir() => stack.push(p),
+                Ok(t) if t.is_file() && !skipped(&p) => files.push(p),
+                Ok(_) => {}
+                Err(err) if gone(&err) => {}
                 Err(err) => return Err(format!("{}: {err}", p.display())),
-            };
-            if t.is_dir() {
-                stack.push(p);
-                continue;
-            }
-            if !t.is_file() || skip.is_some_and(|s| p.starts_with(s)) {
-                continue;
-            }
-            let mut f = match std::fs::File::open(&p) {
-                Ok(f) => f,
-                Err(err) if gone(&err) => continue,
-                Err(err) => return Err(format!("{}: {err}", p.display())),
-            };
-            // In 1 MiB pieces, the end of the last piece kept so a value split across two is seen.
-            let mut buf = vec![0u8; 1 << 20];
-            let mut carry: Vec<u8> = vec![];
-            loop {
-                let n = f.read(&mut buf).map_err(|err| format!("{}: {err}", p.display()))?;
-                if n == 0 {
-                    break;
-                }
-                carry.extend_from_slice(&buf[..n]);
-                if needles.iter().any(|nd| carry.windows(nd.len()).any(|w| w == nd.as_slice())) {
-                    found.push(p.display().to_string());
-                    break;
-                }
-                let keep = longest.saturating_sub(1).min(carry.len());
-                carry.drain(..carry.len() - keep);
             }
         }
     }
-    found.sort();
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+/// Of `sealed_store_files`, those that hold a well-formed sealed value (`crypto::sealed_values_in`)
+/// naming one of `kids`, or — when `kids` is not empty — one sealed before key ids, which may be
+/// under any of them (no key id says which, and opening it needs the store's own binding). In a
+/// backup (any file in the backup directory that reads as a JSON object) only its `credentials`
+/// are looked at, none when it has none: the rest is what was backed up, and nothing there is
+/// sealed under this key. Other files there are read whole.
+/// Anything that cannot be listed or read, other than a file that went away meanwhile, is an
+/// error naming it: what was not read may still need an older key.
+pub fn files_naming_keys(data: Option<&Path>, backups: Option<&Path>, skip: Option<&Path>, kids: &[String]) -> Result<Vec<String>, String> {
+    if kids.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut found = vec![];
+    for p in sealed_store_files(data, backups, skip)? {
+        let bytes = match std::fs::read(&p) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{}: {e}", p.display())),
+        };
+        let in_backup = backups.is_some_and(|b| p.starts_with(b));
+        // A backup (any JSON object there): its credentials only, nothing when it has none.
+        let credentials = in_backup.then(|| serde_json::from_slice::<Value>(&bytes).ok()).flatten()
+            .filter(Value::is_object).map(|v| v.get("credentials").map(Value::to_string).unwrap_or_default());
+        let text = credentials.as_ref().map_or(bytes.as_slice(), |c| c.as_bytes());
+        if crate::crypto::sealed_values_in(text).iter().any(|kid| kid.as_ref().is_none_or(|k| kids.contains(k))) {
+            found.push(p.display().to_string());
+        }
+    }
     Ok(found)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::{key_id, seal_with_key, seal_with_kid};
+
+    fn fresh(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ep-kidscan-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for sub in ["keys", "worker", "backups/export"] {
+            std::fs::create_dir_all(d.join(sub)).unwrap();
+        }
+        d
+    }
 
     #[test]
-    fn a_file_still_naming_a_retired_key_is_found_wherever_it_is() {
-        let d = std::env::temp_dir().join(format!("ep-kidscan-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(d.join("keys")).unwrap();
-        std::fs::create_dir_all(d.join("export")).unwrap();
-        std::fs::write(d.join("cluster-secrets.json"), r#"{"a":{"sealed":"enc:v1:kid:aaaaaaaa:n:c"}}"#).unwrap();
-        std::fs::write(d.join("keys").join("jump1"), "enc:v1:kid:bbbbbbbb:n:c").unwrap();
-        std::fs::write(d.join("export").join("x.epbak"), "enc:v1:kid:bbbbbbbb:n:c").unwrap();
-        let kids = vec!["bbbbbbbb".to_string()];
-        let found = files_naming_keys(&[&d], Some(&d.join("export")), &kids).unwrap();
-        assert_eq!(found, vec![d.join("keys").join("jump1").display().to_string()], "the export copy is meant to keep the old key");
-        assert!(files_naming_keys(&[&d], Some(&d.join("export")), &["cccccccc".to_string()]).unwrap().is_empty());
-        // A key id that is a prefix of another's text is not mistaken for it: the colon ends it.
-        std::fs::write(d.join("other"), "enc:v1:kid:bbbbbbbbX").unwrap();
-        assert_eq!(files_naming_keys(&[&d], Some(&d.join("export")), &kids).unwrap().len(), 1);
-        // A value sealed before key ids may be under any older key: it keeps them too.
-        std::fs::write(d.join("mail.json"), r#"{"password":"enc:v1:key:bm9uY2U=:Y3Q="}"#).unwrap();
-        assert_eq!(files_naming_keys(&[&d], Some(&d.join("export")), &kids).unwrap().len(), 2);
-        assert!(files_naming_keys(&[&d], Some(&d.join("export")), &[]).unwrap().is_empty(), "no older key, nothing to keep");
-        // A value split across two reads is still found.
-        let big = d.join("big.json");
-        let mut body = vec![b' '; (1 << 20) - 5];
-        body.extend_from_slice(b"enc:v1:kid:bbbbbbbb:n:c");
-        std::fs::write(&big, body).unwrap();
-        assert!(files_naming_keys(&[&d], Some(&d.join("export")), &kids).unwrap().contains(&big.display().to_string()));
+    fn a_store_still_holding_a_value_under_a_retired_key_is_found() {
+        let d = fresh("stores");
+        let (old, cur) = ([7u8; 32], [9u8; 32]);
+        let kids = vec![key_id(&old)];
+        let under = |k: &[u8; 32]| seal_with_kid("pw", k, "aad").unwrap();
+        let scan = |kids: &[String]| files_naming_keys(Some(&d), Some(&d.join("backups")), Some(&d.join("backups/export")), kids).unwrap();
+        let name = |p: PathBuf| p.display().to_string();
+
+        std::fs::write(d.join("cluster-secrets.json"), format!(r#"{{"a":{{"sealed":"{}"}}}}"#, under(&cur))).unwrap();
+        std::fs::write(d.join("keys").join("jump1"), under(&old)).unwrap();
+        std::fs::write(d.join("backups/export").join("x.epbak"), under(&old)).unwrap();
+        assert_eq!(scan(&kids), vec![name(d.join("keys").join("jump1"))], "the export copy is meant to keep the old key");
+        assert!(scan(&[key_id(&[1u8; 32])]).is_empty(), "no store names that key");
+        assert!(scan(&[]).is_empty(), "no older key, nothing to keep");
+
+        // A copy of a store beside it is a store; a file of another name is not read at all.
+        std::fs::write(d.join("cluster-secrets.json.bak"), under(&old)).unwrap();
+        std::fs::write(d.join("elsewhere.json"), under(&old)).unwrap();
+        assert_eq!(scan(&kids), vec![name(d.join("cluster-secrets.json.bak")), name(d.join("keys").join("jump1"))]);
+        // Text that only begins like a sealed value is not one.
+        std::fs::write(d.join("zabbix-link.json"), format!(r#"{{"apiToken":"enc:v1:kid:{}:n:c","x":"enc:v1:key:"}}"#, kids[0])).unwrap();
+        assert_eq!(scan(&kids).len(), 2);
+        // A value sealed before key ids may be under any older key: it keeps them.
+        std::fs::write(d.join("mail.json"), format!(r#"{{"password":"{}"}}"#, seal_with_key("pw", &cur, "aad").unwrap())).unwrap();
+        std::fs::write(d.join("worker").join("token"), under(&old)).unwrap();
+        assert_eq!(scan(&kids), vec![name(d.join("cluster-secrets.json.bak")), name(d.join("keys").join("jump1")),
+                                     name(d.join("mail.json")), name(d.join("worker").join("token"))]);
+
+        // A backup: only its credentials count, not what it carries.
+        let backup = d.join("backups").join("elasticpro-backup-1.epbak");
+        let doc = |sealed: &str| json!({ "sections": { "notes": seal_with_key("note", &old, "x").unwrap() },
+                                         "credentials": { "scheme": "server", "sealed": sealed } }).to_string();
+        std::fs::write(&backup, doc(&under(&cur))).unwrap();
+        assert!(!scan(&kids).contains(&name(backup.clone())), "sealed text in a backed-up note is not the backup's credential");
+        std::fs::write(&backup, json!({ "sections": { "notes": seal_with_key("note", &old, "x").unwrap() } }).to_string()).unwrap();
+        assert!(!scan(&kids).contains(&name(backup.clone())), "a backup made without credentials: nothing in it is sealed under this key");
+        std::fs::write(&backup, doc(&under(&old))).unwrap();
+        assert!(scan(&kids).contains(&name(backup.clone())));
+        // Anything else in the backup directory is read whole.
+        std::fs::write(d.join("backups").join("copy.bin"), under(&old)).unwrap();
+        assert!(scan(&kids).contains(&name(d.join("backups").join("copy.bin"))));
+
         // What cannot be read is an error that names it, never "nothing found".
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let locked = d.join("locked");
+            let locked = d.join("keys").join("locked");
             std::fs::create_dir_all(&locked).unwrap();
             std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
             // root reads anything; the check only means something for another user.
             if std::fs::read_dir(&locked).is_err() {
-                let e = files_naming_keys(&[&d], Some(&d.join("export")), &kids).unwrap_err();
+                let e = files_naming_keys(Some(&d), Some(&d.join("backups")), None, &kids).unwrap_err();
                 assert!(e.contains("locked"), "{e}");
             }
             std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// 0.3.113 review: words a person typed cannot keep an old key in use. The activity log, its
+    /// rotated copies and its link file are never read, whatever they say.
+    #[test]
+    fn a_login_name_that_looks_sealed_in_the_activity_log_keeps_no_key() {
+        let d = fresh("activity");
+        let old = [7u8; 32];
+        let kids = vec![key_id(&old)];
+        let forged = seal_with_kid("x", &old, "y").unwrap();
+        let line = |n: &str| format!("{}\n", json!({ "user": { "name": n }, "event": { "action": "login" } }));
+        for f in ["activity.jsonl", "activity.jsonl.1", "activity.jsonl.link"] {
+            std::fs::write(d.join(f), line("enc:v1:key:") + &line(&forged) + &line("enc:v1:key:AAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAA")).unwrap();
+        }
+        assert!(files_naming_keys(Some(&d), Some(&d.join("backups")), None, &kids).unwrap().is_empty());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn only_a_well_formed_sealed_value_counts() {
+        let k = [3u8; 32];
+        let id = key_id(&k);
+        let kid = seal_with_kid("secret", &k, "a").unwrap();
+        let legacy = seal_with_key("secret", &k, "a").unwrap();
+        assert_eq!(crate::crypto::sealed_values_in(format!(r#"{{"a":"{kid}","b":"{legacy}"}}"#).as_bytes()), vec![Some(id.clone()), None]);
+        for not in ["enc:v1:key:", "enc:v1:key:bm9uY2U=:Y3Q=", "enc:v1:key:AAAAAAAAAAAAAAAA:", "enc:v1:key:AAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAA",
+                    "enc:v1:key:AAAAAAAAAAAAAAAA:AAAA", "enc:v1:kid:XYZ:AAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAA",
+                    "enc:v1:kid:abcdef0:AAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAA", "enc:v1:kid:ABCDEF01:AAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAA"] {
+            assert!(crate::crypto::sealed_values_in(not.as_bytes()).is_empty(), "{not}");
+        }
+        // At the very end of the text, and after a false start.
+        assert_eq!(crate::crypto::sealed_values_in(format!("enc:v1:key:{legacy}").as_bytes()), vec![None]);
     }
 }

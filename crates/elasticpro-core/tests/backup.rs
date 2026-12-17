@@ -637,3 +637,85 @@ async fn mail_settings_saved_during_key_rotations_lose_nothing() {
         assert_eq!(reopened.open_own(&seal_aad(f.password_for.as_deref().unwrap()), &sealed).as_deref(), Some(pw.as_str()));
     }
 }
+
+/// 0.3.113 review: what a person types cannot keep an old key in use. A sign-in attempt under a
+/// name that reads like a sealed value lands in the activity log (in the data directory here);
+/// the rotation still retires the old key, because only the stores that keep sealed values are
+/// read before it does.
+#[tokio::test]
+async fn a_name_that_looks_sealed_in_the_activity_log_does_not_keep_an_old_key() {
+    let _turn = TURN.lock().await;
+    let dir = TempDir::new("rotate-activity");
+    let (c, _) = hosted(&dir, &config());
+    let s = admin(&c).await;
+    let old_id = send(&c, &s, json!({ "type": "SECRET_KEY_STATUS" })).await["key"]["keyId"].as_str().unwrap().to_string();
+    // A bare prefix, a well-formed value sealed before key ids, one naming the current key.
+    for name in ["enc:v1:key:".to_string(), "enc:v1:key:AAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAA".to_string(),
+                 format!("enc:v1:kid:{old_id}:AAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAA")] {
+        let r = c.handle(json!({ "type": "LOGIN", "name": name, "password": "not-the-password" })).await;
+        assert_eq!(r["ok"], json!(false), "{r}");
+    }
+    c.flush_activity();
+    let log = std::fs::read_to_string(dir.join("activity.jsonl")).expect("the activity log in the data directory");
+    assert!(log.contains("enc:v1:key:AAAAAAAAAAAAAAAA:") && log.contains(&format!("enc:v1:kid:{old_id}:")), "the names are in the log");
+
+    let rot = send(&c, &s, json!({ "type": "SECRET_KEY_ROTATE" })).await;
+    assert_eq!(rot["ok"], json!(true), "{rot}");
+    assert_eq!(rot["key"]["olderKeyIds"], json!([]), "the old key is retired: {rot}");
+    assert_eq!(rot["result"]["retiredKeyIds"], json!([old_id]), "{rot}");
+}
+
+/// 0.3.113 review: the rotation's last check reads only the stores that keep sealed values
+/// (`key_rotation::sealed_store_files`). Every file the core seals a value into must be one of
+/// them, or a key could be retired while a value still needs it. Each store is filled the way
+/// an admin fills it, then every file in the data directory is read for a sealed value.
+#[tokio::test]
+async fn every_file_holding_a_sealed_value_is_one_the_rotation_checks() {
+    use elasticpro_core::key_rotation::sealed_store_files;
+    let _turn = TURN.lock().await;
+    let dir = TempDir::new("sealed-stores");
+    let (c, _) = hosted(&dir, &config());
+    let s = admin(&c).await;
+    let store = json!({ "url": "https://127.0.0.1:9", "auth": "basic", "user": "writer", "password": "store-pw-1", "tls": "auto",
+                        "via": "", "prefix": "ep-test", "streams": { "volume": true, "capacity": true, "delay": true } });
+    for (what, msg) in [
+        ("credential", json!({ "type": "CREDENTIAL_SET", "cluster": "*", "username": "elastic", "password": DEFAULT_PW })),
+        ("mail", json!({ "type": "MAIL_SETTINGS_SET", "host": "smtp.example.org", "port": 587, "security": "starttls",
+                         "auth": "password", "user": "u", "password": "mail-pw-1", "from": "ep@example.org" })),
+        ("history store", json!({ "type": "HISTORY_STORE_SET", "settings": store })),
+        ("zabbix link", json!({ "type": "ZABBIX_LINK_SET", "zabbixUrl": "https://zbx.example.com/", "apiToken": TOKEN, "syncSecs": 120 })),
+        ("key", json!({ "type": "KEY_UPLOAD", "name": "jump1",
+                        "text": "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n" })),
+        ("backup", json!({ "type": "BACKUP_CREATE", "keep": true })),
+    ] {
+        let r = send(&c, &s, msg).await;
+        assert_eq!(r["ok"], json!(true), "{what}: {r}");
+    }
+    // The worker's token, made the way the core makes it.
+    let ring = elasticpro_core::cluster_secrets::ClusterSecrets::open_with(Some(&dir.0), None).sealer().expect("a server key");
+    elasticpro_core::worker::token_with(&dir.0, Some(&ring)).unwrap();
+    c.flush_activity();
+
+    let checked = sealed_store_files(Some(&dir.0), Some(&dir.join("backups")), None).unwrap();
+    let mut holding = vec![];
+    let mut stack = vec![dir.0.clone()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if !elasticpro_core::crypto::sealed_values_in(&std::fs::read(&p).unwrap()).is_empty() {
+                holding.push(p);
+            }
+        }
+    }
+    holding.sort();
+    let name = |n: &str| holding.iter().any(|p| p.ends_with(n));
+    for n in ["cluster-secrets.json", "mail.json", "history-store.json", "zabbix-link.json", "keys/jump1", "worker/token"] {
+        assert!(name(n), "{n} holds a sealed value: {holding:?}");
+    }
+    assert!(holding.iter().any(|p| p.starts_with(dir.join("backups"))), "the kept backup: {holding:?}");
+    for f in &holding {
+        assert!(checked.contains(f), "{} holds a sealed value the rotation does not check", f.display());
+    }
+}

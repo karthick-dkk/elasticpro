@@ -69,6 +69,9 @@ pub struct KeyInfo {
     pub digest: String,
 }
 
+/// Where uploaded jump-host keys are kept, under the data directory.
+pub const KEYS_DIR: &str = "keys";
+
 pub struct KeyStore {
     dir: Option<PathBuf>,
     ring: Option<std::sync::Arc<crate::cluster_secrets::KeyRing>>,
@@ -80,13 +83,13 @@ fn key_aad(name: &str) -> String {
 
 impl KeyStore {
     pub fn new(data_dir: Option<&Path>) -> KeyStore {
-        KeyStore { dir: data_dir.map(|d| d.join("keys")), ring: None }
+        KeyStore { dir: data_dir.map(|d| d.join(KEYS_DIR)), ring: None }
     }
 
     /// The store with uploaded keys sealed under `ring`; any key still in plain text (written
     /// before 0.3.113) is sealed now and the plain copy replaced.
     pub fn with_ring(data_dir: Option<&Path>, ring: Option<std::sync::Arc<crate::cluster_secrets::KeyRing>>) -> KeyStore {
-        let ks = KeyStore { dir: data_dir.map(|d| d.join("keys")), ring };
+        let ks = KeyStore { dir: data_dir.map(|d| d.join(KEYS_DIR)), ring };
         if ks.ring.is_some() {
             match ks.reseal() {
                 Ok(0) => {}

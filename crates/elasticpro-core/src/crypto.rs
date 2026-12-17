@@ -117,6 +117,44 @@ pub fn sealed_key_id(value: &str) -> Option<&str> {
     value.strip_prefix(KID_PREFIX)?.split(':').next()
 }
 
+/// Every value in `text` with the shape `seal_with_kid` or `seal_with_key` writes — the prefix,
+/// for `KID_PREFIX` an 8-hex key id and `:`, a base64 nonce of 12 bytes, `:`, and base64
+/// ciphertext of at least the 16-byte tag — as the key id it names (`None`: sealed before key
+/// ids). Text that only begins like one (`enc:v1:key:` typed as a name) is not one.
+pub fn sealed_values_in(text: &[u8]) -> Vec<Option<String>> {
+    let b64 = |c: &u8| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/');
+    let run = |from: usize| from + text[from.min(text.len())..].iter().take_while(|c| b64(c)).count();
+    let mut out = vec![];
+    let mut i = 0;
+    while let Some(off) = text[i..].windows(6).position(|w| w == b"enc:v1") {
+        let at = i + off;
+        i = at + 1;
+        let rest = &text[at..];
+        let (kid, body) = if rest.starts_with(KID_PREFIX.as_bytes()) {
+            let s = at + KID_PREFIX.len();
+            let id = &text[s..(s + 8).min(text.len())];
+            if id.len() != 8 || !id.iter().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) || text.get(s + 8) != Some(&b':') {
+                continue;
+            }
+            (Some(String::from_utf8_lossy(id).into_owned()), s + 9)
+        } else if rest.starts_with(KEY_PREFIX.as_bytes()) {
+            (None, at + KEY_PREFIX.len())
+        } else {
+            continue;
+        };
+        let n_end = run(body);
+        if text.get(n_end) != Some(&b':') || B64.decode(&text[body..n_end]).ok().map(|n| n.len()) != Some(12) {
+            continue;
+        }
+        let c_end = run(n_end + 1);
+        if B64.decode(&text[n_end + 1..c_end]).is_ok_and(|c| c.len() >= 16) {
+            out.push(kid);
+            i = c_end;
+        }
+    }
+    out
+}
+
 /// The inverse of `seal_with_key` and `seal_with_kid`. `WrongMaster` means the key or the `aad`
 /// is not the one it was sealed with.
 pub fn open_with_key(value: &str, key: &[u8; 32], aad: &str) -> Result<String, OpenError> {
