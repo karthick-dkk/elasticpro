@@ -1779,6 +1779,61 @@ cluster answers.
 `UI_PLAY_EXCLUDE` adds exclusions (reason *set in config.txt*, `managed: true`) the page cannot
 remove; `UI_PLAY_ENABLED=false` turns display links off.
 
+### Key file, sealing at rest and rotation (0.3.113)
+
+**One key seals every secret at rest**: the credentials above, the SMTP password, the history
+store's secret, the Zabbix API token and sign-in secret (`zabbix-link.json`), uploaded jump-host
+keys (`keys/`), the report worker's token (`worker/token`) and kept backups. A sealed value is
+`enc:v1:kid:<key id>:<nonce>:<ciphertext>` (AES-256-GCM, the purpose bound in as associated data);
+the key id is the first 8 hex of a SHA-256 of the key, so a value says which key opens it. Values an
+older version wrote (`enc:v1:key:…`, or plain text in the files that were plain before) are read
+as they are and sealed at the first start.
+
+**Where the key comes from**, first that is set:
+
+| | |
+|---|---|
+| `ELASTICPRO_CLUSTER_SECRET_KEY` | the key itself (64 hex, or 32+ characters hashed). Cannot be rotated from the app |
+| `ELASTICPRO_CLUSTER_SECRET_KEY_FILE` | a file, **outside the data volume** (deploy mounts `deploy/secrets/cluster-key/` at `/run/elasticpro-key/`). One key per line, the current one first. Made (0600) on the first start when the file does not exist yet but its directory does. **Set but unusable is an error, never a fall-back**: a file that cannot be read, is empty or holds no valid key, a directory that does not exist (the volume not mounted), or a file that is missing while secrets sealed under another key id are kept — the core and the worker refuse to start (exit 78) and say which file |
+| neither | `cluster-secrets.key` beside the data (as before 0.3.113), with a warning at every start that the key sits beside what it seals |
+
+When a key file is configured and the old key beside the data is still there, the start opens
+everything with the old key, seals it again under the configured one and deletes the old key
+(activity `secret_key_migrated`). A start that cannot finish keeps the old key and tries again.
+
+**Rotation.** `SECRET_KEY_STATUS` (admin) → `{ok, key: {source, file, keyId, olderKeyIds,
+besideData, rotatable, migrating, problem}}` — never a key. `SECRET_KEY_ROTATE` (admin, not one
+limited to some clusters, audited): a new key is written to the key file **in front of** the old
+one, every store above is sealed again (`result` counts them per store), and only when all of
+them are written does the file keep the new key alone. Any failure stops with both keys in the
+file, so everything still opens (`key_rotation_failed`, EP-318), and the next rotation or start
+finishes it. The worker reads the key file again when the secrets change. Backups exported
+before a rotation stay under the old key: keep it with them (docs/RESTORE.md).
+
+### Compliance mode (0.3.113)
+
+`COMPLIANCE_MODE` (config.txt, `ELASTICPRO_COMPLIANCE_MODE`): `off` (default, so an existing
+install keeps working) or `strict`. Strict refuses, where each takes effect and where it is
+saved (`compliance_refused`, EP-317):
+
+| Setting | Strict |
+|---|---|
+| `tls: insecure` on a cluster, `defaults.tls: insecure` / `UI_TLS=insecure` (which also stops SSH host-key checks) | the certificate and the host key are checked as `auto` does (system store, then a pin the operator made); saving a cluster with `tls: insecure` is refused |
+| `ELASTICPRO_ZABBIX_API_INSECURE=1`, Config › Zabbix *Verify TLS* off | the Zabbix API certificate is checked |
+| a mail server with `security: none` | refused on save; a send stops before anything is sent |
+| a credential over `http://` (a header, or `user:pass@` in the URL) | not sent; the request answers `compliance_refused`; saving such a cluster is refused |
+
+With the mode off, each of these that is in force is recorded once per start (activity
+`compliance_notice`) and listed in the health payload (`core.security.notices`, `notice: true`) and
+pushed to Zabbix (`elasticpro.security[compliance_notices]`).
+
+**Cluster addresses** (either mode): a link-local address (`169.254.0.0/16`, `fe80::/10`, where
+cloud metadata services live) is never a cluster — refused on save and before any request
+(`address_refused`, EP-319). `ALLOWED_CLUSTER_CIDRS` (config.txt, comma separated, empty = no
+limit) narrows further: an address written in a URL must be inside one; a host name reached
+directly is resolved when it is saved and every address must be inside one; one reached through a
+jump host is resolved on the far side and is not checked here.
+
 ## Backup and restore — the message contract
 
 0.3.55. System › Backup & restore puts everything ElasticPro knows about the clusters into one
@@ -1826,6 +1881,11 @@ backup is refused (`tampered`). **Never in a backup**, whatever is ticked: the Z
 the Zabbix pairing secret, display-link secrets, accounts, sessions, API tokens — a restored
 server pairs and issues again. The backup password is never stored, logged or echoed; the
 schedule holds none (`BACKUP_SCHEDULE_SET` refuses a `password` key).
+
+**Off-host copies** (0.3.113): `BACKUP_EXPORT_DIR` (config.txt) names a directory on another
+host's storage (an NFS or SMB mount); every kept backup is also copied there, 0600, same name.
+ElasticPro never prunes it. A copy that cannot be written is said (audit `backup export failed`)
+and does not fail the backup. Restore procedure, RPO/RTO and the quarterly test: docs/RESTORE.md.
 
 **Kept backups** (hosted): `<data>/backups/elasticpro-backup-YYYYMMDD-HHMMSS-<kind>.epbak`, 0600
 in a 0700 directory, credentials sealed under the server's key — the download of a manual backup

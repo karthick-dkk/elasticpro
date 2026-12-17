@@ -89,6 +89,12 @@ const SPECS: &[Spec] = &[
     spec("ACTIVITY_LOG_MAX_MB", Kind::Int(1, 100_000), To::Env("ELASTICPRO_ACTIVITY_LOG_MAX_MB")),
     spec("ACTIVITY_LOG_KEEP", Kind::Int(0, 1000), To::Env("ELASTICPRO_ACTIVITY_LOG_KEEP")),
     spec("ACTIVITY_LOG_STDOUT", Kind::Bool, To::Flag("ELASTICPRO_ACTIVITY_STDOUT")),
+    // 0.3.113 (docs/ACTIVITY-LOG.md): `closed` refuses changes while the log cannot be written.
+    spec("ACTIVITY_LOG_FAIL", Kind::Enum(&["open", "closed"]), To::Env("ELASTICPRO_ACTIVITY_LOG_FAIL")),
+    // security (compliance.rs, docs/HANDBOOK.md "Compliance mode")
+    spec("COMPLIANCE_MODE", Kind::Enum(&["off", "strict"]), To::Env("ELASTICPRO_COMPLIANCE_MODE")),
+    spec("ALLOWED_CLUSTER_CIDRS", Kind::Text, To::Env("ELASTICPRO_ALLOWED_CLUSTER_CIDRS")),
+    spec("BACKUP_EXPORT_DIR", Kind::Text, To::Env("ELASTICPRO_BACKUP_EXPORT_DIR")),
     spec("NOTIFY_DAYS", Kind::Int(1, 3650), To::Env("ELASTICPRO_NOTIFY_DAYS")),
     spec("LOG_LEVEL", Kind::Enum(LEVELS), To::Direct),
     // performance

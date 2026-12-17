@@ -894,10 +894,28 @@ impl Core {
         }
         let tokens = TokenStore::open(auth_path("tokens.json"));
         let hosted = edition == Edition::Hosted;
+        // The key ring first: the Zabbix link, uploaded jump-host keys and the worker token are
+        // sealed under it at rest (0.3.113), and plain copies an older version wrote are sealed now.
+        let cluster_secrets = if hosted { crate::cluster_secrets::ClusterSecrets::open(data_dir.as_deref()) }
+                              else { crate::cluster_secrets::ClusterSecrets::in_memory() };
+        // A key that was configured (ELASTICPRO_CLUSTER_SECRET_KEY or _KEY_FILE) and cannot be
+        // used stops the start: running on would keep Zabbix-handed passwords nowhere and leave
+        // every sealed secret unreadable, silently. (Unset is the documented fall-back beside the
+        // data, with its warning.)
+        if startup_refusal.is_none() {
+            let ring = cluster_secrets.ring();
+            if matches!(ring.source(), crate::cluster_secrets::KeySource::File(_) | crate::cluster_secrets::KeySource::Env) {
+                if let Some(why) = ring.problem() {
+                    startup_refusal = Some(format!("the cluster secret key is configured but cannot be used: {why}"));
+                }
+            }
+        }
+        let sealer = cluster_secrets.sealer();
         // The UI-managed link lives next to the accounts, and like them only on hosted.
-        let zbx_link = crate::zbx_link::ZbxLink::open(
+        let zbx_link = crate::zbx_link::ZbxLink::open_sealed(
             data_dir.as_ref().filter(|_| hosted).map(|d| d.join(crate::zbx_link::LINK_FILE)),
             if hosted { server } else { Default::default() },
+            sealer.clone(),
         );
         let resolved = zbx_link.resolved();
         let zbx = ZabbixSso::default();
@@ -920,7 +938,6 @@ impl Core {
             tracing::info!("Zabbix sign-in is on: /sso/zabbix accepts signed requests");
         }
         let data_dir_for_sink = data_dir.clone();
-        let data_dir_for_secrets = data_dir.clone();
         let data_dir_for_fleet = data_dir.clone();
         let data_dir_for_notify = data_dir.clone();
         let data_dir_for_volume = data_dir.clone();
@@ -945,7 +962,7 @@ impl Core {
             users,
             sessions: Sessions::open(auth_path("sessions.json")),
             tokens,
-            keys: crate::vault_files::KeyStore::new(data_dir.as_deref()),
+            keys: crate::vault_files::KeyStore::with_ring(data_dir.as_deref(), sealer.clone()),
             history: crate::vault_files::ConfigHistory::new(data_dir.as_deref()),
             transport: Transport::new(pins.clone()),
             pins,
@@ -974,8 +991,7 @@ impl Core {
             }),
             backup: crate::backup::core::BackupState::open(data_dir_for_sink.as_deref(), edition),
             zbx,
-            cluster_secrets: if hosted { crate::cluster_secrets::ClusterSecrets::open(data_dir_for_secrets.as_deref()) }
-                             else { crate::cluster_secrets::ClusterSecrets::in_memory() },
+            cluster_secrets,
             zbx_api: RwLock::new(zbx_api),
             zbx_link,
             vault,
@@ -1013,7 +1029,7 @@ impl Core {
             history_store: crate::history_store::HistoryStore::open(data_dir_for_history.as_deref(), hosted),
             health: crate::health::Health::with_role(data_dir_for_health.as_deref(), crate::health::Sampler::default(), role.as_str()),
             role,
-            worker: worker_api::WorkerSide::new(data_dir_for_worker.as_deref(), role),
+            worker: worker_api::WorkerSide::new(data_dir_for_worker.as_deref(), role, sealer),
             jobs: crate::jobs::Jobs::open(data_dir_for_jobs.as_deref(), role, crate::fleet::now_ms()),
             load: crate::jobs::load::LoadView::default(),
             governor: Arc::new(crate::jobs::governor::Governor::default()),
@@ -1471,6 +1487,10 @@ impl Core {
             self.play_exchange(&msg, source).into()
         } else if let Some(refused) = self.display_source_refusal(caller.as_ref(), source) {
             refused.into()
+        } else if self.activity.refuse(&msg) {
+            // ACTIVITY_LOG_FAIL=closed: no change goes through unrecorded (docs/ACTIVITY-LOG.md).
+            json!({ "ok": false, "kind": "audit_unavailable",
+                    "message": "the activity log cannot be written, and ACTIVITY_LOG_FAIL=closed refuses changes until it can — reads still work" }).into()
         } else {
             self.dispatch_reply(msg, caller.clone(), reauth).await
         };
@@ -1504,8 +1524,51 @@ impl Core {
     /// Write one exchange to the activity log (background polls are skipped inside).
     pub fn record_activity(&self, msg: &Value, caller: Option<&Caller>, via: &str, source: Option<std::net::IpAddr>, reply: &Value) {
         if let Some(ev) = crate::activity::ActivityEvent::from_exchange(msg, caller, via, source, reply, self.edition) {
+            // The short `audit` line on stdout is derived from this same event, so the two
+            // records of a change cannot disagree (activity.rs, CHANGES).
+            if ev.audited() {
+                ev.emit_audit_line();
+            }
             self.activity.record(ev);
         }
+    }
+
+    /// Record something the core did by itself (a start notice, a key rotation step).
+    pub fn record_system_event(&self, ev: crate::activity::ActivityEvent) {
+        self.activity.record(ev);
+    }
+
+    /// The activity log's security counts (activity.rs `security_figures`).
+    pub fn activity_security_figures(&self) -> Value {
+        self.activity.security_figures()
+    }
+
+    /// The activity log's state (file, lines lost, writable, last chain check).
+    pub fn activity_status(&self) -> Value {
+        self.activity.status()
+    }
+
+    /// Check the live activity log's chain now (blocking: reads the file).
+    pub fn activity_verify_now(&self) -> Option<crate::activity::Verified> {
+        self.activity.verify_now()
+    }
+
+    /// The primed clusters as compliance reads them: (id, url, tls, holds a credential).
+    pub(crate) fn primed_clusters_brief(&self) -> Vec<(String, String, Option<String>, bool)> {
+        let default = self.cluster_secrets.status(crate::cluster_secrets::DEFAULT).is_some();
+        let mut v: Vec<_> = self.primed.read().clusters.values().map(|c| {
+            let own = self.cluster_secrets.status(&crate::cluster_secrets::config_key(&c.id)).is_some();
+            (c.id.clone(), c.url.clone(), c.tls.clone(), c.auth_header.is_some() || own || default)
+        }).collect();
+        v.sort();
+        v
+    }
+
+    /// The mail server's security as in force (mail.json under config.txt), when one is configured.
+    pub(crate) fn mail_security_in_force(&self) -> Option<crate::report::mail::Security> {
+        let file: crate::report::mail::MailFile = self.reports.read_json(crate::report::mail::FILE);
+        let e = crate::report::mail::effective(&file, crate::settings::get());
+        e.configured().then_some(e.security)
     }
 
     /// Wait for the activity log's writer thread to catch up with what has been recorded.
@@ -1539,8 +1602,15 @@ impl Core {
                 let user = msg.get("user").and_then(Value::as_str);
                 let failed = msg.get("failedOnly").and_then(Value::as_bool).unwrap_or(false);
                 json!({ "ok": true, "events": self.activity.list(limit, user, failed), "file": self.activity.path(),
-                        "covers": self.activity.coverage() })
+                        "covers": self.activity.coverage(), "log": self.activity.status() })
             }
+            // Re-check the live activity log's hash chain now (docs/ACTIVITY-LOG.md "Tamper evidence").
+            "ACTIVITY_VERIFY" => match { let me = self.clone(); tokio::task::spawn_blocking(move || me.activity_verify_now()).await.ok().flatten() } {
+                Some(v) => json!({ "ok": true, "verify": v.to_json(), "log": self.activity.status() }),
+                None => json!({ "ok": false, "kind": "not_configured", "message": "there is no activity log file to check (ACTIVITY_LOG is off)" }),
+            },
+            // The cluster-secrets key: its id and source, and rotation (key_rotation.rs).
+            "SECRET_KEY_ROTATE" | "SECRET_KEY_STATUS" => self.secret_key_msg(&t, caller.as_ref()).await,
             "LOGIN" => self.login(&msg),
             "SSO_EXCHANGE" => self.sso_exchange(&msg),
             "CONFIG_VIEW" => self.config_view(caller.as_ref()).await,
@@ -2230,7 +2300,6 @@ impl Core {
         match self.users.verify(name, password) {
             Ok(acct) => {
                 let token = self.sessions.begin(&acct);
-                tracing::info!(target: "audit", user = %acct.name, role = acct.role.as_str(), "login");
                 self.users.record_login(&acct.name, "password", Ok(()));
                 // One shape for "who is this", built from the account rather than
                 // assembled by hand here and differently somewhere else.
@@ -2241,7 +2310,6 @@ impl Core {
                 // The name is logged. Locked and blocked are told only to someone who typed
                 // the right password (UserStore::verify); otherwise it is "do not match",
                 // so a failed login never confirms which half was wrong.
-                tracing::warn!(target: "audit", user = %name, reason = e.kind(), "login refused");
                 self.users.record_login(name, "password", Err(&e));
                 json!({ "ok": false, "kind": e.kind(), "message": e.to_string() })
             }
@@ -2438,7 +2506,6 @@ impl Core {
                 let ttl = msg.get("expiresDays").and_then(|v| v.as_u64()).map(|d| d as u32);
                 match self.tokens.create(name, role, ttl) {
                     Ok(secret) => {
-                        tracing::info!(target: "audit", token = %name, role = role.as_str(), "api token created");
                         json!({
                             "ok": true, "secret": secret,
                             "note": "This is the only time the token is shown. Store it now.",
@@ -2452,7 +2519,6 @@ impl Core {
                 let id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("");
                 match self.tokens.revoke(id) {
                     Ok(()) => {
-                        tracing::info!(target: "audit", token_id = %id, "api token revoked");
                         json!({ "ok": true, "tokens": self.tokens.list().iter().map(|x| x.public()).collect::<Vec<_>>() })
                     }
                     Err(e) => json!({ "ok": false, "kind": "bad_request", "message": e.to_string() }),
@@ -4020,7 +4086,12 @@ impl Core {
         v
     }
 
-    async fn make_route(self: &Arc<Self>, spec: JumpSpec) -> Result<Route1, String> {
+    async fn make_route(self: &Arc<Self>, mut spec: JumpSpec) -> Result<Route1, String> {
+        // An uploaded key is sealed at rest (vault_files::KeyStore): the tunnel gets its text,
+        // opened here, rather than a path to a file it could not parse.
+        if let Some(path) = spec.key_file.as_deref().filter(|p| !p.is_empty()) {
+            spec.key_pem = self.keys.open_if_sealed(std::path::Path::new(path)).map(crate::ssh::SecretText);
+        }
         let tunnel = Tunnel::new(spec, self.pins.clone());
         let socks = socks::start(tunnel.clone()).await.map_err(|e| format!("socks listener: {e}"))?;
         Ok(Route1 { tunnel, socks })

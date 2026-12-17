@@ -411,6 +411,17 @@ impl Transport {
         if let Some(refused) = refuse_early(req, base_url, writes) {
             return refused;
         }
+        // COMPLIANCE_MODE=strict: no credential crosses the network in plain text (compliance.rs).
+        if crate::compliance::strict() && crate::compliance::plain_credential(base, auth.is_some_and(|a| !a.is_empty())) {
+            return json!({ "ok": false, "status": 0, "kind": "compliance_refused", "url": full, "tookMs": 0,
+                           "message": "COMPLIANCE_MODE=strict refuses sending a credential over http:// — use https:// for this cluster" });
+        }
+        // A link-local address (cloud metadata) is never a cluster, and ALLOWED_CLUSTER_CIDRS
+        // holds for an address written in the URL even when the config was edited by hand.
+        if let Err(why) = crate::compliance::check_cluster_address(base, true, crate::compliance::allowed_cached()) {
+            return json!({ "ok": false, "status": 0, "kind": "address_refused", "url": full, "tookMs": 0,
+                           "message": format!("this address is refused: {why}") });
+        }
         if let Some((t, _)) = route.tunnel {
             // fail fast with the tunnel's own words if it is known to be down and backing off
             if let TunnelState::Down { error, kind } = t.state() {

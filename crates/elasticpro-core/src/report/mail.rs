@@ -284,6 +284,9 @@ pub fn validate(host: &str, port: u16, security: Security, auth: Auth, user: &st
     if port == 0 {
         return Err("port must be 1-65535".into());
     }
+    if security == Security::None && crate::compliance::strict() {
+        return Err("security \"none\" is refused: COMPLIANCE_MODE=strict sends mail only over TLS or STARTTLS".into());
+    }
     if security == Security::None && auth == Auth::Password {
         return Err("security \"none\" is allowed only with auth \"none\": a password must not cross the network in plain text".into());
     }
@@ -574,6 +577,11 @@ async fn session_steps(r: &Ready, mail: Option<&Outgoing>, steps: &mut Vec<Step>
                 conn.abort().await;
                 return;
             }
+        }
+        Security::None if crate::compliance::strict() => {
+            step(steps, "tls", Err("security: none refused: COMPLIANCE_MODE=strict sends mail only over TLS or STARTTLS".into()));
+            conn.abort().await;
+            return;
         }
         Security::None => {
             step(steps, "tls", Ok("not encrypted (security: none)".into()));

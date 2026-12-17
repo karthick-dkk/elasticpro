@@ -9,6 +9,11 @@
  * 2 critical, for graphs) and a one-line detail that starts with its level — and two
  * triggers on the detail, one per level. A rule that clears sends an empty detail, so its
  * problem resolves on the next run.
+ *
+ * A second template, "ElasticPro security" (0.3.113), goes on the host ZABBIX_METRICS_HOST
+ * names — ElasticPro itself, not a cluster: one trapper item the core fills once a minute
+ * (elasticpro.security.raw, crates/elasticpro-core/src/zbx_push.rs security_payload) and
+ * dependent items and triggers on it. Thresholds are user macros.
  */
 import crypto from 'node:crypto';
 import path from 'node:path';
@@ -82,7 +87,138 @@ out("            - value: '1'");
 out('              newvalue: warning');
 out("            - value: '2'");
 out('              newvalue: critical');
+// ---- ElasticPro security (the metrics host) ----
+const S = 'ElasticPro security';
+const RAW = 'elasticpro.security.raw';
+// key suffix, name, JSON field, per-minute change (a running total), units, description
+const SEC = [
+  ['failed_logins', 'Failed sign-ins per minute', 'failed_logins_total', true, '', 'Sign-ins refused (wrong password, unknown user, locked account).'],
+  ['lockouts', 'Account lockouts per minute', 'lockouts_total', true, '', 'Accounts locked after repeated failed sign-ins.'],
+  ['role_changes', 'Account and role changes per minute', 'role_changes_total', true, '', 'Accounts created, deleted, re-roled or scoped; operator role map edits.'],
+  ['write_unlocks', 'Write unlocks per minute', 'write_unlocks_total', true, '', 'The write guard unlocked by an administrator.'],
+  ['arms', 'Unattended writers armed per minute', 'arms_total', true, '', 'The log-delay measurement or the history store armed to write.'],
+  ['audit_lost', 'Activity log lines lost per minute', 'audit_lost_total', true, '', 'Activity events dropped (queue full) or not written (disk). The log states each loss in the file.'],
+  ['audit_refused', 'Changes refused, activity log unwritable, per minute', 'audit_refused_total', true, '', 'ACTIVITY_LOG_FAIL=closed refused a change because the log could not be written.'],
+  ['audit_writable', 'Activity log writable', 'audit_writable', false, '', '1 the activity log file can be written, 0 it cannot.'],
+  ['audit_chain_ok', 'Activity log hash chain intact', 'audit_chain_ok', false, '', '1 the last check of the live file found the chain intact, 0 it found an edit, a removal or an insertion. Checked hourly.'],
+  ['tls_days', 'TLS certificate days left', 'tls_cert_days_left', false, 'd', 'Days until the certificate nginx serves expires (the mounted fullchain.pem). Absent: no file mounted.'],
+  ['compliance_notices', 'Settings that turn a security check off', 'compliance_notices', false, '', 'How many settings in force turn a check off (insecure TLS, plain http credentials, unencrypted mail). The detail item names them.'],
+];
+const SEC_MACROS = [
+  ['{$EP.SEC.FAILED_LOGINS.MAX}', '20', 'Failed sign-ins in 5 minutes above which a problem opens.'],
+  ['{$EP.SEC.TLS.DAYS.WARN}', '30', 'Days before the served certificate expires: warning.'],
+  ['{$EP.SEC.TLS.DAYS.CRIT}', '7', 'Days before the served certificate expires: high.'],
+  ['{$EP.SEC.NODATA}', '10m', 'No security figures for this long: a problem (the push stopped, or the core is down).'],
+];
+out(`    - uuid: ${uuid('security/template')}`);
+out(`      template: ${q(S)}`);
+out(`      name: ${q(S)}`);
+out(`      description: ${q('ElasticPro security figures: failed sign-ins, lockouts, role changes, write unlocks, activity log health and hash chain, TLS certificate expiry, compliance notices. Pushed once a minute by the ElasticPro core (history.push) when ZABBIX_METRICS_HOST names this host. Link to that host, not to cluster hosts.')}`);
+out('      vendor:');
+out('        name: ElasticPro');
+out("        version: 7.0-1");
+out('      groups:');
+out('        - name: Templates/Applications');
+out('      items:');
+out(`        - uuid: ${uuid('security/raw')}`);
+out(`          name: ${q('Security figures (raw)')}`);
+out('          type: TRAP');
+out(`          key: ${RAW}`);
+out('          value_type: TEXT');
+out("          history: 1d");
+out("          trends: '0'");
+out(`          description: ${q('The JSON value the ElasticPro core pushes once a minute. The items below are read from it.')}`);
+out('          tags:');
+out('            - tag: component');
+out('              value: elasticpro-security');
+for (const [k, name, field, change, units, desc] of SEC) {
+  out(`        - uuid: ${uuid(`security/item/${k}`)}`);
+  out(`          name: ${q(name)}`);
+  out('          type: DEPENDENT');
+  out(`          key: ${q(`elasticpro.security[${k}]`)}`);
+  out("          delay: '0'");
+  out(`          value_type: ${k === 'tls_days' ? 'FLOAT' : 'UNSIGNED'}`);
+  if (units) out(`          units: ${units}`);
+  out(`          description: ${q(desc)}`);
+  out('          preprocessing:');
+  out('            - type: JSONPATH');
+  out('              parameters:');
+  out(`                - $.${field}`);
+  // Unknown is not zero: a field the core left out (not measured) stores nothing.
+  out('              error_handler: DISCARD_VALUE');
+  if (change) {
+    // A running total since the core started: the change per push. A restart (smaller value) is discarded.
+    out('            - type: SIMPLE_CHANGE');
+    out('              parameters:');
+    out("                - ''");
+  }
+  out('          master_item:');
+  out(`            key: ${RAW}`);
+  out('          tags:');
+  out('            - tag: component');
+  out('              value: elasticpro-security');
+}
+out(`        - uuid: ${uuid('security/item/compliance_text')}`);
+out(`          name: ${q('Settings that turn a security check off (detail)')}`);
+out('          type: DEPENDENT');
+out(`          key: ${q('elasticpro.security.detail[compliance]')}`);
+out("          delay: '0'");
+out('          value_type: TEXT');
+out("          trends: '0'");
+out('          preprocessing:');
+out('            - type: JSONPATH');
+out('              parameters:');
+out('                - $.compliance_notice_text');
+out('              error_handler: DISCARD_VALUE');
+out('            - type: DISCARD_UNCHANGED_HEARTBEAT');
+out('              parameters:');
+out("                - 1h");
+out('          master_item:');
+out(`            key: ${RAW}`);
+out('          tags:');
+out('            - tag: component');
+out('              value: elasticpro-security');
+out('      macros:');
+for (const [m, v, d] of SEC_MACROS) {
+  out(`        - macro: ${q(m)}`);
+  out(`          value: ${q(v)}`);
+  out(`          description: ${q(d)}`);
+}
 out('  triggers:');
+const SEC_TRIGGERS = [
+  ['failed_logins', `sum(/${S}/elasticpro.security[failed_logins],5m)>{$EP.SEC.FAILED_LOGINS.MAX}`, 'ElasticPro: many failed sign-ins in 5 minutes', 'WARNING', 'Someone may be guessing passwords. Activity page, filter Failed only.'],
+  ['lockouts', `sum(/${S}/elasticpro.security[lockouts],15m)>0`, 'ElasticPro: an account was locked out', 'WARNING', 'An account was locked after repeated failed sign-ins. Activity page names it.'],
+  ['role_changes', `sum(/${S}/elasticpro.security[role_changes],5m)>0`, 'ElasticPro: accounts or roles changed', 'INFO', 'An administrator changed an account, a role or a scope. Expected after planned work; otherwise look at the Activity page.'],
+  ['write_unlocks', `sum(/${S}/elasticpro.security[write_unlocks],5m)>0`, 'ElasticPro: writes to clusters were unlocked', 'INFO', 'An administrator unlocked the write guard.'],
+  ['arms', `sum(/${S}/elasticpro.security[arms],5m)>0`, 'ElasticPro: an unattended writer was armed', 'INFO', 'The log-delay measurement or the history store was armed to write.'],
+  ['audit_lost', `sum(/${S}/elasticpro.security[audit_lost],5m)>0`, 'ElasticPro: activity log lines were lost', 'HIGH', 'The activity log dropped or could not write events. The file says where (anchor lines). Check the data volume space.'],
+  ['audit_writable', `last(/${S}/elasticpro.security[audit_writable])=0`, 'ElasticPro: the activity log cannot be written', 'HIGH', 'Changes are not being recorded (ACTIVITY_LOG_FAIL=closed refuses them). Check the data volume space and permissions.'],
+  ['audit_chain', `last(/${S}/elasticpro.security[audit_chain_ok])=0`, 'ElasticPro: the activity log hash chain is broken', 'HIGH', 'A line of the live activity log was edited, removed or inserted. Compare with the off-host copy; see docs/ACTIVITY-LOG.md.'],
+  ['tls_warn', `last(/${S}/elasticpro.security[tls_days])<{$EP.SEC.TLS.DAYS.WARN}`, 'ElasticPro: the TLS certificate expires in {ITEM.LASTVALUE1}', 'WARNING', 'Renew the certificate in deploy/tls/ and reload nginx.'],
+  ['tls_crit', `last(/${S}/elasticpro.security[tls_days])<{$EP.SEC.TLS.DAYS.CRIT}`, 'ElasticPro: the TLS certificate expires in {ITEM.LASTVALUE1}', 'HIGH', 'Renew the certificate in deploy/tls/ now and reload nginx.'],
+  ['compliance', `last(/${S}/elasticpro.security[compliance_notices])>0`, 'ElasticPro: {ITEM.LASTVALUE1} setting(s) turn a security check off', 'INFO', 'Settings such as tls: insecure or security: none are in force. The detail item names them; COMPLIANCE_MODE=strict refuses them.'],
+  ['nodata', `nodata(/${S}/${RAW},{$EP.SEC.NODATA})=1`, 'ElasticPro: no security figures for {$EP.SEC.NODATA}', 'WARNING', 'The core stopped pushing (down, or the Zabbix API pairing broke). Request Centre shows the push status.'],
+];
+for (const [id, expr, name, prio, desc] of SEC_TRIGGERS) {
+  out(`    - uuid: ${uuid(`security/trigger/${id}`)}`);
+  out(`      expression: ${q(expr)}`);
+  out(`      name: ${q(name)}`);
+  out(`      priority: ${prio}`);
+  if (prio === 'INFO' || id === 'lockouts' || id === 'failed_logins') out('      manual_close: YES');
+  out(`      description: ${q(desc)}`);
+  if (id === 'tls_warn') {
+    // One problem at a time: the warning waits while the high one is open.
+    const crit = SEC_TRIGGERS.find((t) => t[0] === 'tls_crit');
+    out('      dependencies:');
+    out(`        - name: ${q(crit[2])}`);
+    out(`          expression: ${q(crit[1])}`);
+  }
+  out('      tags:');
+  out('        - tag: source');
+  out('          value: elasticpro');
+  out('        - tag: scope');
+  out('          value: security');
+}
 for (const r of rules) {
   for (const [lvl, prio, word] of [[2, 'HIGH', 'critical'], [1, 'WARNING', 'warning']]) {
     // One item decides both the severity and the text: the detail, which starts with its

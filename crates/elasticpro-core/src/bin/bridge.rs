@@ -54,13 +54,6 @@ fn set_cookie(token: &str, max_age: u64) -> String {
     format!("{SESSION_COOKIE}={token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age={max_age}")
 }
 
-/// Message types that change something and are therefore audited by user.
-const AUDITED: &[&str] = &["ES", "WRITE_UNLOCK", "TRUST_CERT", "UNTRUST_CERT", "TRUST_HOSTKEY",
-                           "UNTRUST_HOSTKEY", "CONFIG_WRITE", "FILE_WRITE", "CLUSTER_SAVE", "ZABBIX_CLUSTER_SAVE", "ZABBIX_CONFLICT_DECIDE", "AUTOMATIONS_SAVE", "FORGET",
-                           "ZABBIX_ROLEMAP_SET", "CREDENTIAL_SET", "CREDENTIAL_CLEAR", "CREDENTIAL_PROMOTE",
-                           "ZABBIX_LINK_SET", "ZABBIX_PAIR_BEGIN", "ZABBIX_UNPAIR",
-                           "HOUSEKEEPING_RUN"];
-
 struct App {
     core: Arc<Core>,
     /// X-Auth-User is believed: ELASTICPRO_PROXY_AUTH is on (an authenticating proxy is in
@@ -185,6 +178,12 @@ async fn run() {
     // else on "not primed" until an admin next opens the app. The worker reads it too (it
     // never writes it): the clusters it collects from are the core's.
     core.restore_prime().await;
+    // Security at start (0.3.113, hosted, not the worker): finish a key migration or rotation
+    // that stopped half way, then record the compliance mode and anything it would refuse.
+    if core.edition() == Edition::Hosted && role != elasticpro_core::worker::Role::Worker {
+        core.reseal_at_start();
+        core.record_compliance_at_start();
+    }
     // Clusters that are Zabbix hosts: once now, so they are there on the first page load,
     // then on a timer.
     if core.edition() == Edition::Hosted {
@@ -486,33 +485,12 @@ async fn bridge(
     let source = source_of(&app, &headers, peer).await;
     // A reply holding cached fleet bodies is written with them as the text they are held
     // as (fleet::reply); everything else is the plain Value it always was.
-    let mut reply = app.core.handle_reply_as_from_at(msg.clone(), caller.clone(), reauth, source).await;
-    let out = &reply.value;
+    let mut reply = app.core.handle_reply_as_from_at(msg, caller, reauth, source).await;
 
-    // The audit line: who did what to which cluster, and whether it went through. This
-    // is the record that answers "who deleted that index".
-    if AUDITED.contains(&t.as_str()) {
-        let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
-        let path = msg.get("path").and_then(|v| v.as_str()).unwrap_or("");
-        // The one definition of a read, so a search sent as POST is not audited as a write.
-        let is_read = t == "ES" && (method.is_empty() || elasticpro_core::guard::is_read(method, path));
-        if !is_read {
-            tracing::info!(
-                target: "audit",
-                // The resolved caller, so a write made with an API token is attributed to
-                // the token rather than to whoever's proxy session it rode in on.
-                user = caller.as_ref().map(|c| c.name.as_str()).or(user).unwrap_or("-"),
-                role = caller.as_ref().map(|c| c.role.as_str()).unwrap_or("-"),
-                msg_type = %t,
-                cluster = msg.get("clusterId").and_then(|v| v.as_str()).unwrap_or("-"),
-                method = method,
-                path = path,
-                ok = out.get("ok").and_then(|v| v.as_bool()).unwrap_or(false),
-                kind = out.get("kind").and_then(|v| v.as_str()).unwrap_or(""),
-                "write"
-            );
-        }
-    }
+    // The audit line (who did what to which cluster, and whether it went through) is written
+    // by the core from the activity event it records for this exchange (activity.rs, CHANGES):
+    // one record, so the stdout line and the activity log cannot disagree.
+
     // Signing in directly: the session goes to the browser as the HttpOnly cookie and is
     // taken out of the reply, so the page's scripts never hold it. Signing out clears it.
     let out = &mut reply.value;

@@ -768,7 +768,9 @@ pub fn required_role(msg_type: &str) -> Option<Role> {
         // Locking, blocking and the sign-in log: who may get in is an administrator's call.
         "USER_SET_LOCKED" | "USER_SET_BLOCKED" | "USER_LOGINS" => Some(Role::Admin),
         // Everyone's activity, with source addresses: an administrator's to read.
-        "ACTIVITY_LIST" => Some(Role::Admin),
+        "ACTIVITY_LIST" | "ACTIVITY_VERIFY" => Some(Role::Admin),
+        // Re-sealing every secret under a new key (cluster_secrets.rs "Key rotation").
+        "SECRET_KEY_ROTATE" | "SECRET_KEY_STATUS" => Some(Role::Admin),
         // Uploading a private key, and every version of a config that has held
         // credentials. Nothing below admin goes near either.
         "KEY_UPLOAD" | "KEY_LIST" | "KEY_DELETE" => Some(Role::Admin),
