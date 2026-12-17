@@ -294,7 +294,8 @@ fn credential_parts(old: &Value) -> Map<String, Value> {
 /// - with `COMPLIANCE_MODE=strict`, no `tls: insecure` and no credential over `http://`
 ///   (`compliance_refused`).
 ///
-/// `address_changed`: the URL differs from the one saved (always true for a new cluster);
+/// `address_changed`: the URL or the route (jump host) differs from the one saved (always true
+/// for a new cluster);
 /// `credential`: the cluster signs in with a credential of its own (in the entry, in the URL,
 /// or kept on the server).
 pub fn compliance_check(entry: &Value, address_changed: bool, credential: bool, strict: bool, allowed: &[String]) -> Result<(), Refusal> {
@@ -367,7 +368,10 @@ pub fn apply(raw: &mut Value, incoming: &Value, replace: Option<&str>, sees: &dy
     {
         let old = pos.map(|i| &list[i]);
         let url_of = |c: &Value| address_key(c.get("url").and_then(Value::as_str).unwrap_or(""));
-        let changed = old.is_none_or(|o| url_of(o) != url_of(&Value::Object(entry.clone())));
+        // The address is judged again when the URL changes or the route does: a cluster moved
+        // from a jump host to direct is resolved here for the first time.
+        let now = Value::Object(entry.clone());
+        let changed = old.is_none_or(|o| url_of(o) != url_of(&now) || route_of(o) != route_of(&now));
         let credential = !credential_parts(&Value::Object(entry.clone())).is_empty()
             || old.is_some_and(|o| !credential_parts(o).is_empty() || name_of(o).is_some_and(|n| kept_own(&cluster_id(n))))
             || kept_own(&id);
@@ -492,6 +496,21 @@ mod tests {
         assert_eq!(list.len(), 3);
         assert_eq!(list[2], json!({ "name": "Gamma", "url": "https://gamma:9200", "note": "new" }), "trailing slash and _index gone");
         assert_eq!(raw["credentials"]["password"], json!("fleet-pw"), "nothing outside clusters[] moved");
+    }
+
+    #[test]
+    fn a_route_change_checks_the_address_again_as_a_url_change_does() {
+        // Written by hand, through a jump host, before the rules: an address that is refused.
+        let mut raw = json!({ "jump_hosts": { "jump1": { "host": "j1" }, "jump2": { "host": "j2" } },
+                              "clusters": [ { "name": "Meta", "url": "https://169.254.169.254:9200", "via": "jump1" } ] });
+        // Other fields change: neither the URL nor the route did, so it is not judged again.
+        apply(&mut raw, &json!({ "name": "Meta", "url": "https://169.254.169.254:9200", "via": "jump1", "note": "x" }), Some("Meta"), ALL, NONE_KEPT, ADMIN).unwrap();
+        // The route changes (direct now): judged, and refused.
+        let r = apply(&mut raw, &json!({ "name": "Meta", "url": "https://169.254.169.254:9200" }), Some("Meta"), ALL, NONE_KEPT, ADMIN).unwrap_err();
+        assert_eq!(r.kind, "address_refused", "{}", r.message);
+        // Another jump host: judged too.
+        let r = apply(&mut raw, &json!({ "name": "Meta", "url": "https://169.254.169.254:9200", "via": "jump2" }), Some("Meta"), ALL, NONE_KEPT, ADMIN).unwrap_err();
+        assert_eq!(r.kind, "address_refused");
     }
 
     #[test]

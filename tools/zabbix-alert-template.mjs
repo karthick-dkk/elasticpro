@@ -102,7 +102,7 @@ const SEC = [
   ['audit_writable', 'Activity log writable', 'audit_writable', false, '', '1 the activity log file can be written, 0 it cannot.'],
   ['audit_chain_ok', 'Activity log hash chain intact', 'audit_chain_ok', false, '', '1 the last check of the live file found the chain intact, 0 it found an edit, a removal or an insertion. Checked hourly.'],
   ['tls_days', 'TLS certificate days left', 'tls_cert_days_left', false, 'd', 'Days until the certificate nginx serves expires (the mounted fullchain.pem). Absent: no file mounted.'],
-  ['compliance_notices', 'Settings that turn a security check off', 'compliance_notices', false, '', 'How many settings in force turn a check off (insecure TLS, plain http credentials, unencrypted mail). The detail item names them.'],
+  ['compliance_notices', 'Settings that turn a security check off', 'compliance_notices', false, '', 'How many settings in force turn a check off (insecure TLS, plain http credentials, unencrypted mail). The detail item lists them by id and count, e.g. cluster_tls_insecure=3; cluster names stay in ElasticPro (System health).'],
 ];
 const SEC_MACROS = [
   ['{$EP.SEC.FAILED_LOGINS.MAX}', '20', 'Failed sign-ins in 5 minutes above which a problem opens.'],
@@ -159,7 +159,7 @@ for (const [k, name, field, change, units, desc] of SEC) {
   out('              value: elasticpro-security');
 }
 out(`        - uuid: ${uuid('security/item/compliance_text')}`);
-out(`          name: ${q('Settings that turn a security check off (detail)')}`);
+out(`          name: ${q('Settings that turn a security check off (ids and counts)')}`);
 out('          type: DEPENDENT');
 out(`          key: ${q('elasticpro.security.detail[compliance]')}`);
 out("          delay: '0'");
@@ -168,7 +168,7 @@ out("          trends: '0'");
 out('          preprocessing:');
 out('            - type: JSONPATH');
 out('              parameters:');
-out('                - $.compliance_notice_text');
+out('                - $.compliance_notice_ids');
 out('              error_handler: DISCARD_VALUE');
 out('            - type: DISCARD_UNCHANGED_HEARTBEAT');
 out('              parameters:');
@@ -196,7 +196,7 @@ const SEC_TRIGGERS = [
   ['audit_chain', `last(/${S}/elasticpro.security[audit_chain_ok])=0`, 'ElasticPro: the activity log hash chain is broken', 'HIGH', 'A line of the live activity log was edited, removed or inserted. Compare with the off-host copy; see docs/ACTIVITY-LOG.md.'],
   ['tls_warn', `last(/${S}/elasticpro.security[tls_days])<{$EP.SEC.TLS.DAYS.WARN}`, 'ElasticPro: the TLS certificate expires in {ITEM.LASTVALUE1}', 'WARNING', 'Renew the certificate in deploy/tls/ and reload nginx.'],
   ['tls_crit', `last(/${S}/elasticpro.security[tls_days])<{$EP.SEC.TLS.DAYS.CRIT}`, 'ElasticPro: the TLS certificate expires in {ITEM.LASTVALUE1}', 'HIGH', 'Renew the certificate in deploy/tls/ now and reload nginx.'],
-  ['compliance', `last(/${S}/elasticpro.security[compliance_notices])>0`, 'ElasticPro: {ITEM.LASTVALUE1} setting(s) turn a security check off', 'INFO', 'Settings such as tls: insecure or security: none are in force. The detail item names them; COMPLIANCE_MODE=strict refuses them.'],
+  ['compliance', `last(/${S}/elasticpro.security[compliance_notices])>0`, 'ElasticPro: {ITEM.LASTVALUE1} setting(s) turn a security check off', 'INFO', 'Settings such as tls: insecure or security: none are in force. The detail item lists them by id and count; System health in ElasticPro names the clusters. COMPLIANCE_MODE=strict refuses them.'],
   ['nodata', `nodata(/${S}/${RAW},{$EP.SEC.NODATA})=1`, 'ElasticPro: no security figures for {$EP.SEC.NODATA}', 'WARNING', 'The core stopped pushing (down, or the Zabbix API pairing broke). Request Centre shows the push status.'],
 ];
 for (const [id, expr, name, prio, desc] of SEC_TRIGGERS) {

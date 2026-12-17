@@ -14,6 +14,8 @@
 //! Cluster addresses (S34): a link-local address (`169.254.0.0/16`, `fe80::/10` — where cloud
 //! metadata services live) is never a cluster. `ALLOWED_CLUSTER_CIDRS` narrows further: every
 //! address a cluster URL names, or resolves to when it is reached directly, must be inside one.
+//! The URL is read by the same parser the HTTP client uses, and a request is checked again on
+//! the address it connects to (the client's resolver) and on every redirect.
 
 use std::net::IpAddr;
 use std::sync::OnceLock;
@@ -123,37 +125,89 @@ pub fn plain_credential(base: &str, header: bool) -> bool {
     scheme.eq_ignore_ascii_case("http") && (header || in_url)
 }
 
-/// Whether a cluster may live at `url`. `routed`: it is reached through a jump host, so a
-/// name is resolved on the far side and only an address written in the URL can be checked
-/// here. A name reached directly is resolved only when an allow list is set (every address it
-/// resolves to must be inside it; a name that does not resolve cannot be checked and is refused).
-pub fn check_cluster_address(url: &str, routed: bool, allowed: &[String]) -> Result<(), String> {
-    let Some((host, port)) = host_port(url) else { return Ok(()) };
-    let inside = |ip: IpAddr| allowed.is_empty() || crate::zbx_link::source_allowed(allowed, ip);
-    let judge = |ip: IpAddr| -> Result<(), String> {
-        if link_local(ip) {
-            return Err(format!("{ip} is a link-local address (169.254.0.0/16, fe80::/10), which is never a cluster — cloud metadata services live there"));
-        }
-        if !inside(ip) {
-            return Err(format!("{ip} is outside ALLOWED_CLUSTER_CIDRS ({})", allowed.join(", ")));
-        }
-        Ok(())
-    };
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return judge(ip);
+/// An address as one family: an IPv4-mapped IPv6 address (`::ffff:169.254.169.254`) is the
+/// IPv4 address it carries, for the link-local rule and for the allow list alike.
+pub fn canonical(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v) => v.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v)),
+        v4 => v4,
     }
-    if allowed.is_empty() || routed {
-        return Ok(());
+}
+
+/// Whether a cluster may be at `ip`: never link-local, and inside `allowed` when it is set.
+pub fn judge_ip(ip: IpAddr, allowed: &[String]) -> Result<(), String> {
+    let ip = canonical(ip);
+    if link_local(ip) {
+        return Err(format!("{ip} is a link-local address (169.254.0.0/16, fe80::/10), which is never a cluster — cloud metadata services live there"));
     }
+    if !allowed.is_empty() && !crate::zbx_link::source_allowed(allowed, ip) {
+        return Err(format!("{ip} is outside ALLOWED_CLUSTER_CIDRS ({})", allowed.join(", ")));
+    }
+    Ok(())
+}
+
+/// What a cluster URL names as its host, read the way the HTTP client reads it (the WHATWG
+/// URL parser: `0xa9fea9fe`, `2852039166` and `0251.0376.0251.0376` are all 169.254.169.254).
+pub enum UrlHost {
+    Ip(IpAddr),
+    Name(String, u16),
+}
+
+/// The host of `url` as the request will reach it. A URL that does not parse, or names no
+/// host, is refused: what cannot be read cannot be checked.
+pub fn url_host(url: &str) -> Result<UrlHost, String> {
+    let u = reqwest::Url::parse(url.trim()).map_err(|e| format!("the address cannot be read as a URL ({e})"))?;
+    let host = u.host_str().filter(|h| !h.is_empty()).ok_or_else(|| "the address names no host".to_string())?;
+    // The parser has already turned every IPv4 spelling into dotted form and put IPv6 in [].
+    let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    match bare.parse::<IpAddr>() {
+        Ok(ip) => Ok(UrlHost::Ip(ip)),
+        Err(_) => Ok(UrlHost::Name(bare.trim_end_matches('.').to_string(), u.port_or_known_default().unwrap_or(9200))),
+    }
+}
+
+/// The addresses `host` resolves to here (blocking).
+pub fn resolve_here(host: &str, port: u16) -> std::io::Result<Vec<IpAddr>> {
     use std::net::ToSocketAddrs as _;
-    let addrs: Vec<IpAddr> = match (host.as_str(), port).to_socket_addrs() {
-        Ok(a) => a.map(|s| s.ip()).collect(),
-        Err(e) => return Err(format!("{host} could not be resolved to check it against ALLOWED_CLUSTER_CIDRS: {e}")),
-    };
-    if addrs.is_empty() {
-        return Err(format!("{host} resolved to no address to check against ALLOWED_CLUSTER_CIDRS"));
+    Ok((host, port).to_socket_addrs()?.map(|s| s.ip()).collect())
+}
+
+/// Whether a cluster may live at `url`, checked when it is saved. `routed`: it is reached
+/// through a jump host, so a name is resolved on the far side and only an address written in
+/// the URL can be checked here. A name reached directly is always resolved: every address must
+/// pass [`judge_ip`]. A name that does not resolve is refused only under an allow list (with
+/// none there is nothing to measure it against but link-local, and nothing is reached).
+/// Requests are checked again where they connect (`http.rs`, its resolver and redirect policy).
+pub fn check_cluster_address(url: &str, routed: bool, allowed: &[String]) -> Result<(), String> {
+    check_cluster_address_with(url, routed, allowed, resolve_here)
+}
+
+pub fn check_cluster_address_with(url: &str, routed: bool, allowed: &[String],
+                                  resolve: impl Fn(&str, u16) -> std::io::Result<Vec<IpAddr>>) -> Result<(), String> {
+    match url_host(url)? {
+        UrlHost::Ip(ip) => judge_ip(ip, allowed),
+        UrlHost::Name(_, _) if routed => Ok(()),
+        UrlHost::Name(host, port) => {
+            let addrs = match resolve(&host, port) {
+                Ok(a) => a,
+                Err(_) if allowed.is_empty() => return Ok(()),
+                Err(e) => return Err(format!("{host} could not be resolved to check it against ALLOWED_CLUSTER_CIDRS: {e}")),
+            };
+            if addrs.is_empty() && !allowed.is_empty() {
+                return Err(format!("{host} resolved to no address to check against ALLOWED_CLUSTER_CIDRS"));
+            }
+            addrs.into_iter().try_for_each(|ip| judge_ip(ip, allowed).map_err(|why| format!("{host} resolves to {why}")))
+        }
     }
-    addrs.into_iter().try_for_each(judge)
+}
+
+/// Before a request: only what needs no lookup — the URL must parse and an address written in
+/// it must pass. A name is judged where the client resolves it ([`judge_ip`] in `http.rs`).
+pub fn check_request_address(url: &str, allowed: &[String]) -> Result<(), String> {
+    match url_host(url)? {
+        UrlHost::Ip(ip) => judge_ip(ip, allowed),
+        UrlHost::Name(_, _) => Ok(()),
+    }
 }
 
 /* --------------------------------- the TLS certificate --------------------------------- */
@@ -175,16 +229,26 @@ pub fn tls_cert_path() -> std::path::PathBuf {
 
 /* ---------------------------------------- notices ---------------------------------------- */
 
-/// One setting in force that turns a check off.
+/// One setting in force that turns a check off. `text` may name clusters (it is for the
+/// health payload and the activity log, which an administrator reads); [`Notice::export`] never
+/// does — it is what leaves the host (Zabbix).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Notice {
     pub id: &'static str,
+    /// How many places the setting is in force (clusters for the per-cluster ones, else 1).
+    pub count: usize,
     pub text: String,
 }
 
 impl Notice {
     pub fn to_json(&self) -> Value {
-        json!({ "id": self.id, "text": self.text })
+        json!({ "id": self.id, "count": self.count, "text": self.text })
+    }
+
+    /// The form that leaves the host: the id and the count, no cluster name or address
+    /// (`cluster_tls_insecure=3`).
+    pub fn export(&self) -> String {
+        format!("{}={}", self.id, self.count)
     }
 }
 
@@ -194,7 +258,7 @@ impl crate::bridge::Core {
     pub fn compliance_notices(&self) -> Vec<Notice> {
         let mut out = vec![];
         if self.pins.accept_all() {
-            out.push(Notice { id: "defaults_tls_insecure", text: "defaults.tls is insecure: no cluster certificate and no SSH host key is checked".into() });
+            out.push(Notice { id: "defaults_tls_insecure", count: 1, text: "defaults.tls is insecure: no cluster certificate and no SSH host key is checked".into() });
         }
         let (insecure, plain): (Vec<String>, Vec<String>) = {
             let clusters = self.primed_clusters_brief();
@@ -204,19 +268,19 @@ impl crate::bridge::Core {
             (insecure, plain)
         };
         if !insecure.is_empty() {
-            out.push(Notice { id: "cluster_tls_insecure", text: format!("{} cluster(s) set to tls: insecure: {}", insecure.len(), insecure.join(", ")) });
+            out.push(Notice { id: "cluster_tls_insecure", count: insecure.len(), text: format!("{} cluster(s) set to tls: insecure: {}", insecure.len(), insecure.join(", ")) });
         }
         if !plain.is_empty() {
-            out.push(Notice { id: "http_with_credentials", text: format!("{} cluster(s) send a credential over http://: {}", plain.len(), plain.join(", ")) });
+            out.push(Notice { id: "http_with_credentials", count: plain.len(), text: format!("{} cluster(s) send a credential over http://: {}", plain.len(), plain.join(", ")) });
         }
         if std::env::var("ELASTICPRO_ZABBIX_API_INSECURE").is_ok_and(|v| v == "1") {
-            out.push(Notice { id: "zabbix_api_insecure", text: "ELASTICPRO_ZABBIX_API_INSECURE=1: the Zabbix API certificate is not checked".into() });
+            out.push(Notice { id: "zabbix_api_insecure", count: 1, text: "ELASTICPRO_ZABBIX_API_INSECURE=1: the Zabbix API certificate is not checked".into() });
         } else if !self.zbx_link.resolved().verify_tls {
-            out.push(Notice { id: "zabbix_api_insecure", text: "Config › Zabbix: Verify TLS is off, the Zabbix API certificate is not checked".into() });
+            out.push(Notice { id: "zabbix_api_insecure", count: 1, text: "Config › Zabbix: Verify TLS is off, the Zabbix API certificate is not checked".into() });
         }
         let mail = self.mail_security_in_force();
         if mail == Some(crate::report::mail::Security::None) {
-            out.push(Notice { id: "smtp_unencrypted", text: "the mail server is set to security: none, report mail is sent unencrypted".into() });
+            out.push(Notice { id: "smtp_unencrypted", count: 1, text: "the mail server is set to security: none, report mail is sent unencrypted".into() });
         }
         out
     }
@@ -286,6 +350,48 @@ mod tests {
         assert!(check_cluster_address("https://far-side-only:9200", true, &allowed).is_ok(), "resolved on the jump host's side, not here");
         assert!(check_cluster_address("https://127.0.0.1:9200", false, &allowed_from(Some("127.0.0.0/8"))).is_ok());
         assert!(check_cluster_address("https://169.254.169.254", false, &allowed_from(Some("0.0.0.0/0"))).is_err(), "link-local even when allowed");
+    }
+
+    #[test]
+    fn every_spelling_of_an_address_is_read_as_the_client_reads_it() {
+        // Hex, decimal, octal, a trailing dot, an IPv4-mapped IPv6: all 169.254.169.254.
+        for bad in ["https://0xa9fea9fe/", "http://2852039166:9200", "https://0251.0376.0251.0376", "https://169.254.169.254.",
+                    "https://[::ffff:a9fe:a9fe]:9200", "https://[::ffff:169.254.169.254]", "https://u:p@0xA9.0xFE.0xA9.0xFE"] {
+            let e = check_cluster_address(bad, false, &[]).unwrap_err();
+            assert!(e.contains("169.254.169.254") && e.contains("link-local"), "{bad}: {e}");
+            assert!(check_request_address(bad, &[]).is_err(), "{bad}");
+            assert!(check_cluster_address(bad, true, &[]).is_err(), "a jump route does not excuse {bad}");
+        }
+        // A mapped address is judged as the IPv4 address against the list too.
+        let allowed = allowed_from(Some("10.0.0.0/8"));
+        assert!(check_cluster_address("https://[::ffff:10.1.2.3]:9200", false, &allowed).is_ok());
+        assert!(check_cluster_address("https://[::ffff:192.168.1.1]:9200", false, &allowed).is_err());
+        // What cannot be read cannot be checked.
+        for unreadable in ["no scheme", "https://", "https://[::1", "http://exa mple:9200", ""] {
+            assert!(check_cluster_address(unreadable, false, &[]).is_err(), "{unreadable:?}");
+            assert!(check_request_address(unreadable, &[]).is_err(), "{unreadable:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_reached_directly_is_resolved_and_judged_even_without_an_allow_list() {
+        let metadata = |_: &str, _: u16| -> std::io::Result<Vec<IpAddr>> { Ok(vec!["169.254.169.254".parse().unwrap()]) };
+        let e = check_cluster_address_with("https://metadata.internal:9200", false, &[], metadata).unwrap_err();
+        assert!(e.contains("metadata.internal") && e.contains("link-local"), "{e}");
+        // Mapped, from a resolver.
+        let mapped = |_: &str, _: u16| -> std::io::Result<Vec<IpAddr>> { Ok(vec!["::ffff:169.254.1.1".parse().unwrap()]) };
+        assert!(check_cluster_address_with("https://x:9200", false, &[], mapped).is_err());
+        // One bad address among good ones is enough to refuse the save.
+        let mixed = |_: &str, _: u16| -> std::io::Result<Vec<IpAddr>> { Ok(vec!["10.0.0.1".parse().unwrap(), "169.254.169.254".parse().unwrap()]) };
+        assert!(check_cluster_address_with("https://x:9200", false, &[], mixed).is_err());
+        // Through a jump host the name is the far side's: not resolved here.
+        assert!(check_cluster_address_with("https://metadata.internal:9200", true, &[], metadata).is_ok());
+        // Not resolvable: refused only under a list.
+        let none = |_: &str, _: u16| -> std::io::Result<Vec<IpAddr>> { Err(std::io::Error::other("no such host")) };
+        assert!(check_cluster_address_with("https://gone:9200", false, &[], none).is_ok());
+        assert!(check_cluster_address_with("https://gone:9200", false, &allowed_from(Some("10.0.0.0/8")), none).is_err());
+        // A request does no lookup before it connects: the client's resolver judges names.
+        assert!(check_request_address("https://metadata.internal:9200", &[]).is_ok());
     }
 
     #[test]

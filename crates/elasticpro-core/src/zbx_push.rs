@@ -163,8 +163,11 @@ pub fn payload(f: &Figures) -> Value {
 
 /// The value pushed to [`SECURITY_KEY`]. Pure, so the shape is tested. `figures` is
 /// `ActivityLog::security_figures`; unknown values (no chain check yet, no certificate file)
-/// are left out, not sent as 0.
-pub fn security_payload(figures: &Value, tls_days_left: Option<i64>, mode: &str, notices: &[String], clock: u64) -> Value {
+/// are left out, not sent as 0. `notices` go as ids and counts only ([`Notice::export`]): no
+/// cluster name or address leaves the host in this value.
+///
+/// [`Notice::export`]: crate::compliance::Notice::export
+pub fn security_payload(figures: &Value, tls_days_left: Option<i64>, mode: &str, notices: &[crate::compliance::Notice], clock: u64) -> Value {
     let n = |k: &str| figures.get(k).and_then(Value::as_u64).unwrap_or(0);
     let mut v = json!({
         "schema": SCHEMA,
@@ -181,7 +184,7 @@ pub fn security_payload(figures: &Value, tls_days_left: Option<i64>, mode: &str,
         "audit_writable": u8::from(figures.get("auditWritable").and_then(Value::as_bool).unwrap_or(true)),
         "compliance_strict": u8::from(mode == "strict"),
         "compliance_notices": notices.len(),
-        "compliance_notice_text": notices.join("; "),
+        "compliance_notice_ids": notices.iter().map(crate::compliance::Notice::export).collect::<Vec<_>>().join(", "),
     });
     if let Some(ok) = figures.get("auditChainOk").and_then(Value::as_u64) {
         v["audit_chain_ok"] = json!(ok);
@@ -310,7 +313,7 @@ impl Core {
             let me = self.clone();
             let _ = tokio::task::spawn_blocking(move || me.activity_verify_now()).await;
         }
-        let notices: Vec<String> = self.compliance_notices().into_iter().map(|n| n.text).collect();
+        let notices = self.compliance_notices();
         let now = now_ms() / 1000;
         let value = security_payload(&self.activity_security_figures(),
                                      crate::compliance::cert_days_left(&crate::compliance::tls_cert_path(), now as i64),
@@ -460,7 +463,7 @@ mod tests {
     fn the_security_value_carries_totals_and_leaves_unknown_out() {
         let figs = json!({ "failedLogins": 7, "lockouts": 1, "roleChanges": 2, "writeUnlocks": 3, "arms": 1,
                            "tokenChanges": 0, "auditLost": 4, "refusedAuditUnwritable": 0, "auditWritable": false });
-        let v = security_payload(&figs, None, "off", &["defaults.tls is insecure".into()], 1_700_000_000);
+        let v = security_payload(&figs, None, "off", &[crate::compliance::Notice { id: "defaults_tls_insecure", count: 1, text: "x".into() }], 1_700_000_000);
         assert_eq!(v["failed_logins_total"], 7);
         assert_eq!(v["lockouts_total"], 1);
         assert_eq!(v["role_changes_total"], 2);
@@ -475,6 +478,24 @@ mod tests {
         figs["auditChainOk"] = json!(1);
         let v = security_payload(&figs, Some(12), "strict", &[], 1);
         assert_eq!((v["audit_chain_ok"].clone(), v["tls_cert_days_left"].clone(), v["compliance_strict"].clone()), (json!(1), json!(12), json!(1)));
+    }
+
+    #[test]
+    fn the_security_value_names_no_cluster_only_ids_and_counts() {
+        use crate::compliance::Notice;
+        let notices = [
+            Notice { id: "cluster_tls_insecure", count: 3, text: "3 cluster(s) set to tls: insecure: prod-eu-secret, billing-es, 10.20.30.40".into() },
+            Notice { id: "http_with_credentials", count: 1, text: "1 cluster(s) send a credential over http://: hr-cluster".into() },
+            Notice { id: "smtp_unencrypted", count: 1, text: "the mail server smtp.internal.example is set to security: none".into() },
+        ];
+        let v = security_payload(&json!({}), None, "off", &notices, 1);
+        assert_eq!(v["compliance_notices"], 3);
+        assert_eq!(v["compliance_notice_ids"], "cluster_tls_insecure=3, http_with_credentials=1, smtp_unencrypted=1");
+        let all = v.to_string();
+        for name in ["prod-eu-secret", "billing-es", "10.20.30.40", "hr-cluster", "smtp.internal.example", "set to tls"] {
+            assert!(!all.contains(name), "{name} left the host: {all}");
+        }
+        assert!(v.get("compliance_notice_text").is_none());
     }
 
     #[test]

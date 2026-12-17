@@ -486,7 +486,7 @@ zabbix_export:
           key: 'elasticpro.security[compliance_notices]'
           delay: '0'
           value_type: UNSIGNED
-          description: 'How many settings in force turn a check off (insecure TLS, plain http credentials, unencrypted mail). The detail item names them.'
+          description: 'How many settings in force turn a check off (insecure TLS, plain http credentials, unencrypted mail). The detail item lists them by id and count, e.g. cluster_tls_insecure=3; cluster names stay in ElasticPro (System health).'
           preprocessing:
             - type: JSONPATH
               parameters:
@@ -498,7 +498,7 @@ zabbix_export:
             - tag: component
               value: elasticpro-security
         - uuid: 841d40015d9646fdb4dd68272f6c6c60
-          name: 'Settings that turn a security check off (detail)'
+          name: 'Settings that turn a security check off (ids and counts)'
           type: DEPENDENT
           key: 'elasticpro.security.detail[compliance]'
           delay: '0'
@@ -507,7 +507,7 @@ zabbix_export:
           preprocessing:
             - type: JSONPATH
               parameters:
-                - $.compliance_notice_text
+                - $.compliance_notice_ids
               error_handler: DISCARD_VALUE
             - type: DISCARD_UNCHANGED_HEARTBEAT
               parameters:
@@ -644,7 +644,7 @@ zabbix_export:
       name: 'ElasticPro: {ITEM.LASTVALUE1} setting(s) turn a security check off'
       priority: INFO
       manual_close: YES
-      description: 'Settings such as tls: insecure or security: none are in force. The detail item names them; COMPLIANCE_MODE=strict refuses them.'
+      description: 'Settings such as tls: insecure or security: none are in force. The detail item lists them by id and count; System health in ElasticPro names the clusters. COMPLIANCE_MODE=strict refuses them.'
       tags:
         - tag: source
           value: elasticpro
