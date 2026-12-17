@@ -247,9 +247,10 @@ pub fn sealed_store_files(data: Option<&Path>, backups: Option<&Path>, skip: Opt
 /// Of `sealed_store_files`, those that hold a well-formed sealed value (`crypto::sealed_values_in`)
 /// naming one of `kids`, or — when `kids` is not empty — one sealed before key ids, which may be
 /// under any of them (no key id says which, and opening it needs the store's own binding). In a
-/// backup (any file in the backup directory that reads as a JSON object) only its `credentials`
-/// are looked at, none when it has none: the rest is what was backed up, and nothing there is
-/// sealed under this key. Other files there are read whole.
+/// backup — a `.epbak` file in the backup directory with the format's marker (`format:
+/// elasticpro-backup`) and a `sections` object — only its `credentials` are looked at, none when
+/// it has none: the rest is what was backed up, and nothing there is sealed under this key.
+/// Every other file there is read whole, a JSON object of another shape included.
 /// Anything that cannot be listed or read, other than a file that went away meanwhile, is an
 /// error naming it: what was not read may still need an older key.
 pub fn files_naming_keys(data: Option<&Path>, backups: Option<&Path>, skip: Option<&Path>, kids: &[String]) -> Result<Vec<String>, String> {
@@ -263,10 +264,14 @@ pub fn files_naming_keys(data: Option<&Path>, backups: Option<&Path>, skip: Opti
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(format!("{}: {e}", p.display())),
         };
-        let in_backup = backups.is_some_and(|b| p.starts_with(b));
-        // A backup (any JSON object there): its credentials only, nothing when it has none.
-        let credentials = in_backup.then(|| serde_json::from_slice::<Value>(&bytes).ok()).flatten()
-            .filter(Value::is_object).map(|v| v.get("credentials").map(Value::to_string).unwrap_or_default());
+        // A backup — in the backup directory, its name ending `.epbak`, and the format's own
+        // marker and sections in it: its credentials only, nothing when it has none. Anything
+        // else there (a copy of a store, a renamed backup) is read whole.
+        let is_backup_file = backups.is_some_and(|b| p.starts_with(b))
+            && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(crate::backup::EXT));
+        let credentials = is_backup_file.then(|| serde_json::from_slice::<Value>(&bytes).ok()).flatten()
+            .filter(|v| v.get("format").and_then(Value::as_str) == Some(crate::backup::FORMAT) && v.get("sections").is_some_and(Value::is_object))
+            .map(|v| v.get("credentials").map(Value::to_string).unwrap_or_default());
         let text = credentials.as_ref().map_or(bytes.as_slice(), |c| c.as_bytes());
         if crate::crypto::sealed_values_in(text).iter().any(|kid| kid.as_ref().is_none_or(|k| kids.contains(k))) {
             found.push(p.display().to_string());
@@ -320,17 +325,31 @@ mod tests {
 
         // A backup: only its credentials count, not what it carries.
         let backup = d.join("backups").join("elasticpro-backup-1.epbak");
-        let doc = |sealed: &str| json!({ "sections": { "notes": seal_with_key("note", &old, "x").unwrap() },
+        let note = seal_with_key("note", &old, "x").unwrap();
+        let doc = |sealed: &str| json!({ "format": crate::backup::FORMAT, "formatVersion": 1, "sections": { "notes": note },
                                          "credentials": { "scheme": "server", "sealed": sealed } }).to_string();
         std::fs::write(&backup, doc(&under(&cur))).unwrap();
         assert!(!scan(&kids).contains(&name(backup.clone())), "sealed text in a backed-up note is not the backup's credential");
-        std::fs::write(&backup, json!({ "sections": { "notes": seal_with_key("note", &old, "x").unwrap() } }).to_string()).unwrap();
+        std::fs::write(&backup, json!({ "format": crate::backup::FORMAT, "sections": { "notes": note } }).to_string()).unwrap();
         assert!(!scan(&kids).contains(&name(backup.clone())), "a backup made without credentials: nothing in it is sealed under this key");
         std::fs::write(&backup, doc(&under(&old))).unwrap();
         assert!(scan(&kids).contains(&name(backup.clone())));
+        std::fs::write(&backup, doc(&under(&cur))).unwrap();
         // Anything else in the backup directory is read whole.
         std::fs::write(d.join("backups").join("copy.bin"), under(&old)).unwrap();
         assert!(scan(&kids).contains(&name(d.join("backups").join("copy.bin"))));
+        // 0.3.113 review: a copy of a store moved into the backup directory is a JSON object
+        // too, but not a backup: it is read whole and keeps the old key. So is one named like a
+        // backup, and a backup's text under another name.
+        let secrets_copy = format!(r#"{{"cfg:a":{{"user":"u","sealed":"{}","bound":""}}}}"#, under(&old));
+        for (file, text) in [("cluster-secrets.json", secrets_copy.clone()), ("cluster-secrets.epbak", secrets_copy.clone()),
+                             ("no-marker.epbak", json!({ "sections": {}, "x": under(&old) }).to_string()),
+                             // read whole: its note, sealed before key ids, now counts
+                             ("elasticpro-backup-2.epbak.bak", doc(&under(&cur)))] {
+            let p = d.join("backups").join(file);
+            std::fs::write(&p, text).unwrap();
+            assert!(scan(&kids).contains(&name(p.clone())), "{file} in the backup directory keeps the old key");
+        }
 
         // What cannot be read is an error that names it, never "nothing found".
         #[cfg(unix)]
