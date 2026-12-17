@@ -171,14 +171,17 @@ for t in PLAY_LINK_CREATE PLAY_LINK_LIST PLAY_LINK_REVOKE PLAY_LINK_SET PLAY_CON
          PLAY_NODE_FORGET PLAY_STATE PLAY_ZOOM_SET PLAY_SHARE_GET PLAY_SHARE_PUT ACK_LIST ACK_SET ACK_CLEAR; do
   check "$t needs a caller"              "$(post $B -d '{"type":"'"$t"'","id":"x","name":"tv","key":"x:y","kind":"delay","clusterId":"x"}' | field kind)" "unauthenticated"
 done
-check "a made-up display secret is refused" "$(post $B -d '{"type":"PLAY_EXCHANGE","secret":"epdisplay_00"}' | field kind)" "bad_credentials"
+# Single sign-on is on here: through the proxy (X-Auth-User) the core's own refusal is seen;
+# without it, the exchange is refused before it is looked at (the SSO section below).
+check "a made-up display secret is refused" "$(post $B -H 'x-auth-user: alice' -d '{"type":"PLAY_EXCHANGE","secret":"epdisplay_00"}' | field kind)" "bad_credentials"
+check "and without X-Auth-User, not looked at" "$(post $B -d '{"type":"PLAY_EXCHANGE","secret":"epdisplay_00"}' | field kind)" "unauthenticated"
 check "and sets no cookie"               "$(curl -s -o /dev/null -D - -X POST $B -H 'content-type: application/json' -d '{"type":"PLAY_EXCHANGE","secret":"epdisplay_00"}' | grep -ci '^set-cookie' || true)" "0"
 
 # Zabbix sign-in. Off until a secret is set, and a way in only with the right signature.
 S="http://127.0.0.1:$P/sso/zabbix"
 code_of() { curl -s -o /dev/null -w '%{http_code}' -X POST "$1" -H 'content-type: application/json' "${@:2}"; }
 check "zabbix sign-in is off without a secret" "$(code_of $S -d '{}')" "503"
-check "a made-up sign-in code is refused"      "$(post $B -d '{"type":"SSO_EXCHANGE","code":"deadbeef"}' | field kind)" "bad_credentials"
+check "a made-up sign-in code is refused"      "$(post $B -H 'x-auth-user: alice' -d '{"type":"SSO_EXCHANGE","code":"deadbeef"}' | field kind)" "bad_credentials"
 check "the cluster view needs a caller"        "$(post $B -d '{"type":"CONFIG_VIEW"}' | field kind)" "unauthenticated"
 
 # The Zabbix connection (Config → Zabbix). PING says it exists; every message about it
@@ -213,7 +216,7 @@ check "GET is not a pairing"                   "$(curl -s -o /dev/null -w '%{htt
 RL=""; for _ in $(seq 1 12); do RL=$(code_of $PZ -d "$PB"); [ "$RL" = "429" ] && break; done
 check "pairing is rate limited"                "$RL" "429"
 # Nobody may frame an unpaired app; the core says so on every response.
-CSP=$(curl -s -D - -o /dev/null "http://127.0.0.1:$P/" | tr -d '\r' | awk -F': ' 'tolower($1)=="content-security-policy"{print $2}')
+CSP=$(curl -s -D - -o /dev/null "http://127.0.0.1:$P/" | tr -d '\r' | sed -n 's/^[Cc]ontent-[Ss]ecurity-[Pp]olicy: //p')
 check "frame-ancestors 'none' while unpaired"  "${CSP##*; }" "frame-ancestors 'none'"
 check "the rest of the policy: self only"       "$(echo "$CSP" | grep -c "^default-src 'self'; script-src 'self'; style-src 'self';.*object-src 'none'; base-uri 'none'" || true)" "1"
 for _ in $(seq 1 25); do
@@ -262,7 +265,7 @@ until curl -s -o /dev/null "http://127.0.0.1:$P4/"; do sleep 0.2; done
 check "pairing from outside the list is 403"   "$(code_of http://127.0.0.1:$P4/zabbix/pair -d '{}')" "403"
 check "sign-in from outside the list is 403"   "$(code_of http://127.0.0.1:$P4/sso/zabbix -d '{}')" "403"
 check "X-Real-IP inside it gets past the list" "$(code_of http://127.0.0.1:$P4/zabbix/pair -H 'x-real-ip: 10.99.4.5' -d '{}')" "401"
-CSP=$(curl -s -D - -o /dev/null "http://127.0.0.1:$P4/" | tr -d '\r' | awk -F': ' 'tolower($1)=="content-security-policy"{print $2}')
+CSP=$(curl -s -D - -o /dev/null "http://127.0.0.1:$P4/" | tr -d '\r' | sed -n 's/^[Cc]ontent-[Ss]ecurity-[Pp]olicy: //p')
 check "the server's frame-ancestors wins"      "${CSP##*; }" "frame-ancestors https://zbx.example.com"
 kill $PID4; wait $PID4 2>/dev/null || true
 rm -f "$OUT4"    # the next section's trap replaces this one's: deleted here, not left behind
