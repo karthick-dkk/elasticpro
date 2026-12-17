@@ -1016,6 +1016,9 @@ The files {} ({}) are larger than the {cap_mb} MB a mail may carry (UI_REPORT_MA
                 file.password = None;
                 file.password_for = None;
             }
+            // From sealing to the file being written: a key rotation waits (cluster_secrets.rs).
+            let ring = self.cluster_secrets.ring();
+            let _sealing = ring.sealing();
             if let Some(p) = typed {
                 // Sealed for the server these settings end with, and for no other.
                 let dest = mail::effective(&file, s).destination();

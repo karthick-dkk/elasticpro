@@ -1376,6 +1376,11 @@ impl Core {
                                "message": format!("that address is the monitored cluster {id:?}'s: the history store is a dedicated endpoint, never a monitored cluster") });
             }
         }
+        // From sealing to the store being written, with no await in between: a key rotation
+        // waits (cluster_secrets.rs, KeyRing::sealing).
+        let ring = self.cluster_secrets.ring();
+        let res = {
+        let _sealing = ring.sealing();
         let mut sealed_now: Option<(String, String)> = None;
         if let Some(secret) = &incoming.secret {
             let probe = Stored { url: incoming.url.clone(), via: incoming.via.clone(), tls: incoming.tls.clone(), ..Stored::default() };
@@ -1385,7 +1390,7 @@ impl Core {
                 Err(e) => return json!({ "ok": false, "kind": "bad_request", "message": format!("the credential cannot be kept: {e}") }),
             }
         }
-        let res = self.history_store.update(|s| {
+        self.history_store.update(|s| {
             let before = s.fingerprint();
             s.url = incoming.url;
             s.auth = incoming.auth;
@@ -1412,7 +1417,8 @@ impl Core {
                 s.armed_at = None;
             }
             Ok(())
-        });
+        })
+        };
         match res {
             Ok(s) => {
                 // What waits for a stream that is now off is not sent later.

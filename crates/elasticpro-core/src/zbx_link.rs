@@ -656,6 +656,9 @@ impl ZbxLink {
     /// and renaming: the temporary file is created 0600.
     fn save(&self) -> Result<(), String> {
         let Some(path) = &self.path else { return Ok(()) };
+        // Before the file lock: a key rotation (which writes this file too) waits for this
+        // write, never the other way round (cluster_secrets.rs, KeyRing::sealing).
+        let _sealing = self.ring.as_ref().and_then(|r| r.sealing());
         let _w = self.writing.lock();
         let mut on_disk = self.file.read().clone();
         if let Some(r) = &self.ring {

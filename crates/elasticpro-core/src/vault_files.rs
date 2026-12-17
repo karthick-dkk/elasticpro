@@ -178,6 +178,8 @@ impl KeyStore {
 
         let path = dir.join(&name);
         if let Some(ring) = &self.ring {
+            // Sealed and written under one hold: a key rotation waits for the file (cluster_secrets.rs).
+            let _sealing = ring.sealing();
             let sealed = ring.seal(&key_aad(&name), text)?;
             crate::cluster_secrets::write_private(&path, sealed.as_bytes()).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
             return self.info(&path);

@@ -195,6 +195,8 @@ pub fn token(data: &Path) -> Result<String, String> {
 /// A sealed file read without a ring, or with a ring whose keys do not open it, is an error.
 pub fn token_with(data: &Path, ring: Option<&crate::cluster_secrets::KeyRing>) -> Result<String, String> {
     let p = data.join(TOKEN_FILE);
+    // Sealed and written under one hold: a key rotation waits for the file (cluster_secrets.rs).
+    let _sealing = ring.and_then(|r| r.sealing());
     let b = create_once(&p, || {
         let fresh = crate::auth::random_hex(32);
         match ring.map(|r| r.seal(TOKEN_AAD, &fresh)) {

@@ -637,8 +637,10 @@ pub fn server_aad(digest: &str) -> String {
 /// `None` when there is nothing to do (no credentials, a backup password's, already under the
 /// current key, or a blob no key held opens — left as it is). The digest covers the sections
 /// only, so it does not change.
-pub fn reseal_server_credentials(text: &str, needs: &dyn Fn(&str) -> bool,
-                                 reseal: &dyn Fn(&str, &str) -> Option<Result<String, String>>) -> Result<Option<String>, String> {
+/// Opens a sealed value under any key held and seals it again: `None` when no key opens it.
+pub type Reseal<'a> = &'a dyn Fn(&str, &str) -> Option<Result<String, String>>;
+
+pub fn reseal_server_credentials(text: &str, needs: &dyn Fn(&str) -> bool, reseal: Reseal<'_>) -> Result<Option<String>, String> {
     let mut doc: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     let digest = doc.get("digest").and_then(Value::as_str).unwrap_or("").to_string();
     let Some(c) = doc.get_mut("credentials").filter(|c| c["scheme"] == "server") else { return Ok(None) };

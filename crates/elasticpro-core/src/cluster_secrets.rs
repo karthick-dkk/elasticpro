@@ -162,6 +162,27 @@ pub struct KeyRing {
     /// Why nothing can be kept (a configured key that is too short, a key file that could not be
     /// made), or None.
     problem: RwLock<Option<String>>,
+    /// Held exclusively by a rotation from its first step to its last ([`KeyRing::rotation`]);
+    /// shared by everything that seals a value and stores it ([`KeyRing::sealing`]), so no value
+    /// is sealed under a key that the rotation then retires before the value is on disk.
+    rotation: RwLock<()>,
+    /// One rotation at a time: a second one is refused, not queued.
+    rotating: parking_lot::Mutex<()>,
+    /// The thread running the rotation: what it seals needs no shared hold (it has the lock).
+    rotator: parking_lot::Mutex<Option<std::thread::ThreadId>>,
+}
+
+/// A rotation in progress ([`KeyRing::rotation`]). Dropping it ends the rotation.
+pub struct Rotation<'a> {
+    ring: &'a KeyRing,
+    _one: parking_lot::MutexGuard<'a, ()>,
+    _all: parking_lot::RwLockWriteGuard<'a, ()>,
+}
+
+impl Drop for Rotation<'_> {
+    fn drop(&mut self) {
+        *self.ring.rotator.lock() = None;
+    }
 }
 
 /// Keys from a key file's text: one per line (blank lines and `#` comments skipped), the
@@ -184,7 +205,7 @@ impl KeyRing {
         let mut key = [0u8; 32];
         rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut key);
         KeyRing { keys: RwLock::new(Keys { current: key, older: vec![] }), source: KeySource::Memory, legacy_beside: None, data_dir: None,
-                  problem: RwLock::new(None) }
+                  problem: RwLock::new(None), rotation: RwLock::new(()), rotating: Default::default(), rotator: Default::default() }
     }
 
     /// The current key's id (`crypto::key_id`).
@@ -222,8 +243,35 @@ impl KeyRing {
         }
     }
 
+    /// Start a rotation: refused while another one runs; waits for every seal-and-store in
+    /// progress to finish, and holds every new one off until the returned guard is dropped.
+    pub fn rotation(&self) -> Result<Rotation<'_>, String> {
+        let one = self.rotating.try_lock().ok_or_else(|| "a key rotation is already running; wait for it to finish".to_string())?;
+        let all = self.rotation.write();
+        *self.rotator.lock() = Some(std::thread::current().id());
+        Ok(Rotation { ring: self, _one: one, _all: all })
+    }
+
+    /// Whether this thread runs the rotation in progress.
+    pub fn in_rotation(&self) -> bool {
+        *self.rotator.lock() == Some(std::thread::current().id())
+    }
+
+    /// Hold this from before sealing a value until it is stored: a rotation waits for it, and
+    /// it waits for a rotation. `None` on the rotation's own thread (it holds the lock already).
+    /// Never held across an `.await`.
+    pub fn sealing(&self) -> Option<parking_lot::RwLockReadGuard<'_, ()>> {
+        if self.in_rotation() {
+            return None;
+        }
+        // Recursive: a caller that already holds it (put → seal) is never stopped by a
+        // rotation that is waiting for it.
+        Some(self.rotation.read_recursive())
+    }
+
     /// Seal under the current key, its id in front.
     pub fn seal(&self, aad: &str, plain: &str) -> Result<String, String> {
+        let _sealing = self.sealing();
         if let Some(p) = self.problem() {
             return Err(p);
         }
@@ -506,7 +554,8 @@ impl ClusterSecrets {
                 tracing::warn!(key = %beside.display(), "cluster secrets: the key beside the data is being retired — everything is sealed again under the configured key, then it is deleted");
             }
         }
-        let ring = KeyRing { keys: RwLock::new(Keys { current, older }), source, legacy_beside, data_dir: Some(dir.to_path_buf()), problem: RwLock::new(problem) };
+        let ring = KeyRing { keys: RwLock::new(Keys { current, older }), source, legacy_beside, data_dir: Some(dir.to_path_buf()), problem: RwLock::new(problem),
+                             rotation: RwLock::new(()), rotating: Default::default(), rotator: Default::default() };
         if ring.problem().is_none() && ring.beside_data() {
             tracing::warn!(key = ?ring.file(),
                 "cluster secrets: the key sits in the data directory, beside what it seals — a copy of the volume carries both halves; \
@@ -613,8 +662,11 @@ impl ClusterSecrets {
         if password.is_empty() || password.len() > MAX_PASSWORD {
             return Err(format!("the password must be 1–{MAX_PASSWORD} bytes"));
         }
-        let sealed = self.ring.seal(cluster, password)?;
+        // Sealed and stored under one hold of the rotation lock and the store's own: a rotation
+        // either sees this entry when it seals everything again, or runs before it is sealed.
+        let _sealing = self.ring.sealing();
         let mut st = self.stored.write();
+        let sealed = self.ring.seal(cluster, password)?;
         st.v = 1;
         if cluster == DEFAULT {
             st.default_cleared = None;
@@ -1102,6 +1154,53 @@ mod tests {
         // The worker re-reads the key file and opens what the core sealed since.
         other.reload();
         assert_eq!(other.get("prod-es").unwrap().password, "hunter2");
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn a_password_saved_during_a_rotation_is_sealed_under_the_key_that_stays() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let d = dir();
+        let kf = d.join("keydir").join("cluster_secret.key");
+        std::fs::create_dir_all(kf.parent().unwrap()).unwrap();
+        let s = std::sync::Arc::new(ClusterSecrets::open_from(Some(&d), None, Some(&kf)));
+        s.set("a", "elastic", "before", "x", 1).unwrap();
+        let old_id = s.ring().current_id();
+        let begun = std::sync::Arc::new(AtomicBool::new(false));
+        let put_done = std::sync::Arc::new(AtomicBool::new(false));
+        let rot = {
+            let (s, begun, put_done) = (s.clone(), begun.clone(), put_done.clone());
+            std::thread::spawn(move || {
+                let ring = s.ring();
+                let _r = ring.rotation().unwrap();
+                let new_id = ring.begin_rotation().unwrap();
+                begun.store(true, Ordering::SeqCst);
+                // The save on the other thread is under way now; it must wait for this rotation.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                assert!(!put_done.load(Ordering::SeqCst), "a save went through in the middle of a rotation");
+                // A second rotation is refused while this one runs.
+                let s2 = s.clone();
+                let second = std::thread::spawn(move || s2.ring().rotation().err()).join().unwrap();
+                assert!(second.is_some_and(|e| e.contains("already running")));
+                s.reseal_entries().unwrap();
+                ring.finish().unwrap();
+                new_id
+            })
+        };
+        while !begun.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        s.set("b", "elastic", "during", "y", 2).unwrap();
+        put_done.store(true, Ordering::SeqCst);
+        let new_id = rot.join().unwrap();
+        assert!(s.ring().older_ids().is_empty(), "the old key is gone");
+        let st = std::fs::read_to_string(d.join(FILE)).unwrap();
+        assert!(!st.contains(&format!("enc:v1:kid:{old_id}:")), "nothing left under the retired key: {st}");
+        // Both open after a restart, with the new key alone.
+        let again = ClusterSecrets::open_from(Some(&d), None, Some(&kf));
+        assert_eq!(again.ring().current_id(), new_id);
+        assert_eq!(again.get("a").unwrap().password, "before");
+        assert_eq!(again.get("b").unwrap().password, "during");
         std::fs::remove_dir_all(d).ok();
     }
 
