@@ -776,7 +776,12 @@ echo "== deploy.sh 0.3.113: config.txt renders the edge, single sign-on and log 
 C=$T/cfg/deploy
 mkdir -p "$T/cfg"; cp -R "$T/inst/deploy" "$C"; cp Cargo.toml "$T/cfg/"
 cp deploy/docker-compose.yml "$C/docker-compose.yml"
-printf 'ELASTICPRO_IMAGE=karthickdk02/elasticpro-core:9.9.0\nELASTICPRO_GID=1000\n' > "$C/.env"
+# The containers' group: one this user can give files to (deploy.sh only chgrps to a group the
+# operator is in, and otherwise leaves the mode and says so). Not the file's group already, so the
+# chgrp is really made: another group this user is in, else its own; any group as root.
+if [ "$(id -u)" = 0 ]; then CGID=1000
+else CGID=$(id -G | tr ' ' '\n' | grep -vx "$(id -g)" | grep -vx 0 | head -1 || true); CGID=${CGID:-$(id -g)}; fi
+printf 'ELASTICPRO_IMAGE=karthickdk02/elasticpro-core:9.9.0\nELASTICPRO_GID=%s\n' "$CGID" > "$C/.env"
 cp deploy/config.txt.example "$C/config.txt"
 cfg() {   # KEY=VALUE… then --apply-config, against the stand-in docker (nginx not running)
   local kv
@@ -859,7 +864,7 @@ cfg 'LOGSHIP_TARGET=syslog+tcp://siem.example.com:514;rm'
 [ $RC != 0 ] && ok "a target with ; is refused" || bad "LOGSHIP_TARGET with ; accepted"
 m=$(stat -c %a "$C/.env" 2>/dev/null || stat -f %Lp "$C/.env"); [ "$m" = 640 ] && ok ".env is 0640 after a run" || bad ".env is $m"
 m=$(stat -c %a "$C/config.txt" 2>/dev/null || stat -f %Lp "$C/config.txt"); [ "$m" = 640 ] && ok "config.txt is 0640" || bad "config.txt is $m"
-[ "$(stat -c %g "$C/config.txt" 2>/dev/null || stat -f %g "$C/config.txt")" = 1000 ] && ok "in the containers' group (ELASTICPRO_GID)" || bad "config.txt group: $(ls -ln "$C/config.txt")"
+[ "$(stat -c %g "$C/config.txt" 2>/dev/null || stat -f %g "$C/config.txt")" = "$CGID" ] && ok "in the containers' group (ELASTICPRO_GID=$CGID)" || bad "config.txt group: $(ls -ln "$C/config.txt")"
 # As root, in a folder of root's group, with no ELASTICPRO_GID: this install gets a group of its own
 # (4990, or the next free one), written to .env; the files the containers read are given it, and
 # "others" lose access — never an empty or root's group in a hint.
