@@ -1813,14 +1813,22 @@ before a rotation stay under the old key: keep it with them (docs/RESTORE.md).
 One rotation at a time: a second `SECRET_KEY_ROTATE` while one runs, or one while a backup or a
 restore runs, is refused (`busy`). While it runs, a password, token or key being saved waits for
 it (a second or two) and is then sealed under the new key, so nothing is sealed under a key the
-rotation is about to drop. Before the old key leaves the file, every file in the data directory
-and the backup directory is read again; if any still names the old key's id, the old key stays
-(`key_rotation_failed`, naming the files) and the next rotation finishes. Copies in
-`BACKUP_EXPORT_DIR` are left out of that check: they are meant to keep the old key. A copy made
-by hand inside the data or backup directory (a `.bak`, an old `.epbak`) holds the old key in use
-until it is moved out — to `BACKUP_EXPORT_DIR`, or off the host together with the old key — so
-move it, then rotate again. A value sealed before key ids (`enc:v1:key:`) found there keeps the
-older key too, since it may be under it. A file or directory that cannot be read stops the
+rotation is about to drop. Before the old key leaves the file, the stores that keep sealed values
+are read again — `cluster-secrets.json`, `mail.json`, `history-store.json`, `zabbix-link.json`,
+`worker/token`, each with any copy beside it whose name begins with the store's
+(`cluster-secrets.json.bak`), every file under `keys/` and everything in the backup directory (of
+a backup, only its `credentials`); if one still holds a well-formed value under the old key's id,
+the old key stays (`key_rotation_failed`, naming the files) and the next rotation finishes.
+Nothing else is read — not the activity log, notes or anything a person's words reach — so a
+login name typed as `enc:v1:key:…` cannot keep an old key in use. Text that only begins like a
+sealed value (no 12-byte nonce, no ciphertext) does not count. Copies in `BACKUP_EXPORT_DIR` are
+left out of that check: they are meant to keep the old key. A copy made by hand beside a store or
+in the backup directory holds the old key in use until it is moved out — to `BACKUP_EXPORT_DIR`,
+or off the host together with the old key — so move it, then rotate again. A copy under any
+other name or folder is not looked at, and no longer opens once the old key is gone: keep a
+hand-made copy with the key it was made under. A well-formed value sealed before key ids
+(`enc:v1:key:`) found in a store keeps the older key too, since it may be under it (which key
+opens it cannot be told without the store's own binding). A file or directory that cannot be read stops the
 check — the older key stays and the answer names the path — and so does a backup, an uploaded
 key or the worker token that cannot be read while they are sealed again.
 
