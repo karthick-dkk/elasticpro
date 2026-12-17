@@ -1,0 +1,6 @@
+deploy.sh --apply-config writes oidc-server.inc, oidc-ui.inc and oidc-api.inc here when
+OIDC_ISSUER_URL is set in config.txt (single sign-on through oauth2-proxy, the oidc compose
+profile — deploy/PRODUCTION.md, Single sign-on), and removes them when it is emptied.
+nginx.conf includes *-server.inc in the server, *-ui.inc in the page locations and *-api.inc
+in /bridge; with no file here nothing is included and the core's own sign-in is the gate.
+Do not edit the generated files: the next --apply-config replaces them.

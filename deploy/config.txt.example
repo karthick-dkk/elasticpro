@@ -20,9 +20,19 @@
 # Port on this host that serves ElasticPro (HTTPS).
 LISTEN_PORT=443
 
+# The address of this host that port is opened on (one IPv4 address, e.g. the interface your
+# users reach). Empty: every address of this host (0.0.0.0) — set it when the host has more
+# than one network (CIS Docker 5.13).
+LISTEN_ADDR=
+
 # Host names (or IP addresses) people use to open ElasticPro. Anything else is refused.
-# Empty: any name is accepted.
+# Empty: any name is accepted. Names only (no IP address): a TLS hello for any other name, or
+# for none, is refused before the certificate is shown (see SNI_STRICT).
 ALLOWED_DOMAINS=
+
+# false: answer TLS hellos for any name even when ALLOWED_DOMAINS lists names only (the Host
+# check still refuses the request). Empty or true (the default): refuse them.
+SNI_STRICT=
 
 # Addresses allowed to open the UI (IP or CIDR). Everyone else gets 403.
 # Empty: every address may. The Zabbix sign-in and pairing routes are not affected
@@ -43,6 +53,21 @@ TRUSTED_PROXIES=
 # address is in TRUSTED_PROXIES. The core then signs that name in without a password.
 # Empty or false (the default): the header is ignored.
 PROXY_AUTH_HEADER=
+
+# Single sign-on through your identity provider (OIDC: Entra ID, Okta, Keycloak, Google…), with
+# its own multi-factor sign-in. Empty (the default): off. Set the three below, put the client
+# secret in deploy/secrets/oidc/client_secret, set PROXY_AUTH_HEADER=true and TRUSTED_PROXIES to
+# the range nginx reaches the core from, then --apply-config: oauth2-proxy (the oidc profile)
+# signs each person in before nginx lets a request through. deploy/PRODUCTION.md, Single sign-on.
+OIDC_ISSUER_URL=
+OIDC_CLIENT_ID=
+# https://<your ElasticPro name>/oauth2/callback — registered at the identity provider.
+OIDC_REDIRECT_URL=
+# Mail domains allowed in, comma-separated (e.g. example.com). Empty: every account the
+# identity provider signs in.
+OIDC_EMAIL_DOMAINS=
+# The token claim that lists the person's groups. Empty: groups.
+OIDC_GROUPS_CLAIM=
 
 # The address the Zabbix module uses to reach ElasticPro, e.g. https://elasticpro.example.com
 PUBLIC_URL=
@@ -84,7 +109,8 @@ ZABBIX_METRICS_HOST=
 
 # ------------------------------------------------------------------ logging
 
-# User activity log (JSON lines for SIEM): a path inside the core, or off.
+# User activity log (JSON lines for SIEM): a path inside the core, or off. Empty: the compose
+# file's /app/activity/activity.jsonl, in its own volume — the one LOGSHIP_TARGET ships.
 ACTIVITY_LOG=
 ACTIVITY_LOG_MAX_MB=
 ACTIVITY_LOG_KEEP=
@@ -94,6 +120,14 @@ ACTIVITY_LOG_STDOUT=
 NOTIFY_DAYS=
 # Core log level: error, warn, info, debug.
 LOG_LEVEL=
+# Ship the activity log off this host, as it is written (the logship profile: fluent-bit, which
+# reads only the activity-log volume). syslog+tls://host:6514 (RFC 5424 over TLS; syslog+tcp://
+# and syslog+udp:// too) or https://host[:port]/path (JSON lines). It remembers where it stopped
+# and buffers on disk while the target is away. Empty (the default): not shipped — keeping 12
+# months of the log off this host is then yours to arrange (deploy/PRODUCTION.md, Log shipping).
+LOGSHIP_TARGET=
+# false: do not check the target's TLS certificate. Empty or true (the default): check it.
+LOGSHIP_TLS_VERIFY=
 
 # ------------------------------------------------------------------ performance
 

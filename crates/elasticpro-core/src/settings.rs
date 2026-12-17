@@ -276,7 +276,7 @@ pub const ZABBIX_LINK_FIELDS: &[(&str, &str)] = &[
 ];
 
 /// Keys `deploy.sh` reads from the same file. Known, so not "unknown"; the core ignores them.
-const DEPLOY_KEYS: &[&str] = &["LISTEN_PORT", "ALLOWED_DOMAINS", "ALLOWED_UI_IPS", "RATE_EXEMPT_IPS", "CORE_MEM_LIMIT"];
+const DEPLOY_KEYS: &[&str] = &["LISTEN_PORT", "ALLOWED_DOMAINS", "ALLOWED_UI_IPS", "RATE_EXEMPT_IPS", "CORE_MEM_LIMIT", "LISTEN_ADDR", "SNI_STRICT", "LOGSHIP_TARGET", "LOGSHIP_TLS_VERIFY", "OIDC_ISSUER_URL", "OIDC_CLIENT_ID", "OIDC_REDIRECT_URL", "OIDC_EMAIL_DOMAINS", "OIDC_GROUPS_CLAIM"];
 
 /// Keys earlier releases had (deploy.sh RETIRED_CONFIG_KEYS is the same list). A copied
 /// config.txt still names them: blank they are passed over, set they are said to do nothing.

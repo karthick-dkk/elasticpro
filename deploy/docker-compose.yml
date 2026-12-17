@@ -10,6 +10,18 @@
 # authentication is optional: make-htpasswd.sh and the htpasswd mount are still here so
 # re-enabling auth_basic in nginx.conf is a two-line change, not a rebuild.
 # The core is reachable ONLY through nginx. Never publish port 8765.
+#
+# Hardened (0.3.113, CIS Docker Benchmark Level 2 — docs/CIS-L2.md): every service runs as a
+# non-root user, on a read-only root file system (writable only where a tmpfs or a volume says
+# so), with every Linux capability dropped, no-new-privileges, a process limit, a memory limit
+# and a CPU share. `restart: unless-stopped` stays on purpose (a documented exception to CIS
+# Docker 5.14's on-failure:5): a core the kernel OOM-killed must come back by itself, at any
+# hour, without someone to start it — and `docker compose ps` / the healthchecks show it.
+#
+# Optional parts, each a compose profile (COMPOSE_PROFILES in .env, which deploy.sh keeps):
+#   cache    Redis, the shared fleet cache (below)
+#   logship  ships the activity log off this host (deploy/logship/README.md)
+#   oidc     single sign-on with MFA through your identity provider (deploy/PRODUCTION.md)
 # The report worker (docs/WORKER.md) is the same image in role `worker`: the daily volume
 # collection, the report queue and schedules, the hosts collection, report builds and mail run
 # there, in their own memory and CPU limit, so a report can never slow down or take down the
@@ -20,11 +32,24 @@ services:
     # with no registry access at all. Set ELASTICPRO_IMAGE to a published tag —
     # karthickdk02/elasticpro-core:0.2.0 — and compose pulls it instead, which is
     # what turns a twenty-minute Rust build on a small server into a download.
-    image: ${ELASTICPRO_IMAGE:-elasticpro-core:latest}
+    #
+    # The default is this release's tag (tools/version.sh moves it with the others), never
+    # :latest — a tag that moves under a running install is not a version anyone chose.
+    image: ${ELASTICPRO_IMAGE:-karthickdk02/elasticpro-core:0.3.112}
     build:
       context: ..
       dockerfile: deploy/Dockerfile
     restart: unless-stopped
+    # Hardening (header). The core writes only /app/data (the volume) and /app/config (the
+    # bind mount below); /tmp is a small tmpfs for anything transient.
+    user: "999"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 512
+    cpu_shares: 1024
     # The core runs as uid 999; ./config is created by whoever ran the installer. Rather
     # than chowning the directory to a uid from inside the image — which needs root on the
     # host, and root is exactly what a `curl | bash` install cannot ask for — the container
@@ -44,6 +69,10 @@ services:
       # value there wins over the Config page and over the defaults; empty keys are left
       # alone. A missing file or a directory means "no settings", not an error.
       ELASTICPRO_SETTINGS: /app/config.txt
+      # The activity log (the audit trail) in its own volume, apart from the data volume and
+      # the credentials kept there, so the `logship` profile can read the log and nothing else.
+      # ACTIVITY_LOG in config.txt still wins over this.
+      ELASTICPRO_ACTIVITY_LOG: ${ELASTICPRO_ACTIVITY_LOG:-/app/activity/activity.jsonl}
       RUST_LOG: info,audit=info
       # The core's local time: the daily volume run happens at UI_VOLUME_COLLECT_AT in it.
       # Set TZ in .env (Asia/Kolkata, Europe/Berlin, or a POSIX string like IST-5:30).
@@ -76,6 +105,7 @@ services:
       # what `deploy.sh --apply-config` does.
       - ./config.txt:/app/config.txt:ro
       - core-data:/app/data            # pins.json — trust decisions
+      - activity-log:/app/activity     # the activity log only (see activity-init)
       - ${SSH_KEYS_DIR:-./ssh}:/app/ssh:ro   # jump-host keys, read-only
       # Only ./secrets/redis, never the whole ./secrets directory — the core has no
       # business reading anything else kept there. Empty (the `cache` profile is
@@ -88,6 +118,11 @@ services:
       # (the entrypoint then leaves ELASTICPRO_INITIAL_ADMIN_PASSWORD_FILE unset), as on every
       # install from before 0.3.82. Only this folder, like the Redis one above.
       - ./secrets/admin:/run/elasticpro-admin:ro
+      # The key the cluster passwords are sealed with (0.3.113), kept OUT of the data volume so
+      # a copy of that volume (a backup, a snapshot) never carries both halves. deploy.sh makes
+      # it (secrets/cluster-secret/key, 0440); missing is fine — the core then uses the key in
+      # its data directory, as before, and says so at start.
+      - ./secrets/cluster-secret:/run/elasticpro-cluster-key:ro
     # A bounded core is a core that fails loudly (OOM-killed, restarted, visible in
     # `docker compose ps`) instead of taking the host down with it — the failure mode the
     # unbounded scheduler work in Fleet at Scale is sized against, not a tuned ceiling.
@@ -103,12 +138,40 @@ services:
     # already use — see hcvault.rs), this override can be dropped in favour of that.
     # The same for the first administrator's password file: pointed at when it EXISTS (-e, not -s:
     # an empty one must stop the core, never quietly mean "no file"), unless the variable is set
-    # already (an override of your own wins).
-    entrypoint: ["sh", "-c", "if [ -s /run/elasticpro-secrets/redis_password ]; then pw=$$(sed -e 's|%|%25|g' -e 's|/|%2F|g' -e 's|@|%40|g' -e 's|:|%3A|g' -e 's|?|%3F|g' -e 's|#|%23|g' /run/elasticpro-secrets/redis_password); export ELASTICPRO_REDIS_URL=\"redis://:$${pw}@redis:6379/0\"; fi; if [ -z \"$${ELASTICPRO_INITIAL_ADMIN_PASSWORD_FILE:-}\" ] && [ -e /run/elasticpro-admin/initial_admin_password ]; then export ELASTICPRO_INITIAL_ADMIN_PASSWORD_FILE=/run/elasticpro-admin/initial_admin_password; fi; exec elasticpro-bridge /app/ui 8765"]
+    # already (an override of your own wins). And for the cluster-secrets key file — which fails
+    # CLOSED: a key file that is there but empty or unreadable stops the core with a clear line,
+    # instead of quietly meaning "no key file" and falling back to the key in the data volume.
+    # Only a missing file means that (an install from before 0.3.113).
+    depends_on:
+      activity-init:
+        condition: service_completed_successfully
+    entrypoint: ["sh", "-c", "if [ -s /run/elasticpro-secrets/redis_password ]; then pw=$$(sed -e 's|%|%25|g' -e 's|/|%2F|g' -e 's|@|%40|g' -e 's|:|%3A|g' -e 's|?|%3F|g' -e 's|#|%23|g' /run/elasticpro-secrets/redis_password); export ELASTICPRO_REDIS_URL=\"redis://:$${pw}@redis:6379/0\"; fi; if [ -z \"$${ELASTICPRO_INITIAL_ADMIN_PASSWORD_FILE:-}\" ] && [ -e /run/elasticpro-admin/initial_admin_password ]; then export ELASTICPRO_INITIAL_ADMIN_PASSWORD_FILE=/run/elasticpro-admin/initial_admin_password; fi; if [ -z \"$${ELASTICPRO_CLUSTER_SECRET_KEY_FILE:-}$${ELASTICPRO_CLUSTER_SECRET_KEY:-}\" ] && [ -e /run/elasticpro-cluster-key/key ]; then if [ ! -s /run/elasticpro-cluster-key/key ] || [ ! -r /run/elasticpro-cluster-key/key ]; then echo 'elasticpro: /run/elasticpro-cluster-key/key (deploy/secrets/cluster-secret/key) is empty or not readable by uid 999 - give it mode 0440 and group ELASTICPRO_GID, or remove it to use the key in the data volume; not starting' >&2; exit 1; fi; export ELASTICPRO_CLUSTER_SECRET_KEY_FILE=/run/elasticpro-cluster-key/key; fi; exec elasticpro-bridge /app/ui 8765"]
     networks: [internal]
     logging:
       driver: json-file
       options: { max-size: "50m", max-file: "10" }
+
+  # One-shot, before the core and the worker: the activity-log volume belongs to uid 999 and to
+  # the audit group (gid 4999), setgid, mode 2750 — the core writes the log there, files take
+  # the group, and the `logship` sidecar (uid 4998, group 4999) may read them and nothing else.
+  # A new volume belongs to root; this makes it so on every start, with only the two
+  # capabilities that needs, and is gone once it has run.
+  activity-init:
+    image: ${ELASTICPRO_IMAGE:-karthickdk02/elasticpro-core:0.3.112}
+    user: "0"
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, FOWNER]
+    # In the audit group itself, so it may set the setgid bit and look inside without
+    # DAC_OVERRIDE.
+    group_add: ["4999"]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 16
+    entrypoint: ["sh", "-c", "chown -R 999:4999 /a && chmod 2750 /a && find /a -type f -exec chmod 0640 {} +"]
+    volumes:
+      - activity-log:/a
+    network_mode: none
+    restart: "no"
 
   # The report worker (docs/WORKER.md): the same image as the core, in role `worker`. It reads
   # the clusters, credentials, SSH keys, config and config.txt from the same mounts (read-only
@@ -117,13 +180,21 @@ services:
   # the core answers report actions with `worker_unavailable` until it is back, and scheduled
   # work picks up from jobs.json and the collection checkpoints.
   worker:
-    image: ${ELASTICPRO_IMAGE:-elasticpro-core:latest}
+    image: ${ELASTICPRO_IMAGE:-karthickdk02/elasticpro-core:0.3.112}
     # The same build as the core (one image, one tag): `docker compose up --build` builds it
     # once — the second is a cache hit — and never tries to pull a locally built tag.
     build:
       context: ..
       dockerfile: deploy/Dockerfile
     restart: unless-stopped
+    user: "999"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 512
+    cpu_shares: 512
     group_add:
       - "${ELASTICPRO_GID:-1000}"
     environment:
@@ -132,6 +203,7 @@ services:
       ELASTICPRO_DATA_DIR: /app/data
       ELASTICPRO_CONFIG: /app/config/config_cluster.json
       ELASTICPRO_SETTINGS: /app/config.txt
+      ELASTICPRO_ACTIVITY_LOG: ${ELASTICPRO_ACTIVITY_LOG:-/app/activity/activity.jsonl}
       RUST_LOG: info,audit=info
       # The schedules and the 06:00 hosts collection run in this container's local time: the
       # same TZ as the core.
@@ -145,8 +217,16 @@ services:
       - ./config:/app/config:ro
       - ./config.txt:/app/config.txt:ro
       - core-data:/app/data
+      - activity-log:/app/activity
       - ${SSH_KEYS_DIR:-./ssh}:/app/ssh:ro
       - ./secrets/redis:/run/elasticpro-secrets:ro
+      - ./secrets/cluster-secret:/run/elasticpro-cluster-key:ro
+    depends_on:
+      activity-init:
+        condition: service_completed_successfully
+    # The cluster-secrets key, as for the core, failing closed the same way (the image's own
+    # command otherwise).
+    entrypoint: ["sh", "-c", "if [ -z \"$${ELASTICPRO_CLUSTER_SECRET_KEY_FILE:-}$${ELASTICPRO_CLUSTER_SECRET_KEY:-}\" ] && [ -e /run/elasticpro-cluster-key/key ]; then if [ ! -s /run/elasticpro-cluster-key/key ] || [ ! -r /run/elasticpro-cluster-key/key ]; then echo 'elasticpro: /run/elasticpro-cluster-key/key (deploy/secrets/cluster-secret/key) is empty or not readable by uid 999 - give it mode 0440 and group ELASTICPRO_GID, or remove it to use the key in the data volume; not starting' >&2; exit 1; fi; export ELASTICPRO_CLUSTER_SECRET_KEY_FILE=/run/elasticpro-cluster-key/key; fi; exec elasticpro-bridge /app/ui 8765"]
     # Its own limits: a report that grows can only use these.
     mem_limit: ${ELASTICPRO_WORKER_MEM_LIMIT:-1g}
     cpus: ${ELASTICPRO_WORKER_CPUS:-1.0}
@@ -179,19 +259,39 @@ services:
     image: ${ELASTICPRO_REDIS_IMAGE:-karthickdk02/elasticpro-redis:0.3.112}
     restart: unless-stopped
     profiles: ["cache"]
+    # The image's redis user (uid 999), never root; nothing is written but a small tmpfs.
+    user: "999"
+    read_only: true
+    tmpfs:
+      - /tmp:size=1m,mode=1777
+      - /data:size=1m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    cpus: 1.0
+    cpu_shares: 256
     volumes:
       - ./secrets/redis:/run/elasticpro-secrets:ro
     # The same supplementary group the core is given, for the same reason: the password
     # file belongs to whoever installed this, and 0640 beats making it world-readable.
     group_add:
       - "${ELASTICPRO_GID:-1000}"
-    entrypoint: ["sh", "-c", "if [ ! -s /run/elasticpro-secrets/redis_password ]; then echo 'redis: /run/elasticpro-secrets/redis_password is missing or empty - see README.md (Redis, optional)' >&2; exit 1; fi; exec redis-server --maxmemory 512mb --maxmemory-policy noeviction --save \"\" --appendonly no --requirepass \"$$(cat /run/elasticpro-secrets/redis_password)\""]
+    # The password is on no command line (`ps` and `docker inspect` show none): the entrypoint
+    # writes a config file to the tmpfs, private to uid 999, holding only the password's
+    # SHA-256 — Redis's ACL accepts a hash — and starts redis-server on that file.
+    #
+    # protected-mode stays on. The one user (default, the one the core's redis:// URL signs
+    # in as) may not run the administrative or destructive commands: CONFIG, DEBUG, FLUSHALL,
+    # FLUSHDB, SHUTDOWN, KEYS, MONITOR, MODULE, ACL and the rest of @dangerous. The core uses
+    # SET, GET, GETRANGE, STRLEN, DEL, SCAN and PUBLISH (crates/elasticpro-core/src/fleet/store.rs).
+    entrypoint: ["sh", "-c", "if [ ! -s /run/elasticpro-secrets/redis_password ]; then echo 'redis: /run/elasticpro-secrets/redis_password is missing or empty - see README.md (Redis, optional)' >&2; exit 1; fi; umask 077; h=$$(printf '%s' \"$$(cat /run/elasticpro-secrets/redis_password)\" | sha256sum | cut -d' ' -f1); printf 'bind 0.0.0.0\\nport 6379\\nprotected-mode yes\\nmaxmemory 512mb\\nmaxmemory-policy noeviction\\nsave \"\"\\nappendonly no\\ndir /data\\nuser default on #%s ~* &* +@all -@dangerous -config -debug -flushall -flushdb -shutdown -keys -monitor -module -acl\\n' \"$$h\" > /tmp/redis.conf; exec redis-server /tmp/redis.conf"]
     networks: [internal]
     # No published ports (no `ports:` key) and no top-level `secrets:` mount — only the
     # cluster reachable on the internal compose network can ever see this password.
     mem_limit: 640m
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli -a \"$$(cat /run/elasticpro-secrets/redis_password)\" --no-auth-warning ping | grep -q PONG"]
+      # REDISCLI_AUTH, not -a: the password is in the probe's environment, not its arguments.
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$(cat /run/elasticpro-secrets/redis_password)\" redis-cli ping | grep -q PONG"]
       interval: 10s
       timeout: 3s
       retries: 5
@@ -210,17 +310,47 @@ services:
     #   docker build -t elasticpro-nginx:local -f images/nginx.Dockerfile images
     image: ${ELASTICPRO_NGINX_IMAGE:-karthickdk02/elasticpro-nginx:0.3.112}
     restart: unless-stopped
+    # uid 101, not root (images/nginx.Dockerfile): it listens on 8443 inside, so it needs no
+    # capability at all. The supplementary group is this install's (ELASTICPRO_GID), which is
+    # how it reads the TLS key and the nginx files — group-readable, never world-readable.
+    user: "101"
+    group_add:
+      - "${ELASTICPRO_GID:-1000}"
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+      - /var/cache/nginx:size=1m,mode=1777
+      - /run:size=1m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 256
+    mem_limit: 256m
+    cpus: 1.0
+    cpu_shares: 512
+    # Room for nginx.conf's 4096 connections per worker (a container's default is 1024).
+    ulimits:
+      nofile: { soft: 16384, hard: 16384 }
+    healthcheck:
+      # nginx's own loopback listener (nginx.conf): up and serving, whatever the TLS names.
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "--max-time", "4", "http://127.0.0.1:8081/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     depends_on:
       core:
-        condition: service_started
+        # The edge starts once the core answers its health check, not merely once it started.
+        condition: service_healthy
         # Restart the edge whenever core is replaced. nginx resolves its upstream once,
         # at startup, so recreating core on its own — which is exactly what bumping
         # ELASTICPRO_IMAGE in .env does — leaves nginx proxying to the address the old
         # container had and answering 502 to everything until someone restarts it by
         # hand. Seen on the 0.3.3 upgrade: core moved to 172.19.0.4 and nginx held .3.
         restart: true
+    # LISTEN_ADDR (config.txt; default 0.0.0.0, every address of this host — an explicit
+    # choice, CIS Docker 5.13) and LISTEN on the host, 8443 inside.
     ports:
-      - "${LISTEN:-443}:443"
+      - "${LISTEN_ADDR:-0.0.0.0}:${LISTEN:-443}:8443"
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
       # Addresses exempt from rate limiting (the Zabbix frontend). A directory, so that an
@@ -232,17 +362,132 @@ services:
       # missing, nginx starts and lets everyone in, as before.
       - ./nginx/allow-ui:/etc/nginx/allow-ui:ro
       - ./nginx/allow-host:/etc/nginx/allow-host:ro
+      # The `oidc` profile's auth_request lines, written by deploy.sh; empty without it.
+      - ./nginx/auth:/etc/nginx/auth:ro
       # Unused while nginx.conf has no auth_basic; kept so turning it back on is a
       # config change rather than a compose change.
       - ./nginx/htpasswd:/etc/nginx/htpasswd:ro
-      - ./tls:/etc/nginx/tls:ro         # fullchain.pem + privkey.pem
+      - ./tls:/etc/nginx/tls:ro         # fullchain.pem + privkey.pem (0440, this install's group)
     networks: [internal]
     logging:
       driver: json-file
       options: { max-size: "50m", max-file: "10" }
 
+  # --- profile `logship`: the activity log, off this host (deploy/logship/README.md) ---------
+  # Fluent Bit tails the core's activity log (JSON lines, in the activity-log volume, read-only)
+  # and sends every line to LOGSHIP_TARGET in config.txt — syslog over TCP/TLS/UDP or HTTPS.
+  # deploy.sh writes logship/fluent-bit.conf from config.txt and switches this profile on when
+  # LOGSHIP_TARGET is set. What it has read is kept in the logship-state volume, so a restart
+  # neither skips nor repeats lines; what it could not send yet is buffered there too.
+  logship-init:
+    image: ${ELASTICPRO_IMAGE:-karthickdk02/elasticpro-core:0.3.112}
+    profiles: ["logship"]
+    # One-shot: hands the state volume to uid 4998 (a new volume belongs to root). Root with the
+    # single capability that needs, nothing else, and gone once it has run.
+    user: "0"
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 16
+    entrypoint: ["chown", "-R", "4998:4999", "/state"]
+    volumes:
+      - logship-state:/state
+    network_mode: none
+    restart: "no"
+
+  logship:
+    image: ${ELASTICPRO_LOGSHIP_IMAGE:-fluent/fluent-bit:4.0@sha256:945b0bdb80ff2886cebedbfa5130d0856877320368b7d9bd0431512907b75177}
+    profiles: ["logship"]
+    restart: unless-stopped
+    depends_on:
+      logship-init:
+        condition: service_completed_successfully
+    # Its own uid, in the audit group the activity-log volume belongs to (activity-init): it
+    # reads the log and nothing else — the data volume, with the credentials kept there, is not
+    # mounted here at all. This install's group, for its config file.
+    user: "4998:4999"
+    group_add:
+      - "${ELASTICPRO_GID:-1000}"
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 128m
+    cpus: 0.5
+    cpu_shares: 256
+    command: ["/fluent-bit/bin/fluent-bit", "-c", "/fluent-bit/etc/elasticpro/fluent-bit.conf"]
+    volumes:
+      - activity-log:/app/activity:ro
+      - ./logship:/fluent-bit/etc/elasticpro:ro
+      - logship-state:/state
+    networks: [internal]
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  # --- profile `oidc`: single sign-on with MFA (deploy/PRODUCTION.md, "Single sign-on") ------
+  # oauth2-proxy signs people in at your identity provider (OIDC: Entra ID, Okta, Keycloak,
+  # Google …), where MFA is enforced. nginx asks it about every request (auth_request, the
+  # nginx/auth/oidc-*.inc lines deploy.sh writes) and passes the verified identity to the core
+  # in X-Auth-User / X-Auth-Groups. The client secret and the cookie secret are files under
+  # secrets/oidc/ (0440), never environment values.
+  oauth2-proxy:
+    image: ${ELASTICPRO_OAUTH2_PROXY_IMAGE:-quay.io/oauth2-proxy/oauth2-proxy:v7.12.0@sha256:786bed0f000c0f8a7b31619244ebab02406a8856a4faf3f5fb1df61fbd6c30ed}
+    profiles: ["oidc"]
+    restart: unless-stopped
+    user: "65532:65532"
+    group_add:
+      - "${ELASTICPRO_GID:-1000}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 128m
+    cpus: 0.5
+    cpu_shares: 256
+    environment:
+      OAUTH2_PROXY_PROVIDER: oidc
+      OAUTH2_PROXY_OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:-}
+      OAUTH2_PROXY_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OAUTH2_PROXY_CLIENT_SECRET_FILE: /run/elasticpro-oidc/client_secret
+      OAUTH2_PROXY_COOKIE_SECRET_FILE: /run/elasticpro-oidc/cookie_secret
+      OAUTH2_PROXY_REDIRECT_URL: ${OIDC_REDIRECT_URL:-}
+      OAUTH2_PROXY_SCOPE: ${OIDC_SCOPE:-openid email profile}
+      OAUTH2_PROXY_OIDC_GROUPS_CLAIM: ${OIDC_GROUPS_CLAIM:-groups}
+      OAUTH2_PROXY_EMAIL_DOMAINS: ${OIDC_EMAIL_DOMAINS:-*}
+      OAUTH2_PROXY_HTTP_ADDRESS: 0.0.0.0:4180
+      OAUTH2_PROXY_REVERSE_PROXY: "true"
+      OAUTH2_PROXY_SET_XAUTHREQUEST: "true"
+      OAUTH2_PROXY_UPSTREAMS: static://202
+      OAUTH2_PROXY_SKIP_PROVIDER_BUTTON: "true"
+      # A bearer token is never a sign-in here (API tokens are the core's, nginx/auth/oidc-api.inc).
+      OAUTH2_PROXY_SKIP_JWT_BEARER_TOKENS: "false"
+      # No OAUTH2_PROXY_WHITELIST_DOMAINS, on purpose: after sign-in it redirects only to a path
+      # on this site (nginx always asks for rd=/), never to another host.
+      OAUTH2_PROXY_CODE_CHALLENGE_METHOD: S256
+      OAUTH2_PROXY_COOKIE_SECURE: "true"
+      OAUTH2_PROXY_COOKIE_NAME: _elasticpro_sso
+      # The identity provider's session lasts as long as ElasticPro's longest (24 h absolute),
+      # and is re-checked with the provider every hour.
+      OAUTH2_PROXY_COOKIE_EXPIRE: ${OIDC_COOKIE_EXPIRE:-24h}
+      OAUTH2_PROXY_COOKIE_REFRESH: 1h
+      # lax: the sign-in survives the provider's redirect. ElasticPro inside a Zabbix frame
+      # on another site needs none (PRODUCTION.md, "Single sign-on").
+      OAUTH2_PROXY_COOKIE_SAMESITE: ${OIDC_COOKIE_SAMESITE:-lax}
+    volumes:
+      - ./secrets/oidc:/run/elasticpro-oidc:ro
+    networks: [internal]
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
 volumes:
   core-data:
+  activity-log:
+  logship-state:
 
 networks:
   internal:

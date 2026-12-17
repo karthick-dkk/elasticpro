@@ -2,6 +2,24 @@
 #
 # ElasticPro installer.
 #
+# Recommended (0.3.113): download, verify, then run — nothing runs before it is checked.
+#
+#   V=0.3.113; U=https://github.com/karthick-dkk/elasticpro/releases/download/v$V
+#   curl -fsSLO "$U/install.sh" && curl -fsSLO "$U/SHA256SUMS.txt" && curl -fsSLO "$U/SHA256SUMS.txt.bundle"
+#   cosign verify-blob --bundle SHA256SUMS.txt.bundle \
+#     --certificate-identity-regexp "^https://github\.com/karthick-dkk/elasticpro/\.github/workflows/[^@]+@refs/tags/v?${V//./\\.}\$" \
+#     --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS.txt
+#   sha256sum -c --ignore-missing SHA256SUMS.txt          # install.sh: OK
+#   bash install.sh --version v$V --domains elasticpro.example.com
+#
+# The same checks then apply to what this script installs, which is the release's deploy bundle
+# (elasticpro-deploy-<version>.tar.gz) and nothing else: listed in SHA256SUMS.txt, that list
+# signed by the release workflow for that very tag, all checked before anything is unpacked.
+# From 0.3.113 on this needs cosign on the host. --allow-unverified installs the source archive
+# without the check instead (a branch with --version main, an older release, no cosign).
+#
+# Quick, for a trial (the script itself is not verified this way):
+#
 #   curl -fsSL https://raw.githubusercontent.com/karthick-dkk/elasticpro/main/tools/install.sh | bash
 #   curl -fsSL https://raw.githubusercontent.com/karthick-dkk/elasticpro/main/tools/install.sh | bash -s -- --listen 8443 --cache
 #
@@ -16,6 +34,8 @@
 # ended with 0.3.51. --portable and the old desktop install path now print that and exit
 # non-zero without changing anything. 0.3.51 stays on the releases page.
 set -euo pipefail
+# Nothing this script makes is readable by others (CIS: the install folder).
+umask 027
 
 REPO="karthick-dkk/elasticpro"
 API="https://api.github.com/repos/${REPO}"
@@ -33,6 +53,8 @@ VERSION=""            # empty = the latest release
 DEST=""
 DRY=0
 ASSUME_YES=0
+DOMAINS=""            # --domains: ALLOWED_DOMAINS in a new config.txt (asked for on a terminal)
+ALLOW_UNVERIFIED=0    # --allow-unverified: install files no SHA256SUMS.txt vouches for
 
 # Everything goes to stderr. All of it is progress reporting rather than output anyone
 # would pipe onward, and mixing the two streams inside `curl … | bash` reorders them —
@@ -60,6 +82,12 @@ ElasticPro installer
                     clusters, and is what a second core would share.
   --version vX.Y.Z  A specific release (default: the latest release; `main` for the branch).
   --dir PATH        Where the hosted checkout goes.
+  --domains LIST    The names (and addresses) people open ElasticPro by, comma-separated:
+                    ALLOWED_DOMAINS in a new config.txt. Asked for on a terminal; without
+                    one, this host's name and routable addresses.
+  --allow-unverified  Install the source archive when the release's signed deploy bundle
+                    cannot be checked (needed for --version main, an older release, or a
+                    host without cosign). Says so loudly.
   --dry-run         Say what would happen; change nothing.
   -y, --yes         Do not ask before using sudo.
   -h, --help        This.
@@ -78,6 +106,9 @@ while [ $# -gt 0 ]; do
     --cache)    CACHE=1 ;;
     --listen)   LISTEN_PORT="${2:-}"; shift ;;
     --listen=*) LISTEN_PORT="${1#*=}" ;;
+    --domains)  DOMAINS="${2:-}"; shift ;;
+    --domains=*) DOMAINS="${1#*=}" ;;
+    --allow-unverified) ALLOW_UNVERIFIED=1 ;;
     --dry-run)  DRY=1 ;;
     -y|--yes)   ASSUME_YES=1 ;;
     -h|--help)  usage; exit 0 ;;
@@ -103,6 +134,8 @@ if [ -n "$LISTEN_PORT" ]; then
   [ "$LISTEN_PORT" -ge 1 ] && [ "$LISTEN_PORT" -le 65535 ] || die "--listen $LISTEN_PORT is not a port"
   [ "$MODE" = hosted ] || die "--listen is for --hosted"
 fi
+
+case "$DOMAINS" in *[!A-Za-z0-9.,:-]*) die "--domains wants names or addresses, comma-separated, not \"$DOMAINS\"" ;; esac
 
 need() { command -v "$1" >/dev/null 2>&1 || die "this needs $1, which is not installed"; }
 need curl
@@ -232,19 +265,92 @@ if [ "$MODE" = hosted ]; then
   fi
   if [ "$DRY" -eq 1 ]; then ok "dry run — would fetch ${REF} and run docker compose up"; exit 0; fi
 
+  # What gets installed (0.3.113): the release's deploy bundle, elasticpro-deploy-<version>.tar.gz,
+  # and nothing else from the network. It must be listed in the release's SHA256SUMS.txt and match
+  # it, and that list must carry the release workflow's signature for THIS tag (cosign, keyless:
+  # the certificate names .github/workflows/…@refs/tags/v<version>), so a list from another release
+  # cannot be replayed. All of it is checked BEFORE anything is unpacked. From 0.3.113 on — and for
+  # any release when cosign is installed — a missing or unfetchable signature stops the install;
+  # so does a missing cosign. --allow-unverified takes the source archive instead (a branch with
+  # --version main, an older release, a host without cosign), and says so.
+  FIRST_SIGNED_VERSION=0.3.113
+  BUNDLE="elasticpro-deploy-${REF#v}.tar.gz"
+  FROM_BUNDLE=0
+  shaof() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
+  # 0 when V is at or after the first signed release (a branch name is not a version: 1).
+  signed_era() {
+    case ${1#v} in [0-9]*.[0-9]*.[0-9]*) ;; *) return 1 ;; esac
+    [ "$(printf '%s\n%s\n' "$FIRST_SIGNED_VERSION" "${1#v}" | sort -V | head -1)" = "$FIRST_SIGNED_VERSION" ]
+  }
+  # The release workflow's certificate for exactly this tag, nothing looser.
+  cosign_identity() { printf '^https://github\\.com/%s/\\.github/workflows/[^@]+@refs/tags/v?%s$' "$(printf '%s' "$REPO" | sed 's/\./\\./g')" "$(printf '%s' "${1#v}" | sed 's/\./\\./g')"; }
+  VERIFY_FAIL=""
+  # Fetches and checks the bundle into $VDIR. 0 verified; 1 not verifiable (VERIFY_FAIL says why).
+  # A bundle or a list that is THERE and does not verify stops the install outright.
+  verify_bundle() {
+    local assets="https://github.com/${REPO}/releases/download/${REF}" want must=0 e
+    if command -v cosign >/dev/null 2>&1 || signed_era "$REF"; then must=1; fi
+    curl -fsSL --max-time 60 "$assets/SHA256SUMS.txt" -o "$VDIR/SHA256SUMS.txt" 2>/dev/null && [ -s "$VDIR/SHA256SUMS.txt" ] \
+      || { VERIFY_FAIL="${REF} publishes no SHA256SUMS.txt"; return 1; }
+    if curl -fsSL --max-time 60 "$assets/SHA256SUMS.txt.bundle" -o "$VDIR/sums.bundle" 2>/dev/null && [ -s "$VDIR/sums.bundle" ]; then
+      if command -v cosign >/dev/null 2>&1; then
+        cosign verify-blob --bundle "$VDIR/sums.bundle" \
+          --certificate-identity-regexp "$(cosign_identity "$REF")" \
+          --certificate-oidc-issuer https://token.actions.githubusercontent.com "$VDIR/SHA256SUMS.txt" >/dev/null 2>&1 \
+          || die "the ${REF} SHA256SUMS.txt does not verify against the release workflow's signature for ${REF} — nothing installed"
+        ok "SHA256SUMS.txt: signed by the release workflow for ${REF} (cosign)"
+      else
+        VERIFY_FAIL="${REF} is signed, but cosign is not installed here to check it (https://docs.sigstore.dev/cosign/system_config/installation/)"; return 1
+      fi
+    elif [ "$must" = 1 ]; then
+      VERIFY_FAIL="the ${REF} SHA256SUMS.txt.bundle (its signature) could not be fetched"; return 1
+    else
+      info "SHA256SUMS.txt: checksum only (${REF} predates signed releases)"
+    fi
+    want=$(awk -v n="$BUNDLE" '$2 == n || $2 == "*" n { print $1; exit }' "$VDIR/SHA256SUMS.txt")
+    [ -n "$want" ] || { VERIFY_FAIL="the ${REF} SHA256SUMS.txt does not list $BUNDLE"; return 1; }
+    curl -fsSL --max-time 300 "$assets/$BUNDLE" -o "$VDIR/$BUNDLE" 2>/dev/null && [ -s "$VDIR/$BUNDLE" ] \
+      || { VERIFY_FAIL="$BUNDLE could not be fetched"; return 1; }
+    [ "$(shaof "$VDIR/$BUNDLE")" = "$want" ] || die "$BUNDLE does not match the ${REF} SHA256SUMS.txt — nothing installed"
+    # Only deploy/…, no absolute path, no .., no links: what is unpacked stays where it is put.
+    # Listed into variables first: `… | grep -q` under pipefail is false when grep stops early.
+    e=$(tar -tzf "$VDIR/$BUNDLE" 2>/dev/null) || die "$BUNDLE is not a readable archive — nothing installed"
+    if grep -qvE '^deploy(/|$)' <<< "$e" || grep -qE '(^|/)\.\.(/|$)' <<< "$e"; then
+      die "$BUNDLE holds paths outside deploy/ — nothing installed"
+    fi
+    e=$(tar -tvzf "$VDIR/$BUNDLE" 2>/dev/null) || die "$BUNDLE is not a readable archive — nothing installed"
+    if grep -qE '^[lhbcp]' <<< "$e"; then
+      die "$BUNDLE holds links or special files — nothing installed"
+    fi
+    ok "$BUNDLE matches the ${REF} SHA256SUMS.txt"
+    return 0
+  }
+  unverified() {
+    if [ "$ALLOW_UNVERIFIED" = 1 ]; then warn "NOT VERIFIED: $1 — installing the source archive instead (--allow-unverified)"; return 0; fi
+    die "$1 — nothing installed. Use a signed release (--version vX.Y.Z) with cosign installed, or --allow-unverified"
+  }
+
   if [ -f "$DEST/deploy/docker-compose.yml" ]; then
+    # A checkout that was already here is the operator's, and is not checked.
     info "using the checkout already at ${DEST}"
   else
     mkdir -p "$DEST"
-    step "Downloading ${REF}"
-    # A tag and a branch live at different paths, and only one of them exists.
-    for kind in tags heads; do
-      if curl -fsSL "https://github.com/${REPO}/archive/refs/${kind}/${REF}.tar.gz" \
-           | tar -xz -C "$DEST" --strip-components=1 2>/dev/null; then
-        GOT=1; break
-      fi
-    done
-    [ "${GOT:-0}" = 1 ] || die "could not download ${REF} as either a tag or a branch"
+    VDIR=$(mktemp -d); trap 'rm -rf "$VDIR"' EXIT
+    step "Downloading and verifying ${REF}"
+    if verify_bundle; then
+      tar -xzf "$VDIR/$BUNDLE" -C "$DEST" --no-same-owner || die "could not unpack $BUNDLE into $DEST"
+      FROM_BUNDLE=1
+    else
+      unverified "$VERIFY_FAIL"
+      # The source archive: a tag and a branch live at different paths, and only one of them exists.
+      for kind in tags heads; do
+        if curl -fsSL "https://github.com/${REPO}/archive/refs/${kind}/${REF}.tar.gz" \
+             | tar -xz -C "$DEST" --strip-components=1 --no-same-owner 2>/dev/null; then
+          GOT=1; break
+        fi
+      done
+      [ "${GOT:-0}" = 1 ] || die "could not download ${REF} as either a tag or a branch"
+    fi
   fi
 
   # Checked rather than assumed: deploy/ was added after the last stable tag, so an older
@@ -252,7 +358,6 @@ if [ "$MODE" = hosted ]; then
   # bare "cd: no such file or directory" forty lines further down.
   [ -f "$DEST/deploy/docker-compose.yml" ] || die \
     "${REF} has no deploy/ directory — the hosted stack is newer than that ref. Try --version main."
-
   cd "$DEST/deploy"
   step "Generating a self-signed certificate and a starter config"
   # Remembered before trial-setup.sh makes it: an install that already has a config.txt
@@ -263,6 +368,46 @@ if [ "$MODE" = hosted ]; then
   # that. It has to exist before `docker compose up`: the core mounts it, and Docker makes a
   # directory of a missing file.
   if [ -f config.txt.example ] && [ ! -f config.txt ]; then cp config.txt.example config.txt; fi
+
+  # Who may open it, by name (0.3.113): ALLOWED_DOMAINS in a new config.txt. Empty, the sign-in
+  # page answers under any name, and a TLS hello for any name gets the certificate. Asked for on
+  # a terminal; otherwise this host's name and the addresses others can reach it by.
+  ROUTABLE=$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+\.' \
+    | grep -vE '^(127\.|169\.254\.|172\.1[6-9]\.|172\.2[0-9]\.|172\.3[01]\.)' | paste -sd, - || true)
+  if [ "$NEW_CONFIG" = 1 ] && grep -q '^ALLOWED_DOMAINS=$' config.txt 2>/dev/null; then
+    if [ -z "$DOMAINS" ]; then
+      fqdn=$(hostname -f 2>/dev/null || hostname 2>/dev/null || true)
+      case $fqdn in *.*) ;; *) fqdn= ;; esac
+      DOMAINS=$(printf '%s,%s' "$fqdn" "$ROUTABLE" | sed -e 's/^,*//' -e 's/,*$//' -e 's/,,*/,/g')
+      if [ "$ASSUME_YES" -eq 0 ] && { : > /dev/tty; } 2>/dev/null; then
+        printf '  Names (and addresses) people will open ElasticPro by, comma-separated\n  [%s]: ' "${DOMAINS:-any}" > /dev/tty
+        read -r reply < /dev/tty || reply=
+        [ -z "$reply" ] || DOMAINS=$reply
+        case "$DOMAINS" in *[!A-Za-z0-9.,:-]*) die "names or addresses, comma-separated, not \"$DOMAINS\"" ;; esac
+      fi
+    fi
+    if [ -n "$DOMAINS" ]; then
+      sed -i.bak "s|^ALLOWED_DOMAINS=.*|ALLOWED_DOMAINS=$DOMAINS|" config.txt && rm -f config.txt.bak
+      ok "ALLOWED_DOMAINS=$DOMAINS (deploy/config.txt) — names only also refuses TLS for any other name"
+    else
+      warn "ALLOWED_DOMAINS is empty: ElasticPro answers under any name. Set it in deploy/config.txt."
+    fi
+  fi
+
+  # The key that seals the cluster passwords Zabbix hands over, outside the data volume
+  # (0.3.113): made here on a fresh install, 0440, this user's group (the core's).
+  # Only when the project is known and Docker says, without failing, that it has no data volume:
+  # a new key beside a volume whose passwords were sealed with another would make them unreadable.
+  CORE_PROJ=$(docker compose config 2>/dev/null | sed -n 's/^name: *//p' | head -1)
+  if [ -d secrets ] || mkdir -p secrets; then chmod 0750 secrets tls 2>/dev/null || true; fi
+  if [ ! -s secrets/cluster-secret/key ] && [ -n "$CORE_PROJ" ] \
+     && CORE_VOLS=$(docker volume ls -q 2>/dev/null) && ! grep -qxF "${CORE_PROJ}_core-data" <<< "$CORE_VOLS"; then
+    mkdir -p secrets/cluster-secret && chmod 0750 secrets/cluster-secret
+    (umask 077; openssl rand -hex 32 | tr -d '\n' > secrets/cluster-secret/key) || die "could not make secrets/cluster-secret/key (openssl)"
+    chgrp "$(id -g)" secrets/cluster-secret secrets/cluster-secret/key 2>/dev/null || true
+    chmod 0440 secrets/cluster-secret/key
+    ok "Made the cluster-secrets key (deploy/secrets/cluster-secret/key) — back it up with deploy/secrets/"
+  fi
 
   # Anything compose needs on a later `docker compose up` has to be in .env, not just
   # exported here — the installer's environment dies with the installer.
@@ -308,6 +453,9 @@ if [ "$MODE" = hosted ]; then
     if docker manifest inspect "$candidate" >/dev/null 2>&1; then
       PUBLISHED="$candidate"
       ok "Found it — pulling instead of compiling"
+    elif [ "$FROM_BUNDLE" = 1 ]; then
+      # The verified bundle is the deploy folder, not the source: nothing to compile from.
+      die "no published image ${candidate} for this machine, and the release bundle carries no source to build from. Nothing was started: build the image elsewhere and set ELASTICPRO_IMAGE in $DEST/deploy/.env, or install the source archive with --allow-unverified"
     else
       info "none published for ${REF#v} — building from source instead"
     fi
@@ -381,7 +529,7 @@ if [ "$MODE" = hosted ]; then
   ADDRS=$(hostname -I 2>/dev/null | tr ' ' '\n' \
     | grep -E '^[0-9]+\.' \
     | grep -vE '^(127\.|169\.254\.|172\.1[6-9]\.|172\.2[0-9]\.|172\.3[01]\.)' \
-    | tr '\n' ' ')
+    | tr '\n' ' ' || true)   # none routable (or no -I) is not a failure
   if [ -n "${ADDRS// /}" ]; then
     # The port belongs in the URL whenever it is not 443: an install on 8443 that prints
     # a bare https:// URL sends the operator to whatever else answers on 443.
@@ -392,7 +540,7 @@ if [ "$MODE" = hosted ]; then
   else
     info "Open  https://<this host>/"
   fi
-  info "The certificate is self-signed and lasts 30 days, so your browser will warn once"
+  info "The certificate is self-signed and lasts 365 days, so your browser will warn once"
   info "and it will expire — replace deploy/tls/ before anyone relies on this."
   # The first account is made on first start rather than left for the first visitor to
   # name — whoever reached the page first would otherwise have become the administrator.
@@ -423,9 +571,15 @@ if [ "$MODE" = hosted ]; then
     info "Sign in as  Admin  with the password  elastic  and change it on the Accounts page:"
     info "until you do, anyone who reaches the sign-in page has the account."
   fi
+  # The edge reads ALLOWED_DOMAINS from files deploy.sh renders from config.txt (and sets this
+  # install's file modes): after the first-administrator report, whose wait reads the core's log.
+  if [ -x deploy.sh ] && grep -q '^ALLOWED_DOMAINS=.' config.txt 2>/dev/null; then
+    step "Putting config.txt in force (deploy.sh --apply-config)"
+    ./deploy.sh --apply-config >&2 || warn "deploy.sh --apply-config failed — run it again: cd $DEST/deploy && ./deploy.sh --apply-config"
+  fi
   say ""
-  info "For production, see deploy/PRODUCTION.md. In short:"
-  info "  • a real certificate in deploy/tls/ (this one lasts 30 days)"
+  info "For production, see deploy/PRODUCTION.md (Host baseline) and run deploy/deploy.sh --preflight. In short:"
+  info "  • a real certificate in deploy/tls/ (this one lasts 365 days)"
   if [ "$CACHE" = 1 ]; then
     info "  • Redis is running (COMPOSE_PROFILES=cache is in .env, so it stays)"
   else
