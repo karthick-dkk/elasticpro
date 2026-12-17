@@ -126,8 +126,13 @@ echo "== 2. with credentials, through TLS =="
 JA=$(mktemp); JU=$(mktemp); trap 'rm -f "$JA" "$JU"' EXIT
 bridge(){ curl -sk -b "$1" -c "$1" -X POST "https://127.0.0.1:$LISTEN/bridge" -H 'content-type: application/json' -d "$2"; }
 # The shipped first account, then its forced password change, then the trial's own account.
-bridge "$JA" '{"type":"LOGIN","name":"Admin","password":"elastic"}' >/dev/null
-bridge "$JA" '{"type":"USER_SET_PASSWORD","name":"Admin","password":"trial-admin-password-1"}' >/dev/null
+# A fresh hosted core has no public default: its first password is the random one in
+# secrets/admin/initial_admin_password (deploy/initial-admin.sh), and changing your own password
+# needs the current one (0.3.113).
+IP=$(head -1 secrets/admin/initial_admin_password 2>/dev/null || true)
+[ -n "$IP" ] || bad "no secrets/admin/initial_admin_password - the first administrator's password is unknown"
+bridge "$JA" "{\"type\":\"LOGIN\",\"name\":\"Admin\",\"password\":\"$IP\"}" >/dev/null
+bridge "$JA" "{\"type\":\"USER_SET_PASSWORD\",\"name\":\"Admin\",\"current\":\"$IP\",\"password\":\"trial-admin-password-1\"}" >/dev/null
 bridge "$JA" "{\"type\":\"USER_ADD\",\"name\":\"$U\",\"password\":\"$PW\",\"role\":\"admin\"}" >/dev/null
 login=$(bridge "$JU" "{\"type\":\"LOGIN\",\"name\":\"$U\",\"password\":\"$PW\"}")
 echo "$login" | grep -q '"ok":true' && ok "signed in as $U (session cookie)" || bad "LOGIN as $U -> $login"

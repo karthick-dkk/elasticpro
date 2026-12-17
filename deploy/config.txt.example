@@ -202,13 +202,33 @@ HOUSEKEEPING_MINUTES=
 HOUSEKEEPING_CACHE_DAYS=
 # true: report what would be removed in the core log and the Request Centre, and delete nothing.
 HOUSEKEEPING_DRY_RUN=
-# Days an ordinary session may sit unused before it ends; 0 (default) = sessions never expire
-# and nobody is ever signed out. WARNING: setting this signs people out - anyone who has not
-# used ElasticPro for that many days must sign in again. There is no limit on how many
-# sessions one account may hold. Zabbix frame sessions, which a reload orphans (the frame
-# signs in again on every load), end after 24 hours unused whatever this says; one used
-# within the day is never ended.
+# Sessions (docs/SETTINGS.md). Unused this many hours (default 8; 0 = never; wins over
+# SESSION_IDLE_DAYS) ...
+SESSION_IDLE_HOURS=
+# ... or this old (default 24), whichever comes first. The cookie lives as long.
+SESSION_MAX_HOURS=
+# Older spelling, in days: used only when SESSION_IDLE_HOURS is empty (neither set: 8 hours).
+# Zabbix frame sessions end after 24 hours unused whatever this says.
 SESSION_IDLE_DAYS=
+# Single sign-on (docs/OIDC.md). With the oidc profile: X-Auth-Groups (any value turns
+# identity-provider mode on; groups are always read from X-Auth-Groups, the header nginx sets).
+PROXY_AUTH_GROUPS_HEADER=
+# group=role pairs, comma-separated; roles admin, operator, user, guest.
+PROXY_AUTH_ROLE_MAP=
+# user (default), guest or none: the role of someone in no mapped group.
+PROXY_AUTH_DEFAULT_ROLE=
+# A live-update stream closes when the proxy has not vouched for the person this many minutes
+# (1-1440, default 15); the page reconnects through the proxy.
+PROXY_AUTH_REVALIDATE_MINUTES=
+# on (default) or break-glass-only: only flagged local administrators use the password form.
+LOCAL_LOGIN=
+# Passwords: at least this long (14-128, default 14), not one of the last N (0-24, default 0),
+# changed every N days (0-3650, default 0 = never).
+PASSWORD_MIN_LENGTH=
+PASSWORD_HISTORY=
+PASSWORD_MAX_DAYS=
+# API tokens: at most this many days (1-3650, default 365); new ones default to 90.
+TOKEN_MAX_DAYS=
 # Days a rotated activity log (activity.jsonl.1, .2 ...) is kept; 0 (default) = by size only.
 ACTIVITY_LOG_KEEP_DAYS=
 # The history store (docs/HISTORY.md): a dedicated Elasticsearch endpoint, not a monitored
