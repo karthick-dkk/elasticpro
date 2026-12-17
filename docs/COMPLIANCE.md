@@ -93,11 +93,12 @@ Known gaps, stated plainly:
    only run on a tag: image signing, attestations, SBOM assets, the signed `SHA256SUMS.txt`,
    the draft-then-publish release and the deploy bundle. They were validated with actionlint
    and by review. Watch the first tag's `build` and `docker` runs.
-2. **The installers' cosign identity names the tag, not the workflow file.** deploy.sh and
-   install.sh accept `^https://github\.com/<repo>/\.github/workflows/[^@]+@refs/tags/v?<version>$`:
-   any workflow in the repository, at the version's tag. Only a tag push signs (the release
-   job refuses other triggers), so the control is who may push tags and what runs on them
-   (ORG-EVIDENCE). RELEASE-SIGNING.md gives the stricter `build.yml` command.
+2. **Image tags are not signature-verified at pull time.** The release files are (deploy.sh and
+   install.sh accept only `^https://github\.com/<repo>/\.github/workflows/build\.yml@refs/tags/v<version>$`),
+   but the compose file names images by tag, and Docker pulls whatever the tag points to. Mitigated
+   by Trivy before a tag moves, per-image SBOMs in the signed checksum list, and docker.yml refusing
+   a manual run for a released version; Docker Hub tag immutability is owed by the release owner
+   (docs/RELEASE-SIGNING.md, "Image tags are not verified at pull time").
 3. **The minisign path is off.** `deploy/release-signing.pub` is a placeholder until the
    release owner generates the key (RELEASE-SIGNING.md). Until then releases are verified by
    checksum plus the cosign signature when cosign is installed, and by checksum only when it is

@@ -45,7 +45,7 @@
 #      config.txt 0640, backups pruned to 5; --preflight only reports; an install from before the
 #      hardened stack is upgraded for real: compose file and nginx.conf replaced (an edited old
 #      nginx.conf refused), the new edge asked first (refused → nothing switched), a 0600 data
-#      snapshot, the cluster-secrets key moved out of the volume (0440), --rollback puts both
+#      snapshot, the cluster-secrets key moved out of the volume (0660; 0640 as root), --rollback puts both
 #      files back and names the snapshot, --restore-data says what it would do. The list's
 #      signature (a stand-in cosign that passes only a bundle made for that list AND that tag):
 #      missing, from another release, cosign absent, or a list not naming the release's deploy
@@ -155,7 +155,7 @@ done
 [ "$iss" = https://token.actions.githubusercontent.com ] || exit 1
 tag=$(cut -d: -f2 "$b"); sha=$(cut -d: -f3 "$b")
 ve=$(printf '%s' "${tag#v}" | sed 's/\./\\./g')
-[ "$id" = "^https://github\\.com/karthick-dkk/elasticpro/\\.github/workflows/[^@]+@refs/tags/v?${ve}\$" ] || exit 1
+[ "$id" = "^https://github\\.com/karthick-dkk/elasticpro/\\.github/workflows/build\\.yml@refs/tags/v${ve}\$" ] || exit 1
 [ "$(sha256sum "$blob" | cut -c1-64)" = "$sha" ] || exit 1
 EOF
 chmod +x "$T/cbin/cosign"
@@ -275,6 +275,14 @@ case "$1 ${2:-}" in
     case " $* " in
       *" tar "*) tar -czf - --files-from /dev/null ;;
       *"cluster-secrets.key ]"*) echo "${SHIM_KEY_STATE:-none}" ;;
+      # The copy left in the volume (retire_volume_key, key_to_volume): its hash, removed, put back.
+      # SHIM_KEY_STATE=key: the volume starts with the key; the files beside $SHIM_LOG remember.
+      *"cluster-secrets.key; if"*)
+        if [ -e "$SHIM_LOG.volkey" ] || { [ "${SHIM_KEY_STATE:-none}" = key ] && [ ! -e "$SHIM_LOG.volkey-gone" ]; }; then
+          printf '%064d' 7 | sha256sum | cut -c1-64
+        else echo none; fi ;;
+      *"--entrypoint rm "*"cluster-secrets.key"*) rm -f "$SHIM_LOG.volkey"; : > "$SHIM_LOG.volkey-gone" ;;
+      *"set -C; cat > /d/cluster-secrets.key"*) cat > "$SHIM_LOG.volkey"; rm -f "$SHIM_LOG.volkey-gone" ;;
       *" cat "*) printf '%064d\n' 7 ;;
       *"--entrypoint nginx"*) [ "${SHIM_EDGE_BAD:-0}" = 1 ] && { echo "nginx: [emerg] cannot load certificate key"; exit 1; } ;;
     esac ;;
@@ -678,12 +686,24 @@ ls_vols=$(awk '/^  logship:/{f=1;next} f && /^  [a-z]/{f=0} f' deploy/docker-com
 case $ls_vols in *core-data*) bad "logship mounts core-data (the core's credential files)" ;; *) ok "logship does not mount core-data" ;; esac
 printf '%s\n' "$ls_vols" | grep -q -- '- activity-log:/app/activity:ro' && ok "logship mounts the activity-log volume, read-only" || bad "logship does not mount activity-log read-only"
 [ "$(printf '%s\n' "$ls_vols" | grep -cE '^      - [a-z-]+:/' || true)" = 2 ] && ok "and no named volume but activity-log and its own state" || bad "logship mounts other volumes: $ls_vols"
-for s in core worker; do
-  # Into a variable first: `awk | grep -q` under pipefail fails when grep stops reading early.
-  blk=$(awk -v s="  $s:" '$0==s{f=1;next} f && /^  [a-z]/{f=0} f' deploy/docker-compose.yml)
-  printf '%s\n' "$blk" | grep -q -- '- activity-log:/app/activity' \
-    && ok "$s writes the activity log in its own volume (/app/activity)" || bad "$s does not mount activity-log at /app/activity"
-done
+# Into a variable first: `awk | grep -q` under pipefail fails when grep stops reading early.
+blk=$(awk '$0=="  core:"{f=1;next} f && /^  [a-z]/{f=0} f' deploy/docker-compose.yml)
+printf '%s\n' "$blk" | grep -q -- '- activity-log:/app/activity' \
+  && ok "core writes the activity log in its own volume (/app/activity)" || bad "core does not mount activity-log at /app/activity"
+# One writer for the hash-chained log: the worker keeps none and has no way to the volume.
+blk=$(awk '$0=="  worker:"{f=1;next} f && /^  [a-z]/{f=0} f' deploy/docker-compose.yml)
+! printf '%s\n' "$blk" | grep -q -- 'activity-log:' && printf '%s\n' "$blk" | grep -q 'ELASTICPRO_ACTIVITY_LOG: "off"' \
+  && ok "the worker writes no activity log (one writer for the chain) and does not mount its volume" || bad "the worker can still write the activity log"
+# The key folder: read-write for the core (a rotation writes the key), read-only for the worker;
+# the core gets the public certificate chain and never the private key.
+blk=$(awk '$0=="  core:"{f=1;next} f && /^  [a-z]/{f=0} f' deploy/docker-compose.yml)
+printf '%s\n' "$blk" | grep -qx -- '      - ./secrets/cluster-secret:/run/elasticpro-cluster-key' \
+  && ok "the core mounts the key folder read-write (rotation)" || bad "the core's key folder mount is not read-write"
+printf '%s\n' "$blk" | grep -qx -- '      - ./tls/fullchain.pem:/run/elasticpro-tls/fullchain.pem:ro' && ! printf '%s\n' "$blk" | grep -q 'privkey' \
+  && ok "the core reads the certificate chain (TLS expiry), never the private key" || bad "the core's TLS mount"
+blk=$(awk '$0=="  worker:"{f=1;next} f && /^  [a-z]/{f=0} f' deploy/docker-compose.yml)
+printf '%s\n' "$blk" | grep -qx -- '      - ./secrets/cluster-secret:/run/elasticpro-cluster-key:ro' \
+  && ok "the worker mounts the key folder read-only" || bad "the worker's key folder mount is not read-only"
 grep -q 'ELASTICPRO_ACTIVITY_LOG: ${ELASTICPRO_ACTIVITY_LOG:-/app/activity/activity.jsonl}' deploy/docker-compose.yml \
   && ok "ACTIVITY_LOG defaults to /app/activity/activity.jsonl" || bad "the activity log default is not /app/activity/activity.jsonl"
 [ "$(grep -c "is empty or not readable by uid 999" deploy/docker-compose.yml)" = 2 ] \
@@ -756,6 +776,10 @@ cfg ALLOWED_DOMAINS=Elasticpro.Example.com,ep.example.com
 cfg ALLOWED_DOMAINS=ep.example.com,10.0.0.5
 [ $RC = 0 ] && [ ! -e "$C/nginx/allow-host/config-txt.server" ] && [ ! -e "$C/nginx/allow-host/config-txt.names" ] \
   && ok "an IP address in ALLOWED_DOMAINS (no SNI from a browser): no rejecting server" || bad "SNI with an IP (rc $RC): $OUT"
+cfg ALLOWED_DOMAINS=ep.example.com PUBLIC_URL=https://zbx-side.example.com
+case $OUT in *"PUBLIC_URL's host (zbx-side.example.com) is not in ALLOWED_DOMAINS"*) ok "strict SNI: a PUBLIC_URL host outside ALLOWED_DOMAINS is warned about (Zabbix could not reach it)" ;; *) bad "no PUBLIC_URL/SNI warning: $OUT" ;; esac
+cfg ALLOWED_DOMAINS=ep.example.com PUBLIC_URL=https://ep.example.com:443
+case $OUT in *"PUBLIC_URL"*"ALLOWED_DOMAINS"*) bad "a listed PUBLIC_URL host was warned about: $OUT" ;; *) ok "  … and not when it is listed" ;; esac
 cfg ALLOWED_DOMAINS=ep.example.com SNI_STRICT=false
 [ $RC = 0 ] && [ ! -e "$C/nginx/allow-host/config-txt.server" ] && ok "SNI_STRICT=false: no rejecting server" || bad "SNI_STRICT=false (rc $RC): $OUT"
 cfg
@@ -765,10 +789,17 @@ cfg LISTEN_ADDR=10.0.0.5
 cfg LISTEN_ADDR=0.0.0.0.1
 [ $RC != 0 ] && case $OUT in *"LISTEN_ADDR"*"IPv4"*) true ;; *) false ;; esac && ok "a bad LISTEN_ADDR is refused" || bad "bad LISTEN_ADDR (rc $RC): $OUT"
 cfg OIDC_ISSUER_URL=https://idp.example.com/realms/ep
-[ $RC != 0 ] && case $OUT in *"needs OIDC_CLIENT_ID"*"needs PROXY_AUTH_HEADER=true"*"client secret"*) true ;; *) false ;; esac \
+[ $RC != 0 ] && case $OUT in *"needs OIDC_CLIENT_ID"*"needs PROXY_AUTH_HEADER=true"*) true ;; *) false ;; esac \
   && [ ! -e "$C/nginx/auth/oidc-ui.inc" ] && ok "half a single sign-on setup is refused, every missing part named, nothing written" || bad "OIDC incomplete (rc $RC): $OUT"
+cfg OIDC_ISSUER_URL=https://idp.example.com/realms/ep OIDC_CLIENT_ID=elasticpro OIDC_REDIRECT_URL=https://ep.example.com/oauth2/callback PROXY_AUTH_HEADER=true
+[ $RC != 0 ] && case $OUT in *"needs PROXY_AUTH_GROUPS_HEADER=X-Auth-Groups"*"client secret"*) true ;; *) false ;; esac \
+  && case $OUT in *"TRUSTED_PROXIES"*) false ;; *) true ;; esac && [ ! -e "$C/nginx/auth/oidc-ui.inc" ] \
+  && ok "single sign-on needs the groups header and the client secret, never TRUSTED_PROXIES" || bad "OIDC without groups header (rc $RC): $OUT"
+cfg PROXY_AUTH_HEADER=true
+[ $RC != 0 ] && case $OUT in *"PROXY_AUTH_HEADER=true needs OIDC_ISSUER_URL"*) true ;; *) false ;; esac \
+  && ok "PROXY_AUTH_HEADER=true without single sign-on (nobody could sign in) is refused" || bad "PROXY_AUTH_HEADER alone (rc $RC): $OUT"
 mkdir -p "$C/secrets/oidc"; printf '%s' not-a-real-secret > "$C/secrets/oidc/client_secret"
-cfg OIDC_ISSUER_URL=https://idp.example.com/realms/ep OIDC_CLIENT_ID=elasticpro OIDC_REDIRECT_URL=https://ep.example.com/oauth2/callback PROXY_AUTH_HEADER=true TRUSTED_PROXIES=172.16.0.0/12
+cfg OIDC_ISSUER_URL=https://idp.example.com/realms/ep OIDC_CLIENT_ID=elasticpro OIDC_REDIRECT_URL=https://ep.example.com/oauth2/callback PROXY_AUTH_HEADER=true PROXY_AUTH_GROUPS_HEADER=X-Auth-Groups
 [ $RC = 0 ] && grep -q 'auth_request /oauth2/auth;' "$C/nginx/auth/oidc-ui.inc" && grep -q 'auth_request /oauth2/auth;' "$C/nginx/auth/oidc-api.inc" \
   && grep -q '^COMPOSE_PROFILES=.*oidc' "$C/.env" && grep -qx 'OIDC_CLIENT_ID=elasticpro' "$C/.env" \
   && ok "single sign-on: nginx asks oauth2-proxy, the oidc profile is on, its settings in .env" || bad "OIDC on (rc $RC): $OUT"
@@ -788,6 +819,10 @@ grep -q 'error_page 401 = @oidc_sign_in;' "$C/nginx/auth/oidc-ui.inc" && ! grep 
 k=$C/secrets/oidc/cookie_secret
 [ "$(wc -c < "$k" | tr -d ' ')" = 32 ] && [ "$(stat -c %a "$k" 2>/dev/null || stat -f %Lp "$k")" = 440 ] && ok "a random cookie key, 0440" || bad "cookie key: $(ls -l "$k" 2>&1)"
 case $LOG in *"compose up -d oauth2-proxy"*) ok "oauth2-proxy is started" ;; *) bad "oauth2-proxy not started: $LOG" ;; esac
+cfg OIDC_ISSUER_URL=https://idp.example.com/realms/ep OIDC_CLIENT_ID=elasticpro OIDC_REDIRECT_URL=https://ep.example.com/oauth2/callback PROXY_AUTH_HEADER=false LOCAL_LOGIN=break-glass-only
+[ $RC = 0 ] && [ ! -e "$C/nginx/auth/oidc-ui.inc" ] && ! grep -q '^COMPOSE_PROFILES=.*oidc' "$C/.env" \
+  && case $OUT in *"break-glass: OIDC_ISSUER_URL is set but PROXY_AUTH_HEADER=false"*"LOCAL_LOGIN=break-glass-only"*) true ;; *) false ;; esac \
+  && ok "break-glass (PROXY_AUTH_HEADER=false, OIDC_* kept): single sign-on off, said, and LOCAL_LOGIN=break-glass-only warned about" || bad "break-glass (rc $RC): $OUT"
 cfg
 [ $RC = 0 ] && [ ! -e "$C/nginx/auth/oidc-ui.inc" ] && ! grep -q '^COMPOSE_PROFILES=.*oidc' "$C/.env" && ! grep -q '^OIDC_' "$C/.env" \
   && case $LOG in *"--profile oidc rm -sf oauth2-proxy"*) true ;; *) false ;; esac \
@@ -804,16 +839,23 @@ cfg 'LOGSHIP_TARGET=syslog+tcp://siem.example.com:514;rm'
 m=$(stat -c %a "$C/.env" 2>/dev/null || stat -f %Lp "$C/.env"); [ "$m" = 640 ] && ok ".env is 0640 after a run" || bad ".env is $m"
 m=$(stat -c %a "$C/config.txt" 2>/dev/null || stat -f %Lp "$C/config.txt"); [ "$m" = 640 ] && ok "config.txt is 0640" || bad "config.txt is $m"
 [ "$(stat -c %g "$C/config.txt" 2>/dev/null || stat -f %g "$C/config.txt")" = 1000 ] && ok "in the containers' group (ELASTICPRO_GID)" || bad "config.txt group: $(ls -ln "$C/config.txt")"
-# As root, in a folder of root's group, with no ELASTICPRO_GID: the containers' group is the compose
-# default (1000), the files' is 0 — so "others" is not taken away, and the run says which and why.
+# As root, in a folder of root's group, with no ELASTICPRO_GID: this install gets a group of its own
+# (4990, or the next free one), written to .env; the files the containers read are given it, and
+# "others" lose access — never an empty or root's group in a hint.
 if [ "$(id -u)" = 0 ]; then
   G=$T/grp/deploy; mkdir -p "$T/grp"; cp -R "$T/inst/deploy" "$G"; cp Cargo.toml "$T/grp/"; chgrp -R 0 "$G"
   cp deploy/docker-compose.yml "$G/docker-compose.yml"; printf 'ELASTICPRO_IMAGE=karthickdk02/elasticpro-core:9.9.0\n' > "$G/.env"
   cp deploy/config.txt.example "$G/config.txt"; chmod 0644 "$G/config.txt"
+  mkdir -p "$G/tls" "$G/secrets/redis"; printf 'k\n' > "$G/tls/privkey.pem"; printf 'p\n' > "$G/secrets/redis/redis_password"; printf 't\n' > "$G/secrets/scraper_token"
+  chmod 0600 "$G/tls/privkey.pem" "$G/secrets/redis/redis_password" "$G/secrets/scraper_token"
   RC=0; OUT=$(cd "$G" && PATH="$T/bin:$PATH" SHIM_LOG="$T/shim.log" ./deploy.sh --apply-config 2>&1) || RC=$?
-  m=$(stat -c %a "$G/config.txt")
-  [ "$m" = 644 ] && case $OUT in *"left readable by others, because their group is not 1000"*"config.txt"*) true ;; *) false ;; esac \
-    && ok "files outside the containers' group keep their mode, and are named" || bad "group mismatch (mode $m, rc $RC): $OUT"
+  gg=$(sed -n 's/^ELASTICPRO_GID=//p' "$G/.env" | tail -1)
+  case $gg in 499[0-6]) ok "as root in root's group: ELASTICPRO_GID=$gg written to .env" ;; *) bad "as root: ELASTICPRO_GID is '$gg' (rc $RC): $OUT" ;; esac
+  allg=1; for f in config.txt tls/privkey.pem secrets/redis/redis_password secrets/scraper_token; do
+    [ "$(stat -c %g "$G/$f")" = "$gg" ] && [ "$(( $(stat -c %a "$G/$f") % 10 ))" = 0 ] || { allg=0; bad "  … $f: $(ls -ln "$G/$f")"; }
+  done
+  [ "$allg" = 1 ] && ok "  … config.txt, the TLS key and the secrets are in that group, nothing for others" || true
+  case $OUT in *"chgrp  "*|*"group is not )"*) bad "a hint with an empty group: $OUT" ;; *) ok "  … and no hint names an empty group" ;; esac
 fi
 for i in 1 2 3 4 5 6 7; do : > "$C/.env.bak-2026010${i}-000000"; done
 cfg
@@ -844,7 +886,7 @@ mkdir -p "$T/hard"; cp -R "$T/inst/deploy" "$H"; cp Cargo.toml "$T/hard/"
 rm -rf "$H/secrets/db_password"
 cp "$T/mirror/v9.5.0/deploy/docker-compose.yml" "$H/docker-compose.yml"
 cp "$T/mirror/v9.5.0/deploy/nginx/nginx.conf" "$H/nginx/nginx.conf"
-hard_env() { printf 'ELASTICPRO_IMAGE=karthickdk02/elasticpro-core:9.5.0\nELASTICPRO_NGINX_IMAGE=karthickdk02/elasticpro-nginx:9.5.0\n' > "$H/.env"; }
+hard_env() { printf 'ELASTICPRO_IMAGE=karthickdk02/elasticpro-core:9.5.0\nELASTICPRO_NGINX_IMAGE=karthickdk02/elasticpro-nginx:9.5.0\n' > "$H/.env"; rm -f "$T/shim.log.volkey" "$T/shim.log.volkey-gone"; }
 hard() {
   RC=0; : > "$T/shim.log"
   OUT=$(cd "$H" && PATH="$T/bin:$PATH" SHIM_LOG="$T/shim.log" SHIM_IMAGES="$T/images" ELASTICPRO_NO_SELF_UPDATE=1 \
@@ -891,12 +933,17 @@ snap=$(head -1 "$H/.data-previous" 2>/dev/null || true)
   && [ "$(stat -c %a "$H/backups" 2>/dev/null || stat -f %Lp "$H/backups")" = 700 ] \
   && ok "a data snapshot was taken first: $snap, 0600 in a 0700 folder" || bad "no snapshot ($snap): $OUT"
 key=$H/secrets/cluster-secret/key
-[ "$(cat "$key" 2>/dev/null)" = "$(printf '%064d' 7)" ] && [ "$(stat -c %a "$key" 2>/dev/null || stat -f %Lp "$key")" = 440 ] \
-  && ok "the cluster-secrets key is moved out of the data volume, the same key, 0440" || bad "cluster key: $(ls -l "$key" 2>&1) $OUT"
+km=660; [ "$(id -u)" != 0 ] || km=640
+[ "$(cat "$key" 2>/dev/null)" = "$(printf '%064d' 7)" ] && [ "$(stat -c %a "$key" 2>/dev/null || stat -f %Lp "$key")" = "$km" ] \
+  && ok "the cluster-secrets key is moved out of the data volume, the same key, 0$km (the core rewrites it on a rotation)" || bad "cluster key: $(ls -l "$key" 2>&1) $OUT"
+case $LOG in *"--entrypoint rm "*"/d/cluster-secrets.key"*) ;; *) false ;; esac && case $OUT in *"the old copy in the data volume is removed"*) true ;; *) false ;; esac \
+  && ok "  … and, the stack healthy and the core on the file, the old copy leaves the data volume" || bad "the old key copy was not removed: $OUT"
 sleep 1
 hard --rollback
 [ $RC = 0 ] && cmp -s "$H/nginx/nginx.conf" "$T/ngx.old" && cmp -s "$H/docker-compose.yml" "$T/mirror/v9.5.0/deploy/docker-compose.yml" \
   && ok "--rollback puts the old compose file and nginx.conf back" || bad "--rollback (rc $RC): $OUT"
+case $OUT in *"put back into the data volume for the older core"*) [ -s "$T/shim.log.volkey" ] ;; *) false ;; esac \
+  && ok "--rollback to a core from before the key file puts the key back into the volume first" || bad "the key was not put back for the older core: $OUT"
 case $OUT in *"--restore-data $snap"*) ok "--rollback names the data snapshot and how to restore it" ;; *) bad "--rollback does not name the snapshot: $OUT" ;; esac
 hard --restore-data "$snap" --dry-run
 [ $RC = 0 ] && case $OUT in *"would: stop core worker, empty shimproj_core-data, unpack $snap"*) true ;; *) false ;; esac \

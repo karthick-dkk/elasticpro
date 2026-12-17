@@ -7,7 +7,7 @@
 #   V=0.3.113; U=https://github.com/karthick-dkk/elasticpro/releases/download/v$V
 #   curl -fsSLO "$U/install.sh" && curl -fsSLO "$U/SHA256SUMS.txt" && curl -fsSLO "$U/SHA256SUMS.txt.bundle"
 #   cosign verify-blob --bundle SHA256SUMS.txt.bundle \
-#     --certificate-identity-regexp "^https://github\.com/karthick-dkk/elasticpro/\.github/workflows/[^@]+@refs/tags/v?${V//./\\.}\$" \
+#     --certificate-identity-regexp "^https://github\.com/karthick-dkk/elasticpro/\.github/workflows/build\.yml@refs/tags/v${V//./\\.}\$" \
 #     --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS.txt
 #   sha256sum -c --ignore-missing SHA256SUMS.txt          # install.sh: OK
 #   bash install.sh --version v$V --domains elasticpro.example.com
@@ -283,7 +283,8 @@ if [ "$MODE" = hosted ]; then
     [ "$(printf '%s\n%s\n' "$FIRST_SIGNED_VERSION" "${1#v}" | sort -V | head -1)" = "$FIRST_SIGNED_VERSION" ]
   }
   # The release workflow's certificate for exactly this tag, nothing looser.
-  cosign_identity() { printf '^https://github\\.com/%s/\\.github/workflows/[^@]+@refs/tags/v?%s$' "$(printf '%s' "$REPO" | sed 's/\./\\./g')" "$(printf '%s' "${1#v}" | sed 's/\./\\./g')"; }
+  # build.yml is the workflow that signs SHA256SUMS.txt, and only on a tag push of v<version>.
+  cosign_identity() { printf '^https://github\\.com/%s/\\.github/workflows/build\\.yml@refs/tags/v%s$' "$(printf '%s' "$REPO" | sed 's/\./\\./g')" "$(printf '%s' "${1#v}" | sed 's/\./\\./g')"; }
   VERIFY_FAIL=""
   # Fetches and checks the bundle into $VDIR. 0 verified; 1 not verifiable (VERIFY_FAIL says why).
   # A bundle or a list that is THERE and does not verify stops the install outright.
@@ -394,8 +395,26 @@ if [ "$MODE" = hosted ]; then
     fi
   fi
 
+  # The group every container is given (group_add: ELASTICPRO_GID), and so the group of every file
+  # here they read. This user's own group; as root (whose group 0 must never be handed to the
+  # containers) the folder's group, else a group id of this install's own, 4990 or the next free
+  # one — the same rule as deploy.sh's install_gid, which reads what is written here.
+  if [ "$(id -u)" = 0 ]; then
+    IGID=$(stat -c %g . 2>/dev/null || stat -f %g . 2>/dev/null || echo 0)
+    if [ "$IGID" = 0 ]; then
+      IGID=4990
+      if command -v getent >/dev/null 2>&1; then
+        for c in 4990 4991 4992 4993 4994 4995 4996; do getent group "$c" >/dev/null 2>&1 || { IGID=$c; break; }; done
+      fi
+    fi
+  else
+    IGID=$(id -g)
+  fi
+
   # The key that seals the cluster passwords Zabbix hands over, outside the data volume
-  # (0.3.113): made here on a fresh install, 0440, this user's group (the core's).
+  # (0.3.113): made here on a fresh install. The core reads it and rewrites it on a key rotation:
+  # 0660 with this install's group, or as root 0640 owned by the core (uid 999) — deploy.sh's
+  # key_perms rule, which every deploy applies again.
   # Only when the project is known and Docker says, without failing, that it has no data volume:
   # a new key beside a volume whose passwords were sealed with another would make them unreadable.
   CORE_PROJ=$(docker compose config 2>/dev/null | sed -n 's/^name: *//p' | head -1)
@@ -404,8 +423,12 @@ if [ "$MODE" = hosted ]; then
      && CORE_VOLS=$(docker volume ls -q 2>/dev/null) && ! grep -qxF "${CORE_PROJ}_core-data" <<< "$CORE_VOLS"; then
     mkdir -p secrets/cluster-secret && chmod 0750 secrets/cluster-secret
     (umask 077; openssl rand -hex 32 | tr -d '\n' > secrets/cluster-secret/key) || die "could not make secrets/cluster-secret/key (openssl)"
-    chgrp "$(id -g)" secrets/cluster-secret secrets/cluster-secret/key 2>/dev/null || true
-    chmod 0440 secrets/cluster-secret/key
+    chgrp "$IGID" secrets/cluster-secret secrets/cluster-secret/key 2>/dev/null || true
+    if [ "$(id -u)" = 0 ]; then
+      chown 999:"$IGID" secrets/cluster-secret secrets/cluster-secret/key && chmod 0640 secrets/cluster-secret/key
+    else
+      chmod 0660 secrets/cluster-secret/key
+    fi
     ok "Made the cluster-secrets key (deploy/secrets/cluster-secret/key) — back it up with deploy/secrets/"
   fi
 
@@ -431,7 +454,9 @@ if [ "$MODE" = hosted ]; then
   # replaces keeps that group rather than taking the writer's — which is what leaves it
   # readable and editable by a human after the app has saved over it. Both are things
   # the directory's own owner can do unaided.
-  env_set ELASTICPRO_GID "$(id -g)"
+  env_set ELASTICPRO_GID "$IGID"
+  # As root the folder may still be root's group: give config/ the containers' group first.
+  [ "$(id -u)" != 0 ] || chgrp -R "$IGID" config 2>/dev/null || true
   if chmod g+rwxs config 2>/dev/null; then
     chmod g+rw config/* 2>/dev/null || true
     ok "config/ is writable by the app and by you"

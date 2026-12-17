@@ -157,8 +157,9 @@ earlier when a listed trigger fires.
 - **Exposure.** An attacker who can sniff this network is already root on the host, and could
   read the volumes too.
 - **Compensating controls.**
-  - The core trusts the identity header only from `TRUSTED_PROXIES`. nginx overwrites it on
-    every request.
+  - The core trusts the identity header only from nginx, found by its compose service name
+    (and from `TRUSTED_PROXIES`, which deploy.sh never sets and the docs say to leave empty).
+    nginx overwrites it on every request.
   - Redis requires a password (ACL user, *(0.3.113)* no password on any command line) and
     holds only cached cluster datasets, never accounts, sessions or secrets
     (docs/DATA-INVENTORY.md).

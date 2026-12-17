@@ -10,6 +10,7 @@
 #   deploy/deploy.sh --apply-config           # put deploy/config.txt in force, restart the core
 #   deploy/deploy.sh --preflight              # check this host against the CIS baseline (changes nothing)
 #   deploy/deploy.sh --restore-data FILE      # put a pre-upgrade data snapshot back (backups/)
+#   deploy/deploy.sh --remove-old-key         # remove the old cluster-secrets key copy from the data volume
 #
 # Verified (0.3.113). Everything --upgrade fetches and runs or puts in place — the target
 # release's deploy.sh, docker-compose.yml and nginx.conf — comes from that release's ASSETS
@@ -31,7 +32,10 @@
 # --rollback names it, --restore-data puts it back); checks the new edge starts with this
 # install's files as uid 101 BEFORE switching (nothing changes if it cannot); waits for nginx's
 # health as well as the core's, and goes back when either fails; moves the cluster-secrets key
-# out of the data volume into secrets/cluster-secret/key (the same key: nothing to re-enter).
+# out of the data volume into secrets/cluster-secret/key (the same key: nothing to re-enter), and
+# once the new stack is healthy and the core is seen using that file, removes the old copy from the
+# volume (any doubt: kept, and --remove-old-key does it later with the same checks). --rollback to
+# a core from before 0.3.113 puts the key back into the volume first.
 #
 # deploy/config.txt is the one settings file (config.txt.example lists every key and the
 # rules: KEY=VALUE, empty = not managed, a value = managed and wins). --apply-config checks
@@ -102,7 +106,7 @@
 # One exception: when deploy/nginx/nginx.conf differs from the config the running nginx has,
 # nginx is recreated — a bind-mounted file is not picked up by a restart or a reload.
 # Options: --pull, --image TAG, --upgrade[=VERSION], --force, --replace-compose, --rollback,
-#          --all, --apply-config, --preflight, --restore-data FILE, --allow-unverified,
+#          --all, --apply-config, --preflight, --restore-data FILE, --remove-old-key, --allow-unverified,
 #          --timeout SECONDS (default 180), --dry-run
 set -euo pipefail
 # Nothing this script makes is readable by others (CIS: files under the install folder).
@@ -111,7 +115,7 @@ cd "$(dirname "$0")"
 
 ORIG_ARGS=("$@")    # as given: the target release's deploy.sh is run with them (self_update)
 PULL=0; IMAGE=; ROLLBACK=0; ALL=0; TIMEOUT=180; DRY=0; UPGRADE=; FORCE=0; APPLY=0; REPLACE_COMPOSE=0
-ALLOW_UNVERIFIED=0; PREFLIGHT=0; RESTORE_DATA=
+ALLOW_UNVERIFIED=0; PREFLIGHT=0; RESTORE_DATA=; REMOVE_OLD_KEY=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --pull) PULL=1; shift ;;
@@ -128,6 +132,7 @@ while [ $# -gt 0 ]; do
     --dry-run) DRY=1; shift ;;
     --allow-unverified) ALLOW_UNVERIFIED=1; shift ;;
     --preflight) PREFLIGHT=1; shift ;;
+    --remove-old-key) REMOVE_OLD_KEY=1; shift ;;
     --restore-data) [ $# -gt 1 ] || { echo "--restore-data needs a file (backups/pre-upgrade-<time>.tgz)" >&2; exit 2; }; RESTORE_DATA=$2; shift 2 ;;
     -h|--help) sed -n '2,/^set -euo/p' "$(basename "$0")" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
@@ -139,6 +144,9 @@ done
 [ "$REPLACE_COMPOSE" = 0 ] || [ -n "$UPGRADE" ] || { echo "--replace-compose goes with --upgrade" >&2; exit 2; }
 if [ "$PREFLIGHT" = 1 ] && { [ -n "$UPGRADE$IMAGE$RESTORE_DATA" ] || [ "$ROLLBACK$PULL$ALL$APPLY" != 0000 ]; }; then
   echo "--preflight only checks — run it on its own" >&2; exit 2
+fi
+if [ "$REMOVE_OLD_KEY" = 1 ] && { [ -n "$UPGRADE$IMAGE$RESTORE_DATA" ] || [ "$ROLLBACK$PULL$ALL$APPLY$PREFLIGHT" != 00000 ]; }; then
+  echo "--remove-old-key only removes the old copy of the cluster-secrets key — run it on its own" >&2; exit 2
 fi
 if [ -n "$RESTORE_DATA" ] && { [ -n "$UPGRADE$IMAGE" ] || [ "$ROLLBACK$PULL$ALL$APPLY" != 0000 ]; }; then
   echo "--restore-data puts a snapshot back on its own — run it without the other options" >&2; exit 2
@@ -253,10 +261,12 @@ fetch() { curl -fsSL --max-time 30 "$1" -o "$2" 2>/dev/null && [ -s "$2" ]; }
 sha_of() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
 # 0 when VERSION is at or after the first signed release.
 signed_era() { ! older "${1#v}" "$FIRST_SIGNED_VERSION"; }
-# The release workflow's certificate for exactly that tag: a signed list from another release
-# (replayed to bring back an older, vulnerable file) does not verify as this one.
+# The release workflow's certificate for exactly that tag: build.yml, the workflow that signs
+# SHA256SUMS.txt (only on a tag push), at refs/tags/v<version> — releases are always tagged with
+# the v. A signed list from another release (replayed to bring back an older, vulnerable file), or
+# one signed by any other workflow file in the repository, does not verify as this one.
 cosign_identity() {   # VERSION
-  printf '^https://github\\.com/%s/\\.github/workflows/[^@]+@refs/tags/v?%s$' \
+  printf '^https://github\\.com/%s/\\.github/workflows/build\\.yml@refs/tags/v%s$' \
     "$(printf '%s' "$REPO" | sed 's/\./\\./g')" "$(printf '%s' "${1#v}" | sed 's/\./\\./g')"
 }
 has_verifier() { command -v cosign >/dev/null 2>&1 || command -v minisign >/dev/null 2>&1; }
@@ -775,6 +785,19 @@ ensure_config() {
   [ "$DRY" = 1 ] || say "== made deploy/$CONFIG from $CONFIG_EXAMPLE (edit it, then: deploy/deploy.sh --apply-config)"
 }
 
+# The certificate chain the core is given (0.3.113: the TLS-expiry alert). A bind-mounted FILE that
+# is missing makes Docker create a root-owned DIRECTORY in its place, which nginx then cannot use
+# either: an empty one is taken away again, and a missing certificate is said before the start.
+ensure_tls_chain() {
+  local f=tls/fullchain.pem
+  grep -q 'tls/fullchain.pem:' "$COMPOSE" 2>/dev/null || return 0
+  if [ -d "$f" ]; then
+    if [ "$DRY" = 1 ]; then say "  would: remove the empty directory Docker left at $f"
+    else rmdir "$f" 2>/dev/null && say "  removed the directory Docker had made at $f" || say "! $f is a directory (Docker makes one when the certificate is missing) — remove it (as root if needed) and put the certificate chain there"; fi
+  fi
+  [ -e "$f" ] || say "! $f is missing: nginx cannot serve TLS and Docker would make a directory there — put your certificate chain in deploy/$f (deploy/trial-cert.sh tls makes a throwaway one)"
+}
+
 # Address and name checks. Pure bash, so a server needs nothing beyond what this script uses.
 is_int() { case $1 in ''|*[!0-9]*) return 1 ;; esac; [ "${#1}" -le 9 ]; }
 in_range() { is_int "$1" && [ "$((10#$1))" -ge "$2" ] && [ "$((10#$1))" -le "$3" ]; }   # VALUE MIN MAX
@@ -843,6 +866,9 @@ ACTIVITY_LOG_MAX_MB int 1 100000
 ACTIVITY_LOG_KEEP int 0 1000
 ACTIVITY_LOG_STDOUT bool
 ACTIVITY_LOG_FAIL enum open,closed
+COMPLIANCE_MODE enum off,strict
+ALLOWED_CLUSTER_CIDRS text
+BACKUP_EXPORT_DIR text
 NOTIFY_DAYS int 1 3650
 LOG_LEVEL enum error,warn,info,debug,trace
 POLL_HEALTH_SECONDS int 180 300
@@ -1103,16 +1129,37 @@ config_validate() {
     errs=$((errs + 1))
   fi
   # Single sign-on (0.3.113): nginx asks oauth2-proxy who the person is and hands the core the
-  # answer in X-Auth-User, which the core takes only with PROXY_AUTH_HEADER=true and only from
-  # an address in TRUSTED_PROXIES. Half a setup would either sign nobody in or trust nobody.
+  # answer in X-Auth-User and X-Auth-Groups. The core takes them only with PROXY_AUTH_HEADER=true,
+  # and only from nginx, which it trusts by its compose name (TRUSTED_PROXIES is not needed, and
+  # must not name the internal network: every container on it could then name a person). Half a
+  # setup would either sign nobody in or sign people in by a name nobody verified.
+  local pah; pah=$(cfg_get PROXY_AUTH_HEADER | tr 'A-Z' 'a-z')
   if grep -q '^OIDC_ISSUER_URL=.' "$CFG_TMP/parsed"; then
-    for key in OIDC_CLIENT_ID OIDC_REDIRECT_URL TRUSTED_PROXIES; do
+    for key in OIDC_CLIENT_ID OIDC_REDIRECT_URL; do
       grep -q "^$key=." "$CFG_TMP/parsed" && continue
-      say "  ✗ $CONFIG: OIDC_ISSUER_URL needs $key$([ "$key" != TRUSTED_PROXIES ] || printf ' (the address range nginx reaches the core from — deploy/PRODUCTION.md, Single sign-on)')" >&2
+      say "  ✗ $CONFIG: OIDC_ISSUER_URL needs $key" >&2
       errs=$((errs + 1))
     done
-    grep -qi '^PROXY_AUTH_HEADER=true$' "$CFG_TMP/parsed" || { say "  ✗ $CONFIG: OIDC_ISSUER_URL needs PROXY_AUTH_HEADER=true (the core takes the person nginx names in X-Auth-User)" >&2; errs=$((errs + 1)); }
-    [ -s secrets/oidc/client_secret ] || { say "  ✗ $CONFIG: OIDC_ISSUER_URL needs the identity provider's client secret in deploy/secrets/oidc/client_secret" >&2; errs=$((errs + 1)); }
+    # true: single sign-on. false: break-glass (docs/OIDC.md) — nginx stops asking the identity
+    # provider and the core stops believing X-Auth-User, so a flagged local administrator can
+    # sign in with the password form while the provider is down; the OIDC_* settings stay here.
+    case $pah in
+      true|false) ;;
+      *) say "  ✗ $CONFIG: OIDC_ISSUER_URL needs PROXY_AUTH_HEADER=true (the core takes the person nginx names in X-Auth-User) — or false, the break-glass step (docs/OIDC.md)" >&2; errs=$((errs + 1)) ;;
+    esac
+    if [ "$pah" = true ]; then
+      # Identity-provider mode: the groups (and with them the role) come from X-Auth-Groups, the
+      # header nginx fills from what oauth2-proxy verified. Without it the core falls back to the
+      # older mode, where the name must already be a local account.
+      [ "$(cfg_get PROXY_AUTH_GROUPS_HEADER | tr 'A-Z' 'a-z')" = x-auth-groups ] \
+        || { say "  ✗ $CONFIG: OIDC_ISSUER_URL needs PROXY_AUTH_GROUPS_HEADER=X-Auth-Groups (the header nginx puts the verified groups in — docs/OIDC.md)" >&2; errs=$((errs + 1)); }
+      [ -s secrets/oidc/client_secret ] || { say "  ✗ $CONFIG: OIDC_ISSUER_URL needs the identity provider's client secret in deploy/secrets/oidc/client_secret" >&2; errs=$((errs + 1)); }
+    fi
+  elif [ "$pah" = true ]; then
+    # nginx sends X-Auth-User empty unless single sign-on is on, so the core would let nobody in
+    # by the header and refuse every password sign-in: only API tokens would still work.
+    say "  ✗ $CONFIG: PROXY_AUTH_HEADER=true needs OIDC_ISSUER_URL (single sign-on) — without it nginx always sends X-Auth-User empty and nobody could sign in. Set OIDC_ISSUER_URL, or PROXY_AUTH_HEADER=false (deploy/PRODUCTION.md, Single sign-on)" >&2
+    errs=$((errs + 1))
   fi
   [ "$errs" = 0 ] || fail "$errs problem(s) in $CONFIG — nothing was changed"
 }
@@ -1156,7 +1203,12 @@ sni_names_only() {
     ! is_v4 "$item" && ! is_v6 "$item" && is_hostname "$item" || return 1
   done < <(cfg_list "$v")
 }
-oidc_on() { [ -n "$(cfg_get OIDC_ISSUER_URL)" ]; }
+# Single sign-on in force: OIDC_ISSUER_URL set and PROXY_AUTH_HEADER=true (config_validate allows
+# only true or false with it). false with the OIDC_* settings kept is break-glass (docs/OIDC.md):
+# no auth_request in nginx, no oauth2-proxy, the password form for flagged administrators. The one
+# definition: the nginx include files, the oidc profile and the messages all ask this.
+oidc_on() { [ -n "$(cfg_get OIDC_ISSUER_URL)" ] && [ "$(cfg_get PROXY_AUTH_HEADER | tr 'A-Z' 'a-z')" = true ]; }
+oidc_break_glass() { [ -n "$(cfg_get OIDC_ISSUER_URL)" ] && ! oidc_on; }
 render_extra() {   # REL — the text of nginx/REL; nothing when it should not exist
   local item
   case $1 in
@@ -1321,6 +1373,35 @@ secret_file() {   # PATH — made with a random value when missing
 
 nginx_running() { docker compose ps --status running --format '{{.Service}}' 2>/dev/null | grep -qx nginx; }
 
+# The host of a URL, lower case, without port or brackets; nothing when it has none.
+url_host() { printf '%s' "$1" | sed -E 's#^[A-Za-z][A-Za-z0-9+.-]*://##; s#[/?\#].*$##; s#^.*@##; /^\[/!s#:[0-9]+$##; s#^\[([^]]*)\].*$#\1#' | tr 'A-Z' 'a-z'; }
+# Settings that are valid but probably not what was meant: said, never refused.
+config_warnings() {
+  local v h item listed
+  if oidc_break_glass; then
+    say "! break-glass: OIDC_ISSUER_URL is set but PROXY_AUTH_HEADER=false — single sign-on is off and the password form is open; set PROXY_AUTH_HEADER=true when the identity provider is back (docs/OIDC.md, Break-glass)"
+  fi
+  if [ "$(cfg_get LOCAL_LOGIN | tr 'A-Z' 'a-z')" = break-glass-only ]; then
+    say "! LOCAL_LOGIN=break-glass-only: only a local administrator ticked Break-glass on the Accounts page can use the password form — without one, nobody can sign in when the identity provider is down (the core logs an error at every start while there is none; docs/OIDC.md, Break-glass)"
+  fi
+  # Strict SNI (ALLOWED_DOMAINS with names only) refuses a TLS hello for any other name, or for
+  # none — the Zabbix server's calls (/sso/zabbix*, /zabbix/pair) included, which go to PUBLIC_URL.
+  if sni_names_only && v=$(cfg_get PUBLIC_URL) && [ -n "$v" ]; then
+    h=$(url_host "$v"); listed=0
+    while IFS= read -r item; do [ "$(printf '%s' "$item" | tr 'A-Z' 'a-z')" != "$h" ] || listed=1; done < <(cfg_list "$(cfg_get ALLOWED_DOMAINS)")
+    if is_v4 "$h" || is_v6 "$h"; then
+      say "! PUBLIC_URL names an address ($h), but ALLOWED_DOMAINS lists names only, so a TLS hello without a name is refused: Zabbix (sign-in, pairing, /sso/zabbix*) cannot reach ElasticPro there. Use a name in PUBLIC_URL that is in ALLOWED_DOMAINS, or SNI_STRICT=false"
+    elif [ "$listed" = 0 ]; then
+      say "! PUBLIC_URL's host ($h) is not in ALLOWED_DOMAINS: with names only there, a TLS hello for it is refused — Zabbix (sign-in, pairing, /sso/zabbix*) cannot reach ElasticPro. Add it to ALLOWED_DOMAINS, or SNI_STRICT=false"
+    fi
+  fi
+  # BACKUP_EXPORT_DIR is only a path inside the core: the share has to be mounted there.
+  v=$(cfg_get BACKUP_EXPORT_DIR)
+  if [ -n "$v" ] && ! { cat "$COMPOSE" docker-compose.override.yml 2>/dev/null || true; } | sed 's/[[:space:]]#.*//; s/^[[:space:]]*#.*//' | grep -F ":$v" >/dev/null; then
+    say "! BACKUP_EXPORT_DIR=$v: no mount at that path in $COMPOSE or docker-compose.override.yml — mount the off-host share there for the core (deploy/PRODUCTION.md, Backups off this host), or the copies land nowhere"
+  fi
+}
+
 # Brings config.txt into force. $1 = restart (also recreate the core, which reads config.txt
 # only at start) or keep (a deploy that restarts it anyway). Validates first and changes
 # nothing on any error. Nobody is signed out: sessions outlive a restart.
@@ -1370,6 +1451,7 @@ apply_config() {
   if [ -z "$(cfg_get ALLOWED_UI_IPS)" ] && [ -z "$(cfg_get ALLOWED_DOMAINS)" ]; then
     say "! ALLOWED_UI_IPS and ALLOWED_DOMAINS are both empty: the sign-in page answers any address, under any name — set at least one in $CONFIG (deploy/PRODUCTION.md, Host baseline)"
   fi
+  config_warnings
 
   if [ "$DRY" = 1 ]; then
     for dir in $changed; do
@@ -1425,7 +1507,11 @@ apply_config() {
     ! profile_set oidc on || say "   OIDC_ISSUER_URL → single sign-on on (the oidc profile: oauth2-proxy)"
   else
     for key in OIDC_ISSUER_URL OIDC_CLIENT_ID OIDC_REDIRECT_URL OIDC_EMAIL_DOMAINS OIDC_GROUPS_CLAIM; do env_del "$key"; done
-    ! profile_set oidc off || { say "   OIDC_ISSUER_URL is empty → single sign-on off"; oidc_off=1; }
+    if profile_set oidc off; then
+      if oidc_break_glass; then say "   PROXY_AUTH_HEADER=false → single sign-on off (break-glass; PROXY_AUTH_HEADER=true turns it back on)"
+      else say "   OIDC_ISSUER_URL is empty → single sign-on off"; fi
+      oidc_off=1
+    fi
   fi
   # Log shipping: logship/fluent-bit.conf and the logship profile.
   render_logship > "$CFG_TMP/next/logship"
@@ -1497,6 +1583,9 @@ apply_config() {
     # The worker reads config.txt at start too.
     # shellcheck disable=SC2046
     run docker compose up -d --force-recreate $(app_services)
+    # A group written to .env just now (host_hygiene) is every container's group_add: the rest of
+    # the stack (nginx above all, whose files no longer let others read) must be recreated with it.
+    [ "$GID_NEW" = 0 ] || { say "   ELASTICPRO_GID is new: the whole stack is recreated with it"; run docker compose up -d; }
     if [ "$DRY" != 1 ]; then
       if wait_healthy; then say "✓ core healthy with the new settings"; else
         docker compose logs --tail 30 core || true
@@ -1512,13 +1601,27 @@ apply_config() {
 # 65532), each given this install's group (ELASTICPRO_GID) as a supplementary group: that is how
 # they read the files here that they need — 0640 files, 0750 folders, keys 0440 — while nobody
 # else on the host does. No sudo, no chown to another user: only chgrp to a group the operator is in.
+# As root in a folder of root's own group there is no operator's group to use: this install gets
+# a group id of its own (ROOT_INSTALL_GID, else the next free one above it), never 0 — root's group
+# handed to every container — and not the audit group (4999) or the log forwarder's uid (4998).
+ROOT_INSTALL_GID=4990
+GID_NEW=0
 install_gid() {
-  local g; g=$(env_get ELASTICPRO_GID)
+  local g c; g=$(env_get ELASTICPRO_GID)
   if [ -z "$g" ]; then
     # As root, the folder's group (the operator's), never root's own; otherwise this user's group.
-    if [ "$(id -u)" = 0 ]; then g=$(stat -c %g . 2>/dev/null || stat -f %g . 2>/dev/null || true); else g=$(id -g); fi
+    if [ "$(id -u)" = 0 ]; then
+      g=$(stat -c %g . 2>/dev/null || stat -f %g . 2>/dev/null || true)
+      if [ -z "$g" ] || [ "$g" = 0 ]; then
+        g=$ROOT_INSTALL_GID
+        if command -v getent >/dev/null 2>&1; then
+          for c in 4990 4991 4992 4993 4994 4995 4996; do getent group "$c" >/dev/null 2>&1 || { g=$c; break; }; done
+        fi
+      fi
+    else g=$(id -g); fi
     [ -n "$g" ] && [ "$g" != 0 ] || return 0
     env_set ELASTICPRO_GID "$g" >/dev/null
+    GID_NEW=1
   fi
   printf '%s' "$g"
 }
@@ -1541,7 +1644,7 @@ prune_backups() {
 }
 # The group the containers are given (group_add in the compose file): ELASTICPRO_GID, else the
 # compose file's own default. Their only way into a file that "others" may not read.
-eff_gid() { printf '%s' "${GID_INSTALL:-1000}"; }
+eff_gid() { local g=${GID_INSTALL:-$(env_get ELASTICPRO_GID)}; printf '%s' "${g:-1000}"; }
 HYG_SKIPPED=
 # Takes "others" away from a path only once its group is the containers' group: a path left in
 # another group (root's, an operator's) keeps its mode, and the run says which and why, instead of
@@ -1558,7 +1661,9 @@ tighten() {   # MODE PATH...
 host_hygiene() {
   [ "$DRY" != 1 ] || { say "  would: set this install's file modes (.env/config.txt 0640, secrets/ tls/ ssh/ 0750, keys 0440) and keep the last 5 backups"; return 0; }
   local d f
-  GID_INSTALL=$(install_gid)
+  install_gid >/dev/null    # not in $( ): GID_NEW must survive
+  GID_INSTALL=$(env_get ELASTICPRO_GID)
+  [ "$GID_NEW" = 0 ] || say "   ELASTICPRO_GID=$GID_INSTALL written to .env — the group every container reads this install's files with"
   HYG_SKIPPED=
   # .env is read by docker compose, as whoever runs it, never by a container.
   [ ! -f .env ] || { group_own .env; chmod 0640 .env 2>/dev/null || true; }
@@ -1575,6 +1680,19 @@ host_hygiene() {
   for f in nginx/nginx.conf nginx/htpasswd nginx/*/*.conf nginx/*/*.names nginx/*/*.server nginx/*/*.inc; do
     [ ! -f "$f" ] || tighten g+r,o-rwx "$f"
   done
+  # The secrets the containers read through the group (secrets/scraper_token and the other
+  # top-level files the Zabbix compose files mount, secrets/redis, secrets/oidc, secrets/admin),
+  # jump-host keys and the log forwarder's config: group-readable, nothing for others. As root in a
+  # folder of root's group, this is what lets the non-root containers read them at all.
+  for f in secrets/* secrets/*/* ssh/* logship/*; do
+    [ -f "$f" ] && [ "$f" != "$KEY_FILE" ] || continue
+    tighten g+r,g-wx,o-rwx "$f"
+  done
+  [ ! -d logship ] || tighten 0750 logship
+  # The cluster-secrets key: read and written by the core (a rotation writes it), the same rule
+  # ensure_cluster_key makes it with.
+  [ ! -d "$KEY_DIR" ] || key_dir_perms
+  [ ! -f "$KEY_FILE" ] || key_perms "$KEY_FILE"
   if [ -n "$HYG_SKIPPED" ]; then
     say "! left readable by others, because their group is not $(eff_gid) — the group the containers run with (ELASTICPRO_GID in .env):$HYG_SKIPPED"
     say "  To close that: chgrp -R $(eff_gid) on them (or set ELASTICPRO_GID in .env to their group), then deploy again."
@@ -1585,11 +1703,25 @@ host_hygiene() {
 # --- the cluster-secrets key, out of the data volume (0.3.113) -----------------------------------
 # The key that seals the cluster passwords Zabbix hands over sat beside them, in the core's data
 # volume: one copy of that volume (a backup, a snapshot) was both. It moves to
-# secrets/cluster-secret/key (0440, this install's group), mounted read-only — the SAME key, so
-# nothing is re-entered — and the core is pointed at it (the compose file's entrypoint). The copy in
-# the volume is left where it is: --rollback to a release before this one still finds it.
+# secrets/cluster-secret/key (key_perms below), mounted into the core — the SAME key, so nothing is
+# re-entered — and the core is pointed at it (the compose file's entrypoint). The copy in the volume
+# is removed once the upgraded stack is healthy and the core is seen using the file
+# (retire_volume_key); --rollback to a release before this one puts it back first (key_to_volume).
 KEY_DIR=secrets/cluster-secret
 KEY_FILE=$KEY_DIR/key
+# The core (uid 999) reads the key and writes it on a rotation (SECRET_KEY_ROTATE), through its
+# mount of this folder, which is read-write for the core alone. As root: the core's own file, 0640,
+# in a folder it owns (so it can replace the file atomically). Otherwise: this install's group with
+# write, 0660, and the core rewrites it in place. Never readable by others. One rule, used where
+# the key is made and on every run (host_hygiene).
+key_perms() {   # PATH
+  if [ "$(id -u)" = 0 ]; then chown 999:"$(eff_gid)" "$1" 2>/dev/null || true; chmod 0640 "$1" 2>/dev/null || true
+  else group_own "$1"; chmod 0660 "$1" 2>/dev/null || true; fi
+}
+key_dir_perms() {
+  if [ "$(id -u)" = 0 ]; then chown 999:"$(eff_gid)" "$KEY_DIR" 2>/dev/null || true; fi
+  chmod 0750 "$KEY_DIR" 2>/dev/null || true
+}
 data_volume() { local p; p=$(compose_project); [ -n "$p" ] && docker volume inspect "${p}_core-data" >/dev/null 2>&1 && printf '%s' "${p}_core-data"; }
 # Reads one file out of the data volume, read-only, as root with only the right to read.
 volume_cat() {   # VOLUME IMAGE FILE
@@ -1599,10 +1731,10 @@ volume_cat() {   # VOLUME IMAGE FILE
 ensure_cluster_key() {   # IMAGE — one that is on this machine, to read the volume with
   local vol tmp
   if [ -s "$KEY_FILE" ]; then
-    [ "$DRY" = 1 ] || { group_own "$KEY_FILE"; chmod 0440 "$KEY_FILE" 2>/dev/null || true; }
+    [ "$DRY" = 1 ] || key_perms "$KEY_FILE"
     return 0
   fi
-  if [ "$DRY" = 1 ]; then say "  would: put the cluster-secrets key in $KEY_FILE (0440) — the one in the data volume, or a new one on a fresh install"; return 0; fi
+  if [ "$DRY" = 1 ]; then say "  would: put the cluster-secrets key in $KEY_FILE (0660, or 0640 owned by the core as root) — the one in the data volume, or a new one on a fresh install"; return 0; fi
   mkdir -p "$KEY_DIR" 2>/dev/null && chmod 0750 "$KEY_DIR" 2>/dev/null || true; group_own "$KEY_DIR"
   tmp=$KEY_DIR/.key.new
   vol=$(data_volume || true)
@@ -1643,8 +1775,86 @@ ensure_cluster_key() {   # IMAGE — one that is on this machine, to read the vo
     [ "$(wc -c < "$tmp" | tr -d ' ')" = 64 ] || { rm -f "$tmp"; fail "could not make a random cluster-secrets key (no openssl, no /dev/urandom)"; }
     say "   cluster-secrets key: made in $KEY_FILE (no sealed passwords yet)"
   fi
-  if [ "$(id -u)" = 0 ]; then chown 999:"${GID_INSTALL:-999}" "$tmp" 2>/dev/null || true; else group_own "$tmp"; fi
-  chmod 0440 "$tmp" && mv -f "$tmp" "$KEY_FILE"
+  key_perms "$tmp"
+  mv -f "$tmp" "$KEY_FILE"
+  [ "$(id -u)" != 0 ] || key_dir_perms
+}
+
+# The copy left in the data volume. Until it goes, a copy of the volume (a backup, a snapshot)
+# still carries both halves. Removed only when ALL of these hold, else kept and said:
+#   - the core is healthy, and its own process runs with ELASTICPRO_CLUSTER_SECRET_KEY_FILE pointing
+#     at the mounted file, and logged no key problem since it started;
+#   - $KEY_FILE is here, non-empty, and the very same key as the copy in the volume (compared by
+#     SHA-256, inside a container for the volume's side — the key itself is never printed).
+# Never with a dry run. deploy/deploy.sh --remove-old-key runs the same checks again by hand.
+volume_key_state() {   # IMAGE VOLUME — none | empty | the SHA-256 of the key (whitespace out); nothing: unknown
+  docker run --rm --network none --user 0 --cap-drop ALL --cap-add DAC_READ_SEARCH --security-opt no-new-privileges:true \
+    -v "$2:/d:ro" --entrypoint sh "$1" -c 'f=/d/cluster-secrets.key; if [ -s "$f" ]; then tr -d "[:space:]" < "$f" | sha256sum | cut -d" " -f1; elif [ -e "$f" ]; then echo empty; else echo none; fi' 2>/dev/null
+}
+key_sha() { tr -d '[:space:]' < "$1" | { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; } | cut -d' ' -f1; }
+# The running core uses the key file: its PID 1 environment names it (the entrypoint exports it only
+# for a readable, non-empty file), and its log since this start shows no key problem. Nothing printed.
+core_uses_key_file() {
+  local id since logs
+  id=$(docker compose ps -q core 2>/dev/null); [ -n "$id" ] || return 1
+  docker exec "$id" sh -c 'tr "\0" "\n" < /proc/1/environ | grep -qx "ELASTICPRO_CLUSTER_SECRET_KEY_FILE=/run/elasticpro-cluster-key/key"' >/dev/null 2>&1 || return 1
+  since=$(docker inspect -f '{{.State.StartedAt}}' "$id" 2>/dev/null) && [ -n "$since" ] || return 1
+  logs=$(docker logs --since "$since" "$id" 2>&1) || return 1
+  ! printf '%s' "$logs" | grep -qE 'cluster secrets: ELASTICPRO_CLUSTER_SECRET_KEY|the key does not open|sits in the data directory'
+}
+retire_volume_key() {   # IMAGE auto|asked
+  local vol state mine why=
+  vol=$(data_volume || true)
+  [ -n "$vol" ] || { [ "$2" = auto ] || say "! no core data volume found for this install — nothing to remove"; return 0; }
+  if [ "$DRY" = 1 ]; then say "  would: remove the old copy of the cluster-secrets key from $vol, if the core uses $KEY_FILE and it is the same key"; return 0; fi
+  state=$(volume_key_state "$1" "$vol" || true)
+  case $state in
+    none) [ "$2" = auto ] || say "✓ the data volume $vol holds no cluster-secrets key"; return 0 ;;
+    '') why="the data volume could not be read with $1" ;;
+    empty) why="the file there is empty, so it cannot be compared with $KEY_FILE" ;;
+    *)
+      if [ ! -s "$KEY_FILE" ]; then why="$KEY_FILE is missing or empty"
+      else
+        mine=$(key_sha "$KEY_FILE" 2>/dev/null || true)
+        if [ "${#mine}" != 64 ]; then why="$KEY_FILE cannot be read here"
+        elif [ "$mine" != "$state" ]; then why="it is not the same key as $KEY_FILE"
+        fi
+      fi ;;
+  esac
+  [ -n "$why" ] || [ "$(core_health)" = healthy ] || why="the core is not healthy"
+  [ -n "$why" ] || core_uses_key_file || why="the core cannot be seen using $KEY_FILE (its environment, or a key problem in its log since it started)"
+  if [ -z "$why" ] && docker run --rm --network none --user 0 --cap-drop ALL --cap-add DAC_OVERRIDE --security-opt no-new-privileges:true \
+       -v "$vol:/d" --entrypoint rm "$1" -f /d/cluster-secrets.key >/dev/null 2>&1 \
+     && [ "$(volume_key_state "$1" "$vol" || true)" = none ]; then
+    say "   cluster-secrets key: the old copy in the data volume is removed — it is only in $KEY_FILE now (back that up with deploy/secrets/, apart from the volume)"
+    return 0
+  fi
+  say "! the cluster-secrets key is still also in the data volume $vol (${why:-it could not be removed}) — a copy of the volume carries both halves until it goes; once that is fixed: deploy/deploy.sh --remove-old-key"
+  return 0
+}
+# --rollback to a core from before 0.3.113 (or to a compose file that does not mount the key): that
+# core knows only the key beside its data and would make a NEW one there, leaving every sealed
+# password unreadable. So the key goes back into the volume first; any doubt and nothing changes.
+key_to_volume() {   # IMAGE COMPOSE-FILE-TO-RUN
+  local vol v state
+  v=$(version_of "$1")
+  if grep -q 'cluster-secret' "$2" 2>/dev/null && [ -n "$v" ] && ! older "$v" 0.3.113; then return 0; fi
+  [ -s "$KEY_FILE" ] || return 0
+  vol=$(data_volume || true); [ -n "$vol" ] || return 0
+  state=$(volume_key_state "$1" "$vol" || true)
+  case $state in
+    none) ;;
+    '') fail "could not look in the data volume $vol with $1 to put the cluster-secrets key back for the older core — nothing changed" ;;
+    *) return 0 ;;    # a key is still there
+  esac
+  [ "$(tr -d '[:space:]' < "$KEY_FILE" | wc -c | tr -d ' ')" = 64 ] \
+    || fail "$KEY_FILE holds more than one key (a rotation in progress?) — an older core can use only one; finish the rotation first. Nothing changed"
+  if [ "$DRY" = 1 ]; then say "  would: put the cluster-secrets key back into $vol (the older core reads it only there)"; return 0; fi
+  tr -d '[:space:]' < "$KEY_FILE" | docker run --rm -i --network none --user 999 --cap-drop ALL --security-opt no-new-privileges:true \
+    -v "$vol:/d" --entrypoint sh "$1" -c 'umask 077; set -C; cat > /d/cluster-secrets.key' >/dev/null 2>&1 \
+    && [ "$(volume_key_state "$1" "$vol" || true)" = "$(key_sha "$KEY_FILE")" ] \
+    || fail "could not put the cluster-secrets key back into $vol for the older core — nothing changed (it would make a new key and lose the sealed passwords)"
+  say "   cluster-secrets key: put back into the data volume for the older core (the next upgrade moves it out again)"
 }
 
 # --- a snapshot of the data before an upgrade, and putting it back (0.3.113) ----------------------
@@ -1699,12 +1909,12 @@ restore_data() {   # FILE
 edge_check() {   # IMAGE CONF — the nginx image and the nginx.conf the stack will run
   local out gid
   [ -f "$2" ] || return 0
-  gid=${GID_INSTALL:-$(env_get ELASTICPRO_GID)}
+  gid=$(eff_gid)
   if [ "$DRY" = 1 ]; then say "  would: check the $TARGET nginx.conf and the TLS files with nginx -t in $1, as uid 101"; return 0; fi
   # A copy beside the real one: inside the install folder, which Docker can always mount.
   local probe=nginx/.nginx.conf.check
   cp "$2" "$probe" && group_own "$probe" && chmod 0640 "$probe" || return 1
-  if ! out=$(docker run --rm --network none --user 101 --group-add "${gid:-1000}" --read-only \
+  if ! out=$(docker run --rm --network none --user 101 --group-add "$gid" --read-only \
         --tmpfs /tmp --tmpfs /var/cache/nginx --tmpfs /run --cap-drop ALL --security-opt no-new-privileges:true \
         --add-host core:127.0.0.1 --add-host oauth2-proxy:127.0.0.1 \
         -v "$PWD/$probe:/etc/nginx/nginx.conf:ro" -v "$PWD/tls:/etc/nginx/tls:ro" \
@@ -1824,6 +2034,10 @@ self_check
 # Before any compose command: the core mounts it, and Docker makes a directory of a missing file.
 ensure_config
 host_hygiene
+ensure_tls_chain
+# A group just written to .env reaches every container only when each is recreated: a deploy that
+# would restart the core alone restarts the stack this time.
+[ "$GID_NEW" = 0 ] || ALL=1
 
 if [ "$APPLY" = 1 ]; then
   apply_config restart
@@ -1837,6 +2051,11 @@ CURRENT=${CURRENT:-elasticpro-core:latest}
 PREVIOUS_BEFORE=$(env_get ELASTICPRO_IMAGE_PREVIOUS)
 
 [ -z "$RESTORE_DATA" ] || restore_data "$RESTORE_DATA"
+if [ "$REMOVE_OLD_KEY" = 1 ]; then
+  docker image inspect "$CURRENT" >/dev/null 2>&1 || fail "the core image $CURRENT is not on this machine"
+  retire_volume_key "$CURRENT" asked
+  exit 0
+fi
 
 # --- rollback only ----------------------------------------------------------------------
 # Every image the last deploy changed goes back: the core always, and nginx and Redis too when
@@ -1847,6 +2066,12 @@ if [ "$ROLLBACK" = 1 ]; then
   PREV=$(env_get ELASTICPRO_IMAGE_PREVIOUS)
   [ -n "$PREV" ] || fail "no previous image recorded (ELASTICPRO_IMAGE_PREVIOUS in .env)"
   docker image inspect "$PREV" >/dev/null 2>&1 || fail "the previous image $PREV is no longer on this machine"
+  # The compose file that will run: the one .compose-previous names, else this one.
+  KEY_COMPOSE=$COMPOSE
+  if [ -f "$COMPOSE_MARK" ]; then
+    case $(head -1 "$COMPOSE_MARK") in */*) ;; "$COMPOSE".bak-*) [ ! -f "$(head -1 "$COMPOSE_MARK")" ] || KEY_COMPOSE=$(head -1 "$COMPOSE_MARK") ;; esac
+  fi
+  key_to_volume "$PREV" "$KEY_COMPOSE"
   say "== rollback: $CURRENT → $PREV"
   env_set ELASTICPRO_IMAGE "$PREV"
   env_set ELASTICPRO_IMAGE_PREVIOUS "$CURRENT"
@@ -2060,7 +2285,7 @@ if [ -n "$UPGRADE" ]; then
   if target_hardened "$TARGET" && grep -Eq '^  nginx:' "${COMPOSE_NEW:-$COMPOSE}"; then
     NGINX_TARGET=$(printf '%s\n' $PLAN | sed -n 's/^ELASTICPRO_NGINX_IMAGE=//p'); NGINX_TARGET=${NGINX_TARGET:-$(image_of ELASTICPRO_NGINX_IMAGE)}
     edge_check "$NGINX_TARGET" "${NGINX_NEW:-$NGINX_CONF}" \
-      || fail "the $TARGET edge ($NGINX_TARGET, uid 101) does not start with this install's nginx.conf and tls/ files (above) — nothing changed. A key nginx cannot read: chgrp $(env_get ELASTICPRO_GID) tls/privkey.pem && chmod 0440 tls/privkey.pem"
+      || fail "the $TARGET edge ($NGINX_TARGET, uid 101) does not start with this install's nginx.conf and tls/ files (above) — nothing changed. A key nginx cannot read: chgrp $(eff_gid) tls/privkey.pem && chmod 0440 tls/privkey.pem (as its owner, or root)"
   fi
   # The data as it was, before anything switches; then the cluster-secrets key out of the volume,
   # when the compose file that will run reads it from secrets/.
@@ -2114,6 +2339,7 @@ if [ -n "$UPGRADE" ]; then
     sync_nginx
     if edge_healthy; then
       say "✓ ElasticPro $TARGET is running and healthy"
+      ! grep -q 'cluster-secret' "$COMPOSE" || retire_volume_key "$REG/elasticpro-core:$TARGET" auto
       scraper_check
       scraper_tidy
       say "  .env before this upgrade: $BACKUP${COMPOSE_BACKUP:+   ·   $COMPOSE before: $COMPOSE_BACKUP}${NGINX_BACKUP:+   ·   $NGINX_CONF before: $NGINX_BACKUP}   ·   undo: deploy/deploy.sh --rollback"
@@ -2179,6 +2405,7 @@ say "== waiting for the core's health check (up to ${TIMEOUT}s)"
 if wait_healthy; then
   say "✓ core healthy on $IMAGE"
   sync_nginx
+  ! grep -q 'cluster-secret' "$COMPOSE" || retire_volume_key "$IMAGE" auto
   say "  .env before this deploy: $BACKUP   ·   undo: deploy/deploy.sh --rollback"
   # This deploy restarts the core alone, so a db container the compose file no longer has stays.
   ! db_leftover || say "! a db container (PostgreSQL) is still there, but deploy/$COMPOSE no longer has the service — ElasticPro never used it. docker compose up -d --remove-orphans removes it (its db-data volume is kept)."

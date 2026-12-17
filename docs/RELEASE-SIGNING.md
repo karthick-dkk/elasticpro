@@ -6,8 +6,11 @@ Releases before 0.3.113 carry `SHA256SUMS.txt` only, unsigned.
 
 ## What a release carries
 
-Every tag push `vX.Y.Z` (or `X.Y.Z`; build.yml triggers on both) publishes, from
-`.github/workflows/build.yml` and `docker.yml`:
+Every tag push `vX.Y.Z` publishes, from `.github/workflows/build.yml` and `docker.yml`.
+**Releases must be tagged `v<version>`**: deploy.sh and install.sh fetch only
+`/releases/download/v<version>/` and accept only a signature made at `refs/tags/v<version>`. A tag
+without the `v` still starts both workflows (so it is not silently ignored) and their version job
+fails it, saying so; delete it and push the `v` tag.
 
 | Asset | What it is |
 |---|---|
@@ -50,19 +53,19 @@ Fulcio CA issues a short-lived certificate whose subject is the workflow file at
 https://github.com/karthick-dkk/elasticpro/.github/workflows/build.yml@refs/tags/vX.Y.Z
 ```
 
-(or `@refs/tags/X.Y.Z` for a tag without the `v`). The checksums are signed only by a job
-running on the **tag push**: the release job refuses any other trigger, so a
-`workflow_dispatch` run never signs a release.
+The checksums are signed only by a job running on the **tag push**: the release job refuses any
+other trigger, so a `workflow_dispatch` run never signs a release.
 
 deploy.sh and install.sh accept exactly this identity pattern, with the issuer
 `https://token.actions.githubusercontent.com`:
 
 ```
-^https://github\.com/karthick-dkk/elasticpro/\.github/workflows/[^@]+@refs/tags/v?X\.Y\.Z$
+^https://github\.com/karthick-dkk/elasticpro/\.github/workflows/build\.yml@refs/tags/vX\.Y\.Z$
 ```
 
-That is: this repository, a workflow file in it, at the tag of the version being installed,
-with or without the `v`. The release job verifies its own signature against this pattern before
+That is: this repository, its release workflow file `build.yml` (where the signature is made),
+at the `v` tag of the version being installed. A signature made by any other workflow file in the
+repository is refused. The release job verifies its own signature against this pattern before
 uploading it.
 
 The certificate issuer is `https://token.actions.githubusercontent.com`. The signature is
@@ -89,11 +92,11 @@ done
 #    (the same check deploy.sh and install.sh make).
 cosign verify-blob \
   --bundle SHA256SUMS.txt.bundle \
-  --certificate-identity-regexp "^https://github\.com/karthick-dkk/elasticpro/\.github/workflows/[^@]+@refs/tags/v?${V//./\\.}\$" \
+  --certificate-identity-regexp "^https://github\.com/karthick-dkk/elasticpro/\.github/workflows/build\.yml@refs/tags/v${V//./\\.}\$" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   SHA256SUMS.txt
 # -> Verified OK
-#    Stricter, naming the release workflow file and the v-tag exactly:
+#    The same without a pattern:
 #    --certificate-identity "https://github.com/karthick-dkk/elasticpro/.github/workflows/build.yml@refs/tags/v$V"
 
 # 2. The files you downloaded are the ones in that list.
@@ -120,7 +123,7 @@ signature and certificate:
 
 ```bash
 cosign verify-blob --signature SHA256SUMS.txt.sig --certificate SHA256SUMS.txt.pem \
-  --certificate-identity-regexp "^https://github\.com/karthick-dkk/elasticpro/\.github/workflows/[^@]+@refs/tags/v?${V//./\\.}\$" \
+  --certificate-identity-regexp "^https://github\.com/karthick-dkk/elasticpro/\.github/workflows/build\.yml@refs/tags/v${V//./\\.}\$" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS.txt
 ```
 
@@ -130,7 +133,7 @@ From 0.3.113 they refuse every install and upgrade unless the target release car
 this:
 
 - `SHA256SUMS.txt`, and `SHA256SUMS.txt.bundle` verifying against it with the identity pattern
-  `^https://github\.com/karthick-dkk/elasticpro/\.github/workflows/[^@]+@refs/tags/v?<version>$`
+  `^https://github\.com/karthick-dkk/elasticpro/\.github/workflows/build\.yml@refs/tags/v<version>$`
   (dots escaped) and issuer `https://token.actions.githubusercontent.com`. cosign must be
   installed; a signed-era release (0.3.113 or later) whose signature is missing or does not
   verify is refused;
@@ -146,10 +149,36 @@ minisign is installed and `deploy/release-signing.pub` holds a real key. `--allo
 overrides a refusal and says so. The release job (`tools/ci/release-sums.sh`) asserts each of
 these before it signs.
 
-The pattern accepts any workflow file in this repository at the version's tag, not only
-`build.yml`. Only a tag push signs, and branch and tag protection decide who can push a tag
-and what its workflows run (docs/ORG-EVIDENCE.md). The strict `--certificate-identity` form
-above names `build.yml` exactly for anyone who wants it.
+The pattern names `build.yml`, the one workflow that signs `SHA256SUMS.txt`: another workflow
+file in this repository running at the same tag cannot produce a signature the installers take.
+Only a tag push signs, and branch and tag protection decide who can push a tag and what its
+workflows run (docs/ORG-EVIDENCE.md).
+
+### Image tags are not verified at pull time (known gap)
+
+What the signature above covers is the **files** of a release: `deploy.sh`, the compose file,
+`nginx.conf`, the deploy bundle, the module archive. The **images** are signed too (below), but
+neither deploy.sh nor install.sh checks an image signature before it runs: the compose file and
+`.env` name images by **tag** (`karthickdk02/elasticpro-core:X.Y.Z`), and Docker pulls whatever
+that tag points to on Docker Hub at that moment. Whoever can push to that Docker Hub namespace
+could therefore move a released tag to another image, and an upgrade would run it.
+
+Mitigations in place, and the one still owed:
+
+- Trivy scans every image by digest before a tag moves (HIGH/CRITICAL stops the publish), and
+  each release lists an SBOM per image, made from the digest whose signature the release job
+  verified, and `SHA256SUMS.txt` (signed) lists those SBOMs.
+- docker.yml refuses a manual (`workflow_dispatch`) run for a version that already has a release
+  tag: the workflow cannot overwrite a released version's images after the release was signed
+  (pre-releases, which never move `:latest`, excepted). A failed publish is re-run from the tag's
+  own run, which builds the tag's commit.
+- Anyone can check an image against its signature before running it (Verify an image, below),
+  and pin `ELASTICPRO_IMAGE` (and the nginx and Redis image keys) in `.env` to `image@sha256:<digest>`.
+- **Owed, by the release owner:** turn on **tag immutability** for the three repositories on
+  Docker Hub (`elasticpro-core`, `elasticpro-nginx`, `elasticpro-redis`; repository settings), so
+  a version tag, once pushed, cannot be moved by anyone — `:latest` excepted, which must stay
+  mutable. Until then the gap above is open. Digest-pinning the shipped compose file, or image
+  verification in deploy.sh, would close it in the product itself; neither is done yet.
 
 ### Verify an image
 

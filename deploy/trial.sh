@@ -65,6 +65,17 @@ fi
 
 # TRIAL_SKIP_BUILD=1: the image ELASTICPRO_IMAGE names was built already (with other build args).
 [ "${TRIAL_SKIP_BUILD:-}" = 1 ] || docker compose build core 2>&1 | tail -2
+
+# The first administrator's password, as every install makes it (0.3.113): a hosted core with no
+# accounts and no initial-admin file refuses to start (there is no public default any more). On a
+# fresh stack (no core container, no data volume — CI) this makes secrets/admin/initial_admin_password;
+# on one that has run before it makes nothing, and step 2 says so if the file is gone. The trial
+# reads the file to sign in and never deletes it (initial-admin.sh report does, on a terminal).
+if ! ia=$(./initial-admin.sh ensure); then
+  echo "  ✗ deploy/initial-admin.sh ensure failed — the core would not start without the first administrator's password"
+  exit 1
+fi
+[ "$ia" != made ] || echo "  made secrets/admin/initial_admin_password (fresh stack)"
 docker compose up -d 2>&1 | tail -3
 
 # If a container did not start — a port already taken is the usual reason — then whatever

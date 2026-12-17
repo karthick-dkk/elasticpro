@@ -11,9 +11,9 @@ name: docker
 #   DOCKERHUB_TOKEN      an access token with Read/Write — not the account password
 on:
   push:
-    # Both shapes. Tags here are v-prefixed by convention, but a tag cut without the v
-    # once matched nothing and built nothing — and a release that looks created while
-    # producing no assets is a worse failure than a rejected tag.
+    # Both shapes are WATCHED, only v<version> is published: a tag cut without the v once
+    # matched nothing and built nothing, silently. Now it starts this workflow and the version
+    # job fails it, saying why — deploy.sh and install.sh fetch only /download/v<version>/.
     tags: ['v*', '[0-9]*']
   workflow_dispatch:
     inputs:
@@ -34,6 +34,65 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The one definition of the version every job below publishes, and the guard on a manual run.
+  #
+  # A workflow_dispatch can be started from any branch, and the image and manifest jobs would
+  # then push :<version> and :latest from whatever that branch builds — replacing an image that
+  # was already released and signed for that version. So a dispatch may publish only a version
+  # that has no release tag yet (v<version>, or a bare <version> from before tags needed the v),
+  # or a pre-release (a hyphen, the rule build.yml uses for GitHub's prerelease flag; it never
+  # moves :latest). A release whose publish failed is re-run from ITS OWN run (Re-run jobs on
+  # the tag push), which builds the tag's commit, not dispatched again.
+  version:
+    name: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.pick.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - id: pick
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          version="$INPUT_TAG"
+          # On a tag push the ref name is the version. On a dispatch from a branch it is
+          # the branch name, and falling back to that published "elasticpro-core:main"
+          # and moved :latest onto it — which the hosted install then pulled as if it
+          # were a release. A dispatch has to say what it is publishing.
+          if [ -z "$version" ]; then
+            if [ "$GITHUB_REF_TYPE" != tag ]; then
+              echo "::error::dispatched from $GITHUB_REF_NAME, which is not a tag, and no 'tag' input was given — there is no version to publish"
+              exit 1
+            fi
+            version="$GITHUB_REF_NAME"
+            case "$version" in
+              v[0-9]*) ;;
+              *) echo "::error::tag $version has no leading v — releases are tagged v<version> (deploy.sh and install.sh fetch /releases/download/v<version>/). Delete it and push v$version"
+                 exit 1 ;;
+            esac
+          fi
+          # tools/version.sh owns the comparison; build.yml and the pull-request check call the
+          # same script. It prints the version without the v (a Docker tag never carries it).
+          want=$(tools/version.sh --tag "$version") || exit 1
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            case "$want" in
+              *-*) echo "pre-release $want: a manual run may publish it (it never moves :latest)" ;;
+              *)
+                # Fails closed: a repository that cannot be asked is not "not released".
+                found=$(git ls-remote --tags origin "refs/tags/v$want" "refs/tags/$want") \
+                  || { echo "::error::could not ask the repository whether $want is released — refusing to publish it by hand"; exit 1; }
+                if [ -n "$found" ]; then
+                  echo "::error::$want is released (tag $(printf '%s' "$found" | awk '{print $2}' | sed 's|refs/tags/||' | head -1)): a manual run cannot replace its images. Re-run the tag's own docker workflow run instead"
+                  exit 1
+                fi ;;
+            esac
+          fi
+          echo "version=$want" >> "$GITHUB_OUTPUT"
+
   # The core is always built here, on the tag. images.yml still builds and scans a release pull
   # request's core (its checks keep their names), but that image is never reused: it is found by
   # a mutable tag name and built by a pull-request workflow whose file the pull request itself
@@ -50,6 +109,8 @@ jobs:
   # twenty-minute build on a 4 GB box that is already running something else.
   image:
     name: ${{ matrix.arch }}
+    # Nothing is built or pushed, even by digest, before the version job has said yes.
+    needs: [version]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     # id-token + attestations: the provenance attestation is made here, in the job that
@@ -147,8 +208,11 @@ jobs:
   # of the hour it would cost the core.
   support-images:
     name: ${{ matrix.name }}
+    needs: [version]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     # id-token: the OIDC identity cosign and the provenance attestation are bound to.
     permissions:
       contents: read
@@ -172,24 +236,6 @@ jobs:
             echo "::error::DOCKERHUB_USERNAME and DOCKERHUB_TOKEN are not set on this repository."
             exit 1
           fi
-
-      - name: work out the version being published
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          set -euo pipefail
-          version="$INPUT_TAG"
-          if [ -z "$version" ]; then
-            if [ "$GITHUB_REF_TYPE" != tag ]; then
-              echo "::error::dispatched from $GITHUB_REF_NAME, which is not a tag, and no 'tag' input was given"
-              exit 1
-            fi
-            version="$GITHUB_REF_NAME"
-          fi
-          # tools/version.sh owns the comparison; build.yml and the pull-request check
-          # call the same script, so they cannot disagree about what matching means.
-          tools/version.sh --tag "$version" > /dev/null || exit 1
-          echo "VERSION=${version#v}" >> "$GITHUB_ENV"
 
       - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
@@ -284,45 +330,19 @@ jobs:
           push-to-registry: true
 
   manifest:
-    needs: [image]
+    needs: [version, image]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     permissions:
       contents: read
       # cosign keyless signature and the provenance attestation (see support-images).
       id-token: write
       attestations: write
     steps:
-      # The version check below reads Cargo.toml; this job had no checkout.
+      # tools/ci/verify-index.sh below. The version is the version job's (job env).
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      # Worked out once and put in the environment. It used to be re-derived in each of
-      # the three steps below, which is two more places for the rule to drift. First step
-      # in the job, so a dispatch with nothing to publish fails before the registry is
-      # touched at all — same reason the image job checks its credentials up front.
-      - name: work out the version being published
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          set -euo pipefail
-          version="$INPUT_TAG"
-          # On a tag push the ref name is the version. On a dispatch from a branch it is
-          # the branch name, and falling back to that published "elasticpro-core:main"
-          # and moved :latest onto it — which the hosted install then pulled as if it
-          # were a release. A dispatch has to say what it is publishing.
-          if [ -z "$version" ]; then
-            if [ "$GITHUB_REF_TYPE" != tag ]; then
-              echo "::error::dispatched from $GITHUB_REF_NAME, which is not a tag, and no 'tag' input was given — there is no version to publish"
-              exit 1
-            fi
-            version="$GITHUB_REF_NAME"
-          fi
-          # A Docker tag never carries the leading v, whichever of the two it came from.
-          # This job applies the version tag to the core image, so the check belongs
-          # here: the image job above pushes by digest and names no version at all.
-          # It needs the checkout this job now has — without one there is no
-          # Cargo.toml to read, which broke the v0.3.3 manifest with exit 2.
-          tools/version.sh --tag "$version" > /dev/null || exit 1
-          echo "VERSION=${version#v}" >> "$GITHUB_ENV"
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:

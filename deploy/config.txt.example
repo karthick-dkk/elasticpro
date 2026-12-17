@@ -45,20 +45,24 @@ RATE_EXEMPT_IPS=
 # Proxies whose X-Real-IP the core believes, besides the stack's own nginx (always trusted, by
 # its compose service name; nothing to set for it). Only for a proxy of your own that talks to
 # the core directly instead of through nginx. From anyone else the header is ignored and the
-# connection's own address is used.
+# connection's own address is used. Leave it empty for single sign-on, and never put the
+# internal Docker network here: every container on it could then name a person.
 TRUSTED_PROXIES=
 
-# true only when an authenticating proxy in front of ElasticPro (oauth2-proxy, an IdP,
-# nginx basic auth) sets the X-Auth-User header from a VERIFIED identity, and that proxy's
-# address is in TRUSTED_PROXIES. The core then signs that name in without a password.
+# true: single sign-on — the core signs in the person nginx names in X-Auth-User (verified by
+# oauth2-proxy, the oidc profile below), and refuses password sign-in on any request without it.
+# Needs OIDC_ISSUER_URL: without single sign-on nginx always sends X-Auth-User empty, so deploy.sh
+# refuses true on its own. false with OIDC_ISSUER_URL still set is break-glass (docs/OIDC.md): the
+# identity provider is not asked and flagged local administrators use the password form.
 # Empty or false (the default): the header is ignored.
 PROXY_AUTH_HEADER=
 
 # Single sign-on through your identity provider (OIDC: Entra ID, Okta, Keycloak, Google…), with
 # its own multi-factor sign-in. Empty (the default): off. Set the three below, put the client
-# secret in deploy/secrets/oidc/client_secret, set PROXY_AUTH_HEADER=true and TRUSTED_PROXIES to
-# the range nginx reaches the core from, then --apply-config: oauth2-proxy (the oidc profile)
-# signs each person in before nginx lets a request through. deploy/PRODUCTION.md, Single sign-on.
+# secret in deploy/secrets/oidc/client_secret, set PROXY_AUTH_HEADER=true and
+# PROXY_AUTH_GROUPS_HEADER=X-Auth-Groups (TRUSTED_PROXIES stays empty: the core trusts nginx by
+# name), then --apply-config: oauth2-proxy (the oidc profile) signs each person in before nginx
+# lets a request through. deploy/PRODUCTION.md, Single sign-on.
 OIDC_ISSUER_URL=
 OIDC_CLIENT_ID=
 # https://<your ElasticPro name>/oauth2/callback — registered at the identity provider.
@@ -131,6 +135,22 @@ LOG_LEVEL=
 LOGSHIP_TARGET=
 # false: do not check the target's TLS certificate. Empty or true (the default): check it.
 LOGSHIP_TLS_VERIFY=
+
+# ------------------------------------------------------------------ security
+# docs/HANDBOOK.md, "Compliance mode". off (default) or strict. strict refuses every setting that
+# turns a security check off: tls: insecure on a cluster (or UI_TLS=insecure), the Zabbix API
+# without certificate checks, a mail server with security: none, a credential over http://.
+# With off, each of those in force is reported (health payload, activity log, Zabbix) instead.
+COMPLIANCE_MODE=
+# The networks clusters may live in, comma-separated CIDRs (e.g. 10.20.0.0/16, 192.0.2.0/24).
+# Empty (the default): no limit. A link-local address (169.254.x.x, fe80::) is never a cluster,
+# whatever this says. A cluster reached through a jump host is resolved there and not checked.
+ALLOWED_CLUSTER_CIDRS=
+# A directory on ANOTHER host's storage (an NFS or SMB share) where every kept backup is also
+# copied, 0600, same name; never pruned. Empty (the default): no off-host copy. The share must be
+# mounted into the core at this same path, writable by uid 999 — the compose file does not mount
+# it for you (deploy/PRODUCTION.md, "Backups off this host").
+BACKUP_EXPORT_DIR=
 
 # ------------------------------------------------------------------ performance
 
@@ -213,8 +233,9 @@ SESSION_MAX_HOURS=
 # Older spelling, in days: used only when SESSION_IDLE_HOURS is empty (neither set: 8 hours).
 # Zabbix frame sessions end after 24 hours unused whatever this says.
 SESSION_IDLE_DAYS=
-# Single sign-on (docs/OIDC.md). With the oidc profile: X-Auth-Groups (any value turns
-# identity-provider mode on; groups are always read from X-Auth-Groups, the header nginx sets).
+# Single sign-on (docs/OIDC.md). With OIDC_ISSUER_URL: X-Auth-Groups, required by deploy.sh (any
+# value turns identity-provider mode on; groups are always read from X-Auth-Groups, the header
+# nginx sets).
 PROXY_AUTH_GROUPS_HEADER=
 # group=role pairs, comma-separated; roles admin, operator, user, guest.
 PROXY_AUTH_ROLE_MAP=
@@ -224,6 +245,8 @@ PROXY_AUTH_DEFAULT_ROLE=
 # (1-1440, default 15); the page reconnects through the proxy.
 PROXY_AUTH_REVALIDATE_MINUTES=
 # on (default) or break-glass-only: only flagged local administrators use the password form.
+# Tick Break-glass on one local administrator (Accounts page) first: without one, nobody can sign
+# in while the identity provider is down (deploy.sh says so whenever this is set).
 LOCAL_LOGIN=
 # Passwords: at least this long (14-128, default 14), not one of the last N (0-24, default 0),
 # changed every N days (0-3650, default 0 = never).

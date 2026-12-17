@@ -8,7 +8,9 @@ name: build
 # zip) ended with 0.3.51 and are no longer produced.
 on:
   push:
-    # See docker.yml: a tag cut without the v prefix silently produced an empty release.
+    # See docker.yml: a tag cut without the v prefix silently produced an empty release. Both
+    # shapes start this workflow; only v<version> releases — the version job fails a bare tag
+    # loudly, since deploy.sh and install.sh fetch only /releases/download/v<version>/.
     tags: ['v*', '[0-9]*']
   workflow_dispatch:
 
@@ -60,6 +62,13 @@ jobs:
             exit 0
           fi
 
+          # Releases are tagged v<version>: the installers fetch /download/v<version>/ and accept
+          # only a signature made at refs/tags/v<version>. A bare tag would make a release
+          # nobody can install, so it stops here, saying so.
+          case "$TAG" in
+            v[0-9]*) ;;
+            *) echo "::error::tag $TAG has no leading v — releases are tagged v<version>. Delete it and push v$TAG"; exit 1 ;;
+          esac
           # tools/version.sh owns the comparison, so this workflow, docker.yml and the
           # pull-request check cannot drift apart on what "matching" means. It prints the
           # tag's version (pre-release identifier included) or fails naming the mismatch.
@@ -211,7 +220,7 @@ jobs:
   # skipped along with the job that failed.
   #
   # Only on a tag PUSH. deploy.sh and install.sh accept a SHA256SUMS.txt.bundle whose certificate
-  # names `.github/workflows/<file>@refs/tags/v?<version>` and nothing else; a signature made
+  # names `.github/workflows/build.yml@refs/tags/v<version>` and nothing else; a signature made
   # by any other trigger is not one they take, so none is made.
   release-assets:
     name: release checksums
@@ -255,12 +264,12 @@ jobs:
             exit 1
           }
           [ -n "$VERSION" ] || { echo "::error::no version from the version job"; exit 1; }
-          # The signing identity is this workflow at refs/tags/<tag>; the installers accept it
-          # only for v<version> or <version>. Checked here, before anything is signed.
+          # The signing identity is this workflow (build.yml) at refs/tags/<tag>; the installers
+          # accept it only for v<version>. Checked here, before anything is signed.
           [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = "refs/tags/$TAG" ] \
             || { echo "::error::release signing runs only on a tag push (event $GITHUB_EVENT_NAME, ref $GITHUB_REF)"; exit 1; }
-          [ "$TAG" = "v$VERSION" ] || [ "$TAG" = "$VERSION" ] \
-            || { echo "::error::tag $TAG is not v$VERSION or $VERSION — the installers would refuse its signature"; exit 1; }
+          [ "$TAG" = "v$VERSION" ] \
+            || { echo "::error::tag $TAG is not v$VERSION — the installers would refuse its signature"; exit 1; }
 
       # docker.yml publishes and signs the images. A digest is taken for an SBOM only once
       # `cosign verify` proves it was signed by docker.yml at THIS tag in this repository:

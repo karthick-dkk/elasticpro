@@ -392,8 +392,31 @@ others — `deploy.sh` sets that on every run, without sudo. Replace the trial c
 (`CN=elasticpro.trial`, self-signed, 365 days) with one from your CA before production; `--preflight`
 warns about the trial certificate and about one that expires within 30 days. OCSP stapling is
 configured and works with a CA-issued certificate (it does nothing with a self-signed one).
-The cluster-secrets key is `secrets/cluster-secret/key` (0440), out of the data volume since
-0.3.113; back it up with `deploy/secrets/`, separately from the volume snapshots.
+The cluster-secrets key is `secrets/cluster-secret/key`, out of the data volume since 0.3.113: 0660
+with this install's group (0640 owned by uid 999 when installed as root), because the core rewrites
+it on a key rotation — its folder is mounted read-write into the core only. Back it up with
+`deploy/secrets/`, separately from the volume snapshots. After an upgrade `deploy.sh` removes the old
+copy from the data volume once the core is seen using the file; if it says it kept it, fix what it
+names and run `deploy/deploy.sh --remove-old-key`. The core also reads `tls/fullchain.pem` (never the
+key) to alert before the certificate expires: after renewing it, run `deploy.sh` so the core is
+recreated and sees the new file.
+
+**Backups off this host** — `BACKUP_EXPORT_DIR` in `config.txt` copies every kept backup (`.epbak`,
+credentials sealed under the server key) to a directory on other storage. It is a path **inside the
+core**: mount your share there in `docker-compose.override.yml` (never edit the shipped compose file),
+writable by uid 999 or by `ELASTICPRO_GID`:
+
+```yaml
+services:
+  core:
+    volumes:
+      - /mnt/backup-share/elasticpro:/backup-export   # an NFS or SMB mount on the host
+```
+
+with `BACKUP_EXPORT_DIR=/backup-export`, then `deploy.sh --apply-config`. Nothing is mounted for it by
+default (the core's root is read-only, so a path with no mount cannot be written); `deploy.sh` warns
+when `BACKUP_EXPORT_DIR` names a path no compose file mounts. Keep the key (`deploy/secrets/`) apart
+from that share: the copies are only as safe as the key is far from them.
 
 **Files** — `deploy.sh` runs with `umask 027`; `.env` and `config.txt` are 0640, `secrets/`, `tls/`
 and `ssh/` 0750, and `config/` gives others nothing. `.env` holds no secrets (image names, ports, the
@@ -431,19 +454,31 @@ always need the identity provider.
    you map groups to roles.
 2. `printf '%s' '<client secret>' > deploy/secrets/oidc/client_secret` (no newline).
 3. In `config.txt`: `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_REDIRECT_URL` (and
-   `OIDC_EMAIL_DOMAINS`, `OIDC_GROUPS_CLAIM` if needed), `PROXY_AUTH_HEADER=true`, and
-   `TRUSTED_PROXIES` set to the internal network's range
-   (`docker network inspect <project>_internal -f '{{(index .IPAM.Config 0).Subnet}}'`).
-4. `deploy/deploy.sh --apply-config` — it checks all of the above first, makes the cookie key
-   (`secrets/oidc/cookie_secret`, 0440), writes `nginx/auth/oidc-*.inc`, starts oauth2-proxy and
-   reloads nginx.
+   `OIDC_EMAIL_DOMAINS`, `OIDC_GROUPS_CLAIM` if needed), `PROXY_AUTH_HEADER=true`,
+   `PROXY_AUTH_GROUPS_HEADER=X-Auth-Groups`, and `PROXY_AUTH_ROLE_MAP` for your groups
+   (docs/OIDC.md). Leave `TRUSTED_PROXIES` **empty**.
+4. On the Accounts page, tick **Break-glass** on one local administrator (long password, kept in
+   your vault), then set `LOCAL_LOGIN=break-glass-only` — `deploy.sh` reminds you of this whenever
+   it is set.
+5. `deploy/deploy.sh --apply-config` — it checks all of the above first (and refuses
+   `PROXY_AUTH_HEADER=true` without `OIDC_ISSUER_URL`: nginx would send `X-Auth-User` empty and
+   nobody could sign in), makes the cookie key (`secrets/oidc/cookie_secret`, 0440), writes
+   `nginx/auth/oidc-*.inc`, starts oauth2-proxy and reloads nginx.
 
 nginx hands the core the person's e-mail in `X-Auth-User` and their groups in `X-Auth-Groups`, and
-always overwrites both, so a client cannot send its own. The core believes them only from an address
-in `TRUSTED_PROXIES`: that range is the internal network, which only the stack's own containers
-join — keep it that way (no other service on it). Inside a Zabbix frame the session cookie needs
-`OIDC_COOKIE_SAMESITE=none` in `.env` (the default `lax` is not sent in a cross-site frame).
-To turn it off: empty `OIDC_ISSUER_URL`, `--apply-config`.
+always overwrites both, so a client cannot send its own. The core believes them only from nginx
+itself, which it finds by its compose service name — not from an address range. Do **not** put the
+internal network in `TRUSTED_PROXIES`: every container on it could then send a name of its choosing
+and be believed. Inside a Zabbix frame the session cookie needs `OIDC_COOKIE_SAMESITE=none` in
+`.env` (the default `lax` is not sent in a cross-site frame).
+
+**Break-glass** (the identity provider is down): set `PROXY_AUTH_HEADER=false` and run
+`--apply-config`, leaving the `OIDC_*` settings in place. nginx stops asking the identity provider,
+oauth2-proxy is stopped, the core stops believing `X-Auth-User`, and the flagged local administrator
+signs in with the password form. `PROXY_AUTH_HEADER=true` and `--apply-config` turn single sign-on
+back on. To turn single sign-on off for good: empty `OIDC_ISSUER_URL` **and** set
+`PROXY_AUTH_HEADER=false` (`deploy.sh` refuses `true` without single sign-on), then
+`--apply-config`.
 
 ## Rollback
 

@@ -5,8 +5,10 @@
 #
 # Signing in is the app's own job now — the first run creates the account `Admin`. Installed with
 # deploy.sh or install.sh, its password is a random one made for this install
-# (secrets/admin/initial_admin_password, shown once); a stack started without one gets `elastic`
-# and a warning on every start. Change it on the Accounts page (README.md, "First sign-in"). Edge
+# (secrets/admin/initial_admin_password, shown once). A stack started with no accounts and no such
+# file does not start: the core exits (78) and restarts in a loop, saying so in its log, until the
+# file is there (deploy/initial-admin.sh ensure makes it) — there is no public default password any
+# more. Change it on the Accounts page (README.md, "First sign-in"). Edge
 # authentication is optional: make-htpasswd.sh and the htpasswd mount are still here so
 # re-enabling auth_basic in nginx.conf is a two-line change, not a rebuild.
 # The core is reachable ONLY through nginx. Never publish port 8765.
@@ -120,9 +122,23 @@ services:
       - ./secrets/admin:/run/elasticpro-admin:ro
       # The key the cluster passwords are sealed with (0.3.113), kept OUT of the data volume so
       # a copy of that volume (a backup, a snapshot) never carries both halves. deploy.sh makes
-      # it (secrets/cluster-secret/key, 0440); missing is fine — the core then uses the key in
-      # its data directory, as before, and says so at start.
-      - ./secrets/cluster-secret:/run/elasticpro-cluster-key:ro
+      # it (secrets/cluster-secret/key, 0660, this install's group — 0640 owned by uid 999 when
+      # installed as root); missing is fine — the core then uses the key in its data directory,
+      # as before, and says so at start. Read-write for the core alone: a key rotation
+      # (SECRET_KEY_ROTATE) writes the new key into this file. The worker mounts it read-only.
+      - ./secrets/cluster-secret:/run/elasticpro-cluster-key
+      # The certificate nginx serves — the public chain only, never tls/privkey.pem — so the core
+      # can say when it expires (the TLS-expiry alert, compliance.rs). A file mount follows the
+      # inode: after renewing the certificate, recreate the core too (deploy.sh does on every run).
+      - ./tls/fullchain.pem:/run/elasticpro-tls/fullchain.pem:ro
+      # BACKUP_EXPORT_DIR (config.txt): the off-host copy of every kept backup. Nothing is mounted
+      # for it by default — mount YOUR share (NFS, SMB) at the same path, writable by uid 999 or
+      # by ELASTICPRO_GID, in docker-compose.override.yml (never edit this file), e.g.:
+      #   services:
+      #     core:
+      #       volumes:
+      #         - /mnt/backup-share/elasticpro:/backup-export
+      # with BACKUP_EXPORT_DIR=/backup-export. deploy/PRODUCTION.md, "Backups off this host".
     # A bounded core is a core that fails loudly (OOM-killed, restarted, visible in
     # `docker compose ps`) instead of taking the host down with it — the failure mode the
     # unbounded scheduler work in Fleet at Scale is sized against, not a tuned ceiling.
@@ -145,7 +161,7 @@ services:
     depends_on:
       activity-init:
         condition: service_completed_successfully
-    entrypoint: ["sh", "-c", "if [ -s /run/elasticpro-secrets/redis_password ]; then pw=$$(sed -e 's|%|%25|g' -e 's|/|%2F|g' -e 's|@|%40|g' -e 's|:|%3A|g' -e 's|?|%3F|g' -e 's|#|%23|g' /run/elasticpro-secrets/redis_password); export ELASTICPRO_REDIS_URL=\"redis://:$${pw}@redis:6379/0\"; fi; if [ -z \"$${ELASTICPRO_INITIAL_ADMIN_PASSWORD_FILE:-}\" ] && [ -e /run/elasticpro-admin/initial_admin_password ]; then export ELASTICPRO_INITIAL_ADMIN_PASSWORD_FILE=/run/elasticpro-admin/initial_admin_password; fi; if [ -z \"$${ELASTICPRO_CLUSTER_SECRET_KEY_FILE:-}$${ELASTICPRO_CLUSTER_SECRET_KEY:-}\" ] && [ -e /run/elasticpro-cluster-key/key ]; then if [ ! -s /run/elasticpro-cluster-key/key ] || [ ! -r /run/elasticpro-cluster-key/key ]; then echo 'elasticpro: /run/elasticpro-cluster-key/key (deploy/secrets/cluster-secret/key) is empty or not readable by uid 999 - give it mode 0440 and group ELASTICPRO_GID, or remove it to use the key in the data volume; not starting' >&2; exit 1; fi; export ELASTICPRO_CLUSTER_SECRET_KEY_FILE=/run/elasticpro-cluster-key/key; fi; exec elasticpro-bridge /app/ui 8765"]
+    entrypoint: ["sh", "-c", "if [ -s /run/elasticpro-secrets/redis_password ]; then pw=$$(sed -e 's|%|%25|g' -e 's|/|%2F|g' -e 's|@|%40|g' -e 's|:|%3A|g' -e 's|?|%3F|g' -e 's|#|%23|g' /run/elasticpro-secrets/redis_password); export ELASTICPRO_REDIS_URL=\"redis://:$${pw}@redis:6379/0\"; fi; if [ -z \"$${ELASTICPRO_INITIAL_ADMIN_PASSWORD_FILE:-}\" ] && [ -e /run/elasticpro-admin/initial_admin_password ]; then export ELASTICPRO_INITIAL_ADMIN_PASSWORD_FILE=/run/elasticpro-admin/initial_admin_password; fi; if [ -z \"$${ELASTICPRO_CLUSTER_SECRET_KEY_FILE:-}$${ELASTICPRO_CLUSTER_SECRET_KEY:-}\" ] && [ -e /run/elasticpro-cluster-key/key ]; then if [ ! -s /run/elasticpro-cluster-key/key ] || [ ! -r /run/elasticpro-cluster-key/key ]; then echo 'elasticpro: /run/elasticpro-cluster-key/key (deploy/secrets/cluster-secret/key) is empty or not readable by uid 999 - give it mode 0660 and group ELASTICPRO_GID (deploy.sh does), or remove it to use the key in the data volume; not starting' >&2; exit 1; fi; export ELASTICPRO_CLUSTER_SECRET_KEY_FILE=/run/elasticpro-cluster-key/key; fi; exec elasticpro-bridge /app/ui 8765"]
     networks: [internal]
     logging:
       driver: json-file
@@ -203,7 +219,11 @@ services:
       ELASTICPRO_DATA_DIR: /app/data
       ELASTICPRO_CONFIG: /app/config/config_cluster.json
       ELASTICPRO_SETTINGS: /app/config.txt
-      ELASTICPRO_ACTIVITY_LOG: ${ELASTICPRO_ACTIVITY_LOG:-/app/activity/activity.jsonl}
+      # The activity log has ONE writer, the core: it is hash-chained (docs/ACTIVITY-LOG.md), and
+      # a second process appending to the same file would break the chain. So the worker keeps
+      # none, and the activity-log volume is not mounted here. (ACTIVITY_LOG in config.txt is
+      # applied by every role: leave it empty, or it reaches the worker too.)
+      ELASTICPRO_ACTIVITY_LOG: "off"
       RUST_LOG: info,audit=info
       # The schedules and the 06:00 hosts collection run in this container's local time: the
       # same TZ as the core.
@@ -217,16 +237,16 @@ services:
       - ./config:/app/config:ro
       - ./config.txt:/app/config.txt:ro
       - core-data:/app/data
-      - activity-log:/app/activity
       - ${SSH_KEYS_DIR:-./ssh}:/app/ssh:ro
       - ./secrets/redis:/run/elasticpro-secrets:ro
+      # Read-only here: only the core rotates the key; the worker reads it again after a rotation.
       - ./secrets/cluster-secret:/run/elasticpro-cluster-key:ro
     depends_on:
       activity-init:
         condition: service_completed_successfully
     # The cluster-secrets key, as for the core, failing closed the same way (the image's own
     # command otherwise).
-    entrypoint: ["sh", "-c", "if [ -z \"$${ELASTICPRO_CLUSTER_SECRET_KEY_FILE:-}$${ELASTICPRO_CLUSTER_SECRET_KEY:-}\" ] && [ -e /run/elasticpro-cluster-key/key ]; then if [ ! -s /run/elasticpro-cluster-key/key ] || [ ! -r /run/elasticpro-cluster-key/key ]; then echo 'elasticpro: /run/elasticpro-cluster-key/key (deploy/secrets/cluster-secret/key) is empty or not readable by uid 999 - give it mode 0440 and group ELASTICPRO_GID, or remove it to use the key in the data volume; not starting' >&2; exit 1; fi; export ELASTICPRO_CLUSTER_SECRET_KEY_FILE=/run/elasticpro-cluster-key/key; fi; exec elasticpro-bridge /app/ui 8765"]
+    entrypoint: ["sh", "-c", "if [ -z \"$${ELASTICPRO_CLUSTER_SECRET_KEY_FILE:-}$${ELASTICPRO_CLUSTER_SECRET_KEY:-}\" ] && [ -e /run/elasticpro-cluster-key/key ]; then if [ ! -s /run/elasticpro-cluster-key/key ] || [ ! -r /run/elasticpro-cluster-key/key ]; then echo 'elasticpro: /run/elasticpro-cluster-key/key (deploy/secrets/cluster-secret/key) is empty or not readable by uid 999 - give it mode 0660 and group ELASTICPRO_GID (deploy.sh does), or remove it to use the key in the data volume; not starting' >&2; exit 1; fi; export ELASTICPRO_CLUSTER_SECRET_KEY_FILE=/run/elasticpro-cluster-key/key; fi; exec elasticpro-bridge /app/ui 8765"]
     # Its own limits: a report that grows can only use these.
     mem_limit: ${ELASTICPRO_WORKER_MEM_LIMIT:-1g}
     cpus: ${ELASTICPRO_WORKER_CPUS:-1.0}

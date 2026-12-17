@@ -139,7 +139,7 @@ cosign verify-blob \
 # And exactly as deploy.sh and install.sh check it: their identity pattern, this version.
 ver_re=$(printf '%s' "$version" | sed 's/\./\\./g')
 repo_re=$(printf '%s' "$repo" | sed 's/\./\\./g')
-installer_re="^https://github\\.com/${repo_re}/\\.github/workflows/[^@]+@refs/tags/v?${ver_re}\$"
+installer_re="^https://github\\.com/${repo_re}/\\.github/workflows/build\\.yml@refs/tags/v${ver_re}\$"
 cosign verify-blob \
   --bundle SHA256SUMS.txt.bundle \
   --certificate-identity-regexp "$installer_re" \
