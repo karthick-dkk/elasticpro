@@ -1810,6 +1810,14 @@ file, so everything still opens (`key_rotation_failed`, EP-318), and the next ro
 finishes it. The worker reads the key file again when the secrets change. Backups exported
 before a rotation stay under the old key: keep it with them (docs/RESTORE.md).
 
+One rotation at a time: a second `SECRET_KEY_ROTATE` while one runs, or one while a backup or a
+restore runs, is refused (`busy`). While it runs, a password, token or key being saved waits for
+it (a second or two) and is then sealed under the new key, so nothing is sealed under a key the
+rotation is about to drop. Before the old key leaves the file, every file in the data directory
+and the backup directory is read again; if any still names the old key's id, the old key stays
+(`key_rotation_failed`, naming the files) and the next rotation finishes. Copies in
+`BACKUP_EXPORT_DIR` are left out of that check: they are meant to keep the old key.
+
 ### Compliance mode (0.3.113)
 
 `COMPLIANCE_MODE` (config.txt, `ELASTICPRO_COMPLIANCE_MODE`): `off` (default, so an existing
@@ -1825,7 +1833,10 @@ saved (`compliance_refused`, EP-317):
 
 With the mode off, each of these that is in force is recorded once per start (activity
 `compliance_notice`) and listed in the health payload (`core.security.notices`, `notice: true`) and
-pushed to Zabbix (`elasticpro.security[compliance_notices]`).
+pushed to Zabbix (`elasticpro.security[compliance_notices]`, and the detail item
+`elasticpro.security.detail[compliance]` as ids and counts only, e.g.
+`cluster_tls_insecure=3, smtp_unencrypted=1` — no cluster name or address leaves the host; the
+health payload names the clusters).
 
 **Cluster addresses** (either mode): a link-local address (`169.254.0.0/16`, `fe80::/10`, where
 cloud metadata services live) is never a cluster — refused on save and before any request
@@ -1833,6 +1844,15 @@ cloud metadata services live) is never a cluster — refused on save and before 
 limit) narrows further: an address written in a URL must be inside one; a host name reached
 directly is resolved when it is saved and every address must be inside one; one reached through a
 jump host is resolved on the far side and is not checked here.
+
+How: the URL is read by the HTTP client's own parser (so `0xa9fea9fe`, `2852039166`, octal and
+`[::ffff:169.254.169.254]` are all 169.254.169.254; an IPv4-mapped IPv6 address is judged as the
+IPv4 address), and a URL that does not parse is refused. A name reached directly is resolved on
+save whether or not a list is set, and again on every connection: the client's resolver drops
+any refused address, so a name whose answer changes later cannot reach one. A redirect is followed
+(at most 3 hops; none for the history store) only to an address that passes. Saving a cluster
+with a new URL **or a new jump host** checks it again. The history store is reached by the same
+client and meets the same rules.
 
 ## Backup and restore — the message contract
 
