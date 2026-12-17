@@ -223,6 +223,34 @@ check "every refused pairing is audited"       "$([ "$N" -ge 3 ] && echo yes || 
 check "and no secret reaches the log"          "$(grep -c 'guessed-secret' "$OUT" || true)" "0"
 kill $PID; wait $PID 2>/dev/null || true
 
+echo "== hosted mode, single sign-on: the core does not count on the edge =="
+# 0.3.113: with ELASTICPRO_PROXY_AUTH on, nobody the trusted proxy did not vouch for signs in or
+# uses a session, a Bearer scheme in any case is a token or a refusal, and X-Auth-User sent twice
+# names nobody. 127.0.0.1 plays the proxy (in compose: nginx, trusted by name).
+PS=$(free_port); OUTS=$(mktemp); DS=$(mktemp -d); JS=$(mktemp)
+ELASTICPRO_BIND=0.0.0.0 ELASTICPRO_PROXY_AUTH=1 ELASTICPRO_TRUSTED_PROXIES=127.0.0.1/32 ELASTICPRO_DATA_DIR="$DS" RUST_LOG=warn,audit=info \
+  "$BIN" ui "$PS" >"$OUTS" 2>&1 & PIDS=$!; disown
+trap 'kill $PIDS 2>/dev/null || true; rm -rf "$OUTS" "$DS" "$JS"' EXIT
+for _ in $(seq 1 900); do curl -s -o /dev/null "http://127.0.0.1:$PS/" && break; sleep 0.2; done
+BS="http://127.0.0.1:$PS/bridge"
+LOGIN_BODY=$(printf '{"type":"LOGIN","name":"Admin","password":"%s"}' "$ADMIN_PW")
+check "a lower-case bearer is a token, refused"   "$(post $BS -H 'authorization: bearer x' -d '{"type":"PING"}' | field kind)" "unauthenticated"
+check "a Bearer with nothing after it is refused" "$(post $BS -H 'authorization: Bearer' -d '{"type":"PING"}' | field kind)" "unauthenticated"
+check "two Authorization headers are refused"     "$(post $BS -H 'authorization: Basic YTpi' -H 'authorization: Bearer y' -d '{"type":"PING"}' | field kind)" "unauthenticated"
+check "LOGIN with no X-Auth-User is refused"      "$(post $BS -d "$LOGIN_BODY" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d.get("ok"),"single sign-on" in (d.get("message") or ""))')" "False True"
+check "so is one with X-Auth-User sent twice"     "$(post $BS -H 'x-auth-user: Admin' -H 'x-auth-user: Admin' -d "$LOGIN_BODY" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d.get("ok"),"single sign-on" in (d.get("message") or ""))')" "False True"
+check "LOGIN through the proxy works"             "$(post $BS -c "$JS" -H 'x-auth-user: someone@example.com' -d "$LOGIN_BODY" | field ok)" "True"
+STOK=$(awk '$6=="ep_session"{print $7}' "$JS")
+whoami_s() { post $BS -H "cookie: ep_session=$STOK" "$@" -d '{"type":"WHOAMI"}' | python3 -c 'import json,sys;print((json.load(sys.stdin).get("caller") or {}).get("name"))'; }
+check "the session works through the proxy"       "$(whoami_s -H 'x-auth-user: someone@example.com')" "Admin"
+check "and is not looked at without X-Auth-User"  "$(whoami_s)" "None"
+check "nor with X-Auth-User sent twice"           "$(whoami_s -H 'x-auth-user: a@example.com' -H 'x-auth-user: b@example.com')" "None"
+check "a bad bearer beside a good session is refused" "$(post $BS -H "cookie: ep_session=$STOK" -H 'x-auth-user: someone@example.com' -H 'authorization: bearer nope' -d '{"type":"WHOAMI"}' | field kind)" "unauthenticated"
+check "the refused sign-ins are audited"          "$(grep -c 'sign-in refused: single sign-on is on' "$OUTS" || true)" "2"
+check "and the doubled header too"                "$([ "$(grep -c 'proxy identity refused' "$OUTS" || true)" -ge 2 ] && echo yes || echo no)" "yes"
+kill $PIDS; wait $PIDS 2>/dev/null || true
+rm -rf "$OUTS" "$DS" "$JS"
+
 echo "== hosted mode, allowed sources and a server frame-ancestors =="
 P4=$(free_port); OUT4=$(mktemp)
 # 127.0.0.1 plays the proxy here (in compose it is nginx, trusted by name with nothing set).
@@ -346,6 +374,8 @@ check "only a hash of it is on disk"         "$(grep -c "$TOK" "$D5/sessions.jso
 kill $PID5; wait $PID5 2>/dev/null || true
 start5
 check "a restart keeps the session"          "$(cookie -d '{"type":"WHOAMI"}' | python3 -c 'import json,sys;print((json.load(sys.stdin).get("caller") or {}).get("name"))')" "Admin"
+# A Bearer scheme in any case is a token: an invalid one is refused, never the cookie's session.
+check "'bearer x' beside a good cookie is refused" "$(cookie -H 'authorization: bearer x' -d '{"type":"WHOAMI"}' | field kind)" "unauthenticated"
 
 # The emergency stop is an operator's as well as an admin's (roles plan, decision 2): the stop
 # alone, through POLICY_PAUSE / POLICY_RESUME; the rest of the policy stays POLICY_SET's, an

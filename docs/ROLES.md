@@ -257,8 +257,9 @@ all of that person's sessions.
 
 ## Identity-provider sign-in (0.3.113, docs/OIDC.md)
 
-With `PROXY_AUTH_HEADER=true`, `TRUSTED_PROXIES` naming the authenticating proxy, and
-`PROXY_AUTH_GROUPS_HEADER` set, a person signed in by the identity provider gets an account
+With `PROXY_AUTH_HEADER=true` (the proxy is nginx, trusted by name, or an address in
+`TRUSTED_PROXIES`) and `PROXY_AUTH_GROUPS_HEADER=X-Auth-Groups`, a person signed in by the
+identity provider (`X-Auth-User`: their e-mail address) gets an account
 of their own (`source: "proxy"`, shown as "identity provider" on the Accounts page), made at
 their first request. Their role, in this order:
 

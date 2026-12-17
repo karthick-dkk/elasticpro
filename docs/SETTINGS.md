@@ -37,8 +37,8 @@ Changes are read at start: `deploy/deploy.sh --apply-config` restarts the core.
 | config.txt | Applied as |
 | --- | --- |
 | `TRUSTED_PROXIES` | env `ELASTICPRO_TRUSTED_PROXIES` |
-| `PROXY_AUTH_HEADER` (true/false) | env `ELASTICPRO_PROXY_AUTH`: believe `X-Auth-User` from an address in `TRUSTED_PROXIES` (docs/OIDC.md) |
-| `PROXY_AUTH_GROUPS_HEADER` | env `ELASTICPRO_PROXY_AUTH_GROUPS_HEADER`: the header holding the identity provider's groups, comma-separated (oauth2-proxy: `X-Forwarded-Groups`). Unset (default): the older proxy mode, where the header name must match an existing account. Set: identity-provider mode, below. Letters, digits, `-` and `_` only |
+| `PROXY_AUTH_HEADER` (true/false) | env `ELASTICPRO_PROXY_AUTH`: single sign-on. Believe `X-Auth-User` (the person's e-mail address, the account name) from the proxy — nginx by its compose name, or an address in `TRUSTED_PROXIES` — and refuse sign-in and sessions to any request without it; API tokens still stand on their own (docs/OIDC.md). Default off |
+| `PROXY_AUTH_GROUPS_HEADER` | env `ELASTICPRO_PROXY_AUTH_GROUPS_HEADER`: set to `X-Auth-Groups`. Unset (default): the older proxy mode, where `X-Auth-User` must match an existing account. Set: identity-provider mode, below. The groups (comma-separated) are always read from `X-Auth-Groups`, the header nginx sets; any other value is logged and read as that |
 | `PROXY_AUTH_ROLE_MAP` | env `ELASTICPRO_PROXY_AUTH_ROLE_MAP`: `group=role` pairs, comma-separated (`ep-admins=admin, ep-ops=operator`); roles `admin`, `operator`, `user`, `guest`; the highest a person's groups map to wins. Default: empty |
 | `PROXY_AUTH_DEFAULT_ROLE` (`user`, `guest`, `none`) | env `ELASTICPRO_PROXY_AUTH_DEFAULT_ROLE`: the role of a person none of whose groups is in the map. Default `user` (read-only); `none` lets nobody in who is not mapped. `admin` and `operator` are refused here on purpose |
 | `PROXY_AUTH_REVALIDATE_MINUTES` (1-1440) | env `ELASTICPRO_PROXY_AUTH_REVALIDATE_MINUTES`: a live-update stream opened on the proxy's word closes when the proxy has not vouched for that person this long, and the page reconnects through the proxy. Default **15** |

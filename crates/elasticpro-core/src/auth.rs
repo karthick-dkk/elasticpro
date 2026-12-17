@@ -1325,13 +1325,69 @@ pub fn one_header_value<'a>(values: &[&'a str]) -> Result<Option<&'a str>, &'sta
     }
 }
 
+/// The one header the groups are read from: `X-Auth-Groups`, which the shipped nginx always
+/// sets (overwriting whatever a client sent) and fills only from the identity provider. A
+/// configurable name could point at a header nginx passes through untouched, and then any
+/// browser could name its own groups — so `ELASTICPRO_PROXY_AUTH_GROUPS_HEADER` only turns
+/// identity-provider mode on; it does not choose the header.
+pub const PROXY_GROUPS_HEADER: &str = "x-auth-groups";
+
+/// The API token in the `Authorization` header values of one request. `Ok(None)`: no header,
+/// or a scheme other than Bearer. The scheme is matched without regard to case (RFC 9110), so
+/// `bearer x` is a bearer token like `Bearer x` — it once was not, and fell through to the
+/// session as if no token had been sent. `Err`: a Bearer scheme with nothing after it, or more
+/// than one `Authorization` header — both are refused, never read as "no token".
+pub fn bearer_of(values: &[String]) -> Result<Option<&str>, &'static str> {
+    let v = match values {
+        [] => return Ok(None),
+        [one] => one.trim(),
+        _ => return Err("Authorization header sent more than once"),
+    };
+    let (scheme, rest) = v.split_once(|c: char| c.is_ascii_whitespace()).unwrap_or((v, ""));
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return Ok(None);
+    }
+    match rest.trim() {
+        "" => Err("a Bearer scheme with no token"),
+        t => Ok(Some(t)),
+    }
+}
+
+/// The messages that begin a session (or swap a link or a Zabbix sign-in for one).
+pub const SESSION_OPENERS: &[&str] = &["LOGIN", "BOOTSTRAP_ADMIN", "SSO_EXCHANGE", "PLAY_EXCHANGE"];
+
+/// What a request may do when single sign-on is on (`ELASTICPRO_PROXY_AUTH`) — see [`proxy_gate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProxyGate {
+    /// Single sign-on is off, or the proxy vouched for a user: as before.
+    Pass,
+    /// No verified `X-Auth-User`: a session it carries is not looked at.
+    IgnoreSession,
+    /// No verified `X-Auth-User` and the message would begin a session: refused.
+    Refuse,
+}
+
+/// With single sign-on on, every person comes through the identity provider: a request the
+/// trusted proxy did not vouch for (no single, non-empty `X-Auth-User` from it) cannot sign in
+/// and cannot use a session — whatever the edge in front does or fails to do. API tokens are
+/// not asked (the caller checks them first): they are this core's own secrets.
+pub fn proxy_gate(proxy_auth: bool, verified_user: bool, msg_type: &str) -> ProxyGate {
+    if !proxy_auth || verified_user {
+        ProxyGate::Pass
+    } else if SESSION_OPENERS.contains(&msg_type) {
+        ProxyGate::Refuse
+    } else {
+        ProxyGate::IgnoreSession
+    }
+}
+
 /// How people other than password accounts come in: the authenticating proxy's group header
 /// and role map, and whether a password still opens a local account (docs/OIDC.md).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IdentityConfig {
     pub local_login: LocalLogin,
-    /// The request header the proxy puts the person's IdP groups in (`ELASTICPRO_PROXY_AUTH_GROUPS_HEADER`,
-    /// e.g. `X-Auth-Groups`), lower case. Set: IdP mode — a proxy name is an account of its own
+    /// The request header the person's IdP groups are read from: always [`PROXY_GROUPS_HEADER`]
+    /// (`x-auth-groups`) once `ELASTICPRO_PROXY_AUTH_GROUPS_HEADER` is set. Set: IdP mode — a proxy name is an account of its own
     /// (`source: "proxy"`), made at first sight with the role its groups map to, never a local
     /// account of the same name. Unset: the older rule — the name signs in as the account
     /// that has it, and nothing is made.
@@ -1375,9 +1431,15 @@ impl IdentityConfig {
                 d.local_login
             }
         };
-        let groups_header = val("ELASTICPRO_PROXY_AUTH_GROUPS_HEADER")
-            .map(|h| h.to_ascii_lowercase())
-            .filter(|h| h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+        // Any value turns identity-provider mode on; the groups are read from X-Auth-Groups
+        // whatever it names (PROXY_GROUPS_HEADER: the one header the shipped nginx owns).
+        let groups_header = val("ELASTICPRO_PROXY_AUTH_GROUPS_HEADER").map(|h| {
+            if !h.eq_ignore_ascii_case(PROXY_GROUPS_HEADER) {
+                tracing::warn!(setting = "ELASTICPRO_PROXY_AUTH_GROUPS_HEADER", value = %h,
+                               "the groups are read from X-Auth-Groups, the header nginx sets; this value only turns identity-provider mode on");
+            }
+            PROXY_GROUPS_HEADER.to_string()
+        });
         let mut role_map = vec![];
         for pair in val("ELASTICPRO_PROXY_AUTH_ROLE_MAP").unwrap_or_default().split(',').map(str::trim).filter(|p| !p.is_empty()) {
             match pair.rsplit_once('=').map(|(g, r)| (g.trim(), Role::parse(r))) {
@@ -3820,6 +3882,41 @@ mod tests {
         let t = |n: &str| { let at = std::time::Instant::now(); let _ = s.verify(n, "whatever-password"); at.elapsed() };
         let (unknown, external) = (t("nobody-here"), t("ext@zabbix"));
         assert!(external * 4 >= unknown, "external {external:?} vs unknown {unknown:?}");
+    }
+
+    #[test]
+    fn a_bearer_scheme_is_read_in_any_case_and_an_empty_or_doubled_one_is_refused() {
+        let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(bearer_of(&v(&[])), Ok(None));
+        assert_eq!(bearer_of(&v(&["Bearer abc"])), Ok(Some("abc")));
+        assert_eq!(bearer_of(&v(&["bearer abc"])), Ok(Some("abc")), "lower case is the same scheme");
+        assert_eq!(bearer_of(&v(&["BEARER\tabc "])), Ok(Some("abc")));
+        assert!(bearer_of(&v(&["Bearer"])).is_err() && bearer_of(&v(&["bearer   "])).is_err(), "no token: refused, not ignored");
+        assert!(bearer_of(&v(&["Bearer a", "Bearer b"])).is_err(), "two: refused");
+        assert!(bearer_of(&v(&["Basic a", "Bearer b"])).is_err());
+        assert_eq!(bearer_of(&v(&["Basic YTpi"])), Ok(None), "another scheme is not a token");
+        assert_eq!(bearer_of(&v(&["Bearerx abc"])), Ok(None));
+    }
+
+    #[test]
+    fn with_single_sign_on_on_nobody_the_proxy_did_not_vouch_for_signs_in_or_uses_a_session() {
+        for t in SESSION_OPENERS {
+            assert_eq!(proxy_gate(true, false, t), ProxyGate::Refuse, "{t}");
+            assert_eq!(proxy_gate(true, true, t), ProxyGate::Pass, "{t}");
+            assert_eq!(proxy_gate(false, false, t), ProxyGate::Pass, "{t}: off, as before");
+        }
+        assert_eq!(proxy_gate(true, false, "USER_LIST"), ProxyGate::IgnoreSession);
+        assert_eq!(proxy_gate(true, false, "PING"), ProxyGate::IgnoreSession);
+        assert_eq!(proxy_gate(false, false, "USER_LIST"), ProxyGate::Pass);
+    }
+
+    #[test]
+    fn the_groups_are_read_from_x_auth_groups_whatever_the_setting_names() {
+        for v in ["X-Auth-Groups", "x-auth-groups", "X-Forwarded-Groups", "X-My-Groups"] {
+            let id = IdentityConfig::from_lookup(|k| (k == "ELASTICPRO_PROXY_AUTH_GROUPS_HEADER").then(|| v.into()));
+            assert_eq!(id.groups_header.as_deref(), Some("x-auth-groups"), "{v}");
+        }
+        assert_eq!(IdentityConfig::from_lookup(|_| None).groups_header, None, "unset: the older proxy mode");
     }
 
     #[test]

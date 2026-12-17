@@ -4,23 +4,24 @@ ElasticPro does not speak OIDC itself. An authenticating proxy in front of it do
 `oidc` compose profile runs oauth2-proxy, which signs people in at your identity provider
 (Entra ID, Okta, Keycloak, Google and so on) where MFA is enforced, and nginx asks it about
 every request. The core trusts the identity that arrives in two request headers, and only
-from the proxy's own address. Turning the profile on is described in
+from the proxy itself: nginx, found by its compose name like for `X-Real-IP`, or an address in
+`TRUSTED_PROXIES`. Turning the profile on is described in
 `deploy/PRODUCTION.md`, "Single sign-on"; this page is what the **core** does with it.
 
 ```
 browser ── nginx ── auth_request ──> oauth2-proxy ──> identity provider (MFA)
-             │  X-Auth-User:   the verified user name
+             │  X-Auth-User:   the verified user's e-mail address (the account name)
              │  X-Auth-Groups: the user's groups, comma-separated
-             └──────────────> core (believes the headers only from TRUSTED_PROXIES)
+             └──────────────> core (believes the headers only from nginx or TRUSTED_PROXIES)
 ```
 
 ## Settings (config.txt)
 
 | Key | Value for the `oidc` profile | Why |
 | --- | --- | --- |
-| `PROXY_AUTH_HEADER` | `true` | believe `X-Auth-User` |
-| `TRUSTED_PROXIES` | nginx's address on the compose network | the headers count only from there; any other sender's are ignored |
-| `PROXY_AUTH_GROUPS_HEADER` | `X-Auth-Groups` (the `oidc` profile's nginx); `X-Forwarded-Groups` if oauth2-proxy is the reverse proxy itself | turns on identity-provider mode, below |
+| `PROXY_AUTH_HEADER` | `true` | single sign-on: believe `X-Auth-User`, and let nobody in without it |
+| `TRUSTED_PROXIES` | nothing (nginx is trusted by its compose name) | only for a proxy that is not the shipped nginx; any other sender's headers are ignored |
+| `PROXY_AUTH_GROUPS_HEADER` | `X-Auth-Groups` | turns on identity-provider mode, below. The groups are always read from `X-Auth-Groups`, the header nginx sets; another value is logged and read as that |
 | `PROXY_AUTH_ROLE_MAP` | e.g. `ep-admins=admin, ep-operators=operator, ep-viewers=user` | your groups to ElasticPro roles |
 | `PROXY_AUTH_DEFAULT_ROLE` | `user` (default), `guest` or `none` | someone in none of the mapped groups; `none` keeps them out |
 | `LOCAL_LOGIN` | `break-glass-only` (recommended) | only flagged local administrators may use the password form |
@@ -30,15 +31,25 @@ Full ranges and defaults: docs/SETTINGS.md.
 
 ## What the core does
 
-* **Header safety.** `X-Auth-User` and the groups header are believed only when
-  `PROXY_AUTH_HEADER` is on and the request comes from an address in `TRUSTED_PROXIES`. nginx
-  clears what the client sent and sets both headers on every proxied request — both group
-  header names, `X-Auth-Groups` and `X-Forwarded-Groups`, whichever is configured (empty when
-  the profile is off) — so a browser cannot supply its own. A request carrying either header
-  more than once is refused its proxy identity altogether (audit line "proxy identity
-  refused"): a second copy means something upstream let a client's header through. With
-  `PROXY_AUTH_HEADER` on and `TRUSTED_PROXIES` unset, the core logs a warning and ignores the
-  header.
+* **Header safety.** `X-Auth-User` and `X-Auth-Groups` are believed only when
+  `PROXY_AUTH_HEADER` is on and the request comes from the proxy: nginx, by its compose name
+  (the same lookup that trusts its `X-Real-IP`), or an address in `TRUSTED_PROXIES`. nginx
+  clears what the client sent and sets both headers on every proxied request (empty when the
+  profile is off), so a browser cannot supply its own. The groups are read from `X-Auth-Groups`
+  only — never a header name nginx might pass through untouched — whatever
+  `PROXY_AUTH_GROUPS_HEADER` says; `X-Forwarded-Groups` from oauth2-proxy is what nginx copies
+  into it. A request carrying either header more than once is refused its proxy identity
+  altogether (audit line "proxy identity refused"): a second copy means something upstream
+  let a client's header through.
+* **Nobody past the core without the proxy.** With `PROXY_AUTH_HEADER` on, the core does not
+  count on nginx having stopped anyone: a request with no single, non-empty `X-Auth-User` from
+  the proxy cannot sign in (`LOGIN`, the Zabbix frame's sign-in, a Play link exchange, the
+  first-administrator form — refused, audit line "sign-in refused: single sign-on is on") and
+  any session it carries is not looked at. Only an API token stands on its own. A Bearer
+  `Authorization` header is read in any case (`bearer x` is a token too); one that holds no
+  valid token is refused, never read as "no token".
+* **The name.** `X-Auth-User` carries the person's e-mail address, and that is the account
+  name, compared without regard to case.
 * **An account per person.** The first request from a new name makes an account for it
   (`source: "proxy"`; "identity provider" on the Accounts page) and writes an audit line.
   It has no password here. The name can never be a local or Zabbix account's: that request is
@@ -71,8 +82,10 @@ Keep at least one local administrator for when the identity provider is down:
 1. On the Accounts page, edit a local administrator and tick **Break-glass**. Give it a long
    password (14 characters at least) kept in your vault.
 2. Set `LOCAL_LOGIN=break-glass-only` and apply the config (`deploy/deploy.sh --apply-config`).
-3. Reach ElasticPro without the proxy's sign-in (the way `deploy/PRODUCTION.md` describes)
-   and sign in with that account.
+3. When the identity provider is down: set `PROXY_AUTH_HEADER=false`, apply the config, reach
+   ElasticPro without the proxy's sign-in (the way `deploy/PRODUCTION.md` describes) and sign
+   in with that account. While single sign-on is on, the core refuses every password sign-in
+   that did not come through the proxy — a break-glass account included.
 
 With `break-glass-only`, the password form refuses every other account, and the core logs an
 error at every start while no flagged, active, local administrator exists. The Accounts page
@@ -86,3 +99,5 @@ shows how many there are.
   you expect, and the audit log one "account made at first sign-in" line each.
 * `curl -H 'X-Auth-User: Admin' https://<host>/...` from outside: no effect (nginx overwrote
   the header, and the core would not believe it from that address anyway).
+* A request straight to the core (not through nginx) with a session cookie and no
+  `X-Auth-User`: no caller. A `LOGIN` there: refused.

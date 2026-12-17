@@ -670,14 +670,23 @@ impl ZbxLink {
         true
     }
 
-    /// The TCP peer is one of `ELASTICPRO_TRUSTED_PROXIES`. False when none is named: an
-    /// unset list trusts no peer to vouch for a user. Only the operator's list: the shipped nginx
-    /// blanks `X-Auth-User`, so it is never a reason to believe one.
+    /// The TCP peer may vouch for a user (`X-Auth-User`): one of `ELASTICPRO_TRUSTED_PROXIES`, or
+    /// the default proxy by name (the compose service `nginx`), the same trust as for the
+    /// client's address — so single sign-on needs no subnet setting. Whether a user header is
+    /// believed at all is `ELASTICPRO_PROXY_AUTH`'s (the hosted binary): with it off, the shipped
+    /// nginx blanks the header and nothing here is asked.
     pub fn peer_is_trusted_proxy(&self, peer: Option<IpAddr>) -> bool {
-        match &self.server.trusted_proxies {
-            Some(list) => peer.is_some_and(|p| source_allowed(list, canon(p))),
-            None => false,
+        peer.is_some_and(|p| self.proxy_vouches(p))
+    }
+
+    /// [`Self::peer_is_trusted_proxy`], after looking the default proxy up again when the peer
+    /// is not (yet) trusted — nginx recreated by compose has a new address. Rate-limited like
+    /// [`Self::source_for`].
+    pub async fn peer_is_trusted_proxy_now(&self, peer: Option<IpAddr>) -> bool {
+        if self.server.default_proxy.is_some() && peer.is_some_and(|p| !self.proxy_vouches(p)) {
+            self.refresh_proxies(false).await;
         }
+        self.peer_is_trusted_proxy(peer)
     }
 
     /// The peer may vouch for the client's address: it is in `ELASTICPRO_TRUSTED_PROXIES`, or
@@ -1123,6 +1132,18 @@ impl ZbxLink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_proxy_by_name_may_vouch_for_a_user_and_nobody_else_does() {
+        let l = ZbxLink::open(None, ServerZbx { default_proxy: Some("nginx".into()), ..Default::default() });
+        let (ip, other): (IpAddr, IpAddr) = ("172.18.0.5".parse().unwrap(), "172.18.0.9".parse().unwrap());
+        assert!(!l.peer_is_trusted_proxy(Some(ip)), "not looked up yet");
+        l.apply_proxy_lookup("nginx", ProxyLookup::Found(vec![ip]));
+        assert!(l.peer_is_trusted_proxy(Some(ip)));
+        assert!(!l.peer_is_trusted_proxy(Some(other)) && !l.peer_is_trusted_proxy(None));
+        let none = ZbxLink::open(None, ServerZbx::default());
+        assert!(!none.peer_is_trusted_proxy(Some(ip)), "no list, no default proxy: nobody");
+    }
 
     #[test]
     fn a_failed_proxy_lookup_keeps_the_list_only_while_fresh_and_no_such_name_clears_it() {
