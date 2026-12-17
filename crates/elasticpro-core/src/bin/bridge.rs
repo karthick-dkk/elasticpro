@@ -556,11 +556,13 @@ async fn bridge(
     let t = msg.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
     // A reply holding cached fleet bodies is written with them as the text they are held
     // as (fleet::reply); everything else is the plain Value it always was.
-    let mut reply = app.core.handle_reply_as_from_at(msg, caller, reauth, source).await;
+    let mut reply = app.core.handle_reply_vouched(msg, caller, reauth, source, user).await;
 
     // The audit line (who did what to which cluster, and whether it went through) is written
     // by the core from the activity event it records for this exchange (activity.rs, CHANGES):
-    // one record, so the stdout line and the activity log cannot disagree.
+    // one record, so the stdout line and the activity log cannot disagree. The name a trusted
+    // proxy vouched for goes with it: when no account answered to it, the record still names
+    // who the proxy said sent the request (as this line did before 0.3.113), not "-".
 
     // Signing in directly: the session goes to the browser as the HttpOnly cookie and is
     // taken out of the reply, so the page's scripts never hold it. Signing out clears it.

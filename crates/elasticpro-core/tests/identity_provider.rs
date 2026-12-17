@@ -146,6 +146,34 @@ async fn idp_people_get_accounts_with_mapped_roles_and_only_break_glass_admins_u
     }
     assert!(c.activity_verify_now().expect("a chain check").ok, "and the chain holds");
 
+    // A change sent through the proxy by a name no account answers to is refused, and its record
+    // (the activity event, and the `audit` line on stdout made from it, which log forwarders and
+    // tools/hosted-check.sh read) names who the proxy said sent it — not "-", as before 0.3.113.
+    // The name never stands in for an account: nothing is unlocked, and a name an account did
+    // answer to (the session's) is not replaced. Without a vouched name the record names nobody.
+    let unlock = json!({ "type": "WRITE_UNLOCK", "on": true });
+    let r = c.handle_reply_vouched(unlock.clone(), None, Reauth::None, src, Some("frank@corp\n")).await;
+    assert_ne!(r.value["ok"], json!(true), "no account, nothing unlocked: {:?}", r.value);
+    c.handle_reply_as_from_at(unlock.clone(), None, Reauth::None, src).await;
+    let session = c.handle_as_from_at(json!({ "type": "LOGIN", "name": "admin", "password": DEFAULT_PASSWORD }), None, Reauth::None, src).await
+        ["session"].as_str().map(String::from);
+    if let Some(tok) = session {
+        let caller = c.caller_for_session(&tok);
+        c.handle_reply_vouched(unlock, caller, Reauth::Session(tok.clone()), src, Some("frank@corp")).await;
+    }
+    c.flush_activity();
+    let text = std::fs::read_to_string(dir3.join("activity.jsonl")).expect("the activity log");
+    let unlocks: Vec<serde_json::Value> = text.lines().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|e| e["event"]["action"] == json!("write_unlock")).collect();
+    assert!(unlocks.len() >= 2, "{text}");
+    assert_eq!(unlocks[0]["user"]["name"], json!("frank@corp"), "the vouched name, control characters dropped");
+    assert_eq!((unlocks[0]["elasticpro"]["via"].as_str(), unlocks[0]["event"]["outcome"].as_str()), (Some("proxy"), Some("failure")));
+    assert!(unlocks[1]["user"]["name"].is_null(), "no vouched name, no name: {}", unlocks[1]);
+    if let Some(third) = unlocks.get(2) {
+        assert_ne!(third["user"]["name"], json!("frank@corp"), "an account's name is never replaced: {third}");
+    }
+    assert!(c.activity_verify_now().expect("a chain check").ok, "and the chain still holds");
+
     for k in ["ELASTICPRO_PROXY_AUTH_GROUPS_HEADER", "ELASTICPRO_PROXY_AUTH_ROLE_MAP", "ELASTICPRO_PROXY_AUTH_DEFAULT_ROLE", "ELASTICPRO_LOCAL_LOGIN",
               "ELASTICPRO_PROXY_AUTH_REVALIDATE_MINUTES"] {
         std::env::remove_var(k);
