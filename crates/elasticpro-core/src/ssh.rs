@@ -13,7 +13,7 @@
 use crate::tls::PinStore;
 use parking_lot::Mutex;
 use russh::client::{self, Handle};
-use russh::keys::{load_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
+use russh::keys::{decode_secret_key, load_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -36,7 +36,22 @@ pub struct JumpSpec {
     pub password: Option<String>,
     #[serde(default)]
     pub note: Option<String>,
+    /// The private key's text, when the core opened an uploaded key that is sealed at rest
+    /// (`vault_files::KeyStore`): used instead of reading `key_file`. Never serialized.
+    #[serde(skip)]
+    pub key_pem: Option<SecretText>,
 }
+
+/// Text that must never reach a log: its Debug is `<redacted>`.
+#[derive(Clone, Default, PartialEq)]
+pub struct SecretText(pub String);
+
+impl std::fmt::Debug for SecretText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
 fn default_port() -> u16 {
     22
 }
@@ -262,7 +277,11 @@ impl Tunnel {
         };
 
         let authed = if let Some(path) = spec.key_file.as_deref().filter(|p| !p.trim().is_empty()) {
-            let key = match load_secret_key(path, spec.passphrase.as_deref()) {
+            let loaded = match &spec.key_pem {
+                Some(t) => decode_secret_key(&t.0, spec.passphrase.as_deref()),
+                None => load_secret_key(path, spec.passphrase.as_deref()),
+            };
+            let key = match loaded {
                 Ok(k) => k,
                 Err(russh::keys::Error::KeyIsEncrypted) => {
                     return Err(SshError::PassphraseNeeded { path: path.to_string() })

@@ -633,6 +633,24 @@ pub fn server_aad(digest: &str) -> String {
 }
 
 /// Who or what the header says took the backup.
+/// A kept backup's text with its server-sealed credentials sealed again (a key rotation):
+/// `None` when there is nothing to do (no credentials, a backup password's, already under the
+/// current key, or a blob no key held opens — left as it is). The digest covers the sections
+/// only, so it does not change.
+pub fn reseal_server_credentials(text: &str, needs: &dyn Fn(&str) -> bool,
+                                 reseal: &dyn Fn(&str, &str) -> Option<Result<String, String>>) -> Result<Option<String>, String> {
+    let mut doc: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let digest = doc.get("digest").and_then(Value::as_str).unwrap_or("").to_string();
+    let Some(c) = doc.get_mut("credentials").filter(|c| c["scheme"] == "server") else { return Ok(None) };
+    let Some(sealed) = c.get("sealed").and_then(Value::as_str).map(String::from) else { return Ok(None) };
+    if !needs(&sealed) {
+        return Ok(None);
+    }
+    let Some(r) = reseal(&server_aad(&digest), &sealed) else { return Ok(None) };
+    c["sealed"] = json!(r?);
+    serde_json::to_string_pretty(&doc).map(|s| Some(s + "\n")).map_err(|e| e.to_string())
+}
+
 pub struct Header<'a> {
     pub core_version: &'a str,
     pub taken_at: u64,

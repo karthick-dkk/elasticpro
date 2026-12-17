@@ -308,7 +308,9 @@ async fn admins_only_no_secret_in_the_clear_wrong_password_refused_preview_write
     let znotes = r["applied"].as_array().unwrap().iter().find(|a| a["id"] == "zabbix").unwrap()["notes"].to_string();
     assert!(znotes.contains("already holds was kept"), "the note says the token here was kept, not 'pair again': {znotes}");
     let link_file = std::fs::read_to_string(dir.join("zabbix-link.json")).unwrap();
-    assert!(link_file.contains(TOKEN), "the token this server already had stays; the backup neither carries nor clears it");
+    assert!(!link_file.contains(TOKEN) && link_file.contains("enc:v1:kid:"), "the token is sealed at rest (0.3.113): {link_file}");
+    let zl = send(&c, &s, json!({ "type": "ZABBIX_LINK_GET" })).await;
+    assert_eq!(zl["apiToken"]["set"], json!(true), "the token this server already had stays; the backup neither carries nor clears it: {zl}");
 
     // 8. A newer format, a damaged file and a stranger's file are refused.
     let mut v: Value = serde_json::from_str(&sealed_text).unwrap();
@@ -568,4 +570,41 @@ async fn every_backup_rotated_out_is_audited_by_name_and_by_whom() {
     let restored = lines.iter().find(|l| l["fields"]["message"] == "backup restored").unwrap_or_else(|| panic!("{lines:?}"));
     assert_eq!(restored["fields"]["before"], r["beforeRestore"], "{restored}");
     assert!(!lines.iter().any(|l| l.to_string().contains("Some(")), "no Debug Option in an audit line: {lines:?}");
+}
+
+/// S10 + S12 (0.3.113): a kept backup made before a key rotation is sealed again by the rotation
+/// and still restores afterwards — the credential comes back, under the new key — and the old key
+/// is gone from the server.
+#[tokio::test]
+async fn a_kept_backup_round_trips_across_a_key_rotation() {
+    let _turn = TURN.lock().await;
+    let dir = TempDir::new("backup-rotate");
+    let (c, _) = hosted(&dir, &config());
+    let s = admin(&c).await;
+    let r = send(&c, &s, json!({ "type": "CREDENTIAL_SET", "cluster": "*", "username": "elastic", "password": DEFAULT_PW })).await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    let made = send(&c, &s, json!({ "type": "BACKUP_CREATE", "keep": true })).await;
+    assert_eq!(made["ok"], json!(true), "{made}");
+    let name = made["name"].as_str().unwrap().to_string();
+
+    let before = send(&c, &s, json!({ "type": "SECRET_KEY_STATUS" })).await;
+    let old_id = before["key"]["keyId"].as_str().unwrap().to_string();
+    let rot = send(&c, &s, json!({ "type": "SECRET_KEY_ROTATE" })).await;
+    assert_eq!(rot["ok"], json!(true), "{rot}");
+    let new_id = rot["key"]["keyId"].as_str().unwrap().to_string();
+    assert_ne!(old_id, new_id);
+    assert_eq!(rot["key"]["olderKeyIds"], json!([]), "the old key is retired once everything is sealed again");
+    assert_eq!(rot["result"]["backups"], json!(1), "the kept backup was sealed again: {rot}");
+    let kept = std::fs::read_to_string(dir.join("backups").join(&name)).unwrap();
+    assert!(!kept.contains(&format!("kid:{old_id}:")), "nothing in the kept backup is under the old key");
+
+    // Something changes after the backup; the restore brings the backup's credential back.
+    let r = send(&c, &s, json!({ "type": "CREDENTIAL_SET", "cluster": "*", "username": "elastic", "password": "changed-after-backup-1" })).await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    let r = send(&c, &s, json!({ "type": "BACKUP_RESTORE", "name": name, "mode": "replace", "sections": ["clusters"] })).await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    let secrets = std::fs::read_to_string(dir.join("cluster-secrets.json")).unwrap();
+    assert!(!secrets.contains(DEFAULT_PW) && secrets.contains(&format!("kid:{new_id}:")), "kept sealed under the new key");
+    let reopened = elasticpro_core::cluster_secrets::ClusterSecrets::open_with(Some(&dir.0), None);
+    assert_eq!(reopened.get("*").map(|h| h.password).as_deref(), Some(DEFAULT_PW), "the restored credential opens after a restart");
 }

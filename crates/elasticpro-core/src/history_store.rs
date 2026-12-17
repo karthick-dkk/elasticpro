@@ -464,6 +464,31 @@ impl HistoryStore {
         self.path.is_some()
     }
 
+    /// Seal the kept secret again under the ring's current key (a key rotation,
+    /// `cluster_secrets::KeyRing`). A test that was current stays current: only the sealing
+    /// changed, not anything the test ran against. `Ok(true)` when it was sealed again.
+    pub(crate) fn reseal_secret(&self, ring: &crate::cluster_secrets::KeyRing) -> Result<bool, String> {
+        let s = self.stored.read().clone();
+        let (Some(sealed), Some(kind)) = (s.sealed.clone(), s.sealed_auth) else { return Ok(false) };
+        if !ring.needs_reseal(&sealed) {
+            return Ok(false);
+        }
+        let Some(r) = ring.reseal(&seal_aad(&s.sealed_for, kind), &sealed) else { return Ok(false) };
+        let new = r?;
+        let was_current = s.test_current();
+        self.update(|st| {
+            st.sealed = Some(new.clone());
+            if was_current {
+                let fp = st.fingerprint();
+                if let Some(t) = st.test.as_mut() {
+                    t.fingerprint = fp;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(true)
+    }
+
     fn save(&self, s: &Stored) -> Result<(), String> {
         let Some(p) = &self.path else { return Ok(()) };
         let bytes = serde_json::to_vec_pretty(s).map_err(|e| e.to_string())?;

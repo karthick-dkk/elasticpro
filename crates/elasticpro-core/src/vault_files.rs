@@ -12,6 +12,11 @@
 //! UI is told the path and the fingerprint, never the bytes. A private key that can be
 //! read back through the same API it was written by is a private key with an extra copy
 //! in every browser that asks.
+//!
+//! Since 0.3.113 the hosted core also seals an uploaded key under the cluster-secrets key ring
+//! (`cluster_secrets::KeyRing`, associated data `keys/<name>`): the file holds `enc:v1:kid:…`,
+//! the core opens it in memory when it connects (`ssh::JumpSpec::key_pem`), and a key an older
+//! version wrote in plain text is sealed at start. The fingerprint is still of the key itself.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -66,11 +71,77 @@ pub struct KeyInfo {
 
 pub struct KeyStore {
     dir: Option<PathBuf>,
+    ring: Option<std::sync::Arc<crate::cluster_secrets::KeyRing>>,
+}
+
+fn key_aad(name: &str) -> String {
+    format!("keys/{name}")
 }
 
 impl KeyStore {
     pub fn new(data_dir: Option<&Path>) -> KeyStore {
-        KeyStore { dir: data_dir.map(|d| d.join("keys")) }
+        KeyStore { dir: data_dir.map(|d| d.join("keys")), ring: None }
+    }
+
+    /// The store with uploaded keys sealed under `ring`; any key still in plain text (written
+    /// before 0.3.113) is sealed now and the plain copy replaced.
+    pub fn with_ring(data_dir: Option<&Path>, ring: Option<std::sync::Arc<crate::cluster_secrets::KeyRing>>) -> KeyStore {
+        let ks = KeyStore { dir: data_dir.map(|d| d.join("keys")), ring };
+        if ks.ring.is_some() {
+            match ks.reseal() {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(target: "audit", keys = n, "uploaded jump-host keys sealed at rest"),
+                Err(e) => tracing::warn!(error = %e, "uploaded jump-host keys: could not seal"),
+            }
+        }
+        ks
+    }
+
+    /// A key file's text, opened when it is sealed. `Err` when it is sealed and does not open.
+    pub fn read_text(&self, path: &Path) -> Result<String, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        if !crate::crypto::is_sealed(text.trim()) {
+            return Ok(text);
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        // A key this process does not hold yet (rotated by the core): read the key file again.
+        self.ring.as_ref().and_then(|r| r.open(&key_aad(name), text.trim()).or_else(|| { r.reload(); r.open(&key_aad(name), text.trim()) }))
+            .ok_or_else(|| format!("{} is sealed and the key held does not open it", path.display()))
+    }
+
+    /// The opened text of a key file this store sealed, or `None` for any other file (a path
+    /// on the server, a plain key): the tunnel then reads the file itself.
+    pub fn open_if_sealed(&self, path: &Path) -> Option<String> {
+        let text = std::fs::read_to_string(path).ok()?;
+        crate::crypto::is_sealed(text.trim()).then(|| self.read_text(path).ok()).flatten()
+    }
+
+    /// Seal every key file under the current key: plain ones (migration) and ones under an older
+    /// key (rotation). Returns how many were written.
+    pub fn reseal(&self) -> Result<usize, String> {
+        let (Some(ring), Ok(dir)) = (&self.ring, self.dir()) else { return Ok(0) };
+        let mut n = 0;
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if !p.is_file() {
+                continue;
+            }
+            let name = p.file_name().and_then(|f| f.to_str()).unwrap_or("").to_string();
+            let Ok(text) = std::fs::read_to_string(&p) else { continue };
+            let sealed = crate::crypto::is_sealed(text.trim());
+            if sealed && !ring.needs_reseal(text.trim()) {
+                continue;
+            }
+            let plain = if sealed {
+                match ring.open(&key_aad(&name), text.trim()) { Some(t) => t, None => continue }
+            } else {
+                text
+            };
+            let out = ring.seal(&key_aad(&name), &plain)?;
+            crate::cluster_secrets::write_private(&p, out.as_bytes()).map_err(|e| format!("{}: {e}", p.display()))?;
+            n += 1;
+        }
+        Ok(n)
     }
 
     fn dir(&self) -> Result<&PathBuf, String> {
@@ -106,6 +177,11 @@ impl KeyStore {
         }
 
         let path = dir.join(&name);
+        if let Some(ring) = &self.ring {
+            let sealed = ring.seal(&key_aad(&name), text)?;
+            crate::cluster_secrets::write_private(&path, sealed.as_bytes()).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            return self.info(&path);
+        }
         // Written private from the first byte: create it 0600 rather than write then
         // chmod, so it is never briefly readable by anyone else.
         #[cfg(unix)]
@@ -131,7 +207,8 @@ impl KeyStore {
 
     fn info(&self, path: &Path) -> Result<KeyInfo, String> {
         let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
-        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        // The fingerprint is of the key itself, sealed or not on disk.
+        let bytes = self.read_text(path).map(String::into_bytes).or_else(|_| std::fs::read(path).map_err(|e| e.to_string()))?;
         Ok(KeyInfo {
             name: path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string(),
             path: path.to_string_lossy().to_string(),
@@ -485,6 +562,35 @@ mod tests {
 
         ks.delete("id_ed25519").unwrap();
         assert!(ks.list().is_empty());
+    }
+
+    #[test]
+    fn with_a_key_ring_an_uploaded_key_is_sealed_at_rest_and_an_old_plain_one_is_sealed_at_start() {
+        let t = Tmp::new("sealed");
+        let secrets = crate::cluster_secrets::ClusterSecrets::open_with(Some(&t.0), Some(&"k".repeat(40)));
+        // What 0.3.112 left: a plain key file.
+        let plain_digest = KeyStore::new(Some(&t.0)).put("old_key", KEY).unwrap().digest;
+        let ks = KeyStore::with_ring(Some(&t.0), secrets.sealer());
+        let old_path = t.0.join("keys").join("old_key");
+        let on_disk = std::fs::read_to_string(&old_path).unwrap();
+        assert!(on_disk.starts_with("enc:v1:kid:") && !on_disk.contains("c29tZQ"), "sealed at start: {on_disk}");
+        assert_eq!(ks.open_if_sealed(&old_path).as_deref(), Some(KEY), "opened in memory to connect");
+        // A new upload is sealed from the first byte, and its fingerprint is of the key itself.
+        let info = ks.put("id_new", KEY).unwrap();
+        assert!(std::fs::read_to_string(&info.path).unwrap().starts_with("enc:v1:kid:"));
+        assert_eq!(info.digest, plain_digest, "the same key, the same fingerprint, sealed or not");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&info.path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(ks.reseal().unwrap(), 0, "nothing to do under the current key");
+        // A file that is not ours (a key path on the server) is left to the tunnel to read.
+        let elsewhere = t.0.join("id_server");
+        std::fs::write(&elsewhere, KEY).unwrap();
+        assert_eq!(ks.open_if_sealed(&elsewhere), None);
+        // Without the ring, the sealed text is never handed out as a key.
+        assert!(KeyStore::new(Some(&t.0)).read_text(&old_path).is_err());
     }
 
     #[test]
