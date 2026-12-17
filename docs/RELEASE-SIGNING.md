@@ -6,18 +6,23 @@ Releases before 0.3.113 carry `SHA256SUMS.txt` only, unsigned.
 
 ## What a release carries
 
-Every tag `vX.Y.Z` publishes, from `.github/workflows/build.yml` and `docker.yml`:
+Every tag push `vX.Y.Z` (or `X.Y.Z`; build.yml triggers on both) publishes, from
+`.github/workflows/build.yml` and `docker.yml`:
 
 | Asset | What it is |
 |---|---|
-| `elasticpro-deploy-X.Y.Z.tar.gz` | the deploy bundle: the whole `deploy/` tree (as `elasticpro-deploy-X.Y.Z/deploy/…`) without installation state (`secrets/`, `tls/`, `ssh/`, `config/`). `install.sh` and `deploy.sh --upgrade` install from it. Reproducible: `tools/ci/deploy-bundle.sh`. |
-| `install.sh`, `deploy.sh`, `docker-compose.yml` | the hosted-stack installer, the upgrade tool, the compose file, also on their own |
+| `elasticpro-deploy-X.Y.Z.tar.gz` | the deploy bundle: the tracked `deploy/` tree (`git archive <tag> deploy`), top directory `deploy/`, regular files and directories only (no links). `secrets/`, `tls/`, `ssh/` and `config/` hold only empty `.gitkeep` placeholders; the build fails if anything else is committed there. `install.sh` installs from it. Reproducible: `tools/ci/deploy-bundle.sh`. |
+| `deploy.sh`, `docker-compose.yml`, `nginx.conf` | the upgrade tool, the compose file and `deploy/nginx/nginx.conf` on their own: what `deploy.sh --upgrade` takes from the target release. The release job checks each equals the bundle's copy. |
+| `install.sh` | the hosted-stack installer (`tools/install.sh`) |
 | `elasticpro-zabbix-modules-X.Y.Z.tar.gz` (+ `.sha256`), `zabbix-modules-install.sh` | the Zabbix frontend modules and their installer |
 | `sbom-elasticpro-{core,nginx,redis}-X.Y.Z.spdx.json` | SPDX SBOM of each published image, taken from the image by digest |
 | `SHA256SUMS.txt` | SHA-256 of every asset above, `sha256sum -c` format |
 | `SHA256SUMS.txt.bundle` | Sigstore bundle: signature, certificate and transparency-log proof (verifies offline) |
 | `SHA256SUMS.txt.sig`, `SHA256SUMS.txt.pem` | the same signature and its Fulcio certificate as separate files |
 | `SHA256SUMS.txt.minisig` | only when the release owner has set up the minisign key (below) |
+
+`SHA256SUMS.txt` lists every asset above by these exact names. A signed-era list (0.3.113 and
+later) that does not name `elasticpro-deploy-X.Y.Z.tar.gz` is refused by deploy.sh.
 
 The release is created as a **draft**. The release job (`tools/ci/release-sums.sh`) computes
 `SHA256SUMS.txt` from the files this workflow run built (workflow artifacts) and the SBOMs it
@@ -45,6 +50,21 @@ Fulcio CA issues a short-lived certificate whose subject is the workflow file at
 https://github.com/karthick-dkk/elasticpro/.github/workflows/build.yml@refs/tags/vX.Y.Z
 ```
 
+(or `@refs/tags/X.Y.Z` for a tag without the `v`). The checksums are signed only by a job
+running on the **tag push**: the release job refuses any other trigger, so a
+`workflow_dispatch` run never signs a release.
+
+deploy.sh and install.sh accept exactly this identity pattern, with the issuer
+`https://token.actions.githubusercontent.com`:
+
+```
+^https://github\.com/karthick-dkk/elasticpro/\.github/workflows/[^@]+@refs/tags/v?X\.Y\.Z$
+```
+
+That is: this repository, a workflow file in it, at the tag of the version being installed,
+with or without the `v`. The release job verifies its own signature against this pattern before
+uploading it.
+
 The certificate issuer is `https://token.actions.githubusercontent.com`. The signature is
 recorded in the public Rekor transparency log. To forge a signature, an attacker would have
 to run code in this repository's release workflow on a release tag. That is controlled by
@@ -65,13 +85,16 @@ for f in SHA256SUMS.txt SHA256SUMS.txt.bundle install.sh "elasticpro-deploy-$V.t
   curl -fsSLO "$base/$f"
 done
 
-# 1. The checksum list is the one this repository's release workflow signed for this tag.
+# 1. The checksum list is the one this repository's release workflow signed for this tag
+#    (the same check deploy.sh and install.sh make).
 cosign verify-blob \
   --bundle SHA256SUMS.txt.bundle \
-  --certificate-identity "https://github.com/karthick-dkk/elasticpro/.github/workflows/build.yml@refs/tags/v$V" \
+  --certificate-identity-regexp "^https://github\.com/karthick-dkk/elasticpro/\.github/workflows/[^@]+@refs/tags/v?${V//./\\.}\$" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   SHA256SUMS.txt
 # -> Verified OK
+#    Stricter, naming the release workflow file and the v-tag exactly:
+#    --certificate-identity "https://github.com/karthick-dkk/elasticpro/.github/workflows/build.yml@refs/tags/v$V"
 
 # 2. The files you downloaded are the ones in that list.
 sha256sum --ignore-missing -c SHA256SUMS.txt
@@ -80,7 +103,7 @@ sha256sum --ignore-missing -c SHA256SUMS.txt
 Then install from the verified bundle, never from a raw URL:
 
 ```bash
-tar -xzf "elasticpro-deploy-$V.tar.gz"     # -> elasticpro-deploy-$V/deploy/
+tar -xzf "elasticpro-deploy-$V.tar.gz"     # -> deploy/
 ```
 
 The bundle is reproducible. To check it against the source, rebuild it from the tag and
@@ -97,29 +120,36 @@ signature and certificate:
 
 ```bash
 cosign verify-blob --signature SHA256SUMS.txt.sig --certificate SHA256SUMS.txt.pem \
-  --certificate-identity "https://github.com/karthick-dkk/elasticpro/.github/workflows/build.yml@refs/tags/v$V" \
+  --certificate-identity-regexp "^https://github\.com/karthick-dkk/elasticpro/\.github/workflows/[^@]+@refs/tags/v?${V//./\\.}\$" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS.txt
 ```
 
-### What deploy.sh and install.sh do (ships in 0.3.113, builder A)
+### What deploy.sh and install.sh do (0.3.113)
 
-From 0.3.113, `deploy.sh --upgrade` and `tools/install.sh` download the deploy bundle
-`elasticpro-deploy-<version>.tar.gz` (and `install.sh`) as assets of the target tag and install
-only from the verified bundle. They refuse any file whose
-hash differs from `SHA256SUMS.txt`. When cosign is installed, they also verify the signature
-(bundle first, then `.sig` + `.pem`). When minisign is installed and `deploy/release-signing.pub`
-holds a real key, they verify `SHA256SUMS.txt.minisig`. With neither, they say "checksum only".
-An `ELASTICPRO_RELEASE_URL` override needs `--allow-unverified`.
+From 0.3.113 they refuse every install and upgrade unless the target release carries exactly
+this:
 
-> Note for the release owner. deploy.sh pins the certificate identity with a regular
-> expression covering every workflow in this repository (`^https://github\.com/<repo>/\.github/workflows/`),
-> not `build.yml@refs/tags/vX.Y.Z` exactly. The manual command above is the strict form.
-> Tightening deploy.sh to `build\.yml@refs/tags/v` is a one-line change. The exact check to use:
-> `cosign verify-blob --bundle SHA256SUMS.txt.bundle --certificate-identity
-> "https://github.com/karthick-dkk/elasticpro/.github/workflows/build.yml@refs/tags/v<version>"
-> --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS.txt`,
-> then `sha256sum --ignore-missing -c SHA256SUMS.txt`. It is listed as an
-> open item in docs/COMPLIANCE.md.
+- `SHA256SUMS.txt`, and `SHA256SUMS.txt.bundle` verifying against it with the identity pattern
+  `^https://github\.com/karthick-dkk/elasticpro/\.github/workflows/[^@]+@refs/tags/v?<version>$`
+  (dots escaped) and issuer `https://token.actions.githubusercontent.com`. cosign must be
+  installed; a signed-era release (0.3.113 or later) whose signature is missing or does not
+  verify is refused;
+- a list that names `elasticpro-deploy-<version>.tar.gz`;
+- for `tools/install.sh`: that bundle, matching the list, every entry under `deploy/`, no `..`,
+  no links or special files. It is checked before anything is unpacked, and nothing else is
+  taken from the network;
+- for `deploy.sh --upgrade`: the release's `deploy.sh`, `docker-compose.yml` and `nginx.conf`,
+  each matching the list.
+
+They also accept `.sig` + `.pem` in place of the bundle, and `SHA256SUMS.txt.minisig` when
+minisign is installed and `deploy/release-signing.pub` holds a real key. `--allow-unverified`
+overrides a refusal and says so. The release job (`tools/ci/release-sums.sh`) asserts each of
+these before it signs.
+
+The pattern accepts any workflow file in this repository at the version's tag, not only
+`build.yml`. Only a tag push signs, and branch and tag protection decide who can push a tag
+and what its workflows run (docs/ORG-EVIDENCE.md). The strict `--certificate-identity` form
+above names `build.yml` exactly for anyone who wants it.
 
 ### Verify an image
 

@@ -93,9 +93,11 @@ Known gaps, stated plainly:
    only run on a tag: image signing, attestations, SBOM assets, the signed `SHA256SUMS.txt`,
    the draft-then-publish release and the deploy bundle. They were validated with actionlint
    and by review. Watch the first tag's `build` and `docker` runs.
-2. **deploy.sh's cosign identity is repository-wide.** It accepts any workflow in the
-   repository (`^https://github.com/<repo>/.github/workflows/`), not `build.yml` at the exact
-   tag. RELEASE-SIGNING.md gives the strict command; tighten deploy.sh to match.
+2. **The installers' cosign identity names the tag, not the workflow file.** deploy.sh and
+   install.sh accept `^https://github\.com/<repo>/\.github/workflows/[^@]+@refs/tags/v?<version>$`:
+   any workflow in the repository, at the version's tag. Only a tag push signs (the release
+   job refuses other triggers), so the control is who may push tags and what runs on them
+   (ORG-EVIDENCE). RELEASE-SIGNING.md gives the stricter `build.yml` command.
 3. **The minisign path is off.** `deploy/release-signing.pub` is a placeholder until the
    release owner generates the key (RELEASE-SIGNING.md). Until then releases are verified by
    checksum plus the cosign signature when cosign is installed, and by checksum only when it is

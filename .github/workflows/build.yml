@@ -132,13 +132,14 @@ jobs:
           # The product's own installer, so both are fetched the same way — from the
           # release rather than from whatever is on main at the time.
           cp tools/install.sh dist/
-          # deploy.sh and the compose file as release assets too, so an upgrade fetches them
-          # from the release and checks them against SHA256SUMS.txt (and its signature) instead
-          # of trusting whatever a raw URL serves (CIS F01 / SOC 2 S7).
-          cp deploy/deploy.sh deploy/docker-compose.yml dist/
-          # The deploy bundle (the whole deploy/ tree but installation state) that install.sh
-          # and deploy.sh --upgrade install from: built from the tagged commit with git archive,
-          # reproducible byte for byte (tools/ci/deploy-bundle.sh).
+          # deploy.sh, the compose file and nginx.conf as release assets too: deploy.sh
+          # --upgrade (0.3.113) takes exactly these three from the target release and checks
+          # them against SHA256SUMS.txt and its signature instead of trusting whatever a raw
+          # URL serves (CIS F01 / SOC 2 S7). nginx.conf is deploy/nginx/nginx.conf.
+          cp deploy/deploy.sh deploy/docker-compose.yml deploy/nginx/nginx.conf dist/
+          # The deploy bundle (the tracked deploy/ tree, top directory deploy/, no links) that
+          # install.sh and deploy.sh --upgrade install from: built from the tagged commit with
+          # git archive, reproducible byte for byte (tools/ci/deploy-bundle.sh).
           tools/ci/deploy-bundle.sh "$VERSION" dist
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -147,11 +148,13 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-      # Creates the release on a tag (and only on a tag — a branch dispatch makes none).
+      # Creates the release on a tag PUSH only. A dispatch makes none, even one run on a tag:
+      # the release checksums job signs only on a tag push (see there), so a dispatch-made
+      # draft could never be completed.
       # A tag with a hyphen in it — v0.2.0-beta — is a pre-release, which keeps it off the
       # "Latest release" badge.
       - name: create the release and attach the Zabbix modules
-        if: github.ref_type == 'tag'
+        if: github.ref_type == 'tag' && github.event_name == 'push'
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           name: ElasticPro ${{ github.ref_name }}
@@ -173,7 +176,8 @@ jobs:
               and `zabbix-modules-install.sh`.
             - `elasticpro-deploy-<version>.tar.gz`: the deploy/ tree install.sh and
               `deploy.sh --upgrade` install from (reproducible: tools/ci/deploy-bundle.sh),
-              plus `deploy.sh` and `docker-compose.yml` on their own.
+              plus `deploy.sh`, `docker-compose.yml` and `nginx.conf` on their own (what
+              `deploy.sh --upgrade` takes from a release).
             - An SPDX SBOM per image: `sbom-elasticpro-{core,nginx,redis}-<version>.spdx.json`.
             - `SHA256SUMS.txt` covering every file attached here, signed keylessly with
               Sigstore cosign: `SHA256SUMS.txt.sig`, `SHA256SUMS.txt.pem` and the offline
@@ -195,6 +199,7 @@ jobs:
             dist/install.sh
             dist/deploy.sh
             dist/docker-compose.yml
+            dist/nginx.conf
             dist/elasticpro-deploy-*.tar.gz
 
   # Three things no single producer job can do: say whether the release ended up carrying
@@ -204,10 +209,14 @@ jobs:
   #
   # always(), so a release that is short an asset says which one instead of this job being
   # skipped along with the job that failed.
+  #
+  # Only on a tag PUSH. deploy.sh and install.sh accept a SHA256SUMS.txt.bundle whose certificate
+  # names `.github/workflows/<file>@refs/tags/v?<version>` and nothing else; a signature made
+  # by any other trigger is not one they take, so none is made.
   release-assets:
     name: release checksums
     needs: [version, zabbix-modules]
-    if: ${{ always() && github.ref_type == 'tag' }}
+    if: ${{ always() && github.ref_type == 'tag' && github.event_name == 'push' }}
     runs-on: ubuntu-24.04
     # Most of this is waiting for docker.yml (a separate workflow on the same tag) to publish
     # the images, which takes up to an hour when the core was not prebuilt.
@@ -246,6 +255,12 @@ jobs:
             exit 1
           }
           [ -n "$VERSION" ] || { echo "::error::no version from the version job"; exit 1; }
+          # The signing identity is this workflow at refs/tags/<tag>; the installers accept it
+          # only for v<version> or <version>. Checked here, before anything is signed.
+          [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = "refs/tags/$TAG" ] \
+            || { echo "::error::release signing runs only on a tag push (event $GITHUB_EVENT_NAME, ref $GITHUB_REF)"; exit 1; }
+          [ "$TAG" = "v$VERSION" ] || [ "$TAG" = "$VERSION" ] \
+            || { echo "::error::tag $TAG is not v$VERSION or $VERSION — the installers would refuse its signature"; exit 1; }
 
       # docker.yml publishes and signs the images. A digest is taken for an SBOM only once
       # `cosign verify` proves it was signed by docker.yml at THIS tag in this repository:

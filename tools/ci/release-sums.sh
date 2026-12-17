@@ -7,13 +7,17 @@
 # (the zabbix-modules job's artifact) and the SBOMs this job generated from signature-verified
 # image digests. Nothing is ever hashed or signed from what the release merely contains.
 #
-# 1. Fails, naming each one, if an expected asset is missing from <trusted-dir>.
-# 2. Writes SHA256SUMS.txt over <trusted-dir>, in the format `sha256sum -c` reads.
+# 1. Fails, naming each one, if an expected asset is missing from <trusted-dir>, or if the
+#    installers' contract does not hold (tag v<version> or <version>; deploy bundle entries all
+#    under deploy/, no links; deploy.sh, docker-compose.yml and nginx.conf equal to the bundle's).
+# 2. Writes SHA256SUMS.txt over <trusted-dir>, in the format `sha256sum -c` reads, and checks it
+#    names the deploy bundle and every file the installers fetch by name.
 # 3. Downloads the (draft) release and fails on any difference: a missing asset, an unexpected
 #    extra file, or different bytes. What the release serves is what was built and hashed.
 # 4. Signs SHA256SUMS.txt keylessly with Sigstore cosign (GitHub OIDC: the certificate names
 #    this workflow at this tag; the signature is in the Rekor transparency log) and verifies it
-#    with the identity a consumer pins, before uploading anything.
+#    with the identity a consumer pins, and with the pattern deploy.sh and install.sh use,
+#    before uploading anything.
 # 5. If the repository secret MINISIGN_SECRET_KEY holds an (unencrypted) minisign secret key,
 #    also writes SHA256SUMS.txt.minisig for the deploy/release-signing.pub path.
 # 6. Uploads, reads the release back (every signature file must be attached), then publishes
@@ -39,6 +43,7 @@ expected=(
   'install.sh'
   'deploy.sh'
   'docker-compose.yml'
+  'nginx.conf'
   "elasticpro-deploy-${version}.tar.gz"
   "sbom-elasticpro-core-${version}.spdx.json"
   "sbom-elasticpro-nginx-${version}.spdx.json"
@@ -61,8 +66,35 @@ done
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+
+# The installers' contract (deploy.sh and tools/install.sh, 0.3.113), asserted before anything
+# is signed; each of these is a refusal on every host if it breaks.
+contract() { echo "::error::installer contract: $*"; exit 1; }
+# - the tag is v<version> or <version>; the certificate will name refs/tags/<tag>.
+[ "$tag" = "v$version" ] || [ "$tag" = "$version" ] || contract "tag $tag is not v$version or $version"
+# - the deploy bundle: every entry under deploy/, no "..", no links or special files.
+bundle="elasticpro-deploy-${version}.tar.gz"
+blist=$(tar -tzf "$bundle") || contract "$bundle is not a readable archive"
+blong=$(tar -tvzf "$bundle")
+if grep -vE '^deploy(/|$)' <<<"$blist"; then contract "$bundle has entries outside deploy/ (above)"; fi
+if grep -E '(^|/)\.\.(/|$)' <<<"$blist"; then contract "$bundle has entries with .. (above)"; fi
+if grep -E '^[^-d]' <<<"$blong"; then contract "$bundle has links or special files (above)"; fi
+# - the three files deploy.sh --upgrade takes on their own are the bundle's own copies.
+mkdir -p "$work/bundle"
+tar -xzf "$bundle" -C "$work/bundle" deploy/deploy.sh deploy/docker-compose.yml deploy/nginx/nginx.conf
+cmp -s deploy.sh "$work/bundle/deploy/deploy.sh" || contract "deploy.sh differs from the bundle's deploy/deploy.sh"
+cmp -s docker-compose.yml "$work/bundle/deploy/docker-compose.yml" || contract "docker-compose.yml differs from the bundle's"
+cmp -s nginx.conf "$work/bundle/deploy/nginx/nginx.conf" || contract "nginx.conf differs from the bundle's deploy/nginx/nginx.conf"
+rm -rf "$work/bundle"
+
 sha256sum -- * > "$work/SHA256SUMS.txt"
 cat "$work/SHA256SUMS.txt"
+# - a signed-era list names its own deploy bundle (deploy.sh refuses one that does not), and
+#   every file the installers fetch by name.
+for n in "$bundle" install.sh deploy.sh docker-compose.yml nginx.conf zabbix-modules-install.sh; do
+  awk -v n="$n" '$2 == n || $2 == "*" n { f=1 } END { exit !f }' "$work/SHA256SUMS.txt" \
+    || contract "SHA256SUMS.txt does not list $n"
+done
 
 # The release must hold exactly these files, byte for byte (signature files of an earlier run
 # of this job are the only other names allowed; they are replaced below).
@@ -102,6 +134,15 @@ cosign verify-blob \
 cosign verify-blob \
   --signature SHA256SUMS.txt.sig --certificate SHA256SUMS.txt.pem \
   --certificate-identity "$identity" \
+  --certificate-oidc-issuer "$issuer" \
+  SHA256SUMS.txt
+# And exactly as deploy.sh and install.sh check it: their identity pattern, this version.
+ver_re=$(printf '%s' "$version" | sed 's/\./\\./g')
+repo_re=$(printf '%s' "$repo" | sed 's/\./\\./g')
+installer_re="^https://github\\.com/${repo_re}/\\.github/workflows/[^@]+@refs/tags/v?${ver_re}\$"
+cosign verify-blob \
+  --bundle SHA256SUMS.txt.bundle \
+  --certificate-identity-regexp "$installer_re" \
   --certificate-oidc-issuer "$issuer" \
   SHA256SUMS.txt
 
