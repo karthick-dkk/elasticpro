@@ -116,6 +116,9 @@ ACTIVITY_LOG_MAX_MB=
 ACTIVITY_LOG_KEEP=
 # true: also write each activity line to the container log (docker compose logs core).
 ACTIVITY_LOG_STDOUT=
+# open (default): if the activity log cannot be written the product keeps working and says so.
+# closed: changes are refused until it can be written; reads still work (docs/ACTIVITY-LOG.md).
+ACTIVITY_LOG_FAIL=
 # Days of notification history kept per person.
 NOTIFY_DAYS=
 # Core log level: error, warn, info, debug.
