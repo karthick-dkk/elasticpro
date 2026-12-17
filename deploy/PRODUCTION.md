@@ -325,6 +325,115 @@ address **as the jump host sees it**.
    landed, and the host's **Latest data** shows the *Request gate* items. If the line says it is
    failing, hover it (or read `zabbix push failed` in the core log): Zabbix's reason is given as is.
 
+## 9. Host baseline (CIS L2)
+
+ElasticPro's own containers are hardened by the compose file (0.3.113): every service drops all
+capabilities, runs with `no-new-privileges`, a read-only root and a process limit, and none runs
+as root except the one-shot `*-init` services, which only `chown` a volume (capability `CHOWN`
+alone) and exit. nginx runs as uid 101 on 8443 inside; Redis as 999 with its password only as a
+hash in an ACL file; the scrapers as `node`. The host is yours. `deploy/deploy.sh --preflight`
+checks the points below and only reports (exit 0, nothing changed).
+
+**Docker daemon** — `/etc/docker/daemon.json`:
+
+```json
+{
+  "icc": false,
+  "live-restore": true,
+  "userland-proxy": false,
+  "no-new-privileges": true,
+  "log-driver": "journald",
+  "userns-remap": "default"
+}
+```
+
+`userns-remap` changes which host uids own volume files: turn it on before the first install, or
+expect to `chown` the volumes once (the uids inside stay 999, 101, 4998, 1000). Restart Docker after
+editing (`systemctl restart docker`; with `live-restore` the containers keep running).
+
+**Firewall** — only the HTTPS port (`LISTEN_PORT`, default 443) from the networks your users are on,
+and SSH from your admin network. Docker writes its own iptables rules for published ports, which
+bypass `ufw`: bind the edge to one address with `LISTEN_ADDR` in `config.txt`, and restrict sources
+with `ALLOWED_UI_IPS` (nginx answers 403) and in the `DOCKER-USER` chain.
+
+**auditd** — watch Docker's files (CIS Docker 1.1.3–1.1.18):
+
+```
+-w /usr/bin/dockerd -k docker
+-w /var/lib/docker -k docker
+-w /etc/docker -k docker
+-w /usr/lib/systemd/system/docker.service -k docker
+-w /usr/lib/systemd/system/docker.socket -k docker
+-w /etc/default/docker -k docker
+-w /etc/docker/daemon.json -k docker
+-w /usr/bin/containerd -k docker
+-w /opt/elasticpro/deploy/secrets -k elasticpro-secrets
+```
+
+**Disk encryption** — the data volume (`/var/lib/docker/volumes`) and `deploy/` hold sealed cluster
+passwords, the session store and keys: put them on an encrypted volume (LUKS, or the cloud provider's
+encrypted disks). The data snapshots in `deploy/backups/` (0600) and any copy of them are as
+sensitive as the volume.
+
+**Log shipping** — set `LOGSHIP_TARGET` in `config.txt` (`deploy/logship/README.md`): the activity
+log goes to your SIEM as it is written. Keeping it **12 months off this host** is an operator
+requirement — the collector's retention. Container logs go through the daemon's log driver above.
+
+**Certificates and keys** — `tls/fullchain.pem` and `tls/privkey.pem`; the key `0440` (or `0640`)
+with this install's group (`ELASTICPRO_GID` in `.env`, which nginx is given), never readable by
+others — `deploy.sh` sets that on every run, without sudo. Replace the trial certificate
+(`CN=elasticpro.trial`, self-signed, 365 days) with one from your CA before production; `--preflight`
+warns about the trial certificate and about one that expires within 30 days. OCSP stapling is
+configured and works with a CA-issued certificate (it does nothing with a self-signed one).
+The cluster-secrets key is `secrets/cluster-secret/key` (0440), out of the data volume since
+0.3.113; back it up with `deploy/secrets/`, separately from the volume snapshots.
+
+**Files** — `deploy.sh` runs with `umask 027`; `.env` and `config.txt` are 0640, `secrets/`, `tls/`
+and `ssh/` 0750, and `config/` gives others nothing. `.env` holds no secrets (image names, ports, the
+group). Backups of `.env`, the compose file and `nginx.conf` are pruned to the last 5.
+
+**Availability (single node)** — ElasticPro is one host. Recovery point: the last data snapshot
+(`deploy/backups/pre-upgrade-*.tgz`, taken before each upgrade) or your own backup of the
+`core-data` volume and `deploy/` — take one daily, off the host, to have an RPO of 24 h. Recovery
+time: a fresh host with Docker, `tools/install.sh` with the same version, `deploy/` and the volume
+restored (`deploy/deploy.sh --restore-data <snapshot>`) — under an hour. The monitored clusters do
+not depend on ElasticPro being up; Zabbix keeps alerting while it is down.
+
+**Exceptions** (accepted, with the reason):
+
+| Control | What ElasticPro does instead |
+|---|---|
+| X-Frame-Options | Not sent: the pages are framed by the Zabbix frontend. The core sends `Content-Security-Policy: frame-ancestors` naming the paired frontend (`FRAME_ANCESTORS`), the modern control. |
+| HTTP → HTTPS redirect | There is no port 80 listener at all: nothing to redirect, nothing served in clear. HSTS (6 months) keeps browsers on HTTPS. |
+| TLS inside the stack | nginx → core and core → Redis are plain on the internal Docker network, which has no published port and no other members. TLS ends at nginx. |
+| `restart: unless-stopped` | Kept instead of `on-failure:5` (CIS Docker 5.15): a monitoring service must come back after a host reboot; a crash loop is visible in health checks and alerts. |
+| File ownership | The install folder belongs to the operator and this install's group (0640/0750), not root:root: the containers read it through that group. No secrets in `.env`. |
+
+## 10. Single sign-on (OIDC, with your identity provider's MFA)
+
+Off by default. With it, nginx asks oauth2-proxy (the `oidc` compose profile) who each person is
+before any page or API call reaches the core; your identity provider does the sign-in, with its own
+multi-factor rules. API tokens (`Authorization: Bearer`) are still checked by the core alone.
+
+1. Register an application at the identity provider: redirect URI
+   `https://<your ElasticPro name>/oauth2/callback`, scopes `openid email profile`, a groups claim if
+   you map groups to roles.
+2. `printf '%s' '<client secret>' > deploy/secrets/oidc/client_secret` (no newline).
+3. In `config.txt`: `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_REDIRECT_URL` (and
+   `OIDC_EMAIL_DOMAINS`, `OIDC_GROUPS_CLAIM` if needed), `PROXY_AUTH_HEADER=true`, and
+   `TRUSTED_PROXIES` set to the internal network's range
+   (`docker network inspect <project>_internal -f '{{(index .IPAM.Config 0).Subnet}}'`).
+4. `deploy/deploy.sh --apply-config` — it checks all of the above first, makes the cookie key
+   (`secrets/oidc/cookie_secret`, 0440), writes `nginx/auth/oidc-*.inc`, starts oauth2-proxy and
+   reloads nginx.
+
+nginx hands the core the person's e-mail in `X-Auth-User` and their groups in `X-Auth-Groups`, and
+always overwrites both, so a client cannot send its own. The core believes them only from an address
+in `TRUSTED_PROXIES`: that range is the internal network, which only the stack's own containers
+join — keep it that way (no other service on it). Inside a Zabbix frame the session cookie needs
+`OIDC_COOKIE_SAMESITE=none` in `.env` (the default `lax` is not sent in a cross-site frame).
+To turn it off: empty `OIDC_ISSUER_URL`, `--apply-config`.
+
 ## Rollback
 
 | What | How |
