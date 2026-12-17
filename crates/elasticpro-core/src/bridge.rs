@@ -1679,6 +1679,18 @@ impl Core {
     pub async fn handle_reply_as_from_at(
         self: &Arc<Self>, msg: Value, caller: Option<Caller>, reauth: Reauth, source: Option<std::net::IpAddr>,
     ) -> crate::fleet::reply::Reply {
+        self.handle_reply_vouched(msg, caller, reauth, source, None).await
+    }
+
+    /// [`Core::handle_reply_as_from_at`], with the name a trusted authenticating proxy vouched
+    /// for (`X-Auth-User`). It changes nothing about who may do what — a name with no usable
+    /// account is still no caller — but when no account answered to it, the exchange's record
+    /// (the activity event, and the `audit` line on stdout derived from it) names it, as the
+    /// hosted bridge's own audit line did before 0.3.113: a refused write is attributed to the
+    /// person the proxy said sent it, not to "-".
+    pub async fn handle_reply_vouched(
+        self: &Arc<Self>, msg: Value, caller: Option<Caller>, reauth: Reauth, source: Option<std::net::IpAddr>, vouched: Option<&str>,
+    ) -> crate::fleet::reply::Reply {
         let via = match &reauth {
             Reauth::Session(_) => "session",
             Reauth::Token(_) => "token",
@@ -1709,7 +1721,7 @@ impl Core {
         // Handling time per message type, once, here (docs/HEALTH.md "Response time").
         self.health.record(sent.get("type").and_then(Value::as_str).unwrap_or(""), began.elapsed().as_millis() as u64,
                            out.value.get("ok") != Some(&Value::Bool(false)));
-        self.record_activity(&sent, caller.as_ref(), via, source, &out.value);
+        self.record_activity_vouched(&sent, caller.as_ref(), via, source, &out.value, vouched);
         out
     }
 
@@ -1734,7 +1746,19 @@ impl Core {
 
     /// Write one exchange to the activity log (background polls are skipped inside).
     pub fn record_activity(&self, msg: &Value, caller: Option<&Caller>, via: &str, source: Option<std::net::IpAddr>, reply: &Value) {
-        if let Some(ev) = crate::activity::ActivityEvent::from_exchange(msg, caller, via, source, reply, self.edition) {
+        self.record_activity_vouched(msg, caller, via, source, reply, None);
+    }
+
+    /// [`Core::record_activity`]; `vouched`, the name a trusted proxy sent, names the event
+    /// when nothing else does (no account answered to it) — see `handle_reply_vouched`.
+    pub fn record_activity_vouched(&self, msg: &Value, caller: Option<&Caller>, via: &str, source: Option<std::net::IpAddr>,
+                                   reply: &Value, vouched: Option<&str>) {
+        if let Some(mut ev) = crate::activity::ActivityEvent::from_exchange(msg, caller, via, source, reply, self.edition) {
+            if let Some(name) = vouched.map(str::trim).filter(|n| !n.is_empty()).filter(|_| ev.user.is_none()) {
+                ev.user = Some(name.chars().filter(|c| !c.is_control()).take(64).collect());
+                ev.via = "proxy".into();
+                ev.auth_method = Some("proxy".into());
+            }
             // The short `audit` line on stdout is derived from this same event, so the two
             // records of a change cannot disagree (activity.rs, CHANGES).
             if ev.audited() {
