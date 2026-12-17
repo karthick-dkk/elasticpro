@@ -35,10 +35,14 @@ pub const USER_HEADER: &str = "x-auth-user";
 /// (which is also what keeps cookie-authenticated POSTs to /bridge safe from forgery).
 /// The session itself lives on the server (`sessions.json`, token hashes only); nothing
 /// about it is ever written to localStorage or sessionStorage.
+///
+/// A person's cookie lives exactly as long as the session may (`Core::session_cookie_max_age`,
+/// the absolute lifetime, 24 hours by default): the server ends it then whatever the browser
+/// holds, and the browser forgets it at the same moment.
 const SESSION_COOKIE: &str = "ep_session";
-/// How long the browser keeps the cookie: 400 days, the longest browsers honour. The
-/// session does not expire on the server; this only stops a browser forgetting it first.
-const SESSION_COOKIE_MAX_AGE: u64 = 400 * 86400;
+/// A display link's (Play's) cookie: the TV's session lives as long as its link, which the
+/// server checks at every request, so the browser keeps it as long as browsers honour.
+const DISPLAY_COOKIE_MAX_AGE: u64 = 400 * 86400;
 
 fn session_cookie(headers: &HeaderMap) -> Option<String> {
     headers.get_all(axum::http::header::COOKIE).iter()
@@ -56,24 +60,21 @@ fn set_cookie(token: &str, max_age: u64) -> String {
 
 struct App {
     core: Arc<Core>,
-    /// X-Auth-User is believed: ELASTICPRO_PROXY_AUTH is on (an authenticating proxy is in
-    /// front) and ELASTICPRO_TRUSTED_PROXIES names it. Off by default.
+    /// Single sign-on: ELASTICPRO_PROXY_AUTH is on (an authenticating proxy is in front). The
+    /// X-Auth-User of a trusted proxy (ELASTICPRO_TRUSTED_PROXIES, or nginx by name) is
+    /// believed, and nobody it did not vouch for signs in or uses a session. Off by default.
     proxy_auth: bool,
 }
 
 /// Whether an `X-Auth-User` header names the caller. Only when an operator said an
-/// authenticating proxy sets it (ELASTICPRO_PROXY_AUTH) and said which address that proxy
-/// has (ELASTICPRO_TRUSTED_PROXIES). It used to be believed from anyone: nginx filled it
-/// from `$remote_user`, which nginx takes from any `Authorization: Basic` header without
-/// checking a password once basic auth was gone — so any name, Admin included, was a
-/// session for the asking.
+/// authenticating proxy sets it (ELASTICPRO_PROXY_AUTH), and only from a proxy this core
+/// trusts — one in ELASTICPRO_TRUSTED_PROXIES, or the default proxy by name (compose's
+/// `nginx`, as for X-Real-IP), so the `oidc` profile needs no subnet setting. It used to be
+/// believed from anyone: nginx filled it from `$remote_user`, which nginx takes from any
+/// `Authorization: Basic` header without checking a password once basic auth was gone — so
+/// any name, Admin included, was a session for the asking.
 fn proxy_auth_enabled() -> bool {
-    let on = std::env::var("ELASTICPRO_PROXY_AUTH").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
-    let proxies = std::env::var("ELASTICPRO_TRUSTED_PROXIES").is_ok_and(|v| !v.trim().is_empty());
-    if on && !proxies {
-        tracing::warn!("ELASTICPRO_PROXY_AUTH is on but ELASTICPRO_TRUSTED_PROXIES is not set: X-Auth-User is ignored — name the authenticating proxy's address to use it");
-    }
-    on && proxies
+    std::env::var("ELASTICPRO_PROXY_AUTH").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
 fn main() {
@@ -296,19 +297,34 @@ async fn worker_health(State(core): State<Arc<Core>>) -> Json<serde_json::Value>
     Json(core.worker_health())
 }
 
+/// The Content-Security-Policy every response carries, `frame-ancestors` last.
+///
+/// Scripts, styles, fonts, images and requests come from this server only. No inline script:
+/// the one the page had (the Zabbix theme stamp) is `js/theme-boot.js`. No `'unsafe-inline'`
+/// for styles either: the UI sets styles through the CSSOM (`el.style`, lib/dom.js), which CSP
+/// does not govern, and has no `style` attribute in markup and no `<style>` element.
+/// `data:` images are the icons drawn inline; `blob:` downloads are exports the page builds.
+/// No plugin, no `<base>`, forms post only here.
+pub const CSP_BASE: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; \
+                            font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'";
+
+/// The whole policy, given who may frame the app.
+pub fn csp(frame_ancestors: &str) -> String {
+    format!("{CSP_BASE}; frame-ancestors {frame_ancestors}")
+}
+
 /// Who may show this app in a frame: the paired Zabbix frontend, or nobody. Set here
 /// rather than in nginx because only the core knows what it is paired with; a value the
-/// server's configuration sets (`ELASTICPRO_FRAME_ANCESTORS`) still wins. Every other security
-/// header stays nginx's.
+/// server's configuration sets (`ELASTICPRO_FRAME_ANCESTORS`) still wins. Sent as part of the
+/// full policy (`csp`); every other security header stays nginx's.
 async fn frame_ancestors(
     State(core): State<Arc<Core>>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     let mut res = next.run(req).await;
-    let v = format!("frame-ancestors {}", core.frame_ancestors());
-    let v = axum::http::HeaderValue::from_str(&v)
-        .unwrap_or_else(|_| axum::http::HeaderValue::from_static("frame-ancestors 'none'"));
+    let v = axum::http::HeaderValue::from_str(&csp(&core.frame_ancestors()))
+        .unwrap_or_else(|_| axum::http::HeaderValue::from_str(&csp("'none'")).expect("a static policy is a valid header"));
     res.headers_mut().insert(axum::http::header::CONTENT_SECURITY_POLICY, v);
     res
 }
@@ -415,22 +431,80 @@ async fn bridge(
             obj.insert("session".into(), serde_json::Value::String(tok));
         }
     }
-    // A name in X-Auth-User counts only from the authenticating proxy the operator named.
-    let user = if app.proxy_auth && app.core.zabbix_link().peer_is_trusted_proxy(Some(peer.ip())) {
-        headers.get(USER_HEADER).and_then(|v| v.to_str().ok()).map(str::trim).filter(|u| !u.is_empty())
+    // A name in X-Auth-User counts only with single sign-on on and only from a trusted proxy
+    // (the operator's list, or nginx by name) — and so do the IdP groups beside it, read from
+    // X-Auth-Groups (auth::PROXY_GROUPS_HEADER, docs/OIDC.md). The name is the person's
+    // account name: the e-mail address the `oidc` profile puts there, matched without case.
+    let from_proxy = app.proxy_auth && app.core.zabbix_link().peer_is_trusted_proxy_now(Some(peer.ip())).await;
+    // Each header once: a second copy of either means a client's own got past the proxy, and
+    // the proxy's identity is refused outright (auth::one_header_value). A groups header that
+    // is absent or empty is "no groups" — the default role, or none — never the role before.
+    let (user, groups): (Option<&str>, Option<String>) = if from_proxy {
+        let all = |name: &str| -> Vec<&str> {
+            headers.get_all(name).iter().map(|v| v.to_str().unwrap_or("")).collect()
+        };
+        let user_values = all(USER_HEADER);
+        let group_values = app.core.proxy_groups_header().map(|h| all(&h)).unwrap_or_default();
+        match (elasticpro_core::auth::one_header_value(&user_values), elasticpro_core::auth::one_header_value(&group_values)) {
+            (Ok(u), Ok(g)) => (u.map(str::trim).filter(|u| !u.is_empty()), g.map(String::from)),
+            (u, g) => {
+                tracing::warn!(target: "audit", user_headers = user_values.len(), group_headers = group_values.len(),
+                               reason = u.err().or(g.err()).unwrap_or(""), "proxy identity refused");
+                (None, None)
+            }
+        }
     } else {
-        None
+        (None, None)
     };
 
     // An API token stands on its own: it is a secret this core issued and can revoke, so
     // unlike the user header it does not need the proxy to have vouched for anything.
     // That is what lets Zabbix and scripts in without an account or a password.
-    let bearer = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::trim)
-        .filter(|t| !t.is_empty());
+    //
+    // The scheme is read without regard to case, and a Bearer scheme that holds no valid token
+    // is refused here — it never falls through to the session or the proxy's name.
+    let auth_values: Vec<String> = headers.get_all(axum::http::header::AUTHORIZATION).iter()
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).collect();
+    let bearer = elasticpro_core::auth::bearer_of(&auth_values);
+    let by_token = match bearer {
+        Ok(Some(secret)) => app.core.caller_for_token(secret).map(|c| (c, secret.to_string())),
+        _ => None,
+    };
+    if by_token.is_none() && !matches!(bearer, Ok(None)) {
+        // Guessing tokens is exactly what an activity log is for, so a refusal
+        // here is recorded like any other (the token itself never is).
+        let mut reply = serde_json::json!({
+            "ok": false, "kind": "unauthenticated",
+            "message": "that API token is not valid, has expired, or has been revoked",
+        });
+        elasticpro_core::errors::stamp(&mut reply);
+        app.core.record_activity(&msg, None, "token", source_of(&app, &headers, peer).await, &reply);
+        return Json(reply).into_response()
+    }
+
+    // Single sign-on on: what the proxy did not vouch for neither signs in nor uses a session
+    // (auth::proxy_gate) — the core does not count on nginx to have stopped it.
+    if by_token.is_none() {
+        let t = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        match elasticpro_core::auth::proxy_gate(app.proxy_auth, user.is_some(), t) {
+            elasticpro_core::auth::ProxyGate::Pass => {}
+            elasticpro_core::auth::ProxyGate::IgnoreSession => {
+                if let Some(obj) = msg.as_object_mut() {
+                    obj.remove("session");
+                }
+            }
+            elasticpro_core::auth::ProxyGate::Refuse => {
+                let mut reply = serde_json::json!({
+                    "ok": false, "kind": "unauthenticated",
+                    "message": "single sign-on is on: sign in through the identity provider (no verified X-Auth-User reached the server)",
+                });
+                elasticpro_core::errors::stamp(&mut reply);
+                tracing::warn!(target: "audit", msg_type = %t, "sign-in refused: single sign-on is on and the proxy vouched for nobody");
+                app.core.record_activity(&msg, None, "proxy", source_of(&app, &headers, peer).await, &reply);
+                return Json(reply).into_response()
+            }
+        }
+    }
 
     // No blanket rejection for a request carrying no header.
     //
@@ -454,26 +528,13 @@ async fn bridge(
     //
     // Which of the three it was is kept alongside, so an event stream opened on the
     // strength of this request can ask the same question again later.
-    let (caller, reauth): (Option<Caller>, Reauth) = match bearer {
-        Some(secret) => match app.core.caller_for_token(secret) {
-            Some(c) => (Some(c), Reauth::Token(secret.to_string())),
-            None => {
-                // Guessing tokens is exactly what an activity log is for, so a refusal
-                // here is recorded like any other (the token itself never is).
-                let mut reply = serde_json::json!({
-                    "ok": false, "kind": "unauthenticated",
-                    "message": "that API token is not valid, has expired, or has been revoked",
-                });
-                elasticpro_core::errors::stamp(&mut reply);
-                app.core.record_activity(&msg, None, "token", source_of(&app, &headers, peer).await, &reply);
-                return Json(reply).into_response()
-            }
-        },
+    let (caller, reauth): (Option<Caller>, Reauth) = match by_token {
+        Some((c, secret)) => (Some(c), Reauth::Token(secret)),
         None => {
             let session = msg.get("session").and_then(|v| v.as_str());
             match session.and_then(|s| app.core.caller_for_session(s)) {
                 Some(c) => (Some(c), Reauth::Session(session.unwrap_or_default().to_string())),
-                None => match user.and_then(|u| app.core.caller_for_proxy_user(u)) {
+                None => match user.and_then(|u| app.core.caller_for_proxy_request(u, groups.as_deref())) {
                     Some(c) => (Some(c), Reauth::Proxy(user.unwrap_or_default().to_string())),
                     None => (None, Reauth::None),
                 },
@@ -499,7 +560,8 @@ async fn bridge(
     // same cookie, with the same attributes.
     if matches!(t.as_str(), "LOGIN" | "BOOTSTRAP_ADMIN" | "PLAY_EXCHANGE") && out.get("ok") == Some(&serde_json::json!(true)) {
         if let Some(tok) = out.as_object_mut().and_then(|o| o.remove("session")).and_then(|v| v.as_str().map(String::from)) {
-            cookie = Some(set_cookie(&tok, SESSION_COOKIE_MAX_AGE));
+            let max_age = if t == "PLAY_EXCHANGE" { DISPLAY_COOKIE_MAX_AGE } else { app.core.session_cookie_max_age() };
+            cookie = Some(set_cookie(&tok, max_age));
             out["cookie"] = serde_json::json!(true);
         }
     } else if t == "LOGOUT" {

@@ -25,6 +25,23 @@ bad()  { echo "  ✗ $1"; fail=1; }
 # inside "$( )" brace-expands, and a check given its answer in pieces compared two of them.
 check(){ [ $# -eq 3 ] || { bad "$1 (check got $# args)"; return; }; if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (got '$2', want '$3')"; fi; }
 
+# The first administrator's password, as deploy.sh makes one on a fresh install: since 0.3.113 a
+# hosted core with no accounts and no such file refuses to start (proved first, below).
+PWF=$(mktemp); ADMIN_PW="hosted-check-admin-$RANDOM-$RANDOM"; printf '%s\n' "$ADMIN_PW" >"$PWF"
+
+echo "== hosted mode, no first-administrator password =="
+PR=$(free_port); OUTR=$(mktemp); DR=$(mktemp -d)
+set +e
+env -u ELASTICPRO_INITIAL_ADMIN_PASSWORD_FILE -u ELASTICPRO_INSECURE_DEFAULT_ADMIN ELASTICPRO_BIND=0.0.0.0 ELASTICPRO_DATA_DIR="$DR" \
+  "$BIN" ui "$PR" >"$OUTR" 2>&1
+RC=$?
+set -e
+check "a fresh install with no password file will not start" "$RC" "78"
+check "and says which file and script make one"     "$(grep -q 'refusing to start: .*ELASTICPRO_INITIAL_ADMIN_PASSWORD_FILE.*initial-admin.sh' "$OUTR" && echo yes || echo no)" "yes"
+check "and made no account"                         "$([ -e "$DR/users.json" ] && echo made || echo none)" "none"
+rm -rf "$OUTR" "$DR"
+export ELASTICPRO_INITIAL_ADMIN_PASSWORD_FILE="$PWF"
+
 echo "== hosted mode =="
 P=$(free_port); OUT=$(mktemp)
 # X-Auth-User counts only with PROXY_AUTH on and the proxy named; this instance plays the
@@ -154,14 +171,17 @@ for t in PLAY_LINK_CREATE PLAY_LINK_LIST PLAY_LINK_REVOKE PLAY_LINK_SET PLAY_CON
          PLAY_NODE_FORGET PLAY_STATE PLAY_ZOOM_SET PLAY_SHARE_GET PLAY_SHARE_PUT ACK_LIST ACK_SET ACK_CLEAR; do
   check "$t needs a caller"              "$(post $B -d '{"type":"'"$t"'","id":"x","name":"tv","key":"x:y","kind":"delay","clusterId":"x"}' | field kind)" "unauthenticated"
 done
-check "a made-up display secret is refused" "$(post $B -d '{"type":"PLAY_EXCHANGE","secret":"epdisplay_00"}' | field kind)" "bad_credentials"
+# Single sign-on is on here: through the proxy (X-Auth-User) the core's own refusal is seen;
+# without it, the exchange is refused before it is looked at (the SSO section below).
+check "a made-up display secret is refused" "$(post $B -H 'x-auth-user: alice' -d '{"type":"PLAY_EXCHANGE","secret":"epdisplay_00"}' | field kind)" "bad_credentials"
+check "and without X-Auth-User, not looked at" "$(post $B -d '{"type":"PLAY_EXCHANGE","secret":"epdisplay_00"}' | field kind)" "unauthenticated"
 check "and sets no cookie"               "$(curl -s -o /dev/null -D - -X POST $B -H 'content-type: application/json' -d '{"type":"PLAY_EXCHANGE","secret":"epdisplay_00"}' | grep -ci '^set-cookie' || true)" "0"
 
 # Zabbix sign-in. Off until a secret is set, and a way in only with the right signature.
 S="http://127.0.0.1:$P/sso/zabbix"
 code_of() { curl -s -o /dev/null -w '%{http_code}' -X POST "$1" -H 'content-type: application/json' "${@:2}"; }
 check "zabbix sign-in is off without a secret" "$(code_of $S -d '{}')" "503"
-check "a made-up sign-in code is refused"      "$(post $B -d '{"type":"SSO_EXCHANGE","code":"deadbeef"}' | field kind)" "bad_credentials"
+check "a made-up sign-in code is refused"      "$(post $B -H 'x-auth-user: alice' -d '{"type":"SSO_EXCHANGE","code":"deadbeef"}' | field kind)" "bad_credentials"
 check "the cluster view needs a caller"        "$(post $B -d '{"type":"CONFIG_VIEW"}' | field kind)" "unauthenticated"
 
 # The Zabbix connection (Config → Zabbix). PING says it exists; every message about it
@@ -196,14 +216,43 @@ check "GET is not a pairing"                   "$(curl -s -o /dev/null -w '%{htt
 RL=""; for _ in $(seq 1 12); do RL=$(code_of $PZ -d "$PB"); [ "$RL" = "429" ] && break; done
 check "pairing is rate limited"                "$RL" "429"
 # Nobody may frame an unpaired app; the core says so on every response.
-CSP=$(curl -s -D - -o /dev/null "http://127.0.0.1:$P/" | tr -d '\r' | awk -F': ' 'tolower($1)=="content-security-policy"{print $2}')
-check "frame-ancestors 'none' while unpaired"  "$CSP" "frame-ancestors 'none'"
+CSP=$(curl -s -D - -o /dev/null "http://127.0.0.1:$P/" | tr -d '\r' | sed -n 's/^[Cc]ontent-[Ss]ecurity-[Pp]olicy: //p')
+check "frame-ancestors 'none' while unpaired"  "${CSP##*; }" "frame-ancestors 'none'"
+check "the rest of the policy: self only"       "$(echo "$CSP" | grep -c "^default-src 'self'; script-src 'self'; style-src 'self';.*object-src 'none'; base-uri 'none'" || true)" "1"
 for _ in $(seq 1 25); do
   N=$(grep '"target":"audit"' "$OUT" | grep -c 'zabbix pairing refused' || true); [ "$N" -ge 3 ] && break; sleep 0.2
 done
 check "every refused pairing is audited"       "$([ "$N" -ge 3 ] && echo yes || echo "no ($N)")" "yes"
 check "and no secret reaches the log"          "$(grep -c 'guessed-secret' "$OUT" || true)" "0"
 kill $PID; wait $PID 2>/dev/null || true
+
+echo "== hosted mode, single sign-on: the core does not count on the edge =="
+# 0.3.113: with ELASTICPRO_PROXY_AUTH on, nobody the trusted proxy did not vouch for signs in or
+# uses a session, a Bearer scheme in any case is a token or a refusal, and X-Auth-User sent twice
+# names nobody. 127.0.0.1 plays the proxy (in compose: nginx, trusted by name).
+PS=$(free_port); OUTS=$(mktemp); DS=$(mktemp -d); JS=$(mktemp)
+ELASTICPRO_BIND=0.0.0.0 ELASTICPRO_PROXY_AUTH=1 ELASTICPRO_TRUSTED_PROXIES=127.0.0.1/32 ELASTICPRO_DATA_DIR="$DS" RUST_LOG=warn,audit=info \
+  "$BIN" ui "$PS" >"$OUTS" 2>&1 & PIDS=$!; disown
+trap 'kill $PIDS 2>/dev/null || true; rm -rf "$OUTS" "$DS" "$JS"' EXIT
+for _ in $(seq 1 900); do curl -s -o /dev/null "http://127.0.0.1:$PS/" && break; sleep 0.2; done
+BS="http://127.0.0.1:$PS/bridge"
+LOGIN_BODY=$(printf '{"type":"LOGIN","name":"Admin","password":"%s"}' "$ADMIN_PW")
+check "a lower-case bearer is a token, refused"   "$(post $BS -H 'authorization: bearer x' -d '{"type":"PING"}' | field kind)" "unauthenticated"
+check "a Bearer with nothing after it is refused" "$(post $BS -H 'authorization: Bearer' -d '{"type":"PING"}' | field kind)" "unauthenticated"
+check "two Authorization headers are refused"     "$(post $BS -H 'authorization: Basic YTpi' -H 'authorization: Bearer y' -d '{"type":"PING"}' | field kind)" "unauthenticated"
+check "LOGIN with no X-Auth-User is refused"      "$(post $BS -d "$LOGIN_BODY" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d.get("ok"),"single sign-on" in (d.get("message") or ""))')" "False True"
+check "so is one with X-Auth-User sent twice"     "$(post $BS -H 'x-auth-user: Admin' -H 'x-auth-user: Admin' -d "$LOGIN_BODY" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d.get("ok"),"single sign-on" in (d.get("message") or ""))')" "False True"
+check "LOGIN through the proxy works"             "$(post $BS -c "$JS" -H 'x-auth-user: someone@example.com' -d "$LOGIN_BODY" | field ok)" "True"
+STOK=$(awk '$6=="ep_session"{print $7}' "$JS")
+whoami_s() { post $BS -H "cookie: ep_session=$STOK" "$@" -d '{"type":"WHOAMI"}' | python3 -c 'import json,sys;print((json.load(sys.stdin).get("caller") or {}).get("name"))'; }
+check "the session works through the proxy"       "$(whoami_s -H 'x-auth-user: someone@example.com')" "Admin"
+check "and is not looked at without X-Auth-User"  "$(whoami_s)" "None"
+check "nor with X-Auth-User sent twice"           "$(whoami_s -H 'x-auth-user: a@example.com' -H 'x-auth-user: b@example.com')" "None"
+check "a bad bearer beside a good session is refused" "$(post $BS -H "cookie: ep_session=$STOK" -H 'x-auth-user: someone@example.com' -H 'authorization: bearer nope' -d '{"type":"WHOAMI"}' | field kind)" "unauthenticated"
+check "the refused sign-ins are audited"          "$(grep -c 'sign-in refused: single sign-on is on' "$OUTS" || true)" "2"
+check "and the doubled header too"                "$([ "$(grep -c 'proxy identity refused' "$OUTS" || true)" -ge 2 ] && echo yes || echo no)" "yes"
+kill $PIDS; wait $PIDS 2>/dev/null || true
+rm -rf "$OUTS" "$DS" "$JS"
 
 echo "== hosted mode, allowed sources and a server frame-ancestors =="
 P4=$(free_port); OUT4=$(mktemp)
@@ -216,8 +265,8 @@ until curl -s -o /dev/null "http://127.0.0.1:$P4/"; do sleep 0.2; done
 check "pairing from outside the list is 403"   "$(code_of http://127.0.0.1:$P4/zabbix/pair -d '{}')" "403"
 check "sign-in from outside the list is 403"   "$(code_of http://127.0.0.1:$P4/sso/zabbix -d '{}')" "403"
 check "X-Real-IP inside it gets past the list" "$(code_of http://127.0.0.1:$P4/zabbix/pair -H 'x-real-ip: 10.99.4.5' -d '{}')" "401"
-CSP=$(curl -s -D - -o /dev/null "http://127.0.0.1:$P4/" | tr -d '\r' | awk -F': ' 'tolower($1)=="content-security-policy"{print $2}')
-check "the server's frame-ancestors wins"      "$CSP" "frame-ancestors https://zbx.example.com"
+CSP=$(curl -s -D - -o /dev/null "http://127.0.0.1:$P4/" | tr -d '\r' | sed -n 's/^[Cc]ontent-[Ss]ecurity-[Pp]olicy: //p')
+check "the server's frame-ancestors wins"      "${CSP##*; }" "frame-ancestors https://zbx.example.com"
 kill $PID4; wait $PID4 2>/dev/null || true
 rm -f "$OUT4"    # the next section's trap replaces this one's: deleted here, not left behind
 
@@ -304,9 +353,10 @@ rm -f "$SH" "$SR"
 kill $PID3; wait $PID3 2>/dev/null || true
 
 echo "== hosted mode, sessions: an HttpOnly cookie, kept across a restart =="
-# Signed in once, a person stays signed in: no idle timeout, and a restart of the core keeps
-# the session. The browser carries it only as an HttpOnly cookie — never a token a script
-# can read or a page could store.
+# Signed in once, a person stays signed in until the session's limits (8 h unused, 24 h in all
+# by default), and a restart of the core keeps the session. The browser carries it only as an
+# HttpOnly cookie that lives as long as the session may — never a token a script can read or a
+# page could store.
 P5=$(free_port); OUT5=$(mktemp); D5=$(mktemp -d); JAR=$(mktemp)
 start5() { ELASTICPRO_BIND=0.0.0.0 ELASTICPRO_DATA_DIR="$D5" "$BIN" ui "$P5" >>"$OUT5" 2>&1 & PID5=$!; disown
            until curl -s -o /dev/null "http://127.0.0.1:$P5/"; do sleep 0.2; done; }
@@ -314,11 +364,11 @@ start5
 trap 'kill $PID $PID5 2>/dev/null || true; rm -rf "$OUT" "$OUT5" "$D5" "$JAR"' EXIT
 B5="http://127.0.0.1:$P5/bridge"
 HDR=$(curl -s -D - -o /tmp/ep-login.$$ -X POST "$B5" -H 'content-type: application/json' -c "$JAR" \
-        -d '{"type":"LOGIN","name":"Admin","password":"elastic"}' | tr -d '\r' | grep -i '^set-cookie:' || true)
+        -d "{\"type\":\"LOGIN\",\"name\":\"Admin\",\"password\":\"$ADMIN_PW\"}" | tr -d '\r' | grep -i '^set-cookie:' || true)
 check "login answers ok"                     "$(field ok </tmp/ep-login.$$)" "True"
 check "the reply carries no token"           "$(python3 -c 'import json,sys;print("session" in json.load(open(sys.argv[1])))' /tmp/ep-login.$$)" "False"
 rm -f /tmp/ep-login.$$
-case "$HDR" in *ep_session=*HttpOnly*Secure*SameSite=Strict*) ok "the session is an HttpOnly, Secure, SameSite=Strict cookie";;
+case "$HDR" in *ep_session=*HttpOnly*Secure*SameSite=Strict*Max-Age=86400*) ok "the session is an HttpOnly, Secure, SameSite=Strict cookie for 24 h";;
   *) bad "session cookie attributes (got '$HDR')";; esac
 TOK=$(awk '$6=="ep_session"{print $7}' "$JAR")
 cookie() { post "$B5" -H "cookie: ep_session=$TOK" "$@"; }
@@ -327,6 +377,8 @@ check "only a hash of it is on disk"         "$(grep -c "$TOK" "$D5/sessions.jso
 kill $PID5; wait $PID5 2>/dev/null || true
 start5
 check "a restart keeps the session"          "$(cookie -d '{"type":"WHOAMI"}' | python3 -c 'import json,sys;print((json.load(sys.stdin).get("caller") or {}).get("name"))')" "Admin"
+# A Bearer scheme in any case is a token: an invalid one is refused, never the cookie's session.
+check "'bearer x' beside a good cookie is refused" "$(cookie -H 'authorization: bearer x' -d '{"type":"WHOAMI"}' | field kind)" "unauthenticated"
 
 # The emergency stop is an operator's as well as an admin's (roles plan, decision 2): the stop
 # alone, through POLICY_PAUSE / POLICY_RESUME; the rest of the policy stays POLICY_SET's, an

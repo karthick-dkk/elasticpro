@@ -15,8 +15,9 @@ import { toast } from './menu.js';
 import { MANAGED_NOTE } from '../core/managed.js';
 import { navigateTo } from '../core/intent.js';
 import { fullscreen } from '../core/fullscreen.js';
+import { expiryState, expiryCounts } from '../core/expiry.js';
 import {
-  NO_PLAY, SLIDES, DWELL, ZOOMS, EXPIRES, playConfigGet, playConfigSet, playLinkList, playLinkCreate, playLinkRevoke,
+  NO_PLAY, SLIDES, DWELL, ZOOMS, EXPIRES, EXPIRES_DEFAULT, playConfigGet, playConfigSet, playLinkList, playLinkCreate, playLinkRevoke,
   playLinkSet, lockedFields, linkPayload, scopeText, slidesText, displaySettings, moveSlide, settingsPayload, watchRules, watchProblems, FLEET_KEYS,
   watchPayload, excludeAdd, replacePayload,
 } from '../core/play-config.js';
@@ -59,23 +60,32 @@ function displaysCard() {
   const links = pl.links || [];
   const rows = links.map((l) => {
     const seen = l.lastSeen && l.lastSeen.at ? [ago(ms(l.lastSeen.at)), l.lastSeen.from ? h('span.mono.muted', ` · ${l.lastSeen.from}`) : null] : 'never';
+    const ex = expiryState(l.expiresAt);
     return h('tr',
       h('td', { style: { fontWeight: 620 } }, l.name),
       h('td', scopeText(l.clusters, nameOf)),
       h('td', slidesText(l.settings)),
       h('td', { title: l.lastSeen && l.lastSeen.at ? dt(ms(l.lastSeen.at)) : '' }, seen),
+      h('td.pl-expires', { title: ex.title }, ex.state === 'ok' ? h('span.muted', ex.text) : h(`span.pill.${ex.tone}`, h('i.dot'), ex.state === 'never' ? 'permanent' : ex.text)),
       h('td.pl-actions',
         h('button.btn.sm.pl-replace', { onclick: () => replaceLink(l) }, 'Replace link…'),
         h('button.btn.sm.pl-edit', { onclick: () => editDisplay(l) }, 'Edit'),
         h('button.btn.sm.danger.pl-revoke', { onclick: () => revoke(l) }, 'Revoke')));
   });
+  const c = expiryCounts(links);
+  const expiryNote = admin && (c.soon || c.never)
+    ? note([c.soon ? `${c.soon} link${c.soon === 1 ? '' : 's'} expire${c.soon === 1 ? 's' : ''} within 14 days — Replace link… gives the TV a new one` : null,
+      c.never ? `${c.never} link${c.never === 1 ? ' is' : 's are'} permanent and work${c.never === 1 ? 's' : ''} until revoked — replace with one that expires unless that is intended` : null]
+      .filter(Boolean).join('; ') + '.')
+    : null;
   return card('Displays', 'one link per TV', h('div', { style: { display: 'grid', gap: '8px' } },
     pl.unknown ? note(NO_PLAY) : null,
+    expiryNote,
     pl.problem ? note(`Play settings not read: ${pl.problem}`, 'banner err') : null,
     admin ? null : note('Only an ElasticPro admin makes display links and changes Play settings. You can read them here.'),
     admin && !pl.unknown
-      ? h('div.tbl-wrap', table(['Display', 'Clusters', 'Slides', 'Last seen', ''], rows.length ? rows
-        : [h('tr', h('td.muted', { colSpan: 5 }, pl.links ? 'No display links yet' : 'Loading…'))])) : null),
+      ? h('div.tbl-wrap', table(['Display', 'Clusters', 'Slides', 'Last seen', 'Expires', ''], rows.length ? rows
+        : [h('tr', h('td.muted', { colSpan: 6 }, pl.links ? 'No display links yet' : 'Loading…'))])) : null),
   admin && !pl.unknown ? [h('button#pl-new.btn.sm.primary', { onclick: newLink }, 'New display link…')] : null);
 }
 
@@ -141,7 +151,7 @@ function newLink() {
     field('Display name', text('pl-name', '', { placeholder: 'e.g. NOC wall, floor 2' })),
     field('Clusters', scope), group, chosen,
     field('Works only from (optional)', text('pl-from', '', { mono: true, placeholder: '10.1.0.0/16, 10.2.3.4' }), 'Addresses or networks, comma separated. Blank: from anywhere.'),
-    field('Link expires', sel('pl-expires', 'permanent', EXPIRES)));
+    field('Link expires', sel('pl-expires', EXPIRES_DEFAULT, EXPIRES)));
   show();
   return modal('New display link', 'for one TV', [body], (ctx) => [
     h('div', { style: { marginLeft: 'auto', display: 'flex', gap: '8px' } },

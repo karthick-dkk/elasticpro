@@ -263,7 +263,10 @@ impl Core {
     /// link each time, so a change to the link applies to the TV already showing it.
     pub(crate) fn caller_from_session(&self, s: Session) -> Option<Caller> {
         let Some(link_id) = s.play_link.clone() else {
-            return Some(Caller { name: s.user, role: s.role, must_change: s.must_change, scope: s.scope, play: None });
+            // The session's flag, or the account's now: an account fenced after the session began
+            // (the public default at start, an expired password) is fenced in it too.
+            let must_change = s.must_change || self.users.must_change_now(&s.user);
+            return Some(Caller { name: s.user, role: s.role, must_change, scope: s.scope, play: None });
         };
         if !self.display_links_on() {
             return None;

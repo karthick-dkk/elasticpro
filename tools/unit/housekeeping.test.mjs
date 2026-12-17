@@ -16,7 +16,7 @@ const H = await import(pathToFileURL(path.join(ROOT, 'ui/js/core/housekeeping.js
 const job = (o) => ({ id: 'fleet-cache', label: 'Fleet disk cache', ok: true, skipped: null, items: 0, bytes: 0, error: null, notes: [], ...o });
 const status = (o = {}) => ({
   ok: true, enabled: true, minutes: 60, dryRun: false, cacheDays: 2, backgroundCacheDays: 7,
-  sessionIdleDays: 0, activityKeepDays: 0, running: false, nextRunAt: 1_000_000 + 600_000, lastRun: null, ...o,
+  sessionIdleHours: 8, sessionMaxHours: 24, activityKeepDays: 0, running: false, nextRunAt: 1_000_000 + 600_000, lastRun: null, ...o,
 });
 
 test('before the first read, and when the core has none', () => {
@@ -78,12 +78,14 @@ test('the last run is summarised with who started it and what it did', () => {
 });
 
 test('the rules in force are the configured ones', () => {
-  const v = H.housekeepingView(status({ cacheDays: 5, sessionIdleDays: 30, activityKeepDays: 90 }), 0);
+  const v = H.housekeepingView(status({ cacheDays: 5, sessionIdleHours: 30, activityKeepDays: 90 }), 0);
   assert.ok(v.rules.some((r) => /on-demand cache files untouched for 5 days/.test(r)));
-  assert.ok(v.rules.some((r) => /sessions unused for 30 days/.test(r)));
+  assert.ok(v.rules.some((r) => /sessions unused for 30 h/.test(r)));
   assert.ok(v.rules.some((r) => /rotated activity logs older than 90 days/.test(r)));
   const dflt = H.housekeepingView(status(), 0);
-  assert.ok(dflt.rules.some((r) => /other sessions never expire/.test(r)), 'the default says sessions do not expire');
+  assert.ok(dflt.rules.some((r) => /sessions unused for 8 h .*every session 24 h after sign-in/.test(r)), 'the default: 8 h idle, 24 h in all');
+  const never = H.housekeepingView(status({ sessionIdleHours: null }), 0);
+  assert.ok(never.rules.some((r) => /never end for being unused; every session 24 h/.test(r)), 'idle off still has the absolute limit');
   assert.ok(!dflt.rules.some((r) => /activity logs/.test(r)), 'no activity-log rule when the age limit is off');
   assert.equal(dflt.dryRun, false);
   assert.equal(H.housekeepingView(status({ dryRun: true }), 0).dryRun, true);

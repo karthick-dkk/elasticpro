@@ -267,7 +267,7 @@ async fn on_hosted_roles_ownership_the_stored_password_and_the_schedule() {
     }
     let r = c.handle(json!({ "type": "LOGIN", "name": "Admin", "password": elasticpro_core::auth::DEFAULT_PASSWORD })).await;
     let first = r["session"].as_str().unwrap().to_string();
-    let ch = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": first, "name": "Admin", "password": PASSWORD })).await;
+    let ch = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": first, "name": "Admin", "current": elasticpro_core::auth::DEFAULT_PASSWORD, "password": PASSWORD })).await;
     assert_eq!(ch["ok"], true, "{ch}");
     let admin = login(&c, "Admin").await;
     let p = c.handle(json!({ "type": "PRIME", "session": admin, "readOnly": true, "clusters": [{ "id": "prod", "url": es.url() }] })).await;
@@ -425,7 +425,7 @@ fn smtp_connects(smtp: &FakeSmtp) -> usize {
 async fn hosted_admin(c: &Arc<Core>) -> String {
     let r = c.handle(json!({ "type": "LOGIN", "name": "Admin", "password": elasticpro_core::auth::DEFAULT_PASSWORD })).await;
     let first = r["session"].as_str().unwrap().to_string();
-    let ch = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": first, "name": "Admin", "password": PASSWORD })).await;
+    let ch = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": first, "name": "Admin", "current": elasticpro_core::auth::DEFAULT_PASSWORD, "password": PASSWORD })).await;
     assert_eq!(ch["ok"], true, "{ch}");
     login(c, "Admin").await
 }

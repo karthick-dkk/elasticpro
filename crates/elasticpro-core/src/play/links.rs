@@ -122,7 +122,7 @@ impl Link {
         json!({
             "id": self.id, "name": self.name, "clusters": self.clusters, "allowFrom": self.allow_from,
             "expires": match self.expires_at { None => json!("permanent"), Some(at) => json!({ "at": at }) },
-            "expiresAt": self.expires_at, "expired": self.expired(now_ms),
+            "expiresAt": self.expires_at, "expired": self.expired(now_ms), "permanent": self.expires_at.is_none(),
             "createdAt": self.created_at, "createdBy": self.created_by,
             "lastSeen": self.last_seen,
         })
@@ -134,10 +134,15 @@ impl Link {
     }
 }
 
-/// `expires`: `"permanent"` (the default) or a number of days, 1 to 3650.
+/// A display link's lifetime when its maker names none (SOC 2: no credential lives for ever).
+pub const DEFAULT_DAYS: u64 = 90;
+
+/// `expires`: a number of days, 1 to 3650 — `DEFAULT_DAYS` when absent — or `"permanent"`,
+/// which only an administrator's explicit choice makes (the page then shows it as such for
+/// as long as it stands). Links made before 0.3.113 keep the expiry they were made with.
 pub fn parse_expires(v: Option<&Value>, now_ms: u64) -> Result<Option<u64>, String> {
     match v {
-        None | Some(Value::Null) => Ok(None),
+        None | Some(Value::Null) => Ok(Some(now_ms + DEFAULT_DAYS * 86_400_000)),
         Some(Value::String(s)) if s.trim().eq_ignore_ascii_case("permanent") => Ok(None),
         Some(Value::Number(n)) => match n.as_u64() {
             Some(d) if (1..=3650).contains(&d) => Ok(Some(now_ms + d * 86_400_000)),
@@ -300,8 +305,9 @@ mod tests {
 
     #[test]
     fn expiry_and_addresses() {
-        assert_eq!(parse_expires(None, 0).unwrap(), None, "permanent is the default");
-        assert_eq!(parse_expires(Some(&json!("permanent")), 0).unwrap(), None);
+        assert_eq!(parse_expires(None, 0).unwrap(), Some(DEFAULT_DAYS * 86_400_000), "90 days is the default");
+        assert_eq!(parse_expires(Some(&Value::Null), 5).unwrap(), Some(5 + DEFAULT_DAYS * 86_400_000));
+        assert_eq!(parse_expires(Some(&json!("permanent")), 0).unwrap(), None, "permanent only when asked for");
         assert_eq!(parse_expires(Some(&json!(2)), 1000).unwrap(), Some(1000 + 2 * 86_400_000));
         assert!(parse_expires(Some(&json!(0)), 0).is_err());
         assert!(parse_expires(Some(&json!("soon")), 0).is_err());

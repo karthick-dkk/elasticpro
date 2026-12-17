@@ -230,6 +230,10 @@ pub struct Core {
     startup_refusal: Option<String>,
     /// `--config <path>` or ELASTICPRO_CONFIG: a config file to offer when none is remembered.
     config_hint: Option<String>,
+    /// When the authenticating proxy last vouched for each name (lower case, unix seconds):
+    /// an event stream opened on the proxy's word closes once this is older than
+    /// `IdentityConfig::proxy_stream_secs` (`proxy_vouch_fresh`).
+    proxy_vouched: parking_lot::Mutex<HashMap<String, u64>>,
     /// The operator's write unlock. Session-only on purpose: never written to disk and
     /// never surviving a restart, so the app always starts read-only.
     writes_unlocked: std::sync::atomic::AtomicBool,
@@ -827,8 +831,15 @@ impl Core {
     /// the bridge binary is hosted by definition. There is deliberately no default — a
     /// forgotten edition should be a compile error, not a build that quietly has no
     /// accounts.
+    ///
+    /// The hosted binary's constructor: a hosted core with no accounts and no
+    /// `ELASTICPRO_INITIAL_ADMIN_PASSWORD_FILE` makes none and refuses to start
+    /// (`auth::FirstSeed::Refuse`, `startup_refusal`) unless it was told it is a throwaway
+    /// instance (`ELASTICPRO_INSECURE_DEFAULT_ADMIN`).
     pub fn new(data_dir: Option<PathBuf>, edition: Edition) -> Arc<Core> {
-        Core::new_with_rounds(data_dir, edition, auth::ROUNDS)
+        let server = if edition == Edition::Hosted { crate::zbx_link::ServerZbx::from_env() } else { Default::default() };
+        let seed = if edition == Edition::Hosted { auth::FirstSeed::for_hosted_from_env() } else { auth::FirstSeed::DefaultForTests };
+        Core::new_full(data_dir, edition, auth::ROUNDS, server, crate::worker::Role::from_env(), seed)
     }
 
     /// A core whose password hashing is deliberately cheap.
@@ -849,7 +860,7 @@ impl Core {
     #[doc(hidden)]
     pub fn new_with_server_zbx(data_dir: Option<PathBuf>, edition: Edition, rounds: u32,
                                server: crate::zbx_link::ServerZbx) -> Arc<Core> {
-        Core::new_full(data_dir, edition, rounds, server, crate::worker::Role::from_env())
+        Core::new_full(data_dir, edition, rounds, server, crate::worker::Role::from_env(), auth::FirstSeed::DefaultForTests)
     }
 
     /// A core in a given role (docs/WORKER.md) rather than `ELASTICPRO_ROLE`'s. Tests only: the
@@ -857,11 +868,18 @@ impl Core {
     #[doc(hidden)]
     pub fn new_for_role(data_dir: Option<PathBuf>, edition: Edition, rounds: u32, role: crate::worker::Role) -> Arc<Core> {
         let server = if edition == Edition::Hosted { crate::zbx_link::ServerZbx::from_env() } else { Default::default() };
-        Core::new_full(data_dir, edition, rounds, server, role)
+        Core::new_full(data_dir, edition, rounds, server, role, auth::FirstSeed::DefaultForTests)
+    }
+
+    /// A hosted core that seeds its first account the way the hosted binary does
+    /// (`auth::FirstSeed`), for the tests of that rule.
+    #[doc(hidden)]
+    pub fn new_with_first_seed(data_dir: Option<PathBuf>, edition: Edition, rounds: u32, seed: auth::FirstSeed) -> Arc<Core> {
+        Core::new_full(data_dir, edition, rounds, Default::default(), crate::worker::Role::All, seed)
     }
 
     fn new_full(data_dir: Option<PathBuf>, edition: Edition, rounds: u32,
-                server: crate::zbx_link::ServerZbx, role: crate::worker::Role) -> Arc<Core> {
+                server: crate::zbx_link::ServerZbx, role: crate::worker::Role, seed: auth::FirstSeed) -> Arc<Core> {
         // The report worker serves nobody: it keeps no accounts, sessions or tokens, records no
         // activity and never makes the first account (the core does, once).
         let batch_only = role == crate::worker::Role::Worker;
@@ -871,20 +889,38 @@ impl Core {
             data_dir.as_ref().filter(|_| edition.uses_accounts() && !batch_only).map(|d| d.join(name))
         };
         let users = UserStore::open_with_rounds(auth_path("users.json"), rounds);
-        // A fresh install gets the first account rather than an empty state and a
-        // bootstrap screen. It opens with the shipped password until the administrator
-        // changes it, and every start it still does says so — unless the operator gave a
-        // password file, and then only with that file: one that cannot be used stops the start.
+        // The password rule for new and changed passwords (docs/SETTINGS.md "Passwords").
+        users.set_policy(auth::PasswordPolicy::from_env());
+        // Who signs in how: the IdP proxy's group header and role map, and LOCAL_LOGIN
+        // (docs/OIDC.md).
+        users.set_identity(auth::IdentityConfig::from_env());
+        if edition.uses_accounts() && !batch_only && users.identity().local_login == auth::LocalLogin::BreakGlassOnly
+            && users.break_glass_admins() == 0 && !users.is_empty() {
+            tracing::error!(target: "audit", "ELASTICPRO_LOCAL_LOGIN=break-glass-only but no active administrator is flagged break-glass: \
+                             nobody can sign in with a password, so an identity-provider outage locks everyone out — flag one on the Accounts page");
+        }
+        // A fresh install gets the first account rather than an empty state and a bootstrap
+        // screen, with the password from the operator's file (deploy.sh makes a random one).
+        // With no file a hosted core makes nothing and refuses to start; a file that cannot be
+        // used stops the start too. See `auth::FirstSeed`.
         let mut startup_refusal = None;
+        // The public default fenced at this start: its sessions from before end (below).
+        let mut fenced_default = false;
         if edition.uses_accounts() && !batch_only {
             let override_file = std::env::var_os(auth::INITIAL_PASSWORD_ENV)
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from);
-            if let Some(seeded) = auth::seed_first_account(&users, override_file.as_deref()) {
+            if let Some(seeded) = auth::seed_first_account(&users, override_file.as_deref(), seed) {
                 startup_refusal = Core::log_seeded(&seeded, override_file.as_deref());
             } else if users.default_unchanged() {
-                // Nothing here rewrites an existing accounts file; it is said out loud
-                // on every start instead, until someone changes it.
+                // An install from before 0.3.113 whose first account still opens with the
+                // public default: fenced, so that password signs in to a change-password screen
+                // and nothing else. Said out loud on every start until it is changed.
+                if seed.fences_default() && users.fence_default() {
+                    fenced_default = true;
+                    tracing::warn!(target: "audit", user = auth::DEFAULT_USER,
+                                   "the first account still had the public default password: it must now be changed at its next sign-in");
+                }
                 tracing::warn!(
                     user = auth::DEFAULT_USER,
                     "the first account still has the shipped password; anyone who reaches the \
@@ -893,6 +929,7 @@ impl Core {
             }
         }
         let tokens = TokenStore::open(auth_path("tokens.json"));
+        tokens.set_max_days(auth::token_max_days_from_lookup(|k| std::env::var(k).ok()));
         let hosted = edition == Edition::Hosted;
         // The key ring first: the Zabbix link, uploaded jump-host keys and the worker token are
         // sealed under it at rest (0.3.113), and plain copies an older version wrote are sealed now.
@@ -960,7 +997,17 @@ impl Core {
             activity,
             startup_refusal,
             users,
-            sessions: Sessions::open(auth_path("sessions.json")),
+            sessions: {
+                let s = Sessions::open(auth_path("sessions.json"));
+                s.set_limits(auth::SessionLimits::from_env());
+                if fenced_default {
+                    // Sessions the public default opened before it was fenced: anyone holding
+                    // one got in with a password the whole world knows.
+                    s.end_all_for(auth::DEFAULT_USER);
+                }
+                s
+            },
+            proxy_vouched: parking_lot::Mutex::new(HashMap::new()),
             tokens,
             keys: crate::vault_files::KeyStore::with_ring(data_dir.as_deref(), sealer.clone()),
             history: crate::vault_files::ConfigHistory::new(data_dir.as_deref()),
@@ -1200,11 +1247,23 @@ impl Core {
             let refusal = format!(
                 "{} is set to {} but that file cannot be used ({why}); no account was created and \
                  the core will not start with the shipped password instead — put a password of at \
-                 least {} characters on the file's first line (readable by the core), or unset {}",
+                 least {} characters, not a common one, on the file's first line (readable by the core), \
+                 or run deploy/initial-admin.sh ensure to make one",
                 auth::INITIAL_PASSWORD_ENV,
                 override_file.map(|p| p.display().to_string()).unwrap_or_default(),
                 auth::MIN_PASSWORD,
-                auth::INITIAL_PASSWORD_ENV,
+            );
+            tracing::error!("{refusal}");
+            return Some(refusal);
+        }
+        if s.refused {
+            let refusal = format!(
+                "no accounts exist and {} is not set, so the first administrator has no password of its \
+                 own; this core will not open with the public default — make one with \
+                 deploy/initial-admin.sh ensure (deploy.sh does this on a fresh install), or point {} at a \
+                 file holding a password of at least {} characters, then start again. (A throwaway test \
+                 instance may set {}=1 instead: it seeds the public default, fenced to a password change.)",
+                auth::INITIAL_PASSWORD_ENV, auth::INITIAL_PASSWORD_ENV, auth::MIN_PASSWORD, auth::INSECURE_DEFAULT_ADMIN_ENV,
             );
             tracing::error!("{refusal}");
             return Some(refusal);
@@ -1223,6 +1282,7 @@ impl Core {
             tracing::warn!(
                 user = auth::DEFAULT_USER,
                 password = auth::DEFAULT_PASSWORD,
+                fenced = s.fenced,
                 "no accounts existed: created the first one, with the shipped password. Anyone \
                  who reaches the sign-in page can use it until it is changed — sign in and set \
                  your own on the Accounts page"
@@ -1262,16 +1322,99 @@ impl Core {
     /// which the gate turns into a refusal. Being past the proxy is not by itself an
     /// identity here: a name with no account gets no role, including before the first
     /// account exists, when the only thing available is the bootstrap.
+    ///
+    /// With an IdP group header configured (`auth::IdentityConfig::groups_header`) only an
+    /// account the proxy made (`source: "proxy"`) answers to the name — never a local or Zabbix
+    /// account of the same name — and its role is as last mapped (this is the event stream's
+    /// re-check, which has no headers; `caller_for_proxy_request` maps the groups).
     pub fn caller_for_proxy_user(&self, name: &str) -> Option<Caller> {
         let name = name.trim();
         if name.is_empty() {
             return None;
         }
+        let idp = self.users.identity().groups_header.is_some();
         self.users
             .list()
             .into_iter()
-            .find(|a| a.name.eq_ignore_ascii_case(name) && !a.disabled && !a.no_access)
+            .find(|a| a.name.eq_ignore_ascii_case(name) && !a.disabled && !a.no_access && !a.locked
+                && (!idp || a.source.as_deref() == Some(auth::PROXY_SOURCE)))
             .map(|a| Caller { name: a.name, role: a.role, must_change: a.must_change, scope: a.scope, play: None })
+    }
+
+    /// The request header the authenticating proxy puts the IdP groups in, when one is
+    /// configured (lower case). The hosted binary reads it only from the trusted proxy.
+    pub fn proxy_groups_header(&self) -> Option<String> {
+        self.users.identity().groups_header
+    }
+
+    /// The caller for a request an authenticating proxy vouched for: `name` from
+    /// `X-Auth-User`, `groups` the configured group header's value (absent: no groups). In IdP
+    /// mode the account is made at first sight with the role its groups map to (least
+    /// privilege when none is mapped: `ELASTICPRO_PROXY_AUTH_DEFAULT_ROLE`, `user` by default)
+    /// and follows the groups at every request unless an admin pinned it. Without a group
+    /// header, the older rule: `caller_for_proxy_user`. Every refusal and every account made
+    /// is in the sign-in log, via `proxy`.
+    pub fn caller_for_proxy_request(&self, name: &str, groups: Option<&str>) -> Option<Caller> {
+        let c = self.caller_for_proxy_request_inner(name, groups);
+        if let Some(c) = &c {
+            self.proxy_vouched.lock().insert(c.name.to_ascii_lowercase(), auth::now());
+        }
+        c
+    }
+
+    /// Whether the proxy vouched for this name recently enough for a stream opened on its word
+    /// to stay open (`IdentityConfig::proxy_stream_secs`, 15 minutes by default).
+    pub fn proxy_vouch_fresh(&self, name: &str, at: u64) -> bool {
+        let limit = self.users.identity().proxy_stream_secs;
+        self.proxy_vouched.lock().get(&name.trim().to_ascii_lowercase()).is_some_and(|t| at.saturating_sub(*t) < limit)
+    }
+
+    fn caller_for_proxy_request_inner(&self, name: &str, groups: Option<&str>) -> Option<Caller> {
+        let id = self.users.identity();
+        if id.groups_header.is_none() {
+            return self.caller_for_proxy_user(name);
+        }
+        let groups = groups.map(auth::IdentityConfig::parse_groups).unwrap_or_default();
+        let role = id.role_for_groups(&groups);
+        match self.users.proxy_account(name, role) {
+            Ok((a, made)) => {
+                if made {
+                    tracing::info!(target: "audit", user = %a.name, role = a.role.as_str(), groups = %groups.join(","),
+                                   "account made at first sign-in through the identity provider");
+                    self.users.record_login(&a.name, "proxy", Ok(()));
+                }
+                Some(Caller { name: a.name, role: a.role, must_change: false, scope: a.scope, play: None })
+            }
+            Err(e) => {
+                tracing::warn!(target: "audit", user = %name.trim(), reason = e.kind(), groups = %groups.join(","),
+                               "identity-provider sign-in refused");
+                None
+            }
+        }
+    }
+
+    /// How the session behind this token was authenticated: `"password"`, `"zabbix"`,
+    /// `"proxy"` (an IdP through the authenticating proxy) or `"display"`; `None` for a
+    /// session from before this was recorded, or no live session. Not a use of the session.
+    pub fn session_via(&self, token: &str) -> Option<String> {
+        self.sessions.peek(token).and_then(|s| s.via)
+    }
+
+    /// The session limits in force (one definition: `auth::SessionLimits`).
+    pub fn session_limits(&self) -> auth::SessionLimits {
+        self.sessions.limits()
+    }
+
+    /// Set them. Tests only (the environment is one per process).
+    #[doc(hidden)]
+    pub fn set_session_limits(&self, l: auth::SessionLimits) {
+        self.sessions.set_limits(l);
+    }
+
+    /// How long the browser should keep a person's session cookie: the absolute lifetime, so
+    /// the cookie and the session end together.
+    pub fn session_cookie_max_age(&self) -> u64 {
+        self.sessions.limits().max_secs
     }
 
     /// The caller an API token names. Hosted only — see `Edition::uses_api_tokens`.
@@ -1491,6 +1634,10 @@ impl Core {
             // ACTIVITY_LOG_FAIL=closed: no change goes through unrecorded (docs/ACTIVITY-LOG.md).
             json!({ "ok": false, "kind": "audit_unavailable",
                     "message": "the activity log cannot be written, and ACTIVITY_LOG_FAIL=closed refuses changes until it can — reads still work" }).into()
+        } else if t == "LOGIN" && !self.login_budget_ok(&msg, source) {
+            // Before any password is hashed, known name or not (auth::LOGIN_PER_MIN).
+            json!({ "ok": false, "kind": "rate_limited",
+                    "message": "too many sign-in attempts from this address — wait a minute" }).into()
         } else {
             self.dispatch_reply(msg, caller.clone(), reauth).await
         };
@@ -1636,7 +1783,7 @@ impl Core {
                 json!({ "ok": true })
             }
             "BOOTSTRAP_ADMIN" => self.bootstrap_admin(&msg),
-            "USER_LIST" | "USER_ADD" | "USER_REMOVE" | "USER_SET_ROLE" | "USER_UNPIN_ROLE" | "USER_SET_PASSWORD" | "USER_SET_LOCKED" | "USER_SET_BLOCKED" | "USER_LOGINS" => {
+            "USER_LIST" | "USER_ADD" | "USER_REMOVE" | "USER_SET_ROLE" | "USER_UNPIN_ROLE" | "USER_SET_PASSWORD" | "USER_SET_LOCKED" | "USER_SET_BLOCKED" | "USER_LOGINS" | "USER_SET_BREAK_GLASS" => {
                 self.users_msg(&t, &msg, caller.as_ref())
             }
             "TOKEN_LIST" | "TOKEN_CREATE" | "TOKEN_REVOKE" => self.tokens_msg(&t, &msg),
@@ -2298,10 +2445,33 @@ impl Core {
 
     /* ------------------------------ accounts and tokens ----------------------------- */
 
+    /// One more password sign-in from this address, within `auth::LOGIN_PER_MIN` a minute?
+    /// Counted per client address before anything is hashed, whatever name was typed. A call
+    /// with no address (the in-process tests) is not counted: the hosted bridge always has one.
+    fn login_budget_ok(&self, msg: &Value, source: Option<std::net::IpAddr>) -> bool {
+        if source.is_none() || self.zbx_link.rate_ok("login", source, auth::LOGIN_PER_MIN) {
+            return true;
+        }
+        let name = msg.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        tracing::warn!(target: "audit", user = %name.trim(), source = source.map(tracing::field::display), "login refused: rate limited");
+        self.users.record_login(name, "password", Err(&auth::AuthError::Throttled(60)));
+        false
+    }
+
     fn login(self: &Arc<Self>, msg: &Value) -> Value {
         let name = msg.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let password = msg.get("password").and_then(|v| v.as_str()).unwrap_or("");
-        match self.users.verify(name, password) {
+        let verified = self.users.verify(name, password).and_then(|acct| {
+            // LOCAL_LOGIN=break-glass-only: people sign in through the identity provider; a
+            // password opens only the flagged emergency accounts. Said only after the right
+            // password, like every other state of an account.
+            if self.users.identity().local_login == auth::LocalLogin::BreakGlassOnly && !acct.break_glass {
+                Err(auth::AuthError::Weak("password sign-in is kept for the break-glass account — sign in through your identity provider".into()))
+            } else {
+                Ok(acct)
+            }
+        });
+        match verified {
             Ok(acct) => {
                 let token = self.sessions.begin(&acct);
                 self.users.record_login(&acct.name, "password", Ok(()));
@@ -2311,9 +2481,9 @@ impl Core {
                 json!({ "ok": true, "session": token, "caller": who.public() })
             }
             Err(e) => {
-                // The name is logged. Locked and blocked are told only to someone who typed
-                // the right password (UserStore::verify); otherwise it is "do not match",
-                // so a failed login never confirms which half was wrong.
+                // The name is logged. Locked, blocked and break-glass-only are told only to
+                // someone who typed the right password (UserStore::verify); otherwise it is
+                // "do not match", so a failed login never confirms which half was wrong.
                 self.users.record_login(name, "password", Err(&e));
                 json!({ "ok": false, "kind": e.kind(), "message": e.to_string() })
             }
@@ -2380,7 +2550,25 @@ impl Core {
                 "ok": true,
                 "users": self.users.list().iter().map(|a| a.public()).collect::<Vec<_>>(),
                 "sessions": self.sessions.count(),
+                // The rules in force, so the page shows what is enforced rather than a copy.
+                "sessionLimits": self.sessions.limits().to_json(),
+                "passwordPolicy": self.users.policy().to_json(),
+                "identity": self.users.identity().to_json(),
+                "breakGlassAdmins": self.users.break_glass_admins(),
+                "tokenMaxDays": self.tokens.max_days(),
+                "tokenDefaultDays": auth::TOKEN_DEFAULT_DAYS.min(self.tokens.max_days()),
+                "expiryWarnDays": auth::EXPIRY_WARN_DAYS,
             }),
+            "USER_SET_BREAK_GLASS" => {
+                let Some(on) = flag("breakGlass") else {
+                    return json!({ "ok": false, "kind": "bad_request", "message": "say breakGlass: true or false" });
+                };
+                let out = done(self.users.set_break_glass(&name, on));
+                if out["ok"] == json!(true) {
+                    tracing::info!(target: "audit", user = %me, subject = %name, break_glass = on, "break-glass flag changed");
+                }
+                out
+            }
             "USER_ADD" => {
                 let role = match role_arg() {
                     Ok(r) => r,
@@ -2465,20 +2653,46 @@ impl Core {
                 "lockMinutes": crate::auth::LOCK_SECS / 60,
             }),
             "USER_SET_PASSWORD" => {
+                // Below admin, only one's own password, and only while it must be changed
+                // (the role table lets anybody signed in send this for exactly that).
+                if caller.is_some_and(|c| c.role != Role::Admin && (!c.must_change || !name.eq_ignore_ascii_case(&me))) {
+                    return json!({ "ok": false, "kind": "forbidden",
+                                   "message": "only an administrator sets passwords — you may set your own when it must be changed" });
+                }
                 // Otherwise the forced change could be satisfied by changing somebody
                 // else's password and leaving the shipped one in place.
                 if caller.is_some_and(|c| c.must_change) && !name.eq_ignore_ascii_case(&me) {
                     return json!({ "ok": false, "kind": "bad_request",
                                    "message": "set your own password first" });
                 }
+                // That was what a caller may ask for. Whether they may: one's OWN password only
+                // by proving the current one, every time and whatever the role — a session can
+                // be fenced after it began (an expired password, the public default fenced at
+                // start), and a stolen one, an admin's included, must not be able to take the
+                // account over. An admin resetting somebody else's account is not asked.
+                if caller.is_some() && name.eq_ignore_ascii_case(&me) {
+                    let current = msg.get("current").and_then(|v| v.as_str()).unwrap_or("");
+                    if current.is_empty() || self.users.verify(&me, current).is_err() {
+                        tracing::warn!(target: "audit", user = %me, "own password change refused: current password not proven");
+                        return json!({ "ok": false, "kind": "bad_credentials",
+                                       "message": "enter your current password to set a new one (after 5 wrong tries the account locks for 15 minutes)" });
+                    }
+                }
                 let password = msg.get("password").and_then(|v| v.as_str()).unwrap_or("");
                 let out = done(self.users.set_password(&name, password));
                 if out["ok"] == json!(true) {
-                    // The session in front of us is holding the old answer.
-                    self.sessions.clear_must_change(&name);
-                    // Everyone but the person doing it: changing your own password should
-                    // not sign you out of the screen you are standing at.
-                    if !name.eq_ignore_ascii_case(&me) {
+                    if name.eq_ignore_ascii_case(&me) {
+                        // Their own: the session they changed it from stays (and is no longer
+                        // fenced); every other session of theirs ends — whoever else holds one
+                        // was let in by the old password, and a fenced one must not be
+                        // un-fenced by a change it did not make.
+                        let mine = msg.get("session").and_then(|v| v.as_str());
+                        self.sessions.end_all_for_except(&name, mine);
+                        if let Some(tok) = mine {
+                            self.sessions.clear_must_change_of(tok);
+                        }
+                    } else {
+                        // Somebody else's: every session of theirs ends.
                         self.sessions.end_all_for(&name);
                     }
                     tracing::info!(target: "audit", user = %me, subject = %name, "password changed");
@@ -2507,8 +2721,12 @@ impl Core {
                         "message": "an API token cannot be an administrator — a token that can delete                                     indices unattended is the thing this product exists to avoid",
                     });
                 }
-                let ttl = msg.get("expiresDays").and_then(|v| v.as_u64()).map(|d| d as u32);
-                match self.tokens.create(name, role, ttl) {
+                // Never without an expiry: 90 days unless asked otherwise, at most TOKEN_MAX_DAYS.
+                let ttl = match self.tokens.ttl_for(msg.get("expiresDays")) {
+                    Ok(d) => d,
+                    Err(e) => return json!({ "ok": false, "kind": "bad_request", "message": e.to_string() }),
+                };
+                match self.tokens.create(name, role, Some(ttl)) {
                     Ok(secret) => {
                         json!({
                             "ok": true, "secret": secret,

@@ -1169,7 +1169,9 @@ impl Core {
         let c = match &owner.reauth {
             Reauth::Session(t) => self.sessions.peek(t).and_then(|s| self.caller_from_session(s)),
             Reauth::Token(secret) => self.caller_for_token(secret),
-            Reauth::Proxy(name) => self.caller_for_proxy_user(name),
+            // The stream has no headers to read again: it lasts as long as the proxy keeps
+            // vouching for the name on ordinary requests, then the page must reconnect.
+            Reauth::Proxy(name) => self.caller_for_proxy_user(name).filter(|_| self.proxy_vouch_fresh(name, crate::auth::now())),
             Reauth::None => None,
         }?;
         if c.must_change {

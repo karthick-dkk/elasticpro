@@ -28,7 +28,7 @@ fn core(dir: &TempDir, server: ServerZbx) -> Arc<Core> {
 async fn admin(c: &Arc<Core>) -> String {
     let res = c.handle(json!({ "type": "LOGIN", "name": "Admin", "password": elasticpro_core::auth::DEFAULT_PASSWORD })).await;
     let s = res["session"].as_str().expect("a session").to_string();
-    let ch = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": s, "name": "Admin", "password": PASSWORD })).await;
+    let ch = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": s, "name": "Admin", "current": elasticpro_core::auth::DEFAULT_PASSWORD, "password": PASSWORD })).await;
     assert_eq!(ch["ok"], json!(true), "{ch}");
     s
 }
@@ -556,8 +556,10 @@ async fn the_default_proxy_is_trusted_by_its_name_and_only_while_it_resolves_the
         default_proxy: Some("no-such-proxy.invalid".into()), ..Default::default() });
     assert_eq!(none.zabbix_link().source_for(Some("203.0.113.7"), nginx).await, nginx);
     assert!(none.zabbix_link().proxy_addrs().is_empty());
-    // The X-Auth-User trust is the operator's list only: the default proxy never vouches for a user.
-    assert!(!l.peer_is_trusted_proxy(nginx));
+    // Since 0.3.113 the default proxy may vouch for a user too (single sign-on needs no subnet
+    // setting); whether X-Auth-User is believed at all is ELASTICPRO_PROXY_AUTH's.
+    assert!(l.peer_is_trusted_proxy(nginx));
+    assert!(!l.peer_is_trusted_proxy(other));
 }
 
 #[tokio::test]

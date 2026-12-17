@@ -313,7 +313,7 @@ async fn an_events_ticket_works_once_and_follows_the_session() {
     let c = Core::new_with_rounds(Some(dir.0.clone()), Edition::Hosted, 1);
     let login = c.handle(json!({ "type": "LOGIN", "name": "Admin", "password": elasticpro_core::auth::DEFAULT_PASSWORD })).await;
     let s = login["session"].as_str().unwrap().to_string();
-    c.handle(json!({ "type": "USER_SET_PASSWORD", "session": s, "name": "Admin", "password": "correct-horse-battery" })).await;
+    c.handle(json!({ "type": "USER_SET_PASSWORD", "session": s, "name": "Admin", "current": elasticpro_core::auth::DEFAULT_PASSWORD, "password": "correct-horse-battery" })).await;
 
     let t = c.handle(json!({ "type": "EVENTS_TICKET", "session": s })).await;
     assert_eq!(t["ok"], json!(true), "{t}");

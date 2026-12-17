@@ -68,6 +68,19 @@ const SPECS: &[Spec] = &[
     // network & access (the rest of that block belongs to deploy.sh)
     spec("TRUSTED_PROXIES", Kind::Text, To::Env("ELASTICPRO_TRUSTED_PROXIES")),
     spec("PROXY_AUTH_HEADER", Kind::Bool, To::Flag("ELASTICPRO_PROXY_AUTH")),
+    // identity (auth.rs, docs/OIDC.md): the IdP proxy's groups, the role map, password sign-in
+    spec("PROXY_AUTH_GROUPS_HEADER", Kind::Text, To::Env("ELASTICPRO_PROXY_AUTH_GROUPS_HEADER")),
+    spec("PROXY_AUTH_ROLE_MAP", Kind::Text, To::Env("ELASTICPRO_PROXY_AUTH_ROLE_MAP")),
+    spec("PROXY_AUTH_DEFAULT_ROLE", Kind::Enum(&["user", "guest", "none"]), To::Env("ELASTICPRO_PROXY_AUTH_DEFAULT_ROLE")),
+    spec("LOCAL_LOGIN", Kind::Enum(&["on", "break-glass-only"]), To::Env("ELASTICPRO_LOCAL_LOGIN")),
+    spec("PROXY_AUTH_REVALIDATE_MINUTES", Kind::Int(1, 1440), To::Env("ELASTICPRO_PROXY_AUTH_REVALIDATE_MINUTES")),
+    // sessions, passwords, API tokens (auth.rs, docs/SETTINGS.md "Sign-in rules")
+    spec("SESSION_IDLE_HOURS", Kind::Int(0, 87_600), To::Env("ELASTICPRO_SESSION_IDLE_HOURS")),
+    spec("SESSION_MAX_HOURS", Kind::Int(1, 8760), To::Env("ELASTICPRO_SESSION_MAX_HOURS")),
+    spec("PASSWORD_MIN_LENGTH", Kind::Int(14, 128), To::Env("ELASTICPRO_PASSWORD_MIN_LENGTH")),
+    spec("PASSWORD_HISTORY", Kind::Int(0, 24), To::Env("ELASTICPRO_PASSWORD_HISTORY")),
+    spec("PASSWORD_MAX_DAYS", Kind::Int(0, 3650), To::Env("ELASTICPRO_PASSWORD_MAX_DAYS")),
+    spec("TOKEN_MAX_DAYS", Kind::Int(1, 3650), To::Env("ELASTICPRO_TOKEN_MAX_DAYS")),
     spec("PUBLIC_URL", Kind::Text, To::Env("ELASTICPRO_PUBLIC_URL")),
     spec("FRAME_ANCESTORS", Kind::Text, To::Env("ELASTICPRO_FRAME_ANCESTORS")),
     // zabbix

@@ -762,7 +762,11 @@ pub fn required_role(msg_type: &str) -> Option<Role> {
         "VAULT_GET" | "VAULT_SET" | "VAULT_DEL" => Some(Role::Admin),
         "TRUST_CERT" | "UNTRUST_CERT" | "TRUST_HOSTKEY" | "UNTRUST_HOSTKEY" => Some(Role::Admin),
         "TUNNEL_SECRET" | "TUNNEL_RECONNECT" => Some(Role::Admin),
-        "USER_LIST" | "USER_ADD" | "USER_REMOVE" | "USER_SET_ROLE" | "USER_SET_PASSWORD" => Some(Role::Admin),
+        "USER_LIST" | "USER_ADD" | "USER_REMOVE" | "USER_SET_ROLE" | "USER_SET_BREAK_GLASS" => Some(Role::Admin),
+        // Anybody signed in, for their OWN password while it must be changed (the shipped one,
+        // or one past ELASTICPRO_PASSWORD_MAX_DAYS); everything else about it is an admin's,
+        // which the handler checks (`Core::users_msg`).
+        "USER_SET_PASSWORD" => Some(Role::Guest),
         // Handing a Zabbix account's role back to Zabbix is changing its role.
         "USER_UNPIN_ROLE" => Some(Role::Admin),
         // Locking, blocking and the sign-in log: who may get in is an administrator's call.
@@ -1023,6 +1027,19 @@ pub struct Account {
     rounds: u32,
     #[serde(default)]
     pub created_at: u64,
+    /// When the password was last set (unix seconds); 0 for an account written before this
+    /// field existed, which counts from `created_at`. What `ELASTICPRO_PASSWORD_MAX_DAYS`
+    /// measures.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub password_set_at: u64,
+    /// The previous passwords' hashes, newest first, at most `PasswordPolicy::history` of them
+    /// (none while the history rule is off). Same derivation as `hash`; never a password.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    previous: Vec<OldPassword>,
+    /// May sign in with a password while `LOCAL_LOGIN=break-glass-only` (docs/OIDC.md): the
+    /// emergency account kept for when the identity provider is down. Local accounts only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub break_glass: bool,
     #[serde(default)]
     pub disabled: bool,
     /// Set on the seeded account. Until it is cleared the session may only change this
@@ -1132,6 +1149,18 @@ fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
+}
+
+/// A password an account used before, as its hash (`Account::previous`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct OldPassword {
+    salt: String,
+    hash: String,
+    rounds: u32,
+}
+
 /// A role lowered at a Zabbix sync (docs/ROLES.md, "At every sync"): what it was, what it
 /// became (`"none"` for no access), and why — the group that gave the lower role, or the rule
 /// that gave none.
@@ -1167,6 +1196,8 @@ impl Account {
             "name": self.name,
             "role": self.role.as_str(),
             "createdAt": self.created_at,
+            "passwordSetAt": (self.source.is_none()).then(|| self.password_set()),
+            "breakGlass": self.break_glass,
             "disabled": self.disabled,
             "mustChange": self.must_change,
             "source": self.source,
@@ -1184,6 +1215,12 @@ impl Account {
             "lastLogin": self.last_login,
             "lastFailed": self.last_failed,
         })
+    }
+
+    /// When the password was last set: `password_set_at`, or `created_at` for an account
+    /// from before that was recorded.
+    pub fn password_set(&self) -> u64 {
+        if self.password_set_at > 0 { self.password_set_at } else { self.created_at }
     }
 
     /// Locked now, by an admin or by itself.
@@ -1245,6 +1282,224 @@ pub const LOCK_SECS: u64 = 15 * 60;
 pub const ADMIN_THROTTLE_SECS: u64 = 30;
 /// Sign-in attempts kept for the Accounts page, newest last.
 pub const LOGIN_LOG_LEN: usize = 300;
+/// Password sign-ins one client address may attempt per minute, checked before any password
+/// is hashed — unknown names included, so guessing across many names is held to it too. The
+/// same budget mechanism the Zabbix sign-in routes use (`ZbxLink::rate_ok`). An office behind
+/// one NAT address shares it; twenty a minute is well above a team arriving at once.
+pub const LOGIN_PER_MIN: usize = 20;
+
+/* ------------------------------ identity sources ------------------------------ */
+
+/// Who may sign in with a password here (`ELASTICPRO_LOCAL_LOGIN`, docs/OIDC.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalLogin {
+    /// Every local account (the default).
+    On,
+    /// Only accounts flagged break-glass (`Account::break_glass`): people sign in through the
+    /// identity provider, and the password is the emergency door.
+    BreakGlassOnly,
+}
+
+impl LocalLogin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LocalLogin::On => "on",
+            LocalLogin::BreakGlassOnly => "break-glass-only",
+        }
+    }
+}
+
+/// The source name of an account an authenticating proxy (an OIDC IdP) vouched for.
+pub const PROXY_SOURCE: &str = "proxy";
+
+/// `IdentityConfig::proxy_stream_secs` unset: 15 minutes.
+pub const PROXY_STREAM_MINUTES_DEFAULT: u64 = 15;
+
+/// The one value of an identity header the authenticating proxy sets, from all the values the
+/// request carried. `Ok(None)`: absent. `Err`: sent more than once — a proxy sets each once
+/// and overwrites what the client sent, so a second copy means something upstream let a
+/// client's own header through, and the identity is refused rather than one copy guessed at.
+pub fn one_header_value<'a>(values: &[&'a str]) -> Result<Option<&'a str>, &'static str> {
+    match values {
+        [] => Ok(None),
+        [one] => Ok(Some(one)),
+        _ => Err("identity header sent more than once"),
+    }
+}
+
+/// The one header the groups are read from: `X-Auth-Groups`, which the shipped nginx always
+/// sets (overwriting whatever a client sent) and fills only from the identity provider. A
+/// configurable name could point at a header nginx passes through untouched, and then any
+/// browser could name its own groups — so `ELASTICPRO_PROXY_AUTH_GROUPS_HEADER` only turns
+/// identity-provider mode on; it does not choose the header.
+pub const PROXY_GROUPS_HEADER: &str = "x-auth-groups";
+
+/// The API token in the `Authorization` header values of one request. `Ok(None)`: no header,
+/// or a scheme other than Bearer. The scheme is matched without regard to case (RFC 9110), so
+/// `bearer x` is a bearer token like `Bearer x` — it once was not, and fell through to the
+/// session as if no token had been sent. `Err`: a Bearer scheme with nothing after it, or more
+/// than one `Authorization` header — both are refused, never read as "no token".
+pub fn bearer_of(values: &[String]) -> Result<Option<&str>, &'static str> {
+    let v = match values {
+        [] => return Ok(None),
+        [one] => one.trim(),
+        _ => return Err("Authorization header sent more than once"),
+    };
+    let (scheme, rest) = v.split_once(|c: char| c.is_ascii_whitespace()).unwrap_or((v, ""));
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return Ok(None);
+    }
+    match rest.trim() {
+        "" => Err("a Bearer scheme with no token"),
+        t => Ok(Some(t)),
+    }
+}
+
+/// The messages that begin a session (or swap a link or a Zabbix sign-in for one).
+pub const SESSION_OPENERS: &[&str] = &["LOGIN", "BOOTSTRAP_ADMIN", "SSO_EXCHANGE", "PLAY_EXCHANGE"];
+
+/// What a request may do when single sign-on is on (`ELASTICPRO_PROXY_AUTH`) — see [`proxy_gate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProxyGate {
+    /// Single sign-on is off, or the proxy vouched for a user: as before.
+    Pass,
+    /// No verified `X-Auth-User`: a session it carries is not looked at.
+    IgnoreSession,
+    /// No verified `X-Auth-User` and the message would begin a session: refused.
+    Refuse,
+}
+
+/// With single sign-on on, every person comes through the identity provider: a request the
+/// trusted proxy did not vouch for (no single, non-empty `X-Auth-User` from it) cannot sign in
+/// and cannot use a session — whatever the edge in front does or fails to do. API tokens are
+/// not asked (the caller checks them first): they are this core's own secrets.
+pub fn proxy_gate(proxy_auth: bool, verified_user: bool, msg_type: &str) -> ProxyGate {
+    if !proxy_auth || verified_user {
+        ProxyGate::Pass
+    } else if SESSION_OPENERS.contains(&msg_type) {
+        ProxyGate::Refuse
+    } else {
+        ProxyGate::IgnoreSession
+    }
+}
+
+/// How people other than password accounts come in: the authenticating proxy's group header
+/// and role map, and whether a password still opens a local account (docs/OIDC.md).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdentityConfig {
+    pub local_login: LocalLogin,
+    /// The request header the person's IdP groups are read from: always [`PROXY_GROUPS_HEADER`]
+    /// (`x-auth-groups`) once `ELASTICPRO_PROXY_AUTH_GROUPS_HEADER` is set. Set: IdP mode — a proxy name is an account of its own
+    /// (`source: "proxy"`), made at first sight with the role its groups map to, never a local
+    /// account of the same name. Unset: the older rule — the name signs in as the account
+    /// that has it, and nothing is made.
+    pub groups_header: Option<String>,
+    /// `group=role` pairs (`ELASTICPRO_PROXY_AUTH_ROLE_MAP`, comma-separated); the highest role
+    /// any of the person's groups maps to wins. Group names compare case-insensitively.
+    pub role_map: Vec<(String, Role)>,
+    /// How long an event stream opened on the proxy's word stays open without the proxy
+    /// vouching for the name again (`ELASTICPRO_PROXY_AUTH_REVALIDATE_MINUTES`, 1-1440, default
+    /// 15). The stream has no headers to re-read; past this it closes and the page reconnects
+    /// through the proxy with a fresh identity.
+    pub proxy_stream_secs: u64,
+    /// The role for a person none of whose groups is mapped (`ELASTICPRO_PROXY_AUTH_DEFAULT_ROLE`):
+    /// `user` (read-only, the default), `guest`, or `none` — not signed in.
+    pub default_role: Option<Role>,
+}
+
+impl Default for IdentityConfig {
+    fn default() -> Self {
+        IdentityConfig { local_login: LocalLogin::On, groups_header: None, role_map: vec![], proxy_stream_secs: PROXY_STREAM_MINUTES_DEFAULT * 60,
+                         default_role: Some(Role::User) }
+    }
+}
+
+impl IdentityConfig {
+    pub fn from_env() -> IdentityConfig {
+        IdentityConfig::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// Anything that does not parse is ignored with a warning and the default stands; a role
+    /// map entry that names no role is dropped (never widened to a guess).
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> IdentityConfig {
+        let d = IdentityConfig::default();
+        let val = |k: &str| get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let local_login = match val("ELASTICPRO_LOCAL_LOGIN").map(|v| v.to_ascii_lowercase()) {
+            None => d.local_login,
+            Some(v) if v == "on" => LocalLogin::On,
+            Some(v) if v == "break-glass-only" => LocalLogin::BreakGlassOnly,
+            Some(v) => {
+                tracing::warn!(setting = "ELASTICPRO_LOCAL_LOGIN", value = %v, "ignored: on or break-glass-only");
+                d.local_login
+            }
+        };
+        // Any value turns identity-provider mode on; the groups are read from X-Auth-Groups
+        // whatever it names (PROXY_GROUPS_HEADER: the one header the shipped nginx owns).
+        let groups_header = val("ELASTICPRO_PROXY_AUTH_GROUPS_HEADER").map(|h| {
+            if !h.eq_ignore_ascii_case(PROXY_GROUPS_HEADER) {
+                tracing::warn!(setting = "ELASTICPRO_PROXY_AUTH_GROUPS_HEADER", value = %h,
+                               "the groups are read from X-Auth-Groups, the header nginx sets; this value only turns identity-provider mode on");
+            }
+            PROXY_GROUPS_HEADER.to_string()
+        });
+        let mut role_map = vec![];
+        for pair in val("ELASTICPRO_PROXY_AUTH_ROLE_MAP").unwrap_or_default().split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            match pair.rsplit_once('=').map(|(g, r)| (g.trim(), Role::parse(r))) {
+                Some((g, Some(r))) if !g.is_empty() => role_map.push((g.to_string(), r)),
+                _ => tracing::warn!(setting = "ELASTICPRO_PROXY_AUTH_ROLE_MAP", entry = %pair, "ignored: not group=role (admin, operator, user or guest)"),
+            }
+        }
+        let default_role = match val("ELASTICPRO_PROXY_AUTH_DEFAULT_ROLE").map(|v| v.to_ascii_lowercase()) {
+            None => d.default_role,
+            Some(v) if v == "none" => None,
+            Some(v) => match Role::parse(&v) {
+                // An unmapped person never defaults to writing to clusters or administering.
+                Some(r @ (Role::User | Role::Guest)) => Some(r),
+                _ => {
+                    tracing::warn!(setting = "ELASTICPRO_PROXY_AUTH_DEFAULT_ROLE", value = %v, "ignored: user, guest or none");
+                    d.default_role
+                }
+            },
+        };
+        let proxy_stream_secs = match val("ELASTICPRO_PROXY_AUTH_REVALIDATE_MINUTES").map(|v| v.parse::<u64>()) {
+            None => d.proxy_stream_secs,
+            Some(Ok(m)) if (1..=1440).contains(&m) => m * 60,
+            Some(_) => {
+                tracing::warn!(setting = "ELASTICPRO_PROXY_AUTH_REVALIDATE_MINUTES", "ignored: out of range (1-1440)");
+                d.proxy_stream_secs
+            }
+        };
+        IdentityConfig { local_login, groups_header, role_map, proxy_stream_secs, default_role }
+    }
+
+    /// The role these IdP groups give: the highest any of them maps to, else the default.
+    /// `None`: not signed in at all.
+    pub fn role_for_groups(&self, groups: &[String]) -> Option<Role> {
+        self.role_map.iter()
+            .filter(|(g, _)| groups.iter().any(|x| x.trim().eq_ignore_ascii_case(g)))
+            .map(|(_, r)| *r)
+            .max()
+            .or(self.default_role)
+    }
+
+    /// The groups in a header value: comma-separated (oauth2-proxy's `X-Forwarded-Groups`),
+    /// trimmed, at most 256 of at most 256 characters each.
+    pub fn parse_groups(header: &str) -> Vec<String> {
+        header.split(',').map(str::trim).filter(|g| !g.is_empty() && g.len() <= 256 && !g.chars().any(char::is_control))
+            .take(256).map(String::from).collect()
+    }
+
+    /// What the Accounts page shows (never a secret: there is none here).
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "localLogin": self.local_login.as_str(),
+            "groupsHeader": self.groups_header,
+            "roleMap": self.role_map.iter().map(|(g, r)| serde_json::json!({ "group": g, "role": r.as_str() })).collect::<Vec<_>>(),
+            "defaultRole": self.default_role.map_or("none", Role::as_str),
+            "proxyStreamMinutes": self.proxy_stream_secs / 60,
+        })
+    }
+}
 
 /// One sign-in attempt, as the Accounts page lists it. Never the password.
 #[derive(Clone, Debug, Serialize)]
@@ -1309,7 +1564,7 @@ impl AuthError {
 impl std::fmt::Display for AuthError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            AuthError::BadCredentials => write!(f, "that username and password do not match an account"),
+            AuthError::BadCredentials => write!(f, "that username and password do not match an account (after {LOCK_AFTER} wrong passwords in a row an account is locked for {} minutes)", LOCK_SECS / 60),
             AuthError::Exists(n) => write!(f, "an account named {n} already exists"),
             AuthError::NotFound(n) => write!(f, "no account named {n}"),
             AuthError::LastAdmin => write!(f, "this is the only admin account — promote another before removing or demoting it"),
@@ -1323,26 +1578,169 @@ impl std::fmt::Display for AuthError {
     }
 }
 
-/// The shortest password worth calling one. Long enough to matter, short enough that
-/// nobody writes it on a sticky note.
-pub const MIN_PASSWORD: usize = 10;
+/// The shortest password a new or changed password may be, by default (CIS: 14). An
+/// existing account's password is never re-checked: the rule applies when one is set.
+/// `ELASTICPRO_PASSWORD_MIN_LENGTH` raises it; it cannot go lower.
+pub const MIN_PASSWORD: usize = 14;
+/// The most `ELASTICPRO_PASSWORD_MIN_LENGTH` may ask for.
+pub const MAX_PASSWORD_MIN: usize = 128;
+/// The most previous passwords `ELASTICPRO_PASSWORD_HISTORY` may keep.
+pub const MAX_PASSWORD_HISTORY: usize = 24;
 
-/// The account a fresh install starts with, and the password it opens with.
+/// What a new or changed password must be (docs/SETTINGS.md "Passwords"). Read once at start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PasswordPolicy {
+    /// Shortest allowed, in characters. `ELASTICPRO_PASSWORD_MIN_LENGTH`, 14-128, default 14.
+    pub min_len: usize,
+    /// How many previous passwords may not be used again. `ELASTICPRO_PASSWORD_HISTORY`,
+    /// 0-24, default 0 (off).
+    pub history: usize,
+    /// Days a password lasts before its owner must replace it at the next sign-in.
+    /// `ELASTICPRO_PASSWORD_MAX_DAYS`, 0-3650, default 0 (off).
+    pub max_age_days: u64,
+}
+
+impl Default for PasswordPolicy {
+    fn default() -> Self {
+        PasswordPolicy { min_len: MIN_PASSWORD, history: 0, max_age_days: 0 }
+    }
+}
+
+impl PasswordPolicy {
+    pub fn from_env() -> PasswordPolicy {
+        PasswordPolicy::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// `from_env` over any source of variables. A value out of its range is ignored (the
+    /// default stands) with a warning: a typo must not weaken the rule.
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> PasswordPolicy {
+        let d = PasswordPolicy::default();
+        let num = |k: &str, default: u64, lo: u64, hi: u64| -> u64 {
+            match get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+                None => default,
+                Some(v) => match v.parse::<u64>() {
+                    Ok(n) if (lo..=hi).contains(&n) => n,
+                    _ => {
+                        tracing::warn!(setting = k, value = %v, "ignored: out of range ({lo}-{hi}); the default {default} applies");
+                        default
+                    }
+                },
+            }
+        };
+        PasswordPolicy {
+            min_len: num("ELASTICPRO_PASSWORD_MIN_LENGTH", d.min_len as u64, MIN_PASSWORD as u64, MAX_PASSWORD_MIN as u64) as usize,
+            history: num("ELASTICPRO_PASSWORD_HISTORY", d.history as u64, 0, MAX_PASSWORD_HISTORY as u64) as usize,
+            max_age_days: num("ELASTICPRO_PASSWORD_MAX_DAYS", d.max_age_days, 0, 3650),
+        }
+    }
+
+    /// The rule a password is held to when it is set: long enough and not a common one.
+    /// The history rule needs the account and is `UserStore::set_password`'s.
+    pub fn check(&self, p: &str) -> Result<(), AuthError> {
+        if p.chars().count() < self.min_len {
+            return Err(AuthError::Weak(format!("the password must be at least {} characters", self.min_len)));
+        }
+        if is_common_password(p) {
+            return Err(AuthError::Weak(
+                "that password is too common or too easy to guess (a well-known password, a word with digits \
+                 or symbols added, a repeated pattern or a keyboard run) — choose another".into()));
+        }
+        Ok(())
+    }
+
+    /// What the Accounts page shows as the rule in force.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "minLength": self.min_len, "history": self.history, "maxAgeDays": self.max_age_days,
+            "denyList": common_passwords().len(),
+        })
+    }
+}
+
+/// The embedded deny list, normalised once.
+fn common_passwords() -> &'static std::collections::HashSet<String> {
+    static SET: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+    SET.get_or_init(|| {
+        include_str!("common_passwords.txt").lines()
+            .map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(str::to_lowercase).collect()
+    })
+}
+
+/// Runs a password must not sit inside: digits, the alphabet, keyboard rows, either way.
+const PASSWORD_RUNS: &[&str] = &[
+    "012345678901234567890123456789", "987654321098765432109876543210",
+    "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz", "zyxwvutsrqponmlkjihgfedcbazyxwvutsrqponmlkjihgfedcba",
+    "qwertyuiopasdfghjklzxcvbnm", "mnbvcxzlkjhgfdsapoiuytrewq", "1qaz2wsx3edc4rfv5tgb6yhn7ujm8ik9ol0p",
+    "qazwsxedcrfvtgbyhnujmikolp", "1q2w3e4r5t6y7u8i9o0p", "q1w2e3r4t5y6u7i8o9p0",
+];
+
+/// Digits and symbols people swap for letters, undone. `1` is tried as both `i` and `l`.
+fn deleet(s: &str, one: char) -> String {
+    s.chars().map(|c| match c {
+        '0' => 'o', '1' => one, '3' => 'e', '4' => 'a', '5' => 's', '7' => 't', '8' => 'b', '9' => 'g',
+        '@' => 'a', '$' => 's', '!' => 'i', '+' => 't',
+        c => c,
+    }).collect()
+}
+
+/// The word inside a password: digits and symbols at either end trimmed (`@` and `$` stay,
+/// they stand for letters), then separators dropped.
+fn password_core(s: &str) -> String {
+    let keep = |c: char| c.is_alphabetic() || c == '@' || c == '$';
+    let t = s.trim_matches(|c: char| !keep(c));
+    t.chars().filter(|c| c.is_alphanumeric() || *c == '@' || *c == '$').collect()
+}
+
+/// The shortest unit the whole password repeats, when it is a repetition at all.
+fn repeated_unit(s: &str) -> Option<String> {
+    let c: Vec<char> = s.chars().collect();
+    (1..=c.len() / 2).find(|&p| c.len().is_multiple_of(p) && c.chunks(p).all(|ch| ch == &c[..p])).map(|p| c[..p].iter().collect())
+}
+
+/// A well-known password, a word from the list dressed up with digits, symbols or letter
+/// swaps, a repeated short pattern, a run along the keyboard, or too few different characters.
+/// The one definition of "common" (`PasswordPolicy::check`).
+pub fn is_common_password(p: &str) -> bool {
+    let lower = p.trim().to_lowercase();
+    let set = common_passwords();
+    let listed = |s: &str| {
+        let core = password_core(s);
+        [s.to_string(), core.clone(), deleet(&core, 'i'), deleet(&core, 'l'),
+         password_core(&deleet(s, 'i')), password_core(&deleet(s, 'l'))]
+            .iter().any(|v| !v.is_empty() && set.contains(v))
+    };
+    if listed(&lower) {
+        return true;
+    }
+    // A short pattern or a listed word said over and over, with or without separators.
+    for whole in [lower.clone(), password_core(&lower)] {
+        if let Some(unit) = repeated_unit(&whole) {
+            if unit.chars().count() <= 4 || listed(&unit) {
+                return true;
+            }
+        }
+    }
+    if lower.chars().collect::<std::collections::HashSet<_>>().len() < 5 {
+        return true;
+    }
+    let alnum: String = lower.chars().filter(|c| c.is_alphanumeric()).collect();
+    alnum.chars().count() >= 6 && PASSWORD_RUNS.iter().any(|r| r.contains(alnum.as_str()))
+}
+
+/// The name of the account a fresh install starts with.
 ///
-/// Both ship in the source, as Zabbix's own `Admin`/`zabbix` do: whoever installs the app
-/// knows the way in without reading a log or a file inside a volume. The cost is the
-/// obvious one — until the password is changed, anyone who reaches the sign-in page has
-/// the account — so the core says so on every start it still opens, and the Accounts page
-/// is where the administrator changes it, whenever they choose. It is not forced: an
-/// account made `must_change` can do nothing but replace its password, and the point of a
-/// known default is to be usable at once.
-///
-/// [`INITIAL_PASSWORD_ENV`] names a file to take the first password from instead, for an
-/// install that must never open with the shipped one.
+/// Its password comes from the operator's [`INITIAL_PASSWORD_ENV`] file (`deploy.sh` makes a
+/// random one on a fresh install, `deploy/initial-admin.sh`). A hosted core with no accounts
+/// and no such file refuses to start (`FirstSeed::Refuse`) rather than open with a password
+/// printed in its own source. The public default below survives only for a throwaway
+/// instance that asks for it ([`INSECURE_DEFAULT_ADMIN_ENV`]), fenced: that session can do
+/// nothing but replace it. An older install whose `Admin` still opens with it is fenced the
+/// same way at every start, until it is changed.
 pub const DEFAULT_USER: &str = "Admin";
-/// Shorter than [`MIN_PASSWORD`] on purpose: it is the one password the store accepts
-/// without the check, because it is the one everybody is expected to replace. It can never
-/// be *set* — `set_password` holds a new password to the minimum.
+/// The public default password. On the deny list (`is_common_password`) and shorter than
+/// [`MIN_PASSWORD`], so it can never be *set*; it is only ever seeded, fenced, on an
+/// instance that opted in.
 pub const DEFAULT_PASSWORD: &str = "elastic";
 
 /// Names a file to take the first password from instead of the shipped one. A file and
@@ -1351,13 +1749,52 @@ pub const DEFAULT_PASSWORD: &str = "elastic";
 pub const INITIAL_PASSWORD_ENV: &str = "ELASTICPRO_INITIAL_ADMIN_PASSWORD_FILE";
 
 /// The password in an operator's override file: its first line, line ending dropped,
-/// held to the same minimum as any password change.
+/// held to the same rule as any password change (`PasswordPolicy::check`).
 pub fn read_initial_password_file(path: &std::path::Path) -> Result<String, AuthError> {
+    read_initial_password_file_under(path, &PasswordPolicy::default())
+}
+
+fn read_initial_password_file_under(path: &std::path::Path, policy: &PasswordPolicy) -> Result<String, AuthError> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| AuthError::Io(format!("cannot read {}: {e}", path.display())))?;
     let pw = raw.lines().next().unwrap_or("").to_string();
-    check_password(&pw)?;
+    policy.check(&pw)?;
     Ok(pw)
+}
+
+/// Opts a hosted core in to seeding the public default first account (`Admin` with
+/// [`DEFAULT_PASSWORD`]) when it has no accounts and no [`INITIAL_PASSWORD_ENV`] file — for a
+/// throwaway test or development instance only. The account is made `must_change`: it can do
+/// nothing but replace that password. Never set on a real install.
+pub const INSECURE_DEFAULT_ADMIN_ENV: &str = "ELASTICPRO_INSECURE_DEFAULT_ADMIN";
+
+/// What a core with no accounts may do about the first one when no operator file is given.
+/// Decided once, by whoever builds the core (`Core::new` for the hosted binary).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirstSeed {
+    /// Make no account and refuse to start (`Seeded::refusal`): a hosted install never opens
+    /// with a password printed in its own source. What the hosted binary does by default.
+    Refuse,
+    /// The public default, fenced (`must_change`), with the loud warning on every start —
+    /// [`INSECURE_DEFAULT_ADMIN_ENV`]. Development and throwaway test instances only.
+    DefaultMustChange,
+    /// The public default, unfenced: the in-process test cores only (`Core::new_with_rounds`
+    /// and its siblings, `#[doc(hidden)]`), which no deployment can reach.
+    DefaultForTests,
+}
+
+impl FirstSeed {
+    /// The hosted binary's choice: [`FirstSeed::Refuse`] unless [`INSECURE_DEFAULT_ADMIN_ENV`]
+    /// is `1`/`true`/`yes`.
+    pub fn for_hosted_from_env() -> FirstSeed {
+        let on = std::env::var(INSECURE_DEFAULT_ADMIN_ENV)
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+        if on { FirstSeed::DefaultMustChange } else { FirstSeed::Refuse }
+    }
+    /// Whether an account still on the public default is fenced at start (must change it).
+    pub fn fences_default(self) -> bool {
+        !matches!(self, FirstSeed::DefaultForTests)
+    }
 }
 
 /// What [`seed_first_account`] did, for the caller to log.
@@ -1369,6 +1806,11 @@ pub struct Seeded {
     /// made: the core refuses to start (`Core::startup_refusal`) rather than open with the
     /// shipped password an operator who set the file believes is not there.
     pub override_error: Option<String>,
+    /// No file was given and [`FirstSeed::Refuse`] applies: NO account was made and the core
+    /// refuses to start, naming the file and `deploy/initial-admin.sh`.
+    pub refused: bool,
+    /// The public default was used, fenced (`FirstSeed::DefaultMustChange`).
+    pub fenced: bool,
     /// Why the accounts file could not be saved (the account exists for this run only).
     pub save_error: Option<String>,
 }
@@ -1376,43 +1818,45 @@ pub struct Seeded {
 /// Create the first account when there are none; `None` when accounts already exist.
 ///
 /// `override_file`: the operator's [`INITIAL_PASSWORD_ENV`] file, if set. One that cannot
-/// be used (unreadable, empty, shorter than the minimum) makes nothing at all and says why
+/// be used (unreadable, empty, too short or too common) makes nothing at all and says why
 /// in `override_error`: the caller refuses to start. Falling back to the shipped password
 /// instead left an install that was set up never to have it opening with it, which is the
-/// opposite of what the file was for. With no file set the shipped password is used, as
-/// before (an empty accounts store would offer `BOOTSTRAP_ADMIN` to whoever asks first).
-pub fn seed_first_account(users: &UserStore, override_file: Option<&std::path::Path>) -> Option<Seeded> {
+/// opposite of what the file was for. With no file set, `seed` decides: a hosted core refuses
+/// to start (`refused`) unless it was told it is a throwaway instance.
+pub fn seed_first_account(users: &UserStore, override_file: Option<&std::path::Path>, seed: FirstSeed) -> Option<Seeded> {
     if !users.is_empty() {
         return None;
     }
-    let mut out = Seeded { from_override: false, override_error: None, save_error: None };
-    let password = match override_file.map(read_initial_password_file) {
+    let mut out = Seeded { from_override: false, override_error: None, refused: false, fenced: false, save_error: None };
+    let policy = users.policy();
+    let (password, must_change) = match override_file.map(|p| read_initial_password_file_under(p, &policy)) {
         Some(Ok(pw)) => {
             out.from_override = true;
-            pw
+            (pw, false)
         }
         Some(Err(e)) => {
             out.override_error = Some(e.to_string());
             return Some(out);
         }
-        None => DEFAULT_PASSWORD.to_string(),
+        None => match seed {
+            FirstSeed::Refuse => {
+                out.refused = true;
+                return Some(out);
+            }
+            FirstSeed::DefaultMustChange => {
+                out.fenced = true;
+                (DEFAULT_PASSWORD.to_string(), true)
+            }
+            FirstSeed::DefaultForTests => (DEFAULT_PASSWORD.to_string(), false),
+        },
     };
-    if let Err(e) = users.add_inner(DEFAULT_USER, &password, Role::Admin, false, false) {
+    if let Err(e) = users.add_inner(DEFAULT_USER, &password, Role::Admin, must_change, false) {
         if users.is_empty() {
             return None;
         }
         out.save_error = Some(e.to_string());
     }
     Some(out)
-}
-
-fn check_password(p: &str) -> Result<(), AuthError> {
-    if p.chars().count() < MIN_PASSWORD {
-        return Err(AuthError::Weak(format!(
-            "the password must be at least {MIN_PASSWORD} characters"
-        )));
-    }
-    Ok(())
 }
 
 /// Accounts on disk, as `users.json` in the data directory.
@@ -1424,6 +1868,10 @@ pub struct UserStore {
     rounds: u32,
     accounts: RwLock<Vec<Account>>,
     logins: parking_lot::Mutex<std::collections::VecDeque<LoginEvent>>,
+    /// What a new or changed password must be. The default until `set_policy`.
+    policy: RwLock<PasswordPolicy>,
+    /// The proxy / IdP and local-login rules. The default until `set_identity`.
+    identity: RwLock<IdentityConfig>,
 }
 
 impl UserStore {
@@ -1440,7 +1888,143 @@ impl UserStore {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|s| serde_json::from_str::<Vec<Account>>(&s).ok())
             .unwrap_or_default();
-        UserStore { path, rounds, accounts: RwLock::new(accounts), logins: Default::default() }
+        UserStore { path, rounds, accounts: RwLock::new(accounts), logins: Default::default(),
+                    policy: RwLock::new(PasswordPolicy::default()), identity: RwLock::new(IdentityConfig::default()) }
+    }
+
+    /// The proxy / IdP and local-login rules in force.
+    pub fn identity(&self) -> IdentityConfig {
+        self.identity.read().clone()
+    }
+
+    /// Set them (`IdentityConfig::from_env` at start).
+    pub fn set_identity(&self, i: IdentityConfig) {
+        *self.identity.write() = i;
+    }
+
+    /// The account an authenticating proxy (IdP mode, `IdentityConfig::groups_header` set)
+    /// vouches for, made at first sight. `role`: what the person's groups map to now
+    /// (`IdentityConfig::role_for_groups`); `None` when they map to nothing. Returns the
+    /// account and whether it was made now.
+    ///
+    /// A pinned role (set by hand on the Accounts page) is kept, as for a Zabbix account;
+    /// otherwise the role follows the groups at every request, and the file is written only
+    /// when it changes. A local or Zabbix account with the same name is never taken over
+    /// (`Exists`). Blocked, locked and No access are refused like anywhere else; a person
+    /// whose groups map to nothing gets no account and no access; one who had an account is
+    /// marked No access (unpinned: the next request that maps them clears it), so the name-only
+    /// re-check of an open stream (`Core::caller_for_proxy_user`) refuses them too.
+    pub fn proxy_account(&self, name: &str, role: Option<Role>) -> Result<(Account, bool), AuthError> {
+        let name = name.trim();
+        if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
+            return Err(AuthError::BadCredentials);
+        }
+        // Set when the groups now map to nothing: the account is marked No access (written
+        // below, with the lock released) and the request refused.
+        let mut denied = false;
+        let (out, write, made) = 'found: {
+            let mut list = self.accounts.write();
+            match list.iter_mut().find(|a| a.name.eq_ignore_ascii_case(name)) {
+                Some(a) => {
+                    if a.source.as_deref() != Some(PROXY_SOURCE) {
+                        return Err(AuthError::Exists(a.name.clone()));
+                    }
+                    if a.no_access && a.role_pinned {
+                        return Err(AuthError::NoAccess);
+                    }
+                    if a.disabled {
+                        return Err(AuthError::Blocked);
+                    }
+                    if a.locked {
+                        return Err(AuthError::Locked);
+                    }
+                    let mut changed = false;
+                    if !a.role_pinned {
+                        match role {
+                            // Mapped to nothing now: the account keeps no access until a request
+                            // maps it again, so a stream or a name-only re-check (which has no
+                            // groups to read) cannot go on with the old role.
+                            None => {
+                                denied = true;
+                                let newly = !a.no_access;
+                                a.no_access = true;
+                                break 'found (a.clone(), newly, false);
+                            }
+                            Some(r) => {
+                                if a.no_access {
+                                    a.no_access = false;
+                                    changed = true;
+                                }
+                                if r != a.role {
+                                    a.role = r;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    (a.clone(), changed, false)
+                }
+                None => {
+                    let Some(role) = role else { return Err(AuthError::NoAccess) };
+                    let salt = random_hex(16);
+                    let a = Account {
+                        name: name.to_string(),
+                        role,
+                        hash: derive(&random_hex(32), &salt, 1),
+                        salt,
+                        rounds: 1,
+                        created_at: now(),
+                        password_set_at: 0,
+                        previous: vec![],
+                        break_glass: false,
+                        disabled: false,
+                        must_change: false,
+                        source: Some(PROXY_SOURCE.to_string()),
+                        role_pinned: false,
+                        no_access: false,
+                        zabbix: None,
+                        last_sync_change: None,
+                        absent_syncs: 0,
+                        gone: false,
+                        scope: None,
+                        locked: false,
+                        locked_until: None,
+                        failed_logins: 0,
+                        last_login: Some(now()),
+                        last_failed: None,
+                    };
+                    list.push(a.clone());
+                    (a, true, true)
+                }
+            }
+        };
+        if made {
+            // Made, but not kept: refuse rather than let in somebody the file does not know.
+            self.save()?;
+        } else if write {
+            let _ = self.save();
+        }
+        if denied {
+            return Err(AuthError::NoAccess);
+        }
+        Ok((out, made))
+    }
+
+    /// The account's own `must_change` now (false for a name with no account): a session
+    /// carries the flag it was made with, and an account fenced since (`fence_default`, an
+    /// expired password) must be fenced in every session it already holds.
+    pub fn must_change_now(&self, name: &str) -> bool {
+        self.accounts.read().iter().any(|a| a.name.eq_ignore_ascii_case(name) && a.must_change)
+    }
+
+    /// The password rule in force.
+    pub fn policy(&self) -> PasswordPolicy {
+        self.policy.read().clone()
+    }
+
+    /// Set the password rule (`PasswordPolicy::from_env` at start).
+    pub fn set_policy(&self, p: PasswordPolicy) {
+        *self.policy.write() = p;
     }
 
     /// True when nobody has been created yet, which is what puts the installed build
@@ -1454,9 +2038,39 @@ impl UserStore {
     }
 
     /// True while the shipped account still opens with the shipped password — the state
-    /// every start warns about. A real verification, so it costs one key derivation.
+    /// every start warns about. One key derivation, and no sign-in is recorded.
     pub fn default_unchanged(&self) -> bool {
-        self.verify(DEFAULT_USER, DEFAULT_PASSWORD).is_ok()
+        self.password_matches(DEFAULT_USER, DEFAULT_PASSWORD)
+    }
+
+    /// Whether this local account opens with this password. Bookkeeping-free: no failure is
+    /// counted and no sign-in recorded.
+    fn password_matches(&self, name: &str, password: &str) -> bool {
+        let found = self.accounts.read().iter()
+            .find(|a| a.name.eq_ignore_ascii_case(name) && a.source.is_none())
+            .map(|a| (a.salt.clone(), a.rounds, a.hash.clone()));
+        found.is_some_and(|(salt, rounds, hash)| ct_eq(derive(password, &salt, rounds).as_bytes(), hash.as_bytes()))
+    }
+
+    /// An older install whose first account still opens with the public default: fence it
+    /// (`must_change`), so whoever signs in with it can do nothing but replace it. True when
+    /// it was fenced now.
+    pub fn fence_default(&self) -> bool {
+        if !self.password_matches(DEFAULT_USER, DEFAULT_PASSWORD) {
+            return false;
+        }
+        {
+            let mut list = self.accounts.write();
+            let Some(a) = list.iter_mut().find(|a| a.name.eq_ignore_ascii_case(DEFAULT_USER) && a.source.is_none()) else {
+                return false;
+            };
+            if a.must_change {
+                return false;
+            }
+            a.must_change = true;
+        }
+        let _ = self.save();
+        true
     }
 
     /// An account that must change its password before it can do anything else. Only
@@ -1488,15 +2102,15 @@ impl UserStore {
         self.add_inner(name, password, role, false, true)
     }
 
-    fn add_inner(&self, name: &str, password: &str, role: Role, must_change: bool, enforce_len: bool)
+    fn add_inner(&self, name: &str, password: &str, role: Role, must_change: bool, enforce_policy: bool)
         -> Result<(), AuthError>
     {
         let name = name.trim();
         if name.is_empty() {
             return Err(AuthError::Weak("the account needs a name".into()));
         }
-        if enforce_len {
-            check_password(password)?;
+        if enforce_policy {
+            self.policy().check(password)?;
         }
         {
             let mut list = self.accounts.write();
@@ -1512,6 +2126,9 @@ impl UserStore {
                 hash,
                 rounds: self.rounds,
                 created_at: now(),
+                password_set_at: now(),
+                previous: vec![],
+                break_glass: false,
                 disabled: false,
                 must_change,
                 source: None,
@@ -1614,6 +2231,9 @@ impl UserStore {
                         hash,
                         rounds: 1,
                         created_at: now(),
+                        password_set_at: 0,
+                        previous: vec![],
+                        break_glass: false,
                         disabled: false,
                         must_change: false,
                         source: Some(source.to_string()),
@@ -1916,11 +2536,16 @@ impl UserStore {
         self.logins.lock().iter().rev().cloned().collect()
     }
 
+    /// Set a local account's password, held to the policy: long enough, not common, and —
+    /// when `PasswordPolicy::history` is on — none of the last that many (the current one
+    /// included). Clears the forced change and restarts the password's age.
     pub fn set_password(&self, name: &str, password: &str) -> Result<(), AuthError> {
-        check_password(password)?;
-        {
-            let mut list = self.accounts.write();
-            let Some(a) = list.iter_mut().find(|a| a.name.eq_ignore_ascii_case(name)) else {
+        let policy = self.policy();
+        policy.check(password)?;
+        // The history is compared with no lock held: each one is a full key derivation.
+        let old: Vec<(String, String, u32)> = {
+            let list = self.accounts.read();
+            let Some(a) = list.iter().find(|a| a.name.eq_ignore_ascii_case(name)) else {
                 return Err(AuthError::NotFound(name.to_string()));
             };
             if let Some(src) = &a.source {
@@ -1928,22 +2553,77 @@ impl UserStore {
                     "{} signs in through {src}; its password is set there, not here", a.name
                 )));
             }
+            if policy.history == 0 {
+                vec![]
+            } else {
+                std::iter::once((a.salt.clone(), a.hash.clone(), a.rounds))
+                    .chain(a.previous.iter().map(|o| (o.salt.clone(), o.hash.clone(), o.rounds)))
+                    .take(policy.history)
+                    .collect()
+            }
+        };
+        if old.iter().any(|(salt, hash, rounds)| ct_eq(derive(password, salt, *rounds).as_bytes(), hash.as_bytes())) {
+            return Err(AuthError::Weak(format!(
+                "that password was used recently — choose one that is not among the last {}", policy.history
+            )));
+        }
+        {
+            let mut list = self.accounts.write();
+            let Some(a) = list.iter_mut().find(|a| a.name.eq_ignore_ascii_case(name)) else {
+                return Err(AuthError::NotFound(name.to_string()));
+            };
+            if policy.history > 0 {
+                let was = OldPassword { salt: a.salt.clone(), hash: a.hash.clone(), rounds: a.rounds };
+                a.previous.insert(0, was);
+                // The current password is one of the `history` remembered, so keep one fewer.
+                a.previous.truncate(policy.history.saturating_sub(1));
+            } else {
+                a.previous.clear();
+            }
             a.salt = random_hex(16);
             a.rounds = self.rounds;
             a.hash = derive(password, &a.salt, a.rounds);
+            a.password_set_at = now();
             // The forced change is over the moment it happens.
             a.must_change = false;
         }
         self.save()
     }
 
+    /// Flag a local account as the break-glass one (`LOCAL_LOGIN=break-glass-only`), or not.
+    pub fn set_break_glass(&self, name: &str, on: bool) -> Result<(), AuthError> {
+        {
+            let mut list = self.accounts.write();
+            let Some(a) = list.iter_mut().find(|a| a.name.eq_ignore_ascii_case(name)) else {
+                return Err(AuthError::NotFound(name.to_string()));
+            };
+            if on && a.source.is_some() {
+                return Err(AuthError::Weak(format!("{} signs in through {}; only a local account can be break-glass",
+                    a.name, a.source.as_deref().unwrap_or("another system"))));
+            }
+            a.break_glass = on;
+        }
+        self.save()
+    }
+
+    /// Accounts able to sign in with a password under `LOCAL_LOGIN=break-glass-only`: local,
+    /// flagged, active administrators. Zero is a lockout waiting for the IdP's next outage.
+    pub fn break_glass_admins(&self) -> usize {
+        self.accounts.read().iter().filter(|a| a.break_glass && a.source.is_none() && a.active_admin()).count()
+    }
+
     /// The account this name and password belong to, if any.
     ///
-    /// A wrong password counts against the account, and `LOCK_AFTER` of them in a row lock
-    /// it for `LOCK_SECS`. The last admin who can still get in is slowed instead of locked
-    /// (`ADMIN_THROTTLE_SECS`). While an account is locked or blocked, that is the answer
-    /// whatever password was typed: answering "locked" only to the right password would
-    /// tell an attacker which guess was right.
+    /// Every attempt costs one full key derivation — unknown name, account another system
+    /// signs in, self-locked account or not — so the time taken tells nobody which names are
+    /// real. A wrong password counts against the account, and `LOCK_AFTER` of them in a row
+    /// lock it for `LOCK_SECS`; while it is self-locked nothing is compared and the answer is
+    /// the ordinary "do not match" (whose text says a lock may be why), so the lock is no
+    /// oracle. The last admin who can still get in is slowed instead of locked
+    /// (`ADMIN_THROTTLE_SECS`). An admin's lock and a block are told only to whoever typed the
+    /// right password: to anyone else the answer is the same "do not match", so neither
+    /// confirms that a name exists. The per-address budget in front of this
+    /// (`Core::login`, `LOGIN_PER_MIN`) is what stops guessing across many names.
     ///
     /// The hash is worked out with no lock held: it is the slow part, on purpose, and every
     /// request reads this list (`is_blocked`). Only the bookkeeping after it takes the
@@ -1954,19 +2634,16 @@ impl UserStore {
         let found = self.accounts.read().iter()
             .find(|a| a.name.eq_ignore_ascii_case(name.trim()))
             .map(|a| (a.name.clone(), a.salt.clone(), a.rounds, a.hash.clone(), a.source.is_some()));
-        // The hash is still computed for a name that does not exist, so the time taken does
-        // not tell an attacker which names are real.
-        let Some((real, salt, rounds, hash, external)) = found else {
+        // The hash is still computed for a name that does not exist, and for an account
+        // another system vouches for (stored with a 1-round hash nobody can use), at full
+        // cost: the time taken must not tell an attacker which names are real.
+        let Some((real, salt, rounds, hash, false)) = found else {
             let _ = derive(password, &random_hex(16), self.rounds);
             return Err(AuthError::BadCredentials);
         };
         let got = derive(password, &salt, rounds);
-        // An account another system vouches for has no password here, so no password opens
-        // it — whatever was typed.
-        if external {
-            return Err(AuthError::BadCredentials);
-        }
         let at = now();
+        let max_age = self.policy().max_age_days;
         let out = {
             let mut list = self.accounts.write();
             let usable_admins = list.iter().filter(|a| a.role == Role::Admin && !a.disabled && !a.is_locked(at)).count();
@@ -1977,11 +2654,9 @@ impl UserStore {
             if a.hash != hash || a.salt != salt {
                 return Err(AuthError::BadCredentials);
             }
-            if a.disabled {
-                return Err(AuthError::Blocked);
-            }
-            if a.is_locked(at) {
-                return Err(AuthError::Locked);
+            // Self-locked after wrong passwords: nothing is compared, right or wrong.
+            if a.locked_until.is_some_and(|t| t > at) {
+                return Err(AuthError::BadCredentials);
             }
             let last_admin = a.role == Role::Admin && usable_admins <= 1;
             // The last admin, past the threshold: one check per ADMIN_THROTTLE_SECS. Inside
@@ -1998,10 +2673,21 @@ impl UserStore {
                 }
                 return Err(AuthError::BadCredentials);
             }
+            // The right password: only now is the account's own state said.
+            if a.disabled {
+                return Err(AuthError::Blocked);
+            }
+            if a.locked {
+                return Err(AuthError::Locked);
+            }
             a.failed_logins = 0;
             a.locked_until = None;
             a.last_failed = None;
             a.last_login = Some(at);
+            // Past ELASTICPRO_PASSWORD_MAX_DAYS: signed in, fenced to a new password.
+            if max_age > 0 && at.saturating_sub(a.password_set()) >= max_age * 86_400 {
+                a.must_change = true;
+            }
             a.clone()
         };
         // A failed save is not a reason to refuse someone who typed the right password.
@@ -2032,6 +2718,11 @@ pub struct Session {
     /// session resolves to is `play_only`, and lives only as long as the link does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub play_link: Option<String>,
+    /// How the person was authenticated when this session began: `"password"`, `"zabbix"`
+    /// or `"proxy"` (an authenticating proxy / IdP vouched through `X-Auth-User`, docs/OIDC.md).
+    /// Absent in a session written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
 }
 
 impl Session {
@@ -2041,14 +2732,92 @@ impl Session {
     }
 }
 
+/// Default idle timeout: a session unused this long ends (SOC 2 / CIS: 8 hours).
+pub const SESSION_IDLE_HOURS_DEFAULT: u64 = 8;
+/// Default absolute lifetime: a session this old ends however busy it is.
+pub const SESSION_MAX_HOURS_DEFAULT: u64 = 24;
+
+/// How long a session may live: unused, and in all. The one definition the request path
+/// (`Sessions::resolve`), housekeeping (`Sessions::reap`), the session cookie's lifetime and
+/// the Accounts page all read (docs/SETTINGS.md "Sessions").
+///
+/// A display link's session (Play, a TV on a wall) is not a person's and is outside both: it
+/// lives as long as its link (90 days by default) and ends after a day unused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionLimits {
+    /// A session unused this long ends; `None` never (only by an explicit
+    /// `SESSION_IDLE_HOURS=0` / `SESSION_IDLE_DAYS=0`).
+    pub idle_secs: Option<u64>,
+    /// A session this old ends.
+    pub max_secs: u64,
+}
+
+impl Default for SessionLimits {
+    fn default() -> Self {
+        SessionLimits { idle_secs: Some(SESSION_IDLE_HOURS_DEFAULT * 3600), max_secs: SESSION_MAX_HOURS_DEFAULT * 3600 }
+    }
+}
+
+impl SessionLimits {
+    pub fn from_env() -> SessionLimits {
+        SessionLimits::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// `ELASTICPRO_SESSION_IDLE_HOURS` (0-87600, 0 = never) wins over the older
+    /// `ELASTICPRO_SESSION_IDLE_DAYS` (0-3650, 0 = never); neither set: 8 hours.
+    /// `ELASTICPRO_SESSION_MAX_HOURS` (1-8760): 24 hours unset. A value out of range is
+    /// ignored with a warning, as if unset.
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> SessionLimits {
+        let read = |k: &str, lo: u64, hi: u64| -> Option<u64> {
+            let v = get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())?;
+            match v.parse::<u64>() {
+                Ok(n) if (lo..=hi).contains(&n) => Some(n),
+                _ => {
+                    tracing::warn!(setting = k, value = %v, "ignored: out of range ({lo}-{hi})");
+                    None
+                }
+            }
+        };
+        let d = SessionLimits::default();
+        let idle_secs = match (read("ELASTICPRO_SESSION_IDLE_HOURS", 0, 87_600), read("ELASTICPRO_SESSION_IDLE_DAYS", 0, 3650)) {
+            (Some(h), _) => (h > 0).then_some(h * 3600),
+            (None, Some(days)) => (days > 0).then_some(days * 86_400),
+            (None, None) => d.idle_secs,
+        };
+        let max_secs = read("ELASTICPRO_SESSION_MAX_HOURS", 1, 8760).map_or(d.max_secs, |h| h * 3600);
+        SessionLimits { idle_secs, max_secs }
+    }
+
+    /// Why this session has ended at `at`, if it has. Display-link sessions are not judged here.
+    pub fn ended(&self, s: &Session, at: u64) -> Option<&'static str> {
+        if s.play_link.is_some() {
+            return None;
+        }
+        if at.saturating_sub(s.started) >= self.max_secs {
+            return Some("session past SESSION_MAX_HOURS");
+        }
+        if self.idle_secs.is_some_and(|i| at.saturating_sub(s.seen()) >= i) {
+            return Some("idle session");
+        }
+        None
+    }
+
+    /// What the Accounts page shows.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({ "idleHours": self.idle_secs.map(|s| s / 3600), "idleSecs": self.idle_secs,
+                            "maxHours": self.max_secs / 3600, "maxSecs": self.max_secs })
+    }
+}
+
 /// What housekeeping may end, and when. See `Sessions::reap`.
 #[derive(Clone, Debug)]
 pub struct SessionPolicy {
-    /// A Zabbix-frame session unused this long is ended.
+    /// A Zabbix-frame or display-link session unused this long is ended.
     pub frame_idle_secs: u64,
-    /// Any other session unused this long is ended; `None` is the default — never.
-    pub idle_secs: Option<u64>,
-    /// A session used within this long is somebody at the keyboard: nothing ends it.
+    /// The idle and absolute limits every person's session is held to (`Sessions::limits`).
+    pub limits: SessionLimits,
+    /// A session used within this long is somebody at the keyboard: the idle rules leave
+    /// it alone. The absolute lifetime does not.
     pub active_secs: u64,
 }
 
@@ -2069,14 +2838,15 @@ pub struct SessionStats {
     pub frame: usize,
 }
 
-/// Live sessions. A session ends when the person signs out, or when an administrator
-/// removes, disables or demotes the account, changes its password, or Zabbix withdraws
-/// it — never on its own: no idle timeout, and a restart of the core keeps every session.
+/// Live sessions. A session ends when the person signs out; when an administrator removes,
+/// disables or demotes the account, changes its password, or Zabbix withdraws it; and on its
+/// own when it has been unused for the idle timeout or has reached its absolute lifetime
+/// (`SessionLimits`: 8 hours and 24 hours by default). Both limits are checked on every
+/// request (`resolve`), not only by housekeeping, so an expired session is refused at once.
 ///
-/// Signing people out by itself was the most-reported annoyance: every upgrade, every
-/// container restart and every eight idle hours sent everyone back to the login screen
-/// mid-task. So sessions are kept in `sessions.json` beside `users.json` (hosted only,
-/// 0600), and only a SHA-256 of each token is written: the file lets the core recognise a
+/// A restart of the core does not sign anyone out: sessions are kept in `sessions.json` beside
+/// `users.json` (hosted only, 0600) with their start and last use, so both limits still hold
+/// across it. Only a SHA-256 of each token is written: the file lets the core recognise a
 /// token it issued, and a copy of the file is worth nothing to anyone who reads it.
 pub struct Sessions {
     /// Token hash → session.
@@ -2088,6 +2858,8 @@ pub struct Sessions {
     touched: AtomicBool,
     /// One writer of the file at a time.
     saving: Mutex<()>,
+    /// How long a session may live. The default until `set_limits`.
+    limits: RwLock<SessionLimits>,
 }
 
 impl Default for Sessions {
@@ -2104,7 +2876,18 @@ impl Sessions {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|s| serde_json::from_str::<HashMap<String, Session>>(&s).ok())
             .unwrap_or_default();
-        Sessions { map: RwLock::new(map), path, last_saved: AtomicU64::new(now()), touched: AtomicBool::new(false), saving: Mutex::new(()) }
+        Sessions { map: RwLock::new(map), path, last_saved: AtomicU64::new(now()), touched: AtomicBool::new(false), saving: Mutex::new(()),
+                   limits: RwLock::new(SessionLimits::default()) }
+    }
+
+    /// The limits in force.
+    pub fn limits(&self) -> SessionLimits {
+        *self.limits.read()
+    }
+
+    /// Set the limits (`SessionLimits::from_env` at start).
+    pub fn set_limits(&self, l: SessionLimits) {
+        *self.limits.write() = l;
     }
 
     /// How coarsely `last_seen` follows use: a session in constant use takes the write lock
@@ -2142,16 +2925,21 @@ impl Sessions {
     }
 
     pub fn begin(&self, account: &Account) -> String {
-        self.begin_kind(account, false)
+        self.begin_kind(account, false, "password")
+    }
+
+    /// A session begun on another system's word: `via` is `"zabbix"` or `"proxy"`.
+    pub fn begin_via(&self, account: &Account, via: &str) -> String {
+        self.begin_kind(account, false, via)
     }
 
     /// A session for the Zabbix frame, which keeps its token in page memory and so leaves
     /// one behind per reload. Otherwise the same.
     pub fn begin_frame(&self, account: &Account) -> String {
-        self.begin_kind(account, true)
+        self.begin_kind(account, true, "zabbix")
     }
 
-    fn begin_kind(&self, account: &Account, frame: bool) -> String {
+    fn begin_kind(&self, account: &Account, frame: bool, via: &str) -> String {
         let token = random_hex(32);
         let at = now();
         let s = Session {
@@ -2163,6 +2951,7 @@ impl Sessions {
             last_seen: at,
             frame,
             play_link: None,
+            via: Some(via.to_string()),
         };
         self.map.write().insert(token_hash(&token), s);
         self.save();
@@ -2193,6 +2982,7 @@ impl Sessions {
             last_seen: at,
             frame: false,
             play_link: Some(link.to_string()),
+            via: Some("display".into()),
         };
         {
             let mut m = self.map.write();
@@ -2237,13 +3027,10 @@ impl Sessions {
         self.resolve_at(token, now())
     }
 
-    /// `resolve` at a given time (seconds).
+    /// `resolve` at a given time (seconds). A session past its idle or absolute limit is
+    /// ended here, at the request that found it, and refused.
     pub fn resolve_at(&self, token: &str, at: u64) -> Option<Session> {
-        if token.is_empty() {
-            return None;
-        }
-        let h = token_hash(token);
-        let mut s = self.map.read().get(&h).cloned()?;
+        let (h, mut s) = self.live_at(token, at)?;
         // The common case — seen within the minute — costs a read lock and a compare.
         if at.saturating_sub(s.seen()) >= Self::TOUCH_EVERY {
             if let Some(m) = self.map.write().get_mut(&h) {
@@ -2254,6 +3041,23 @@ impl Sessions {
             self.persist_if_due(at);
         }
         Some(s)
+    }
+
+    /// The session this token names if it is live at `at`, without counting this as a use.
+    /// One past its limits is ended (and the file rewritten).
+    fn live_at(&self, token: &str, at: u64) -> Option<(String, Session)> {
+        if token.is_empty() {
+            return None;
+        }
+        let h = token_hash(token);
+        let s = self.map.read().get(&h).cloned()?;
+        if self.limits().ended(&s, at).is_some() {
+            if self.map.write().remove(&h).is_some() {
+                self.save();
+            }
+            return None;
+        }
+        Some((h, s))
     }
 
     /// Write a moved `last_seen` to disk, if the last write is old enough. Never waits for
@@ -2282,10 +3086,11 @@ impl Sessions {
 
     /// End the sessions nobody is using any more, and return what ended.
     ///
-    /// * a Zabbix-frame session unused for `frame_idle_secs`;
-    /// * any other session unused for `idle_secs`, when that is set (it is not, by default:
-    ///   sessions do not time out on their own, and there is no cap on how many one account
-    ///   may hold — nobody is signed out for having signed in often).
+    /// * any person's session past the absolute lifetime (`limits.max_secs`) — whatever else
+    ///   is true of it, the protected one and one in use included;
+    /// * a Zabbix-frame or display-link session unused for `frame_idle_secs`;
+    /// * any person's session unused for `limits.idle_secs` (there is no cap on how many one
+    ///   account may hold — nobody is signed out for having signed in often).
     ///
     /// There is no count cap for frame sessions either: a frame reload orphans its token, and
     /// the only ones that can be ended are those unused for `frame_idle_secs`, which the first
@@ -2305,6 +3110,13 @@ impl Sessions {
             };
             let mut taken: std::collections::HashSet<&String> = Default::default();
             for (h, s) in map.iter() {
+                // The absolute lifetime first: neither being in use nor being the person who
+                // pressed the button extends it.
+                if s.play_link.is_none() && at.saturating_sub(s.started) >= p.limits.max_secs {
+                    taken.insert(h);
+                    doomed.push((h.clone(), reap_of(s, "session past SESSION_MAX_HOURS")));
+                    continue;
+                }
                 if keep.as_ref() == Some(h) || idle_of(s) < p.active_secs {
                     continue;
                 }
@@ -2314,7 +3126,7 @@ impl Sessions {
                     Some("idle Zabbix-frame session")
                 } else if s.play_link.is_some() && idle_of(s) >= p.frame_idle_secs {
                     Some("idle display-link session")
-                } else if !s.frame && s.play_link.is_none() && p.idle_secs.is_some_and(|i| idle_of(s) >= i) {
+                } else if s.play_link.is_none() && p.limits.idle_secs.is_some_and(|i| idle_of(s) >= i) {
                     Some("idle session")
                 } else {
                     None
@@ -2338,10 +3150,11 @@ impl Sessions {
         doomed.into_iter().map(|(_, r)| r).collect()
     }
 
-    /// The same as `resolve`: kept for the event stream's periodic re-check, which asks
-    /// whether the session still exists (it ends on sign-out or an admin's change).
+    /// Whether the session still exists, for the event stream's periodic re-check (it ends on
+    /// sign-out, an admin's change, or its limits). Not a use: an open stream on a tab nobody
+    /// touches does not keep the session from going idle.
     pub fn peek(&self, token: &str) -> Option<Session> {
-        self.resolve(token)
+        self.live_at(token, now()).map(|(_, s)| s)
     }
 
     pub fn end(&self, token: &str) {
@@ -2383,6 +3196,29 @@ impl Sessions {
 
     /// Every session for one account, gone. Used when an account is removed, disabled or
     /// demoted — otherwise the change does not take effect until they happen to log out.
+    /// Every session of `user` but the one behind `keep` (the person changing their own
+    /// password stays at the screen they are on; anywhere else they were signed in ends).
+    pub fn end_all_for_except(&self, user: &str, keep: Option<&str>) {
+        let keep = keep.filter(|t| !t.is_empty()).map(token_hash);
+        let before = self.map.read().len();
+        self.map.write().retain(|h, s| !s.user.eq_ignore_ascii_case(user) || keep.as_ref() == Some(h));
+        if self.map.read().len() != before {
+            self.save();
+        }
+    }
+
+    /// The forced change is over for this one session (the one that made it).
+    pub fn clear_must_change_of(&self, token: &str) {
+        if token.is_empty() {
+            return;
+        }
+        let h = token_hash(token);
+        let changed = self.map.write().get_mut(&h).is_some_and(|s| std::mem::replace(&mut s.must_change, false));
+        if changed {
+            self.save();
+        }
+    }
+
     pub fn end_all_for(&self, user: &str) {
         let before = self.map.read().len();
         self.map.write().retain(|_, s| !s.user.eq_ignore_ascii_case(user));
@@ -2439,9 +3275,32 @@ pub(crate) fn token_hash(secret: &str) -> String {
     hex::encode(Sha256::digest(secret.as_bytes()))
 }
 
+/// An API token's lifetime when its maker names none (SOC 2: no credential lives for ever).
+pub const TOKEN_DEFAULT_DAYS: u32 = 90;
+/// The longest an API token may be made for, unless `ELASTICPRO_TOKEN_MAX_DAYS` says otherwise.
+pub const TOKEN_MAX_DAYS_DEFAULT: u32 = 365;
+/// Tokens and display links expiring within this many days are flagged on the page.
+pub const EXPIRY_WARN_DAYS: u64 = 14;
+
+/// `ELASTICPRO_TOKEN_MAX_DAYS` (1-3650), else 365.
+pub fn token_max_days_from_lookup(get: impl Fn(&str) -> Option<String>) -> u32 {
+    match get("ELASTICPRO_TOKEN_MAX_DAYS").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+        None => TOKEN_MAX_DAYS_DEFAULT,
+        Some(v) => match v.parse::<u32>() {
+            Ok(n) if (1..=3650).contains(&n) => n,
+            _ => {
+                tracing::warn!(setting = "ELASTICPRO_TOKEN_MAX_DAYS", value = %v, "ignored: out of range (1-3650); {TOKEN_MAX_DAYS_DEFAULT} applies");
+                TOKEN_MAX_DAYS_DEFAULT
+            }
+        },
+    }
+}
+
 pub struct TokenStore {
     path: Option<PathBuf>,
     tokens: RwLock<Vec<ApiToken>>,
+    /// The longest a new token may live, in days (`token_max_days_from_lookup`).
+    max_days: std::sync::atomic::AtomicU32,
 }
 
 impl TokenStore {
@@ -2451,7 +3310,30 @@ impl TokenStore {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|s| serde_json::from_str::<Vec<ApiToken>>(&s).ok())
             .unwrap_or_default();
-        TokenStore { path, tokens: RwLock::new(tokens) }
+        TokenStore { path, tokens: RwLock::new(tokens), max_days: std::sync::atomic::AtomicU32::new(TOKEN_MAX_DAYS_DEFAULT) }
+    }
+
+    /// The longest a new token may live, in days.
+    pub fn max_days(&self) -> u32 {
+        self.max_days.load(Ordering::Relaxed)
+    }
+
+    pub fn set_max_days(&self, d: u32) {
+        self.max_days.store(d.clamp(1, 3650), Ordering::Relaxed);
+    }
+
+    /// The lifetime a new token gets: what was asked for, else `TOKEN_DEFAULT_DAYS` (held to
+    /// the maximum). Never "no expiry"; more than the maximum, 0, or not a number is refused.
+    pub fn ttl_for(&self, requested: Option<&serde_json::Value>) -> Result<u32, AuthError> {
+        let max = self.max_days();
+        match requested {
+            None | Some(serde_json::Value::Null) => Ok(TOKEN_DEFAULT_DAYS.min(max)),
+            Some(v) => match v.as_u64() {
+                Some(d) if (1..=u64::from(max)).contains(&d) => Ok(d as u32),
+                _ => Err(AuthError::Weak(format!(
+                    "expiresDays: a number of days from 1 to {max} (ELASTICPRO_TOKEN_MAX_DAYS); a token cannot be made without an expiry"))),
+            },
+        }
     }
 
     fn save(&self) -> Result<(), AuthError> {
@@ -2559,8 +3441,8 @@ mod tests {
     #[test]
     fn a_password_round_trips_and_a_wrong_one_does_not() {
         let s = store();
-        s.add("alice", "correct-horse", Role::Admin).unwrap();
-        assert_eq!(s.verify("alice", "correct-horse").unwrap().role, Role::Admin);
+        s.add("alice", "correct-horse-staple", Role::Admin).unwrap();
+        assert_eq!(s.verify("alice", "correct-horse-staple").unwrap().role, Role::Admin);
         assert_eq!(s.verify("alice", "wrong").unwrap_err(), AuthError::BadCredentials);
         // A name that does not exist fails the same way, saying nothing about who exists.
         assert_eq!(s.verify("mallory", "anything").unwrap_err(), AuthError::BadCredentials);
@@ -2569,9 +3451,9 @@ mod tests {
     #[test]
     fn names_are_case_insensitive_but_a_duplicate_is_refused() {
         let s = store();
-        s.add("Alice", "correct-horse", Role::User).unwrap();
-        assert!(s.verify("alice", "correct-horse").is_ok());
-        assert_eq!(s.add("ALICE", "another-one-x", Role::User).unwrap_err(), AuthError::Exists("ALICE".into()));
+        s.add("Alice", "correct-horse-staple", Role::User).unwrap();
+        assert!(s.verify("alice", "correct-horse-staple").is_ok());
+        assert_eq!(s.add("ALICE", "another-one-x-ray", Role::User).unwrap_err(), AuthError::Exists("ALICE".into()));
     }
 
     #[test]
@@ -2583,32 +3465,33 @@ mod tests {
     #[test]
     fn a_disabled_account_cannot_log_in() {
         let s = store();
-        s.add("root", "correct-horse", Role::Admin).unwrap();
-        s.add("bob", "correct-horse", Role::User).unwrap();
+        s.add("root", "correct-horse-staple", Role::Admin).unwrap();
+        s.add("bob", "correct-horse-staple", Role::User).unwrap();
         s.set_disabled("bob", true).unwrap();
-        // Blocked whatever the password: a different answer for the right one would say
-        // which guess was right.
-        assert_eq!(s.verify("bob", "correct-horse").unwrap_err(), AuthError::Blocked);
-        assert_eq!(s.verify("bob", "wrong-horse!").unwrap_err(), AuthError::Blocked);
+        // Blocked is said only to the right password; a wrong one hears the ordinary "do not
+        // match", so a guess cannot learn that the name exists and is blocked.
+        assert_eq!(s.verify("bob", "correct-horse-staple").unwrap_err(), AuthError::Blocked);
+        assert_eq!(s.verify("bob", "wrong-horse!").unwrap_err(), AuthError::BadCredentials);
         assert!(s.is_blocked("BOB"));
     }
 
     #[test]
     fn wrong_passwords_lock_an_account_and_an_admin_unlocks_it() {
         let s = store();
-        s.add("root", "correct-horse", Role::Admin).unwrap();
-        s.add("bob", "correct-horse", Role::User).unwrap();
+        s.add("root", "correct-horse-staple", Role::Admin).unwrap();
+        s.add("bob", "correct-horse-staple", Role::User).unwrap();
         for _ in 0..LOCK_AFTER {
             assert_eq!(s.verify("bob", "wrong-horse!").unwrap_err(), AuthError::BadCredentials);
         }
-        // Now every password is refused the same way, the right one included.
-        assert_eq!(s.verify("bob", "correct-horse").unwrap_err(), AuthError::Locked);
-        assert_eq!(s.verify("bob", "wrong-horse!").unwrap_err(), AuthError::Locked);
+        // Now every password is refused the same way, the right one included, and the same
+        // way as a wrong password to an unlocked account: the lock is no oracle.
+        assert_eq!(s.verify("bob", "correct-horse-staple").unwrap_err(), AuthError::BadCredentials);
+        assert_eq!(s.verify("bob", "wrong-horse!").unwrap_err(), AuthError::BadCredentials);
         let bob = s.list().into_iter().find(|a| a.name == "bob").unwrap();
         assert_eq!(bob.failed_logins, LOCK_AFTER);
         assert!(bob.locked_until.is_some() && bob.public()["lockedUntil"].is_u64());
         s.set_locked("bob", false).unwrap();
-        let ok = s.verify("bob", "correct-horse").unwrap();
+        let ok = s.verify("bob", "correct-horse-staple").unwrap();
         assert_eq!(ok.failed_logins, 0);
         assert!(ok.last_login.is_some());
     }
@@ -2618,7 +3501,7 @@ mod tests {
         let dir = scratch();
         let path = dir.join("users.json");
         let s = UserStore::open_with_rounds(Some(path.clone()), 1);
-        s.add("root", "correct-horse", Role::Admin).unwrap();
+        s.add("root", "correct-horse-staple", Role::Admin).unwrap();
         let before = std::fs::read_to_string(&path).unwrap();
         for _ in 0..LOCK_AFTER {
             assert_eq!(s.verify("root", "wrong-horse!").unwrap_err(), AuthError::BadCredentials);
@@ -2626,24 +3509,24 @@ mod tests {
         assert_eq!(s.verify("root", "wrong-horse!").unwrap_err(), AuthError::Throttled(ADMIN_THROTTLE_SECS));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "a failure touches memory only");
         // Not locked, but slowed: inside the window even the right password waits its turn.
-        assert_eq!(s.verify("root", "correct-horse").unwrap_err(), AuthError::Throttled(ADMIN_THROTTLE_SECS));
+        assert_eq!(s.verify("root", "correct-horse-staple").unwrap_err(), AuthError::Throttled(ADMIN_THROTTLE_SECS));
         assert!(!s.list()[0].is_locked(now()), "the only admin is never locked");
         // After the window, the right password opens it.
         s.accounts.write()[0].last_failed = Some(now() - ADMIN_THROTTLE_SECS);
-        assert!(s.verify("root", "correct-horse").is_ok());
+        assert!(s.verify("root", "correct-horse-staple").is_ok());
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn an_admin_lock_holds_until_unlocked_and_the_last_admin_cannot_be_locked() {
         let s = store();
-        s.add("root", "correct-horse", Role::Admin).unwrap();
-        s.add("bob", "correct-horse", Role::User).unwrap();
+        s.add("root", "correct-horse-staple", Role::Admin).unwrap();
+        s.add("bob", "correct-horse-staple", Role::User).unwrap();
         s.set_locked("bob", true).unwrap();
-        assert_eq!(s.verify("bob", "correct-horse").unwrap_err(), AuthError::Locked);
+        assert_eq!(s.verify("bob", "correct-horse-staple").unwrap_err(), AuthError::Locked);
         assert_eq!(s.set_locked("root", true), Err(AuthError::LastAdmin));
         s.set_locked("bob", false).unwrap();
-        assert!(s.verify("bob", "correct-horse").is_ok());
+        assert!(s.verify("bob", "correct-horse-staple").is_ok());
     }
 
     #[test]
@@ -2669,7 +3552,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("users.json");
         let s = UserStore::open_with_rounds(Some(file.clone()), 1);
-        s.add("root", "correct-horse", Role::Admin).unwrap();
+        s.add("root", "correct-horse-staple", Role::Admin).unwrap();
         let a = s.upsert_external("ada@zabbix", "zabbix", Role::Operator, None).unwrap();
         assert!(!a.role_pinned, "a sign-in alone pins nothing");
         // Zabbix still decides while nobody here has.
@@ -2691,8 +3574,8 @@ mod tests {
     #[test]
     fn a_local_accounts_role_change_pins_nothing() {
         let s = store();
-        s.add("root", "correct-horse", Role::Admin).unwrap();
-        s.add("bob", "correct-horse", Role::User).unwrap();
+        s.add("root", "correct-horse-staple", Role::Admin).unwrap();
+        s.add("bob", "correct-horse-staple", Role::User).unwrap();
         s.set_role("bob", Role::Operator).unwrap();
         let bob = s.list().into_iter().find(|a| a.name == "bob").unwrap();
         assert!(!bob.role_pinned);
@@ -2703,7 +3586,7 @@ mod tests {
     #[test]
     fn unpinning_hands_the_role_back_to_zabbix_at_the_next_sign_in() {
         let s = store();
-        s.add("root", "correct-horse", Role::Admin).unwrap();
+        s.add("root", "correct-horse-staple", Role::Admin).unwrap();
         s.upsert_external("ada@zabbix", "zabbix", Role::Operator, None).unwrap();
         s.set_role("ada@zabbix", Role::Admin).unwrap();
         s.unpin_role("ada@zabbix").unwrap();
@@ -2717,7 +3600,7 @@ mod tests {
     #[test]
     fn no_access_set_by_hand_refuses_the_sign_in_and_is_lifted_by_reset_or_a_real_role() {
         let s = store();
-        s.add("root", "correct-horse", Role::Admin).unwrap();
+        s.add("root", "correct-horse-staple", Role::Admin).unwrap();
         s.upsert_external("ada@zabbix", "zabbix", Role::Operator, None).unwrap();
         s.set_no_access("ada@zabbix").unwrap();
         let a = s.list().into_iter().find(|a| a.name == "ada@zabbix").unwrap();
@@ -2745,7 +3628,7 @@ mod tests {
         let a = s.list().into_iter().find(|a| a.name == "ada@zabbix").unwrap();
         assert_eq!((a.no_access, a.role_pinned, a.role), (false, true, Role::Guest));
         // A local account is blocked, not set to No access.
-        s.add("bob", "correct-horse", Role::User).unwrap();
+        s.add("bob", "correct-horse-staple", Role::User).unwrap();
         assert!(matches!(s.set_no_access("bob"), Err(AuthError::Weak(_))));
         assert_eq!(s.set_no_access("nobody"), Err(AuthError::NotFound("nobody".into())));
     }
@@ -2781,7 +3664,7 @@ mod tests {
         s.set_role("ada@zabbix", Role::Admin).unwrap();
         assert_eq!(s.unpin_role("ada@zabbix"), Err(AuthError::LastAdmin));
         assert_eq!(s.set_role("ada@zabbix", Role::Operator), Err(AuthError::LastAdmin), "nor demoted here");
-        s.add("root", "correct-horse", Role::Admin).unwrap();
+        s.add("root", "correct-horse-staple", Role::Admin).unwrap();
         assert!(s.unpin_role("ada@zabbix").is_ok(), "with a second admin it no longer carries the install");
     }
 
@@ -2793,8 +3676,8 @@ mod tests {
     #[test]
     fn the_last_admin_cannot_be_removed_demoted_or_disabled() {
         let s = store();
-        s.add("root", "correct-horse", Role::Admin).unwrap();
-        s.add("bob", "correct-horse", Role::User).unwrap();
+        s.add("root", "correct-horse-staple", Role::Admin).unwrap();
+        s.add("bob", "correct-horse-staple", Role::User).unwrap();
         assert_eq!(s.remove("root").unwrap_err(), AuthError::LastAdmin);
         assert_eq!(s.set_role("root", Role::User).unwrap_err(), AuthError::LastAdmin);
         assert_eq!(s.set_disabled("root", true).unwrap_err(), AuthError::LastAdmin);
@@ -2806,10 +3689,10 @@ mod tests {
     #[test]
     fn a_changed_password_invalidates_the_old_one() {
         let s = store();
-        s.add("alice", "correct-horse", Role::User).unwrap();
-        s.set_password("alice", "battery-staple").unwrap();
-        assert_eq!(s.verify("alice", "correct-horse").unwrap_err(), AuthError::BadCredentials);
-        assert!(s.verify("alice", "battery-staple").is_ok());
+        s.add("alice", "correct-horse-staple", Role::User).unwrap();
+        s.set_password("alice", "plum-orchard-violet-47").unwrap();
+        assert_eq!(s.verify("alice", "correct-horse-staple").unwrap_err(), AuthError::BadCredentials);
+        assert!(s.verify("alice", "plum-orchard-violet-47").is_ok());
     }
 
     #[test]
@@ -2818,12 +3701,12 @@ mod tests {
         let path = dir.join("users.json");
         {
             let s = UserStore::open_with_rounds(Some(path.clone()), 1);
-            s.add("alice", "correct-horse", Role::Admin).unwrap();
+            s.add("alice", "correct-horse-staple", Role::Admin).unwrap();
         }
         let raw = std::fs::read_to_string(&path).unwrap();
-        assert!(!raw.contains("correct-horse"), "the password must not be in the file: {raw}");
+        assert!(!raw.contains("correct-horse-staple"), "the password must not be in the file: {raw}");
         let s2 = UserStore::open_with_rounds(Some(path.clone()), 1);
-        assert_eq!(s2.verify("alice", "correct-horse").unwrap().role, Role::Admin);
+        assert_eq!(s2.verify("alice", "correct-horse-staple").unwrap().role, Role::Admin);
         assert!(!s2.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2839,14 +3722,14 @@ mod tests {
     #[test]
     fn a_fresh_store_opens_with_the_shipped_account_and_is_seeded_once() {
         let a = store();
-        let seeded = seed_first_account(&a, None).unwrap();
+        let seeded = seed_first_account(&a, None, FirstSeed::DefaultForTests).unwrap();
         assert!(!seeded.from_override && seeded.override_error.is_none());
         let acct = a.verify(DEFAULT_USER, DEFAULT_PASSWORD).unwrap();
         assert!(acct.role == Role::Admin && !acct.must_change, "usable at once, not fenced");
         assert!(a.default_unchanged());
         assert_eq!(a.verify(DEFAULT_USER, "loginme").unwrap_err(), AuthError::BadCredentials);
         // Only ever the first account: a store with accounts is left alone.
-        assert!(seed_first_account(&a, None).is_none());
+        assert!(seed_first_account(&a, None, FirstSeed::Refuse).is_none());
         assert_eq!(a.list().len(), 1);
         // The shipped password is below the minimum on purpose, so it cannot be chosen
         // again once replaced.
@@ -2863,7 +3746,7 @@ mod tests {
         let over = dir.join("pw");
         std::fs::write(&over, "operator-chosen-pass\n").unwrap();
         let s = store();
-        let seeded = seed_first_account(&s, Some(&over)).unwrap();
+        let seeded = seed_first_account(&s, Some(&over), FirstSeed::Refuse).unwrap();
         assert!(seeded.from_override && seeded.override_error.is_none());
         assert!(!s.verify(DEFAULT_USER, "operator-chosen-pass").unwrap().must_change);
         assert!(s.verify(DEFAULT_USER, DEFAULT_PASSWORD).is_err(), "the shipped password must not also open it");
@@ -2882,7 +3765,7 @@ mod tests {
         assert!(matches!(read_initial_password_file(&short), Err(AuthError::Weak(_))));
         for (file, why) in [(&short, "at least"), (&empty, "at least"), (&missing, "cannot read")] {
             let s = store();
-            let seeded = seed_first_account(&s, Some(file)).unwrap();
+            let seeded = seed_first_account(&s, Some(file), FirstSeed::DefaultForTests).unwrap();
             assert!(!seeded.from_override);
             assert!(seeded.override_error.as_deref().unwrap().contains(why), "{file:?}: {:?}", seeded.override_error);
             assert!(s.is_empty(), "{file:?}: nothing is made — the core refuses to start instead");
@@ -2891,9 +3774,253 @@ mod tests {
         // A store that already has accounts never reads the file: an unusable one is no reason
         // to stop an install that is past its first start.
         let s = store();
-        seed_first_account(&s, None).unwrap();
-        assert!(seed_first_account(&s, Some(&missing)).is_none());
+        seed_first_account(&s, None, FirstSeed::DefaultForTests).unwrap();
+        assert!(seed_first_account(&s, Some(&missing), FirstSeed::Refuse).is_none());
+        // A common password is no better than a short one.
+        let common = dir.join("common");
+        std::fs::write(&common, "Password12345678!\n").unwrap();
+        let s = store();
+        let seeded = seed_first_account(&s, Some(&common), FirstSeed::Refuse).unwrap();
+        assert!(seeded.override_error.as_deref().unwrap().contains("too common"), "{:?}", seeded.override_error);
+        assert!(s.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_hosted_store_with_no_file_makes_nothing_and_a_throwaway_one_is_fenced() {
+        // The hosted binary's default: no file, no account, and the caller refuses to start.
+        let s = store();
+        let seeded = seed_first_account(&s, None, FirstSeed::Refuse).unwrap();
+        assert!(seeded.refused && !seeded.fenced && seeded.override_error.is_none());
+        assert!(s.is_empty(), "never the public default");
+        assert!(s.verify(DEFAULT_USER, DEFAULT_PASSWORD).is_err());
+        // ELASTICPRO_INSECURE_DEFAULT_ADMIN: the default, but it can only be replaced.
+        let s = store();
+        let seeded = seed_first_account(&s, None, FirstSeed::DefaultMustChange).unwrap();
+        assert!(seeded.fenced && !seeded.refused);
+        assert!(s.verify(DEFAULT_USER, DEFAULT_PASSWORD).unwrap().must_change, "fenced to a password change");
+        assert!(FirstSeed::Refuse.fences_default() && FirstSeed::DefaultMustChange.fences_default() && !FirstSeed::DefaultForTests.fences_default());
+    }
+
+    #[test]
+    fn an_older_install_still_on_the_default_is_fenced_once_and_a_changed_one_is_left_alone() {
+        let s = store();
+        seed_first_account(&s, None, FirstSeed::DefaultForTests).unwrap();
+        assert!(!s.verify(DEFAULT_USER, DEFAULT_PASSWORD).unwrap().must_change);
+        assert!(s.fence_default(), "fenced now");
+        assert!(!s.fence_default(), "already fenced: nothing to do");
+        assert!(s.verify(DEFAULT_USER, DEFAULT_PASSWORD).unwrap().must_change);
+        s.set_password(DEFAULT_USER, "a-real-password-now").unwrap();
+        assert!(!s.fence_default() && !s.verify(DEFAULT_USER, "a-real-password-now").unwrap().must_change);
+    }
+
+    #[test]
+    fn a_new_password_is_fourteen_characters_and_not_a_common_one() {
+        let s = store();
+        assert_eq!(MIN_PASSWORD, 14);
+        assert!(matches!(s.add("bob", "thirteen-char", Role::User), Err(AuthError::Weak(_))), "13 characters");
+        s.add("bob", "fourteen-chars", Role::User).unwrap();
+        for weak in ["passwordpassword", "Password12345678!", "P@ssw0rd2026!!!!", "qwertyuiopasdfgh", "12345678901234",
+                     "aaaaaaaaaaaaaaaa", "abcabcabcabcabc", "iloveyou1234567", "Elastic2026-2026", "ZABBIX-zabbix-1!",
+                     "correcthorsebatterystaple"] {
+            assert!(is_common_password(weak), "{weak} should be refused");
+            assert!(matches!(s.set_password("bob", weak), Err(AuthError::Weak(_))), "{weak}");
+        }
+        for fine in ["operator-picked-password", "correct-horse-battery", "Tr0ub4dor&3-river-lamp", "hc-user-pw-0123456",
+                     "83920174659203"] {
+            assert!(!is_common_password(fine), "{fine} should be allowed");
+        }
+        assert!(is_common_password(DEFAULT_PASSWORD), "the shipped default is on the list");
+        assert!(common_passwords().len() >= 1000, "about a thousand entries: {}", common_passwords().len());
+        // A longer minimum from the environment; a lower one is not possible.
+        let p = PasswordPolicy::from_lookup(|k| (k == "ELASTICPRO_PASSWORD_MIN_LENGTH").then(|| "20".to_string()));
+        assert_eq!(p.min_len, 20);
+        assert_eq!(PasswordPolicy::from_lookup(|k| (k == "ELASTICPRO_PASSWORD_MIN_LENGTH").then(|| "8".to_string())).min_len, 14);
+        s.set_policy(p);
+        assert!(matches!(s.set_password("bob", "nineteen-chars-ok!"), Err(AuthError::Weak(_))));
+        // Existing passwords are not re-checked: bob still signs in with his 14-character one.
+        assert!(s.verify("bob", "fourteen-chars").is_ok());
+    }
+
+    #[test]
+    fn password_history_refuses_the_last_ones_and_max_age_fences_at_sign_in() {
+        let s = store();
+        s.add("bob", "first-password-1", Role::User).unwrap();
+        // Off by default: the same password again is allowed.
+        s.set_password("bob", "first-password-1").unwrap();
+        s.set_policy(PasswordPolicy { history: 3, ..PasswordPolicy::default() });
+        s.set_password("bob", "second-password-2").unwrap();
+        assert!(matches!(s.set_password("bob", "second-password-2"), Err(AuthError::Weak(m)) if m.contains("used recently")), "the current one");
+        assert!(matches!(s.set_password("bob", "first-password-1"), Err(AuthError::Weak(_))), "the one before");
+        s.set_password("bob", "third-password-3").unwrap();
+        s.set_password("bob", "fourth-password-4").unwrap();
+        // Three remembered (current included): the first is out of the window now.
+        s.set_password("bob", "first-password-1").unwrap();
+        let raw = serde_json::to_string(&s.list()).unwrap();
+        assert!(!raw.contains("password-"), "only hashes are kept");
+        // Max age: a password older than the limit signs in fenced.
+        s.set_policy(PasswordPolicy { max_age_days: 90, ..PasswordPolicy::default() });
+        assert!(!s.verify("bob", "first-password-1").unwrap().must_change);
+        s.accounts.write().iter_mut().for_each(|a| a.password_set_at = now() - 91 * 86_400);
+        assert!(s.verify("bob", "first-password-1").unwrap().must_change, "past 90 days: must change");
+        s.set_password("bob", "fifth-password-5").unwrap();
+        assert!(!s.verify("bob", "fifth-password-5").unwrap().must_change);
+    }
+
+    #[test]
+    fn every_attempt_costs_a_full_hash_and_locked_or_blocked_is_said_only_to_the_right_password() {
+        let s = UserStore::open_with_rounds(None, 2000);
+        s.add("root", "correct-horse-staple", Role::Admin).unwrap();
+        s.add("bob", "correct-horse-staple", Role::User).unwrap();
+        s.set_disabled("bob", true).unwrap();
+        assert_eq!(s.verify("bob", "wrong-password").unwrap_err(), AuthError::BadCredentials, "a blocked name is not confirmed");
+        assert_eq!(s.verify("bob", "correct-horse-staple").unwrap_err(), AuthError::Blocked);
+        s.set_disabled("bob", false).unwrap();
+        s.set_locked("bob", true).unwrap();
+        assert_eq!(s.verify("bob", "wrong-password").unwrap_err(), AuthError::BadCredentials);
+        assert_eq!(s.verify("bob", "correct-horse-staple").unwrap_err(), AuthError::Locked);
+        // An external account is hashed at full cost too (not its stored 1 round).
+        s.upsert_external("ext@zabbix", "zabbix", Role::User, None).unwrap();
+        let t = |n: &str| { let at = std::time::Instant::now(); let _ = s.verify(n, "whatever-password"); at.elapsed() };
+        let (unknown, external) = (t("nobody-here"), t("ext@zabbix"));
+        assert!(external * 4 >= unknown, "external {external:?} vs unknown {unknown:?}");
+    }
+
+    #[test]
+    fn a_bearer_scheme_is_read_in_any_case_and_an_empty_or_doubled_one_is_refused() {
+        let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(bearer_of(&v(&[])), Ok(None));
+        assert_eq!(bearer_of(&v(&["Bearer abc"])), Ok(Some("abc")));
+        assert_eq!(bearer_of(&v(&["bearer abc"])), Ok(Some("abc")), "lower case is the same scheme");
+        assert_eq!(bearer_of(&v(&["BEARER\tabc "])), Ok(Some("abc")));
+        assert!(bearer_of(&v(&["Bearer"])).is_err() && bearer_of(&v(&["bearer   "])).is_err(), "no token: refused, not ignored");
+        assert!(bearer_of(&v(&["Bearer a", "Bearer b"])).is_err(), "two: refused");
+        assert!(bearer_of(&v(&["Basic a", "Bearer b"])).is_err());
+        assert_eq!(bearer_of(&v(&["Basic YTpi"])), Ok(None), "another scheme is not a token");
+        assert_eq!(bearer_of(&v(&["Bearerx abc"])), Ok(None));
+    }
+
+    #[test]
+    fn with_single_sign_on_on_nobody_the_proxy_did_not_vouch_for_signs_in_or_uses_a_session() {
+        for t in SESSION_OPENERS {
+            assert_eq!(proxy_gate(true, false, t), ProxyGate::Refuse, "{t}");
+            assert_eq!(proxy_gate(true, true, t), ProxyGate::Pass, "{t}");
+            assert_eq!(proxy_gate(false, false, t), ProxyGate::Pass, "{t}: off, as before");
+        }
+        assert_eq!(proxy_gate(true, false, "USER_LIST"), ProxyGate::IgnoreSession);
+        assert_eq!(proxy_gate(true, false, "PING"), ProxyGate::IgnoreSession);
+        assert_eq!(proxy_gate(false, false, "USER_LIST"), ProxyGate::Pass);
+    }
+
+    #[test]
+    fn the_groups_are_read_from_x_auth_groups_whatever_the_setting_names() {
+        for v in ["X-Auth-Groups", "x-auth-groups", "X-Forwarded-Groups", "X-My-Groups"] {
+            let id = IdentityConfig::from_lookup(|k| (k == "ELASTICPRO_PROXY_AUTH_GROUPS_HEADER").then(|| v.into()));
+            assert_eq!(id.groups_header.as_deref(), Some("x-auth-groups"), "{v}");
+        }
+        assert_eq!(IdentityConfig::from_lookup(|_| None).groups_header, None, "unset: the older proxy mode");
+    }
+
+    #[test]
+    fn an_identity_header_sent_twice_is_refused_not_guessed_at() {
+        assert_eq!(one_header_value(&[]), Ok(None));
+        assert_eq!(one_header_value(&["alice@corp"]), Ok(Some("alice@corp")));
+        assert!(one_header_value(&["alice@corp", "Admin"]).is_err());
+        assert!(one_header_value(&["", ""]).is_err(), "even two empty ones");
+        let id = IdentityConfig::from_lookup(|k| (k == "ELASTICPRO_PROXY_AUTH_REVALIDATE_MINUTES").then(|| "0".to_string()));
+        assert_eq!(id.proxy_stream_secs, 15 * 60, "out of range keeps the default");
+        let id = IdentityConfig::from_lookup(|k| (k == "ELASTICPRO_PROXY_AUTH_REVALIDATE_MINUTES").then(|| "5".to_string()));
+        assert_eq!(id.proxy_stream_secs, 300);
+    }
+
+    #[test]
+    fn a_proxy_account_whose_groups_stop_mapping_is_marked_no_access_until_they_map_again() {
+        let s = store();
+        let (a, made) = s.proxy_account("dora@corp", Some(Role::Operator)).unwrap();
+        assert!(made && a.role == Role::Operator);
+        assert_eq!(s.proxy_account("dora@corp", None).unwrap_err(), AuthError::NoAccess);
+        let d = s.list().into_iter().find(|a| a.name == "dora@corp").unwrap();
+        assert!(d.no_access && !d.role_pinned, "kept on the account, unpinned");
+        let (a, made) = s.proxy_account("dora@corp", Some(Role::User)).unwrap();
+        assert!(!made && a.role == Role::User && !a.no_access, "a mapped request clears it");
+    }
+
+    #[test]
+    fn a_self_service_change_keeps_only_the_session_that_made_it() {
+        let a = account("erin", Role::User);
+        let ss = Sessions::default();
+        let (mine, other) = (ss.begin(&a), ss.begin(&a));
+        ss.end_all_for_except("erin", Some(&mine));
+        assert!(ss.resolve(&mine).is_some() && ss.resolve(&other).is_none());
+        ss.end_all_for_except("erin", None);
+        assert!(ss.resolve(&mine).is_none(), "no session to keep: all end");
+    }
+
+    #[test]
+    fn proxy_accounts_are_made_with_the_mapped_role_and_never_take_a_local_name() {
+        let s = store();
+        s.add("root", "correct-horse-staple", Role::Admin).unwrap();
+        let id = IdentityConfig::from_lookup(|k| match k {
+            "ELASTICPRO_PROXY_AUTH_GROUPS_HEADER" => Some("X-Auth-Groups".into()),
+            "ELASTICPRO_PROXY_AUTH_ROLE_MAP" => Some("es-admins=admin, noc=operator,bad=superuser".into()),
+            _ => None,
+        });
+        assert_eq!(id.groups_header.as_deref(), Some("x-auth-groups"));
+        assert_eq!(id.role_map.len(), 2, "an entry naming no role is dropped");
+        assert_eq!(id.default_role, Some(Role::User), "least privilege: read-only");
+        assert_eq!(id.role_for_groups(&IdentityConfig::parse_groups("staff, NOC")), Some(Role::Operator));
+        assert_eq!(id.role_for_groups(&IdentityConfig::parse_groups("noc,es-admins")), Some(Role::Admin), "highest wins");
+        assert_eq!(id.role_for_groups(&[]), Some(Role::User));
+        let none = IdentityConfig::from_lookup(|k| (k == "ELASTICPRO_PROXY_AUTH_DEFAULT_ROLE").then(|| "none".into()));
+        assert_eq!(none.role_for_groups(&[]), None);
+        let wide = IdentityConfig::from_lookup(|k| (k == "ELASTICPRO_PROXY_AUTH_DEFAULT_ROLE").then(|| "admin".into()));
+        assert_eq!(wide.default_role, Some(Role::User), "the default never widens to admin");
+        // Made at first sight, then follows the groups; never a local account of the same name.
+        let (a, made) = s.proxy_account("alice@corp", Some(Role::Operator)).unwrap();
+        assert!(made && a.role == Role::Operator && a.source.as_deref() == Some(PROXY_SOURCE));
+        let (a, made) = s.proxy_account("ALICE@corp", Some(Role::User)).unwrap();
+        assert!(!made && a.role == Role::User);
+        assert_eq!(s.proxy_account("root", Some(Role::Admin)).unwrap_err(), AuthError::Exists("root".into()));
+        assert_eq!(s.proxy_account("nobody", None).unwrap_err(), AuthError::NoAccess);
+        assert!(s.list().iter().all(|a| a.name != "nobody"), "no account for a person mapped to nothing");
+        // A role pinned here sticks; a block is a block.
+        s.set_role("alice@corp", Role::Guest).unwrap();
+        assert_eq!(s.proxy_account("alice@corp", Some(Role::Admin)).unwrap().0.role, Role::Guest);
+        s.set_disabled("alice@corp", true).unwrap();
+        assert_eq!(s.proxy_account("alice@corp", Some(Role::Admin)).unwrap_err(), AuthError::Blocked);
+        // No password opens it.
+        assert_eq!(s.verify("alice@corp", "").unwrap_err(), AuthError::BadCredentials);
+    }
+
+    #[test]
+    fn break_glass_is_for_local_accounts_and_local_login_parses() {
+        let s = store();
+        s.add("root", "correct-horse-staple", Role::Admin).unwrap();
+        assert_eq!(s.break_glass_admins(), 0);
+        s.set_break_glass("root", true).unwrap();
+        assert_eq!(s.break_glass_admins(), 1);
+        s.proxy_account("alice@corp", Some(Role::Admin)).unwrap();
+        assert!(matches!(s.set_break_glass("alice@corp", true), Err(AuthError::Weak(_))));
+        assert_eq!(IdentityConfig::from_lookup(|k| (k == "ELASTICPRO_LOCAL_LOGIN").then(|| "Break-Glass-Only".into())).local_login,
+                   LocalLogin::BreakGlassOnly);
+        assert_eq!(IdentityConfig::from_lookup(|k| (k == "ELASTICPRO_LOCAL_LOGIN").then(|| "off".into())).local_login, LocalLogin::On);
+        assert_eq!(IdentityConfig::default().local_login, LocalLogin::On);
+    }
+
+    #[test]
+    fn tokens_default_to_ninety_days_and_are_held_to_the_maximum() {
+        let t = TokenStore::open(None);
+        assert_eq!(t.ttl_for(None).unwrap(), 90);
+        assert_eq!(t.ttl_for(Some(&serde_json::Value::Null)).unwrap(), 90);
+        assert_eq!(t.ttl_for(Some(&serde_json::json!(30))).unwrap(), 30);
+        assert!(t.ttl_for(Some(&serde_json::json!(366))).is_err(), "past the 365-day default maximum");
+        assert!(t.ttl_for(Some(&serde_json::json!(0))).is_err() && t.ttl_for(Some(&serde_json::json!("never"))).is_err());
+        assert!(t.ttl_for(Some(&serde_json::json!(u64::MAX))).is_err(), "no wrap-around");
+        t.set_max_days(30);
+        assert_eq!(t.ttl_for(None).unwrap(), 30, "the default is held to a lower maximum");
+        assert_eq!(token_max_days_from_lookup(|_| None), 365);
+        assert_eq!(token_max_days_from_lookup(|k| (k == "ELASTICPRO_TOKEN_MAX_DAYS").then(|| "120".into())), 120);
+        assert_eq!(token_max_days_from_lookup(|k| (k == "ELASTICPRO_TOKEN_MAX_DAYS").then(|| "0".into())), 365);
     }
 
     #[test]
@@ -2943,8 +4070,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("elasticpro-auth-{}", random_hex(8)));
         let path = dir.join("users.json");
         let s = UserStore::open_with_rounds(Some(path.clone()), 1);
-        s.add("a", "correct-horse", Role::User).unwrap();
-        s.add("b", "correct-horse", Role::User).unwrap();
+        s.add("a", "correct-horse-staple", Role::User).unwrap();
+        s.add("b", "correct-horse-staple", Role::User).unwrap();
         let raw = std::fs::read_to_string(&path).unwrap();
         let v: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
         assert_ne!(v[0]["hash"], v[1]["hash"], "per-account salt must make these differ");
@@ -3379,8 +4506,8 @@ mod tests {
     #[test]
     fn a_session_resolves_until_it_is_ended() {
         let s = store();
-        s.add("alice", "correct-horse", Role::User).unwrap();
-        let acct = s.verify("alice", "correct-horse").unwrap();
+        s.add("alice", "correct-horse-staple", Role::User).unwrap();
+        let acct = s.verify("alice", "correct-horse-staple").unwrap();
         let ss = Sessions::default();
         let tok = ss.begin(&acct);
         assert_eq!(ss.resolve(&tok).unwrap().role, Role::User);
@@ -3395,8 +4522,8 @@ mod tests {
     #[test]
     fn a_session_survives_a_restart_and_never_times_out() {
         let s = store();
-        s.add("alice", "correct-horse", Role::User).unwrap();
-        let acct = s.verify("alice", "correct-horse").unwrap();
+        s.add("alice", "correct-horse-staple", Role::User).unwrap();
+        let acct = s.verify("alice", "correct-horse-staple").unwrap();
         let dir = std::env::temp_dir().join(format!("ep-sessions-{}-{}", std::process::id(), random_hex(4)));
         let path = dir.join("sessions.json");
         let tok = Sessions::open(Some(path.clone())).begin(&acct);
@@ -3421,9 +4548,9 @@ mod tests {
     #[test]
     fn demoting_someone_can_end_their_session() {
         let s = store();
-        s.add("root", "correct-horse", Role::Admin).unwrap();
-        s.add("bob", "correct-horse", Role::Admin).unwrap();
-        let acct = s.verify("bob", "correct-horse").unwrap();
+        s.add("root", "correct-horse-staple", Role::Admin).unwrap();
+        s.add("bob", "correct-horse-staple", Role::Admin).unwrap();
+        let acct = s.verify("bob", "correct-horse-staple").unwrap();
         let ss = Sessions::default();
         let tok = ss.begin(&acct);
         s.set_role("bob", Role::Guest).unwrap();
@@ -3433,14 +4560,24 @@ mod tests {
 
     /* ------------------------- housekeeping: session expiry ------------------------- */
 
+    /// Limits switched off (idle never, a lifetime past any test), so a test of one rule
+    /// is not ended early by another.
+    const NO_LIMITS: SessionLimits = SessionLimits { idle_secs: None, max_secs: 100 * 365 * 86_400 };
+
     fn policy() -> SessionPolicy {
-        SessionPolicy { frame_idle_secs: 24 * 3600, idle_secs: None, active_secs: 600 }
+        SessionPolicy { frame_idle_secs: 24 * 3600, limits: NO_LIMITS, active_secs: 600 }
+    }
+
+    fn unlimited() -> Sessions {
+        let ss = Sessions::default();
+        ss.set_limits(NO_LIMITS);
+        ss
     }
 
     fn account(name: &str, role: Role) -> Account {
         let s = store();
-        s.add(name, "correct-horse", role).unwrap();
-        s.verify(name, "correct-horse").unwrap()
+        s.add(name, "correct-horse-staple", role).unwrap();
+        s.verify(name, "correct-horse-staple").unwrap()
     }
 
     #[test]
@@ -3466,7 +4603,7 @@ mod tests {
     #[test]
     fn a_zabbix_frame_session_ends_after_a_day_unused_and_an_ordinary_one_does_not() {
         let a = account("alice", Role::User);
-        let ss = Sessions::default();
+        let ss = unlimited();
         let (normal, frame) = (ss.begin(&a), ss.begin_frame(&a));
         let t0 = now();
         // 23 hours on: both stay.
@@ -3477,7 +4614,7 @@ mod tests {
         assert!(gone[0].frame && gone[0].user == "alice" && gone[0].idle_secs >= 25 * 3600 - 2);
         assert!(ss.resolve_at(&frame, t0 + 25 * 3600).is_none());
         assert!(ss.resolve_at(&normal, t0 + 25 * 3600).is_some());
-        // And a year on, still: no timeout unless one was asked for.
+        // And a year on, still, with the limits switched off.
         assert!(ss.reap(t0 + 365 * 86_400, &policy(), None, false).is_empty());
         assert!(ss.resolve_at(&normal, t0 + 365 * 86_400).is_some());
     }
@@ -3485,10 +4622,11 @@ mod tests {
     #[test]
     fn session_idle_days_ends_ordinary_sessions_too() {
         let a = account("alice", Role::User);
-        let ss = Sessions::default();
+        let ss = unlimited();
         let tok = ss.begin(&a);
         let t0 = now();
-        let p = SessionPolicy { idle_secs: Some(30 * 86_400), ..policy() };
+        let p = SessionPolicy { limits: SessionLimits { idle_secs: Some(30 * 86_400), ..NO_LIMITS }, ..policy() };
+        ss.set_limits(p.limits);
         assert!(ss.reap(t0 + 29 * 86_400, &p, None, false).is_empty());
         // Used on day 29: the clock starts again.
         assert!(ss.resolve_at(&tok, t0 + 29 * 86_400).is_some());
@@ -3506,7 +4644,7 @@ mod tests {
         let (busy, stale) = (ss.begin_frame(&a), ss.begin_frame(&a));
         let t0 = now();
         // A rule that would end every idle session at once; "idle" means ten minutes.
-        let p = SessionPolicy { frame_idle_secs: 0, idle_secs: Some(0), active_secs: 600 };
+        let p = SessionPolicy { frame_idle_secs: 0, limits: SessionLimits { idle_secs: Some(0), ..NO_LIMITS }, active_secs: 600 };
         let at = t0 + 3600;
         assert!(ss.resolve_at(&busy, at - 120).is_some(), "used two minutes ago");
         let gone = ss.reap(at, &p, None, false);
@@ -3518,7 +4656,7 @@ mod tests {
     #[test]
     fn the_session_of_whoever_pressed_the_button_is_protected() {
         let a = account("alice", Role::Admin);
-        let ss = Sessions::default();
+        let ss = unlimited();
         let mine = ss.begin_frame(&a);
         let other = ss.begin_frame(&a);
         let at = now() + 3 * 86_400;
@@ -3530,10 +4668,10 @@ mod tests {
     #[test]
     fn an_account_with_sixty_ordinary_sessions_keeps_all_sixty() {
         let a = account("alice", Role::User);
-        let ss = Sessions::default();
+        let ss = unlimited();
         let t0 = now();
         let toks: Vec<String> = (0..60).map(|_| ss.begin(&a)).collect();
-        // Not a minute, not a year, not a decade: nothing signs anyone out unless SESSION_IDLE_DAYS says so.
+        // With the limits switched off, nothing signs anyone out: there is no per-account cap.
         for later in [3600, 30 * 86_400, 365 * 86_400, 3650 * 86_400] {
             assert!(ss.reap(t0 + later, &policy(), None, false).is_empty(), "after {later} s");
         }
@@ -3544,7 +4682,7 @@ mod tests {
     #[test]
     fn frame_sessions_used_within_a_day_are_kept_however_many_and_idle_ones_go_with_ordinary_ones_untouched() {
         let a = account("alice", Role::User);
-        let ss = Sessions::default();
+        let ss = unlimited();
         let t0 = now();
         let ordinary: Vec<String> = (0..60).map(|_| ss.begin(&a)).collect();
         let frames: Vec<String> = (0..60).map(|_| ss.begin_frame(&a)).collect();
@@ -3604,10 +4742,16 @@ mod tests {
         let ss = Sessions::open(Some(path));
         let before = ss.map.read().get(&hash).cloned().unwrap();
         assert_eq!((before.last_seen, before.frame, before.seen()), (0, false, 1000));
-        // Unclassified, so it is an ordinary session: only SESSION_IDLE_DAYS can end it.
+        // Unclassified, so it is an ordinary session: only the session limits can end it (here
+        // none that a session begun in 1970 is past: NO_LIMITS is a century).
+        ss.set_limits(NO_LIMITS);
         assert!(ss.reap(now(), &policy(), None, false).is_empty());
         let s = ss.resolve("legacy-token").unwrap();
         assert!(s.last_seen > 1000);
+        // Under the shipped limits it began decades past SESSION_MAX_HOURS: refused and swept.
+        ss.set_limits(SessionLimits::default());
+        assert!(ss.resolve("legacy-token").is_none());
+        assert_eq!(ss.count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3621,9 +4765,74 @@ mod tests {
         let keep = ss.begin(&a);
         assert_eq!(ss.reap(now() + 2 * 86_400, &policy(), None, false).len(), 1);
         let again = Sessions::open(Some(path.clone()));
+        again.set_limits(NO_LIMITS);
         assert!(again.resolve(&frame).is_none() && again.resolve(&keep).is_some());
         assert_eq!(again.stats(), SessionStats { total: 1, frame: 0 });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn by_default_a_session_ends_after_eight_hours_unused_or_a_day_in_use_and_is_swept() {
+        let a = account("alice", Role::User);
+        let dir = std::env::temp_dir().join(format!("ep-sess-lim-{}-{}", std::process::id(), random_hex(4)));
+        let path = dir.join("sessions.json");
+        let ss = Sessions::open(Some(path.clone()));
+        assert_eq!(ss.limits(), SessionLimits { idle_secs: Some(8 * 3600), max_secs: 24 * 3600 });
+        let t0 = now();
+        let (idle, busy) = (ss.begin(&a), ss.begin(&a));
+        // Used every seven hours, the busy one outlives the idle one...
+        for h in [7, 14, 21] {
+            assert!(ss.resolve_at(&busy, t0 + h * 3600).is_some(), "in use at {h} h");
+        }
+        assert!(ss.resolve_at(&idle, t0 + 9 * 3600).is_none(), "unused for nine hours");
+        // ...but not its lifetime: being in use does not extend it.
+        assert!(ss.resolve_at(&busy, t0 + 24 * 3600 + 5).is_none(), "a day old");
+        assert_eq!(ss.count(), 0, "refused sessions are swept, not left on disk");
+        // The limit holds across a restart: the file has nothing to bring back.
+        let again = Sessions::open(Some(path));
+        assert_eq!(again.count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_session_begun_before_a_restart_still_ends_on_its_first_days_clock() {
+        let a = account("alice", Role::User);
+        let dir = std::env::temp_dir().join(format!("ep-sess-lim2-{}-{}", std::process::id(), random_hex(4)));
+        let path = dir.join("sessions.json");
+        let tok = Sessions::open(Some(path.clone())).begin(&a);
+        let t0 = now();
+        let again = Sessions::open(Some(path));
+        assert!(again.resolve_at(&tok, t0 + 3600).is_some());
+        assert!(again.resolve_at(&tok, t0 + 25 * 3600).is_none(), "the start time came back with it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reap_ends_a_session_past_its_lifetime_even_the_one_that_pressed_the_button() {
+        let a = account("alice", Role::Admin);
+        let ss = Sessions::default();
+        let mine = ss.begin(&a);
+        let p = SessionPolicy { limits: SessionLimits::default(), ..policy() };
+        let at = now() + 25 * 3600;
+        let gone = ss.reap(at, &p, Some(&mine), false);
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].reason, "session past SESSION_MAX_HOURS");
+    }
+
+    #[test]
+    fn session_limits_read_hours_over_days_and_zero_idle_means_never() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+        };
+        assert_eq!(SessionLimits::from_lookup(env(&[])), SessionLimits::default());
+        let l = SessionLimits::from_lookup(env(&[("ELASTICPRO_SESSION_IDLE_DAYS", "2")]));
+        assert_eq!(l.idle_secs, Some(2 * 86_400), "the older day setting still works alone");
+        let l = SessionLimits::from_lookup(env(&[("ELASTICPRO_SESSION_IDLE_DAYS", "2"), ("ELASTICPRO_SESSION_IDLE_HOURS", "1")]));
+        assert_eq!(l.idle_secs, Some(3600), "hours win");
+        let l = SessionLimits::from_lookup(env(&[("ELASTICPRO_SESSION_IDLE_HOURS", "0"), ("ELASTICPRO_SESSION_MAX_HOURS", "12")]));
+        assert_eq!((l.idle_secs, l.max_secs), (None, 12 * 3600));
+        let l = SessionLimits::from_lookup(env(&[("ELASTICPRO_SESSION_MAX_HOURS", "0"), ("ELASTICPRO_SESSION_IDLE_HOURS", "x")]));
+        assert_eq!(l, SessionLimits::default(), "out of range is ignored, not obeyed");
     }
 
     /* -------------------------------- api tokens -------------------------------- */

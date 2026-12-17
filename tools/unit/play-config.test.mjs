@@ -10,8 +10,9 @@ import { pathToFileURL } from 'node:url';
 const ROOT = path.resolve(import.meta.dirname, '../..');
 const P = await import(pathToFileURL(path.join(ROOT, 'ui/js/core/play-config.js')).href);
 
-test('a link is permanent and for every cluster unless said otherwise', () => {
-  assert.deepEqual(P.linkPayload({ name: ' NOC wall ' }).payload, { name: 'NOC wall', clusters: 'all', expires: 'permanent' });
+test('a link lasts 90 days and is for every cluster unless said otherwise', () => {
+  assert.deepEqual(P.linkPayload({ name: ' NOC wall ' }).payload, { name: 'NOC wall', clusters: 'all', expires: 90 }, 'a link expires after 90 days unless chosen');
+  assert.equal(P.linkPayload({ name: 'a', expires: 'permanent' }).payload.expires, 'permanent', 'permanent only when chosen');
 });
 
 test('a link needs a name, a group or clusters when it says so, and valid addresses', () => {
