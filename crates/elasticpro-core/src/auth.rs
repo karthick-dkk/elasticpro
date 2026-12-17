@@ -4560,7 +4560,7 @@ mod tests {
 
     /// Limits switched off (idle never, a lifetime past any test), so a test of one rule
     /// is not ended early by another.
-    const NO_LIMITS: SessionLimits = SessionLimits { idle_secs: None, max_secs: 20 * 365 * 86_400 };
+    const NO_LIMITS: SessionLimits = SessionLimits { idle_secs: None, max_secs: 100 * 365 * 86_400 };
 
     fn policy() -> SessionPolicy {
         SessionPolicy { frame_idle_secs: 24 * 3600, limits: NO_LIMITS, active_secs: 600 }
@@ -4741,8 +4741,8 @@ mod tests {
         let before = ss.map.read().get(&hash).cloned().unwrap();
         assert_eq!((before.last_seen, before.frame, before.seen()), (0, false, 1000));
         // Unclassified, so it is an ordinary session: only the session limits can end it (here
-        // none that a session begun in 1970 is past).
-        ss.set_limits(SessionLimits { idle_secs: None, max_secs: 100 * 365 * 86_400 });
+        // none that a session begun in 1970 is past: NO_LIMITS is a century).
+        ss.set_limits(NO_LIMITS);
         assert!(ss.reap(now(), &policy(), None, false).is_empty());
         let s = ss.resolve("legacy-token").unwrap();
         assert!(s.last_seen > 1000);
