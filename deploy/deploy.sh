@@ -8,6 +8,30 @@
 #   deploy/deploy.sh --upgrade=0.3.16         # one release's published images (v0.3.16 works too)
 #   deploy/deploy.sh --rollback               # back to the images that ran before the last deploy
 #   deploy/deploy.sh --apply-config           # put deploy/config.txt in force, restart the core
+#   deploy/deploy.sh --preflight              # check this host against the CIS baseline (changes nothing)
+#   deploy/deploy.sh --restore-data FILE      # put a pre-upgrade data snapshot back (backups/)
+#
+# Verified (0.3.113). Everything --upgrade fetches and runs or puts in place — the target
+# release's deploy.sh, docker-compose.yml and nginx.conf — comes from that release's ASSETS
+# (https://github.com/karthick-dkk/elasticpro/releases/download/v<version>/, or the mirror
+# ELASTICPRO_RELEASE_ASSETS_URL names) and must match the release's SHA256SUMS.txt; a mismatch
+# stops the upgrade with nothing changed. The checksum list itself is checked against the
+# release's signature when there is one and a verifier is installed: cosign (keyless, this
+# repository's release workflow) for SHA256SUMS.txt.bundle or .sig + .pem, minisign with
+# deploy/release-signing.pub for SHA256SUMS.txt.minisig. Without a verifier it says
+# "checksum only". ELASTICPRO_RELEASE_URL (raw files) is used to compare the files here with
+# the ones older releases shipped; fetching the TARGET's files from it instead needs
+# --allow-unverified, and so does a release that publishes no SHA256SUMS.txt.
+#
+# Hardened (0.3.113). Every run: umask 027; .env and config.txt 0640, secrets/ tls/ ssh/ 0750,
+# config/ without access for others; the TLS key 0440/0640 and readable by this install's
+# group (ELASTICPRO_GID) — nginx runs as uid 101 with that group, not as root; old .env and
+# compose backups pruned to the last 5. None of it needs sudo or a chown to another user.
+# An --upgrade also: snapshots the data volume first (backups/pre-upgrade-<time>.tgz, 0600;
+# --rollback names it, --restore-data puts it back); checks the new edge starts with this
+# install's files as uid 101 BEFORE switching (nothing changes if it cannot); waits for nginx's
+# health as well as the core's, and goes back when either fails; moves the cluster-secrets key
+# out of the data volume into secrets/cluster-secret/key (the same key: nothing to re-enter).
 #
 # deploy/config.txt is the one settings file (config.txt.example lists every key and the
 # rules: KEY=VALUE, empty = not managed, a value = managed and wins). --apply-config checks
@@ -55,6 +79,11 @@
 # --rollback brings the old file, and with it the db, back. An edited file with a db is left as
 # it is (the upgrade goes on; a note says the service can be removed).
 #
+# nginx.conf (0.3.113) goes with the compose file: the release's replaces one exactly as a release
+# shipped it (backup nginx/nginx.conf.bak-<time>, named in .nginx-previous for --rollback); an
+# edited one that predates the unprivileged edge (no `listen 8443`) stops the upgrade, nothing
+# changed — --replace-compose replaces both, keeping the backups.
+#
 # In order:
 #   1. checks: .env and the stack's secrets exist, Docker Compose v2 is there;
 #   2. names the new image elasticpro-core:<version>-<commit> (or takes --image), keeping
@@ -73,12 +102,16 @@
 # One exception: when deploy/nginx/nginx.conf differs from the config the running nginx has,
 # nginx is recreated — a bind-mounted file is not picked up by a restart or a reload.
 # Options: --pull, --image TAG, --upgrade[=VERSION], --force, --replace-compose, --rollback,
-#          --all, --apply-config, --timeout SECONDS (default 180), --dry-run
+#          --all, --apply-config, --preflight, --restore-data FILE, --allow-unverified,
+#          --timeout SECONDS (default 180), --dry-run
 set -euo pipefail
+# Nothing this script makes is readable by others (CIS: files under the install folder).
+umask 027
 cd "$(dirname "$0")"
 
 ORIG_ARGS=("$@")    # as given: the target release's deploy.sh is run with them (self_update)
 PULL=0; IMAGE=; ROLLBACK=0; ALL=0; TIMEOUT=180; DRY=0; UPGRADE=; FORCE=0; APPLY=0; REPLACE_COMPOSE=0
+ALLOW_UNVERIFIED=0; PREFLIGHT=0; RESTORE_DATA=
 while [ $# -gt 0 ]; do
   case "$1" in
     --pull) PULL=1; shift ;;
@@ -93,6 +126,9 @@ while [ $# -gt 0 ]; do
     --apply-config) APPLY=1; shift ;;
     --timeout) TIMEOUT=$2; shift 2 ;;
     --dry-run) DRY=1; shift ;;
+    --allow-unverified) ALLOW_UNVERIFIED=1; shift ;;
+    --preflight) PREFLIGHT=1; shift ;;
+    --restore-data) [ $# -gt 1 ] || { echo "--restore-data needs a file (backups/pre-upgrade-<time>.tgz)" >&2; exit 2; }; RESTORE_DATA=$2; shift 2 ;;
     -h|--help) sed -n '2,/^set -euo/p' "$(basename "$0")" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
   esac
@@ -101,6 +137,12 @@ done
 [ -z "$UPGRADE" ] || [ -z "$IMAGE" ] || { echo "--upgrade and --image both pick the core image — use one" >&2; exit 2; }
 [ -z "$UPGRADE" ] || [ "$ROLLBACK" = 0 ] || { echo "--upgrade and --rollback go opposite ways — use one" >&2; exit 2; }
 [ "$REPLACE_COMPOSE" = 0 ] || [ -n "$UPGRADE" ] || { echo "--replace-compose goes with --upgrade" >&2; exit 2; }
+if [ "$PREFLIGHT" = 1 ] && { [ -n "$UPGRADE$IMAGE$RESTORE_DATA" ] || [ "$ROLLBACK$PULL$ALL$APPLY" != 0000 ]; }; then
+  echo "--preflight only checks — run it on its own" >&2; exit 2
+fi
+if [ -n "$RESTORE_DATA" ] && { [ -n "$UPGRADE$IMAGE" ] || [ "$ROLLBACK$PULL$ALL$APPLY" != 0000 ]; }; then
+  echo "--restore-data puts a snapshot back on its own — run it without the other options" >&2; exit 2
+fi
 if [ "$APPLY" = 1 ] && { [ -n "$UPGRADE$IMAGE" ] || [ "$ROLLBACK$PULL$ALL" != 000 ]; }; then
   echo "--apply-config applies config.txt on its own — run it without the other options (a deploy applies it too)" >&2; exit 2
 fi
@@ -191,26 +233,123 @@ COMPOSE_MARK=.compose-previous     # the backup --rollback puts back (one line: 
 RELEASE_URL=${ELASTICPRO_RELEASE_URL:-https://raw.githubusercontent.com/karthick-dkk/elasticpro}
 COMPOSE_NEW=; COMPOSE_BACKUP=
 
+# --- verified release files (0.3.113) --------------------------------------------------------
+# The target release's own files (deploy.sh, docker-compose.yml, nginx.conf) come from its
+# release ASSETS and must match its SHA256SUMS.txt; that list is checked against the release's
+# signature when there is one and a verifier is installed. ELASTICPRO_RELEASE_URL (raw files)
+# serves only to compare the files here with the ones older releases shipped, unless
+# --allow-unverified says the target's may come from there too.
+REPO=karthick-dkk/elasticpro
+ASSETS_URL=${ELASTICPRO_RELEASE_ASSETS_URL:-https://github.com/$REPO/releases/download}
+# The key for the minisign path (deploy/release-signing.pub). The file shipped until the release
+# owner makes the real key pair is a placeholder: it verifies nothing and is never a pass.
+SIGNING_PUB=release-signing.pub
+COSIGN_IDENTITY="^https://github\\.com/$REPO/\\.github/workflows/"
+COSIGN_ISSUER=https://token.actions.githubusercontent.com
+fetch() { curl -fsSL --max-time 30 "$1" -o "$2" 2>/dev/null && [ -s "$2" ]; }
+sha_of() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
+SIG_NOTE=
+# Checks DIR/SHA256SUMS.txt against the release's signature, if it has one. Fails (nothing
+# changed) when a signature is there, a verifier is installed and it does not verify.
+sums_signature() {   # DIR VERSION
+  local d=$1 v=$2 base="$ASSETS_URL/v$2/SHA256SUMS.txt"
+  if fetch "$base.bundle" "$d/SHA256SUMS.txt.bundle"; then
+    if command -v cosign >/dev/null 2>&1; then
+      cosign verify-blob --bundle "$d/SHA256SUMS.txt.bundle" --certificate-identity-regexp "$COSIGN_IDENTITY" \
+        --certificate-oidc-issuer "$COSIGN_ISSUER" "$d/SHA256SUMS.txt" >/dev/null 2>&1 \
+        || fail "the $v SHA256SUMS.txt does not verify against its cosign signature — refusing every file of that release, nothing changed"
+      SIG_NOTE="signature verified (cosign)"; return 0
+    fi
+    SIG_NOTE="checksum only — the release is signed, but cosign is not installed here to check it"; return 0
+  fi
+  if fetch "$base.sig" "$d/SHA256SUMS.txt.sig" && fetch "$base.pem" "$d/SHA256SUMS.txt.pem"; then
+    if command -v cosign >/dev/null 2>&1; then
+      cosign verify-blob --signature "$d/SHA256SUMS.txt.sig" --certificate "$d/SHA256SUMS.txt.pem" \
+        --certificate-identity-regexp "$COSIGN_IDENTITY" --certificate-oidc-issuer "$COSIGN_ISSUER" "$d/SHA256SUMS.txt" >/dev/null 2>&1 \
+        || fail "the $v SHA256SUMS.txt does not verify against its cosign signature — refusing every file of that release, nothing changed"
+      SIG_NOTE="signature verified (cosign)"; return 0
+    fi
+    SIG_NOTE="checksum only — the release is signed, but cosign is not installed here to check it"; return 0
+  fi
+  if fetch "$base.minisig" "$d/SHA256SUMS.txt.minisig"; then
+    if [ -s "$SIGNING_PUB" ] && ! grep -qi placeholder "$SIGNING_PUB" && command -v minisign >/dev/null 2>&1; then
+      minisign -Vm "$d/SHA256SUMS.txt" -x "$d/SHA256SUMS.txt.minisig" -p "$SIGNING_PUB" >/dev/null 2>&1 \
+        || fail "the $v SHA256SUMS.txt does not verify against $SIGNING_PUB (minisign) — refusing every file of that release, nothing changed"
+      SIG_NOTE="signature verified (minisign, $SIGNING_PUB)"; return 0
+    fi
+    SIG_NOTE="checksum only — the release is signed, but minisign or a real $SIGNING_PUB is not here to check it"; return 0
+  fi
+  SIG_NOTE="checksum only — the release publishes no signature"
+}
+# The release's checksum list, fetched once and its signature checked. 1: there is none.
+release_sums() {   # VERSION
+  local d
+  [ -n "$CFG_TMP" ] || CFG_TMP=$(mktemp -d)
+  d=$CFG_TMP/sums-$1
+  [ ! -f "$d/ok" ] || return 0
+  [ ! -f "$d/none" ] || return 1
+  mkdir -p "$d"
+  if ! fetch "$ASSETS_URL/v$1/SHA256SUMS.txt" "$d/SHA256SUMS.txt"; then : > "$d/none"; return 1; fi
+  sums_signature "$d" "$1"
+  say "   $1 release files: $SIG_NOTE"
+  : > "$d/ok"
+}
+# A release asset, matching its line in SHA256SUMS.txt. 0 ok; 2 no checksum for it (unverifiable);
+# 3 not fetched. A file that does not match its checksum stops everything.
+asset_get() {   # VERSION NAME DEST
+  local want got
+  release_sums "$1" || return 2
+  want=$(awk -v n="$2" '$2 == n || $2 == "*" n { print $1; exit }' "$CFG_TMP/sums-$1/SHA256SUMS.txt")
+  [ -n "$want" ] || return 2
+  fetch "$ASSETS_URL/v$1/$2" "$3" || return 3
+  got=$(sha_of "$3")
+  if [ "$got" != "$want" ]; then
+    rm -f "$3"
+    fail "$2 of $1 does not match its checksum in SHA256SUMS.txt (want $want, got $got) — refused, nothing changed"
+  fi
+}
+# A target release file: the verified asset, or — only with --allow-unverified — the raw file
+# from RELEASE_URL, said loudly. Returns asset_get's code when neither.
+target_file() {   # VERSION ASSET RAWPATH DEST
+  local rc=0 t
+  asset_get "$1" "$2" "$4" || rc=$?
+  [ "$rc" != 0 ] || return 0
+  if [ "$ALLOW_UNVERIFIED" = 1 ]; then
+    for t in "v${1#v}" "${1#v}"; do
+      if fetch "$RELEASE_URL/$t/$3" "$4"; then
+        say "! $2 of $1: NOT VERIFIED (--allow-unverified) — taken from $RELEASE_URL/$t/$3"
+        return 0
+      fi
+    done
+  fi
+  return "$rc"
+}
+why_unverified() {   # CODE
+  case $1 in
+    2) printf 'the release has no SHA256SUMS.txt listing it (%s/v…)' "$ASSETS_URL" ;;
+    *) printf 'it could not be fetched from %s' "$ASSETS_URL" ;;
+  esac
+}
+
 # --- the script itself: the target release's deploy.sh does the upgrade (0.3.79) ------------
 # A script only knows the releases before it — 0.3.76's still pulled elasticpro-postgres, which
-# 0.3.77 no longer published. So --upgrade first fetches the target's own deploy.sh from where its
-# compose file comes from (RELEASE_URL), checks that it parses, puts it in place (this one kept as
+# 0.3.77 no longer published. So --upgrade first fetches the target's own deploy.sh (a verified
+# release asset since 0.3.113), checks that it parses, puts it in place (this one kept as
 # deploy.sh.previous) and runs it with the same options. Not on a dry run (it says what it would
 # do), not to an older release, not when it cannot be fetched or does not parse (this one goes on,
 # and says so), and never twice: ELASTICPRO_SELF_UPDATED names the release already switched to.
+# A fetched script that does not match its checksum stops the upgrade instead.
 # ELASTICPRO_NO_SELF_UPDATE=1 keeps this script.
 SELF=$(basename "$0")
 self_update() {   # TARGET NOW
-  local target=$1 now=$2 t new got=
+  local target=$1 now=$2 new rc=0
   [ "${ELASTICPRO_NO_SELF_UPDATE:-0}" != 1 ] || return 0
   [ "${ELASTICPRO_SELF_UPDATED:-}" != "$target" ] || return 0
   [ -z "$now" ] || ! older "$target" "$now" || return 0
   new=$(mktemp "${TMPDIR:-/tmp}/elasticpro-deploy.XXXXXX")
-  for t in "v$target" "$target"; do
-    curl -fsSL --max-time 20 "$RELEASE_URL/$t/deploy/$SELF" -o "$new" 2>/dev/null && [ -s "$new" ] && { got=1; break; }
-  done
-  if [ -z "$got" ]; then
-    rm -f "$new"; say "! the $target deploy.sh could not be fetched ($RELEASE_URL/v$target/deploy/$SELF) — this one ($SELF) does the upgrade"; return 0
+  target_file "$target" "$SELF" "deploy/$SELF" "$new" || rc=$?
+  if [ "$rc" != 0 ]; then
+    rm -f "$new"; say "! the $target deploy.sh could not be fetched and verified ($(why_unverified "$rc")) — this one ($SELF) does the upgrade"; return 0
   fi
   if cmp -s "$new" "$SELF"; then rm -f "$new"; return 0; fi
   if ! bash -n "$new" 2>/dev/null || ! grep -q -- '--upgrade' "$new"; then
@@ -221,11 +360,28 @@ self_update() {   # TARGET NOW
   fi
   cp -p "$SELF" "$SELF.previous"
   # A new file moved over the old one: the shell running this script keeps reading its own copy.
-  cp "$new" ".$SELF.new" && chmod 755 ".$SELF.new" && mv -f ".$SELF.new" "$SELF"
+  cp "$new" ".$SELF.new" && chmod 0750 ".$SELF.new" && mv -f ".$SELF.new" "$SELF"
   rm -f "$new"
   say "== deploy.sh: the $target one is in place (the old one kept as $SELF.previous) — it does the upgrade"
   cleanup
-  exec env ELASTICPRO_SELF_UPDATED="$target" bash "./$SELF" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
+  exec env ELASTICPRO_SELF_UPDATED="$target" ELASTICPRO_SELF_VERIFIED="$target" bash "./$SELF" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
+}
+# A script put in place by an older one (0.3.112's fetched the raw file, unverified): it checks
+# its own bytes against the release's SHA256SUMS.txt before doing anything. A mismatch puts the
+# previous script back and stops; no checksum list stops too, unless --allow-unverified.
+self_check() {
+  local v=${ELASTICPRO_SELF_UPDATED:-} want got rc=0
+  [ -n "$v" ] || return 0
+  [ "${ELASTICPRO_SELF_VERIFIED:-}" != "$v" ] || return 0
+  release_sums "$v" || rc=$?
+  if [ "$rc" = 0 ]; then
+    want=$(awk -v n="$SELF" '$2 == n || $2 == "*" n { print $1; exit }' "$CFG_TMP/sums-$v/SHA256SUMS.txt")
+    got=$(sha_of "$SELF")
+    [ -n "$want" ] && [ "$got" = "$want" ] && { say "== deploy.sh: this script matches the $v SHA256SUMS.txt"; return 0; }
+  fi
+  if [ "$ALLOW_UNVERIFIED" = 1 ]; then say "! deploy.sh: NOT VERIFIED against the $v release (--allow-unverified)"; return 0; fi
+  if [ -f "$SELF.previous" ]; then cp -p "$SELF.previous" "$SELF"; fi
+  fail "this deploy.sh (put in place by the previous one for $v) does not match the $v SHA256SUMS.txt — the previous deploy.sh is back and nothing changed. Check the download path, or run again with --allow-unverified"
 }
 has_worker() { grep -Eq '^  worker:[[:space:]]*(#.*)?$' "$1"; }
 # The PostgreSQL service compose files had until it left the stack (nothing ever connected to it).
@@ -267,26 +423,40 @@ pinned_version() {
   vs=$(grep -Eo 'elasticpro-(nginx|postgres|redis):[0-9]+\.[0-9]+\.[0-9]+' "$1" 2>/dev/null | sed 's/.*://' | sort -u)
   [ -n "$vs" ] && [ "$(printf '%s\n' "$vs" | wc -l)" -eq 1 ] && printf '%s' "$vs"
 }
+# The edge became unprivileged in 0.3.113: nginx runs as uid 101, listens on 8443 inside, and
+# every service is hardened (cap_drop, read_only, no-new-privileges). A compose file or an
+# nginx.conf from before then cannot run that release's images, so an upgrade to it brings both
+# in — as the worker was brought in — or stops with nothing changed.
+HARDENED_SINCE=0.3.113
+is_hardened_compose() { grep -q 'no-new-privileges' "$1"; }
+is_hardened_nginx() { grep -Eq '^[[:space:]]*listen[[:space:]]+8443' "$1"; }
+target_hardened() { ! older "$1" "$HARDENED_SINCE"; }
 # Decides whether this upgrade brings in TARGET's compose file (COMPOSE_NEW, a temporary copy),
 # and stops the script, nothing changed, when it cannot do so safely. $1 TARGET, $2 the version
-# running now (may be empty). Two reasons to bring it in: the file has no report worker (0.3.54),
-# or it still has the db service (PostgreSQL, which left the stack). Without a worker the upgrade
-# cannot go on safely and stops; with only the db it goes on and leaves the file alone.
+# running now (may be empty). The release's file comes in whenever it differs and the one here is
+# exactly as a release shipped it (or with --replace-compose). One edited here is kept — unless
+# it lacks what the target cannot run without: the report worker (0.3.54) or the hardened stack
+# (0.3.113); then the upgrade stops. A kept file that still has the db service (PostgreSQL, which
+# left the stack) is said so, and the upgrade goes on.
 compose_plan() {
-  local need_worker=0 drop_db=0
+  local need_worker=0 drop_db=0 need_harden=0 rc=0 lacks=''
   has_worker "$COMPOSE" || need_worker=1
   ! has_db "$COMPOSE" || drop_db=1
-  [ "$need_worker$drop_db" != 00 ] || return 0
+  is_hardened_compose "$COMPOSE" || ! target_hardened "$1" || need_harden=1
   [ -n "$CFG_TMP" ] || CFG_TMP=$(mktemp -d)
   local new=$CFG_TMP/compose.release shipped=$CFG_TMP/compose.shipped v matched='' fetched='' what=''
-  if ! release_compose "$1" "$new"; then
-    [ "$need_worker" = 0 ] || fail "deploy/$COMPOSE has no report worker, and the $1 release's copy could not be fetched from $RELEASE_URL — nothing changed. Check the network, set ELASTICPRO_RELEASE_URL to a mirror (or file:///dir holding v$1/deploy/$COMPOSE), or see deploy/README.md (Updating)"
-    db_left_note "the $1 file could not be fetched from $RELEASE_URL"
+  [ "$need_worker" = 0 ] || lacks="has no report worker"
+  [ "$need_harden" = 0 ] || lacks="${lacks:+$lacks and }predates the hardened stack ($HARDENED_SINCE: nginx unprivileged on 8443, read-only non-root containers)"
+  target_file "$1" "$COMPOSE" "deploy/$COMPOSE" "$new" || rc=$?
+  if [ "$rc" != 0 ]; then
+    [ -z "$lacks" ] || fail "deploy/$COMPOSE $lacks, and the $1 release's copy could not be fetched and verified ($(why_unverified "$rc")) — nothing changed. Check the network, set ELASTICPRO_RELEASE_ASSETS_URL to a mirror of the release's assets, or see deploy/README.md (Updating)"
+    [ "$drop_db" = 0 ] || db_left_note "the $1 file could not be fetched and verified"
     return 0
   fi
+  if cmp -s "$COMPOSE" "$new"; then return 0; fi
   has_worker "$new" || need_worker=0   # that release predates the worker: nothing to bring in
   ! has_db "$new" || drop_db=0         # nor has it taken the db out
-  [ "$need_worker$drop_db" != 00 ] || return 0
+  is_hardened_compose "$new" || need_harden=0
   # Edited here? It must be byte for byte what a release shipped: the one running now, the one
   # before it, or the one its own image pins name — a deploy.sh from before 0.3.54 upgraded the
   # images and left the file behind, so an install upgraded several times still has the file it
@@ -299,26 +469,35 @@ compose_plan() {
     if cmp -s "$COMPOSE" "$shipped"; then matched=$v; break; fi
   done
   if [ -z "$matched" ] && [ "$REPLACE_COMPOSE" != 1 ]; then
-    if [ "$need_worker" = 0 ]; then
-      if [ -n "$fetched" ]; then db_left_note "it differs from the file each of these releases shipped:$fetched (it was edited here)"
-      else db_left_note "whether it was edited here cannot be told (the file of the version running now, ${2:-not known}, could not be fetched)"; fi
+    if [ "$need_worker$need_harden" = 00 ]; then
+      if [ "$drop_db" = 1 ]; then
+        if [ -n "$fetched" ]; then db_left_note "it differs from the file each of these releases shipped:$fetched (it was edited here)"
+        else db_left_note "whether it was edited here cannot be told (the file of the version running now, ${2:-not known}, could not be fetched)"; fi
+      else
+        say "   $COMPOSE: edited here, so it is kept — the $1 file differs from it (--dry-run shows how; --replace-compose takes the $1 file, keeping yours as $COMPOSE.bak-<time>)"
+      fi
       return 0
     fi
+    lacks=''
+    [ "$need_worker" = 0 ] || lacks="has no report worker"
+    [ "$need_harden" = 0 ] || lacks="${lacks:+$lacks and }predates the hardened stack ($HARDENED_SINCE)"
     if [ -n "$fetched" ]; then
-      say "✗ deploy/$COMPOSE has no report worker, and it differs from the file each of these releases shipped:$fetched — it was edited here." >&2
+      say "✗ deploy/$COMPOSE $lacks, and it differs from the file each of these releases shipped:$fetched — it was edited here." >&2
     else
-      say "✗ deploy/$COMPOSE has no report worker, and whether it was edited here cannot be told: the file of the version running now (${2:-not known}) could not be fetched." >&2
+      say "✗ deploy/$COMPOSE $lacks, and whether it was edited here cannot be told: the file of the version running now (${2:-not known}) could not be fetched." >&2
     fi
     say "  The $1 file would replace it and lose any changes, so nothing was changed. Either:" >&2
     say "   • move your changes into docker-compose.override.yml (compose reads it on top of the main file; deploy.sh never touches it)," >&2
     say "     then run this again with --replace-compose — the current file is kept as $COMPOSE.bak-<time>; or" >&2
-    say "   • merge by hand: $RELEASE_URL/v$1/deploy/$COMPOSE is the $1 file — put it in place with your changes, then run --upgrade again." >&2
-    say "  Until then the core runs everything itself (role all), as before 0.3.54." >&2
+    say "   • merge by hand: $ASSETS_URL/v$1/$COMPOSE is the $1 file — put it in place with your changes, then run --upgrade again." >&2
+    [ "$need_worker" = 0 ] || say "  Until then the core runs everything itself (role all), as before 0.3.54." >&2
     exit 1
   fi
   COMPOSE_NEW=$new; DROP_DB=$drop_db
   [ "$need_worker" = 0 ] || what="adds the report worker"
+  [ "$need_harden" = 0 ] || what="${what:+$what, }brings the hardened stack"
   [ "$drop_db" = 0 ] || what="${what:+$what, }takes out the unused PostgreSQL service db"
+  what=${what:-follows the release}
   if [ -n "$matched" ]; then say "   $COMPOSE: as $matched shipped it — the $1 file replaces it ($what)"
   else say "   $COMPOSE: replaced by the $1 file although it was not as a release shipped it (--replace-compose; $what)"; fi
   if [ "$DRY" = 1 ]; then
@@ -345,6 +524,85 @@ compose_undo() {
 }
 # A deploy that did not change the compose file: --rollback must not put an older one back.
 compose_forget() { [ ! -f "$COMPOSE_MARK" ] || run rm -f "$COMPOSE_MARK"; }
+
+# --- nginx.conf goes with the compose file (0.3.113) -------------------------------------------
+# nginx is given its config as a bind-mounted file, which an --upgrade did not touch: the images
+# moved and the file stayed. The release's nginx.conf now comes in the same way as its compose
+# file: when the one here is exactly as a release shipped it (or with --replace-compose), kept as
+# nginx/nginx.conf.bak-<time> and named in .nginx-previous for --rollback. An edited one is kept
+# — unless it predates the unprivileged edge (no `listen 8443`), which the new nginx image cannot
+# run; then the upgrade stops with nothing changed.
+NGINX_CONF=nginx/nginx.conf
+NGINX_MARK=.nginx-previous
+NGINX_NEW=; NGINX_BACKUP=
+release_nginx() {   # VERSION DEST — the nginx.conf that release shipped (for comparing only)
+  local t
+  for t in "v${1#v}" "${1#v}"; do
+    fetch "$RELEASE_URL/$t/deploy/$NGINX_CONF" "$2" && return 0
+  done
+  return 1
+}
+nginx_plan() {   # TARGET NOW
+  local need=0 rc=0 v matched='' fetched=''
+  [ -n "$CFG_TMP" ] || CFG_TMP=$(mktemp -d)
+  local new=$CFG_TMP/nginx.release shipped=$CFG_TMP/nginx.shipped
+  [ ! -f "$NGINX_CONF" ] || is_hardened_nginx "$NGINX_CONF" || ! target_hardened "$1" || need=1
+  target_file "$1" nginx.conf "deploy/$NGINX_CONF" "$new" || rc=$?
+  if [ "$rc" != 0 ]; then
+    [ "$need" = 0 ] || fail "deploy/$NGINX_CONF predates the unprivileged edge ($HARDENED_SINCE), and the $1 release's nginx.conf could not be fetched and verified ($(why_unverified "$rc")) — nothing changed"
+    return 0
+  fi
+  if [ -f "$NGINX_CONF" ] && cmp -s "$NGINX_CONF" "$new"; then return 0; fi
+  is_hardened_nginx "$new" || need=0
+  if [ -f "$NGINX_CONF" ]; then
+    for v in "$2" "$(version_of "$(env_get ELASTICPRO_IMAGE_PREVIOUS)")" "$(pinned_version "$COMPOSE")"; do
+      [ -n "$v" ] || continue
+      case " $fetched " in *" $v "*) continue ;; esac
+      release_nginx "$v" "$shipped" || continue
+      fetched="$fetched $v"
+      if cmp -s "$NGINX_CONF" "$shipped"; then matched=$v; break; fi
+    done
+    if [ -z "$matched" ] && [ "$REPLACE_COMPOSE" != 1 ]; then
+      if [ "$need" = 0 ]; then
+        say "   $NGINX_CONF: edited here, so it is kept — the $1 file differs from it (--dry-run shows how; --replace-compose takes the $1 file, keeping yours as $NGINX_CONF.bak-<time>)"
+        return 0
+      fi
+      say "✗ deploy/$NGINX_CONF predates the unprivileged edge ($HARDENED_SINCE: nginx as uid 101, listening on 8443 inside), and it differs from the file each of these releases shipped:${fetched:- (none could be fetched)} — it was edited here." >&2
+      say "  The $1 nginx image cannot run it, and the $1 file would lose your changes, so nothing was changed. Either:" >&2
+      say "   • run this again with --replace-compose — your file is kept as $NGINX_CONF.bak-<time>; put your changes back into the new one after; or" >&2
+      say "   • merge by hand: $ASSETS_URL/v$1/nginx.conf is the $1 file — put it in place with your changes, then run --upgrade again." >&2
+      exit 1
+    fi
+  fi
+  NGINX_NEW=$new
+  if [ -n "$matched" ]; then say "   $NGINX_CONF: as $matched shipped it — the $1 file replaces it"
+  elif [ -f "$NGINX_CONF" ]; then say "   $NGINX_CONF: replaced by the $1 file although it was not as a release shipped it (--replace-compose)"
+  else say "   $NGINX_CONF: missing here — the $1 file is put in place"; fi
+  if [ "$DRY" = 1 ] && [ -f "$NGINX_CONF" ]; then
+    say "   the change:"
+    diff -u --label "$NGINX_CONF (now)" --label "$NGINX_CONF ($1)" "$NGINX_CONF" "$new" | sed 's/^/     /' || true
+  fi
+}
+nginx_put() {
+  NGINX_BACKUP=
+  if [ -f "$NGINX_CONF" ]; then
+    NGINX_BACKUP=$NGINX_CONF.bak-$(date +%Y%m%d-%H%M%S)
+    run cp -p "$NGINX_CONF" "$NGINX_BACKUP"
+  fi
+  run mkdir -p nginx
+  run cp "$1" "$NGINX_CONF"
+  [ "$DRY" = 1 ] || chmod 0640 "$NGINX_CONF"
+  if [ -z "$NGINX_BACKUP" ]; then run rm -f "$NGINX_MARK"
+  elif [ "$DRY" = 1 ]; then say "  would: write $NGINX_MARK ($NGINX_BACKUP: what --rollback puts back)"
+  else printf '%s\n' "${NGINX_BACKUP#nginx/}" > "$NGINX_MARK"; fi
+}
+nginx_undo() {
+  [ -n "$NGINX_BACKUP" ] && [ -f "$NGINX_BACKUP" ] || return 0
+  cp -p "$NGINX_BACKUP" "$NGINX_CONF"
+  rm -f "$NGINX_MARK"
+  say "   $NGINX_CONF: the previous one is back (also kept as $NGINX_BACKUP)"
+}
+nginx_forget() { [ ! -f "$NGINX_MARK" ] || run rm -f "$NGINX_MARK"; }
 
 # --- the Zabbix scrapers' code (0.3.93) ----------------------------------------------------
 # zabbix/compose.plan.yml and zabbix/compose.scraper.yml run the app's own modules (ui/, tools/)
@@ -657,6 +915,15 @@ ALLOWED_DOMAINS deploy
 ALLOWED_UI_IPS deploy
 RATE_EXEMPT_IPS deploy
 CORE_MEM_LIMIT deploy
+LISTEN_ADDR deploy
+SNI_STRICT deploy
+LOGSHIP_TARGET deploy
+LOGSHIP_TLS_VERIFY deploy
+OIDC_ISSUER_URL deploy
+OIDC_CLIENT_ID deploy
+OIDC_REDIRECT_URL deploy
+OIDC_EMAIL_DOMAINS deploy
+OIDC_GROUPS_CLAIM deploy
 '
 
 # Prints what is wrong with VALUE for KEY and returns 1, or returns 0. First the table above
@@ -685,6 +952,18 @@ cfg_check() {
         is_hostname "$item" || is_v4 "$item" || is_v6 "$item" || { echo "\"$item\" is not a host name or an IP address"; return 1; }
       done < <(cfg_list "$v") ;;
     CORE_MEM_LIMIT) [[ $v =~ ^[0-9]+[bBkKmMgG]?$ ]] || { echo "must be a size such as 2g or 512m"; return 1; } ;;
+    # 0.3.113. These go into .env or an nginx / fluent-bit file, where $, quotes and ; mean something.
+    LISTEN_ADDR) is_v4 "$v" || { echo "must be one IPv4 address of this host (e.g. 10.0.0.5); empty = every address"; return 1; } ;;
+    SNI_STRICT|LOGSHIP_TLS_VERIFY)
+      case $(printf '%s' "$v" | tr 'A-Z' 'a-z') in true|false) ;; *) echo "must be true or false"; return 1 ;; esac ;;
+    LOGSHIP_TARGET|OIDC_ISSUER_URL|OIDC_REDIRECT_URL|OIDC_CLIENT_ID|OIDC_EMAIL_DOMAINS|OIDC_GROUPS_CLAIM)
+      case $v in *[\$\`\"\'\;{}\\[:space:]]*) echo "must not contain spaces, \$, \`, quotes, ;, { } or \\"; return 1 ;; esac
+      case $k in
+        LOGSHIP_TARGET)
+          [[ $v =~ ^syslog\+(tcp|udp|tls)://[A-Za-z0-9.-]+:[0-9]{1,5}$ ]] || [[ $v =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/.*)?$ ]] \
+            || { echo "must be syslog+tls://host:port (or syslog+tcp://, syslog+udp://) or https://host[:port]/path"; return 1; } ;;
+        OIDC_ISSUER_URL|OIDC_REDIRECT_URL) [[ $v =~ ^https://[^/]+ ]] || { echo "must be an https:// URL"; return 1; } ;;
+      esac ;;
     PUBLIC_URL|ZABBIX_URL|ZABBIX_API_URL)
       [[ $v =~ ^https?://[^[:space:]]+$ ]] || { echo "must be a URL starting with http:// or https://"; return 1; } ;;
     # The same two rules the core applies (settings.rs check_text).
@@ -772,6 +1051,18 @@ config_validate() {
     say "  ✗ $CONFIG: UI_SMTP_PASSWORD_FILE needs UI_SMTP_HOST — a password from config.txt goes only to a mail server config.txt names" >&2
     errs=$((errs + 1))
   fi
+  # Single sign-on (0.3.113): nginx asks oauth2-proxy who the person is and hands the core the
+  # answer in X-Auth-User, which the core takes only with PROXY_AUTH_HEADER=true and only from
+  # an address in TRUSTED_PROXIES. Half a setup would either sign nobody in or trust nobody.
+  if grep -q '^OIDC_ISSUER_URL=.' "$CFG_TMP/parsed"; then
+    for key in OIDC_CLIENT_ID OIDC_REDIRECT_URL TRUSTED_PROXIES; do
+      grep -q "^$key=." "$CFG_TMP/parsed" && continue
+      say "  ✗ $CONFIG: OIDC_ISSUER_URL needs $key$([ "$key" != TRUSTED_PROXIES ] || printf ' (the address range nginx reaches the core from — deploy/PRODUCTION.md, Single sign-on)')" >&2
+      errs=$((errs + 1))
+    done
+    grep -qi '^PROXY_AUTH_HEADER=true$' "$CFG_TMP/parsed" || { say "  ✗ $CONFIG: OIDC_ISSUER_URL needs PROXY_AUTH_HEADER=true (the core takes the person nginx names in X-Auth-User)" >&2; errs=$((errs + 1)); }
+    [ -s secrets/oidc/client_secret ] || { say "  ✗ $CONFIG: OIDC_ISSUER_URL needs the identity provider's client secret in deploy/secrets/oidc/client_secret" >&2; errs=$((errs + 1)); }
+  fi
   [ "$errs" = 0 ] || fail "$errs problem(s) in $CONFIG — nothing was changed"
 }
 
@@ -798,13 +1089,142 @@ render_fragment() {   # DIR KEY
   esac
 }
 
+# --- 0.3.113: the SNI default server, single sign-on, log shipping ---------------------------------
+# More files config.txt renders, under nginx/ (the edge reads them) or logship/ (the log
+# forwarder does). Each is written only when it should exist and removed when it should not.
+EXTRA_FILES="allow-host/config-txt.names allow-host/config-txt.server auth/oidc-server.inc auth/oidc-ui.inc auth/oidc-api.inc"
+LOGSHIP_CONF=logship/fluent-bit.conf
+# ALLOWED_DOMAINS lists names only (no IP address: a browser opening https://<IP> sends no name in
+# the TLS hello, SNI) and SNI_STRICT is not false: a TLS hello for any other name, or for none, is
+# refused before a certificate is shown (CIS nginx 4.1.x, a default server that rejects).
+sni_names_only() {
+  local item v; v=$(cfg_get ALLOWED_DOMAINS)
+  [ -n "$v" ] || return 1
+  [ "$(cfg_get SNI_STRICT | tr 'A-Z' 'a-z')" != false ] || return 1
+  while IFS= read -r item; do
+    ! is_v4 "$item" && ! is_v6 "$item" && is_hostname "$item" || return 1
+  done < <(cfg_list "$v")
+}
+oidc_on() { [ -n "$(cfg_get OIDC_ISSUER_URL)" ]; }
+render_extra() {   # REL — the text of nginx/REL; nothing when it should not exist
+  local item
+  case $1 in
+    allow-host/config-txt.names)
+      sni_names_only || return 0
+      printf '%s\nserver_name' "$FRAGMENT_HEADER"
+      while IFS= read -r item; do printf ' %s' "$(printf '%s' "$item" | tr 'A-Z' 'a-z')"; done < <(cfg_list "$(cfg_get ALLOWED_DOMAINS)")
+      printf ';\n' ;;
+    allow-host/config-txt.server)
+      sni_names_only || return 0
+      printf '%s\n' "$FRAGMENT_HEADER" \
+        '# Any TLS hello that names none of ALLOWED_DOMAINS (or no name at all) is refused here.' \
+        'server {' '  listen 8443 ssl default_server;' '  http2 on;' '  ssl_reject_handshake on;' '  return 421;' '}' ;;
+    auth/oidc-server.inc)
+      oidc_on || return 0
+      # A variable upstream is looked up per request (resolver in nginx.conf), so nginx starts
+      # and serves the sign-in error even while oauth2-proxy is down.
+      # A location with its own proxy_set_header inherits none from the server, hence the full list.
+      printf '%s\n' "$FRAGMENT_HEADER" \
+        'location /oauth2/ {' \
+        '  set $ep_oidc oauth2-proxy:4180;' \
+        '  proxy_pass http://$ep_oidc;' \
+        '  proxy_set_header Host $host;' \
+        '  proxy_set_header X-Real-IP $remote_addr;' \
+        '  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;' \
+        '  proxy_set_header X-Forwarded-Proto https;' \
+        '  proxy_set_header X-Forwarded-Host $host;' \
+        '}' \
+        'location = /oauth2/auth {' \
+        '  internal;' \
+        '  # An API token (Bearer) is checked by the core itself; only browser sessions sign in here.' \
+        '  if ($http_authorization ~* "^Bearer ") { return 202; }' \
+        '  set $ep_oidc oauth2-proxy:4180;' \
+        '  proxy_pass http://$ep_oidc/oauth2/auth;' \
+        '  proxy_pass_request_body off;' \
+        '  proxy_set_header Content-Length "";' \
+        '  proxy_set_header Host $host;' \
+        '  proxy_set_header X-Real-IP $remote_addr;' \
+        '  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;' \
+        '  proxy_set_header X-Forwarded-Proto https;' \
+        '  proxy_set_header X-Forwarded-Host $host;' \
+        '  proxy_set_header X-Forwarded-Uri $uri;' \
+        '}' \
+        'location @oidc_sign_in {' \
+        '  return 302 /oauth2/start?rd=$uri;' \
+        '}' \
+        'location @oidc_api_401 {' \
+        '  default_type application/json;' \
+        "  return 401 '{\"ok\":false,\"kind\":\"proxy_sign_in\",\"message\":\"not signed in at the identity provider - reload the page\"}';" \
+        '}' ;;
+    auth/oidc-ui.inc|auth/oidc-api.inc)
+      oidc_on || return 0
+      printf '%s\n' "$FRAGMENT_HEADER" \
+        'auth_request /oauth2/auth;' \
+        'auth_request_set $ep_auth_user $upstream_http_x_auth_request_email;' \
+        'auth_request_set $ep_auth_groups $upstream_http_x_auth_request_groups;'
+      if [ "$1" = auth/oidc-ui.inc ]; then printf '%s\n' 'error_page 401 = @oidc_sign_in;'; else printf '%s\n' 'error_page 401 = @oidc_api_401;'; fi ;;
+  esac
+}
+# The log forwarder's config (the logship profile): the activity log, tailed from where it stopped
+# (the position is kept in the logship-state volume, so a restart neither loses nor repeats
+# lines), buffered on disk while the target is away, sent as RFC 5424 syslog or JSON lines.
+render_logship() {
+  local v verify mode hp host port uri
+  v=$(cfg_get LOGSHIP_TARGET); [ -n "$v" ] || return 0
+  verify=On; [ "$(cfg_get LOGSHIP_TLS_VERIFY | tr 'A-Z' 'a-z')" != false ] || verify=Off
+  printf '%s\n' "$FRAGMENT_HEADER" \
+    '[SERVICE]' '    Flush                     5' '    Log_Level                 info' \
+    '    storage.path              /state/buffer' '    storage.sync              normal' \
+    '    storage.backlog.mem_limit 16M' \
+    '[INPUT]' '    Name              tail' '    Tag               elasticpro.activity' \
+    '    Path              /app/activity/activity.jsonl' '    DB                /state/tail.db' \
+    '    Read_From_Head    On' '    Rotate_Wait       30' '    Refresh_Interval  10' \
+    '    Skip_Long_Lines   On' '    storage.type      filesystem'
+  case $v in
+    syslog+*)
+      mode=${v#syslog+}; mode=${mode%%://*}; hp=${v#*://}; host=${hp%:*}; port=${hp##*:}
+      printf '%s\n' '[OUTPUT]' '    Name                   syslog' '    Match                  *' \
+        "    Host                   $host" "    Port                   $port" "    Mode                   $mode" \
+        '    Syslog_Format          rfc5424' '    Syslog_Message_Key     log' \
+        '    Syslog_Hostname_Preset elasticpro' '    Syslog_Appname_Preset  elasticpro-activity' \
+        '    Retry_Limit            no_limits' '    storage.total_limit_size 512M'
+      [ "$mode" != tls ] || printf '%s\n' '    tls                    On' "    tls.verify             $verify" ;;
+    https://*)
+      hp=${v#https://}; uri=/
+      case $hp in */*) uri=/${hp#*/}; hp=${hp%%/*} ;; esac
+      host=${hp%:*}; port=443; case $hp in *:*) port=${hp##*:} ;; esac
+      printf '%s\n' '[OUTPUT]' '    Name         http' '    Match        *' \
+        "    Host         $host" "    Port         $port" "    URI          $uri" \
+        '    Format       json_lines' '    json_date_key false' \
+        '    tls          On' "    tls.verify   $verify" \
+        '    Retry_Limit  no_limits' '    storage.total_limit_size 512M' ;;
+  esac
+}
+# Adds (on) or takes out (off) one profile in .env COMPOSE_PROFILES. 0 when that changed it.
+profile_set() {   # NAME on|off
+  local cur new p; cur=$(env_get COMPOSE_PROFILES); new=
+  for p in ${cur//,/ }; do [ "$p" = "$1" ] || new="${new:+$new,}$p"; done
+  [ "$2" = off ] || new="${new:+$new,}$1"
+  [ "$new" != "$cur" ] || return 1
+  if [ -n "$new" ]; then env_set COMPOSE_PROFILES "$new"; else env_del COMPOSE_PROFILES; fi
+}
+has_service() { grep -Eq "^  $1:[[:space:]]*(#.*)?\$" "$COMPOSE"; }
+# A secret file only its owner and this install's group read (0440); made when missing.
+secret_file() {   # PATH — made with a random value when missing
+  [ ! -s "$1" ] || return 0
+  [ "$DRY" != 1 ] || { say "  would: make $1 (random, 0440)"; return 0; }
+  mkdir -p "$(dirname "$1")"; chmod 0750 "$(dirname "$1")"
+  ( umask 077; openssl rand -hex 16 | tr -d '\n' > "$1" ) || fail "could not make $1 (openssl)"
+  group_own "$1"; chmod 0440 "$1"
+}
+
 nginx_running() { docker compose ps --status running --format '{{.Service}}' 2>/dev/null | grep -qx nginx; }
 
 # Brings config.txt into force. $1 = restart (also recreate the core, which reads config.txt
 # only at start) or keep (a deploy that restarts it anyway). Validates first and changes
 # nothing on any error. Nobody is signed out: sessions outlive a restart.
 apply_config() {
-  local mode=$1 src=$CONFIG_SRC spec dir key f old new changed="" relisten="" listen_new mem_new frag_changed=0 backups check
+  local mode=$1 src=$CONFIG_SRC spec dir key f old new changed="" relisten="" listen_new mem_new frag_changed=0 backups check rel nx xchanged="" oidc_off=0 logship_off=0 logship_changed=0
   say "== settings: $CONFIG"
   config_validate "$src"
   listen_new=$(cfg_get LISTEN_PORT); mem_new=$(cfg_get CORE_MEM_LIMIT)
@@ -823,17 +1243,39 @@ apply_config() {
     fi
   done
 
+  # The SNI default server and the names it answers to, and single sign-on (0.3.113).
+  for rel in $EXTRA_FILES; do
+    nx=$CFG_TMP/next/x-${rel//\//_}
+    render_extra "$rel" > "$nx"
+    f=nginx/$rel
+    old=absent; new=absent
+    [ ! -f "$f" ] || old=present
+    [ ! -s "$nx" ] || new=present
+    if [ "$old" != "$new" ] || { [ "$new" = present ] && ! cmp -s "$f" "$nx"; }; then
+      xchanged="$xchanged $rel"; frag_changed=1
+    fi
+  done
+
   for spec in $FRAGMENTS; do
     dir=${spec%%:*}; key=${spec#*:}
     case " $changed " in *" $dir "*) ;; *) continue ;; esac
     f=nginx/$dir/$FRAGMENT_NAME
     if [ -s "$CFG_TMP/next/$dir" ]; then say "   $key → $f: $(grep -vc '^#' "$CFG_TMP/next/$dir") line(s)"; else say "   $key is empty → $f removed"; fi
   done
-  [ -n "$changed" ] || say "   nginx include files: already as config.txt says"
+  for rel in $xchanged; do
+    if [ -s "$CFG_TMP/next/x-${rel//\//_}" ]; then say "   → nginx/$rel"; else say "   → nginx/$rel removed"; fi
+  done
+  [ -n "$changed$xchanged" ] || say "   nginx include files: already as config.txt says"
+  if [ -z "$(cfg_get ALLOWED_UI_IPS)" ] && [ -z "$(cfg_get ALLOWED_DOMAINS)" ]; then
+    say "! ALLOWED_UI_IPS and ALLOWED_DOMAINS are both empty: the sign-in page answers any address, under any name — set at least one in $CONFIG (deploy/PRODUCTION.md, Host baseline)"
+  fi
 
   if [ "$DRY" = 1 ]; then
     for dir in $changed; do
       if [ -s "$CFG_TMP/next/$dir" ]; then say "  would: write nginx/$dir/$FRAGMENT_NAME"; else say "  would: remove nginx/$dir/$FRAGMENT_NAME"; fi
+    done
+    for rel in $xchanged; do
+      if [ -s "$CFG_TMP/next/x-${rel//\//_}" ]; then say "  would: write nginx/$rel"; else say "  would: remove nginx/$rel"; fi
     done
   else
     for dir in $changed; do
@@ -842,21 +1284,70 @@ apply_config() {
       [ ! -f "$f" ] || cp -p "$f" "$backups/$dir"
       if [ -s "$CFG_TMP/next/$dir" ]; then cp "$CFG_TMP/next/$dir" "$f"; else rm -f "$f"; fi
     done
+    for rel in $xchanged; do
+      f=nginx/$rel; nx=$CFG_TMP/next/x-${rel//\//_}
+      mkdir -p "$(dirname "$f")"
+      [ ! -f "$f" ] || cp -p "$f" "$backups/x-${rel//\//_}"
+      if [ -s "$nx" ]; then cp "$nx" "$f"; chmod 0640 "$f"; else rm -f "$f"; fi
+    done
   fi
 
   # Validate in the running nginx, whose directories now hold the new files, before anything
   # is reloaded or recreated. A list that nginx rejects puts the old files back.
   if [ "$frag_changed" = 1 ] && [ "$DRY" != 1 ] && nginx_running; then
-    if ! docker compose exec -T nginx test -d /etc/nginx/allow-ui -a -d /etc/nginx/allow-host 2>/dev/null; then
+    if ! docker compose exec -T nginx test -d /etc/nginx/allow-ui -a -d /etc/nginx/allow-host 2>/dev/null \
+       || { case " $xchanged " in *" auth/"*) true ;; *) false ;; esac && ! docker compose exec -T nginx test -d /etc/nginx/auth 2>/dev/null; }; then
       relisten=mounts     # this nginx predates the directories: only a recreate adds the mounts
     elif ! check=$(docker compose exec -T nginx nginx -t 2>&1); then
       for dir in $changed; do
         f=nginx/$dir/$FRAGMENT_NAME
         if [ -f "$backups/$dir" ]; then cp -p "$backups/$dir" "$f"; else rm -f "$f"; fi
       done
+      for rel in $xchanged; do
+        f=nginx/$rel
+        if [ -f "$backups/x-${rel//\//_}" ]; then cp -p "$backups/x-${rel//\//_}" "$f"; else rm -f "$f"; fi
+      done
       printf '  %s\n' "$check" | tail -4 >&2
       fail "nginx rejected the lists in $CONFIG — the previous nginx include files are back and nothing was reloaded"
     fi
+  fi
+
+  # Single sign-on: oauth2-proxy's settings in .env (the compose file passes them on), its cookie
+  # key made once, and the oidc profile on or off.
+  if oidc_on; then
+    for key in OIDC_ISSUER_URL OIDC_CLIENT_ID OIDC_REDIRECT_URL OIDC_EMAIL_DOMAINS OIDC_GROUPS_CLAIM; do
+      new=$(cfg_get "$key")
+      if [ -n "$new" ]; then [ "$new" = "$(env_get "$key")" ] || env_set "$key" "$new"; else env_del "$key"; fi
+    done
+    secret_file secrets/oidc/cookie_secret
+    [ "$DRY" = 1 ] || { group_own secrets/oidc/client_secret; chmod 0440 secrets/oidc/client_secret; }
+    ! profile_set oidc on || say "   OIDC_ISSUER_URL → single sign-on on (the oidc profile: oauth2-proxy)"
+  else
+    for key in OIDC_ISSUER_URL OIDC_CLIENT_ID OIDC_REDIRECT_URL OIDC_EMAIL_DOMAINS OIDC_GROUPS_CLAIM; do env_del "$key"; done
+    ! profile_set oidc off || { say "   OIDC_ISSUER_URL is empty → single sign-on off"; oidc_off=1; }
+  fi
+  # Log shipping: logship/fluent-bit.conf and the logship profile.
+  render_logship > "$CFG_TMP/next/logship"
+  if [ -s "$CFG_TMP/next/logship" ]; then
+    case $(cfg_get ACTIVITY_LOG) in
+      ''|/app/activity/activity.jsonl) ;;
+      *) say "! LOGSHIP_TARGET ships /app/activity/activity.jsonl, but ACTIVITY_LOG names $(cfg_get ACTIVITY_LOG) — empty it to log where the forwarder reads" ;;
+    esac
+    if ! cmp -s "$CFG_TMP/next/logship" "$LOGSHIP_CONF" 2>/dev/null; then
+      say "   LOGSHIP_TARGET → $LOGSHIP_CONF"; logship_changed=1
+      if [ "$DRY" = 1 ]; then say "  would: write $LOGSHIP_CONF"
+      else mkdir -p logship; chmod 0750 logship; cp "$CFG_TMP/next/logship" "$LOGSHIP_CONF"; group_own "$LOGSHIP_CONF"; chmod 0640 "$LOGSHIP_CONF"; fi
+    fi
+    ! profile_set logship on || say "   LOGSHIP_TARGET → log shipping on (the logship profile: fluent-bit)"
+  elif profile_set logship off; then
+    say "   LOGSHIP_TARGET is empty → log shipping off"; logship_off=1
+  fi
+  # The address the edge listens on (empty: every address of this host).
+  new=$(cfg_get LISTEN_ADDR)
+  if [ "$new" != "$(env_get LISTEN_ADDR)" ]; then
+    if [ -n "$new" ]; then say "   LISTEN_ADDR → .env LISTEN_ADDR=$new"; env_set LISTEN_ADDR "$new"
+    else say "   LISTEN_ADDR is empty → .env LISTEN_ADDR removed (every address)"; env_del LISTEN_ADDR; fi
+    relisten=listen
   fi
 
   # .env: the port and the core's memory limit. Empty in config.txt = not managed (the port)
@@ -870,6 +1361,20 @@ apply_config() {
     if [ "$mem_new" != "$(env_get ELASTICPRO_MEM_LIMIT)" ]; then say "   CORE_MEM_LIMIT → .env ELASTICPRO_MEM_LIMIT=$mem_new"; env_set ELASTICPRO_MEM_LIMIT "$mem_new"; fi
   elif [ -n "$(env_get ELASTICPRO_MEM_LIMIT)" ]; then
     say "   CORE_MEM_LIMIT is empty → .env ELASTICPRO_MEM_LIMIT removed (default 2g)"; env_del ELASTICPRO_MEM_LIMIT
+  fi
+
+  # The sidecars, when this compose file has them (an upgrade applies config.txt before the
+  # release's compose file is in place; its `up -d` starts them then). oauth2-proxy first, so
+  # it answers by the time nginx asks it.
+  if has_service oauth2-proxy; then
+    if oidc_on; then run docker compose up -d oauth2-proxy >/dev/null || fail "oauth2-proxy did not start — docker compose logs oauth2-proxy"
+    elif [ "$oidc_off" = 1 ]; then run docker compose --profile oidc rm -sf oauth2-proxy >/dev/null 2>&1 || true; fi
+  fi
+  if has_service logship; then
+    if [ -s "$CFG_TMP/next/logship" ]; then
+      # shellcheck disable=SC2046
+      run docker compose up -d $([ "$logship_changed" = 0 ] || echo --force-recreate) logship >/dev/null || fail "the log forwarder did not start — docker compose logs logship"
+    elif [ "$logship_off" = 1 ]; then run docker compose --profile logship rm -sf logship >/dev/null 2>&1 || true; fi
   fi
 
   # nginx: recreate for a new port, reload for new lists (a directory mount shows new files
@@ -898,6 +1403,255 @@ apply_config() {
       fi
     fi
   fi
+  return 0
+}
+
+# --- this install's files: group, modes, backups (0.3.113) ------------------------------------
+# The containers run as their own users (core 999, nginx 101, Redis 999, logship 4998, oauth2-proxy
+# 65532), each given this install's group (ELASTICPRO_GID) as a supplementary group: that is how
+# they read the files here that they need — 0640 files, 0750 folders, keys 0440 — while nobody
+# else on the host does. No sudo, no chown to another user: only chgrp to a group the operator is in.
+install_gid() {
+  local g; g=$(env_get ELASTICPRO_GID)
+  if [ -z "$g" ]; then
+    # As root, the folder's group (the operator's), never root's own; otherwise this user's group.
+    if [ "$(id -u)" = 0 ]; then g=$(stat -c %g . 2>/dev/null || stat -f %g . 2>/dev/null || true); else g=$(id -g); fi
+    [ -n "$g" ] && [ "$g" != 0 ] || return 0
+    env_set ELASTICPRO_GID "$g" >/dev/null
+  fi
+  printf '%s' "$g"
+}
+GID_INSTALL=
+group_own() {   # PATH... — to this install's group, where that is possible; never fails the run
+  [ -n "$GID_INSTALL" ] || return 0
+  chgrp "$GID_INSTALL" "$@" 2>/dev/null || true
+}
+# Keeps the last 5 of each kind of backup, and any a marker names (what --rollback puts back).
+prune_backups() {
+  local kind f keep
+  keep=" $(cat "$COMPOSE_MARK" 2>/dev/null || true) nginx/$(cat "$NGINX_MARK" 2>/dev/null || true) $(cat "$DATA_MARK" 2>/dev/null || true) ${BACKUP:-} "
+  for kind in .env.bak- "$COMPOSE.bak-" "$NGINX_CONF.bak-" "$SNAP_DIR/pre-upgrade-"; do
+    # shellcheck disable=SC2012
+    { ls -1t "$kind"* 2>/dev/null || true; } | tail -n +6 | while IFS= read -r f; do
+      case $keep in *" $f "*) continue ;; esac
+      rm -f -- "$f"
+    done
+  done
+}
+host_hygiene() {
+  [ "$DRY" != 1 ] || { say "  would: set this install's file modes (.env/config.txt 0640, secrets/ tls/ ssh/ 0750, keys 0440) and keep the last 5 backups"; return 0; }
+  local d f
+  GID_INSTALL=$(install_gid)
+  for f in .env "$CONFIG"; do [ ! -f "$f" ] || { group_own "$f"; chmod 0640 "$f" 2>/dev/null || true; }; done
+  for d in secrets tls ssh secrets/*/; do [ ! -d "$d" ] || chmod 0750 "${d%/}" 2>/dev/null || true; done
+  [ ! -d config ] || chmod o-rwx config 2>/dev/null || true
+  # The TLS key: nginx (uid 101) reads it through the group; nobody else.
+  for f in tls/privkey.pem tls/*.key; do
+    [ -f "$f" ] || continue
+    group_own "$f"; chmod g+r,g-wx,o-rwx "$f" 2>/dev/null || true
+  done
+  for f in tls/fullchain.pem tls/*.crt; do [ ! -f "$f" ] || group_own "$f"; done
+  [ ! -d tls ] || group_own tls
+  # nginx's own files and folders, group-readable for uid 101.
+  for d in nginx/allow-ui nginx/allow-host nginx/rate-exempt nginx/auth; do mkdir -p "$d" 2>/dev/null || true; done
+  group_own nginx nginx/allow-ui nginx/allow-host nginx/rate-exempt nginx/auth
+  chmod 0750 nginx nginx/allow-ui nginx/allow-host nginx/rate-exempt nginx/auth 2>/dev/null || true
+  for f in nginx/nginx.conf nginx/htpasswd nginx/*/*.conf nginx/*/*.names nginx/*/*.server nginx/*/*.inc; do
+    [ -f "$f" ] || continue
+    group_own "$f"; chmod g+r,o-rwx "$f" 2>/dev/null || true
+  done
+  prune_backups
+}
+
+# --- the cluster-secrets key, out of the data volume (0.3.113) -----------------------------------
+# The key that seals the cluster passwords Zabbix hands over sat beside them, in the core's data
+# volume: one copy of that volume (a backup, a snapshot) was both. It moves to
+# secrets/cluster-secret/key (0440, this install's group), mounted read-only — the SAME key, so
+# nothing is re-entered — and the core is pointed at it (the compose file's entrypoint). The copy in
+# the volume is left where it is: --rollback to a release before this one still finds it.
+KEY_DIR=secrets/cluster-secret
+KEY_FILE=$KEY_DIR/key
+data_volume() { local p; p=$(compose_project); [ -n "$p" ] && docker volume inspect "${p}_core-data" >/dev/null 2>&1 && printf '%s' "${p}_core-data"; }
+# Reads one file out of the data volume, read-only, as root with only the right to read.
+volume_cat() {   # VOLUME IMAGE FILE
+  docker run --rm --network none --user 0 --cap-drop ALL --cap-add DAC_READ_SEARCH --security-opt no-new-privileges:true \
+    -v "$1:/d:ro" --entrypoint cat "$2" "/d/$3" 2>/dev/null
+}
+ensure_cluster_key() {   # IMAGE — one that is on this machine, to read the volume with
+  local vol tmp
+  if [ -s "$KEY_FILE" ]; then
+    [ "$DRY" = 1 ] || { group_own "$KEY_FILE"; chmod 0440 "$KEY_FILE" 2>/dev/null || true; }
+    return 0
+  fi
+  if [ "$DRY" = 1 ]; then say "  would: put the cluster-secrets key in $KEY_FILE (0440) — the one in the data volume, or a new one on a fresh install"; return 0; fi
+  mkdir -p "$KEY_DIR" 2>/dev/null && chmod 0750 "$KEY_DIR" 2>/dev/null || true; group_own "$KEY_DIR"
+  tmp=$KEY_DIR/.key.new
+  vol=$(data_volume || true)
+  if ! ( umask 077; : > "$tmp" ) 2>/dev/null; then
+    say "! cannot write in $KEY_DIR (Docker makes a missing mount folder as root) — the cluster-secrets key stays in the data volume for now; as root: chown $(id -u):$(id -g) $KEY_DIR, then deploy again"
+    return 0
+  fi
+  if [ -n "$vol" ]; then
+    # Never a new key while the volume may hold the one its passwords are sealed with: any
+    # doubt (no image to look with, Docker failing, sealed passwords without a key file) and
+    # the key stays where it is, which the core still finds.
+    local seen
+    seen=$(docker run --rm --network none --user 0 --cap-drop ALL --cap-add DAC_READ_SEARCH --security-opt no-new-privileges:true \
+      -v "$vol:/d:ro" --entrypoint sh "$1" -c 'if [ -s /d/cluster-secrets.key ]; then echo key; elif [ -e /d/cluster-secrets.json ]; then echo sealed; else echo none; fi' 2>/dev/null || true)
+    case $seen in
+      key) volume_cat "$vol" "$1" cluster-secrets.key | tr -d '[:space:]' > "$tmp" || true ;;
+      none) ;;
+      sealed) rm -f "$tmp"; say "! the data volume has sealed cluster passwords but no key file beside them (the key comes from ELASTICPRO_CLUSTER_SECRET_KEY*) — $KEY_FILE is not made"; return 0 ;;
+      *) rm -f "$tmp"; say "! could not look in the data volume $vol with $1 — the cluster-secrets key stays there for now ($KEY_FILE not made)"; return 0 ;;
+    esac
+    [ "$seen" != key ] || [ "$(wc -c < "$tmp" | tr -d ' ')" = 64 ] || { rm -f "$tmp"; say "! the key in the data volume could not be read whole — it stays there ($KEY_FILE not made)"; return 0; }
+  fi
+  if [ -s "$tmp" ]; then
+    say "   cluster-secrets key: moved out of the data volume into $KEY_FILE (the same key — nothing to re-enter)"
+  else
+    { openssl rand -hex 32 2>/dev/null || od -An -N32 -tx1 /dev/urandom | tr -d ' \n'; } | tr -d '[:space:]' > "$tmp"
+    [ "$(wc -c < "$tmp" | tr -d ' ')" = 64 ] || { rm -f "$tmp"; fail "could not make a random cluster-secrets key (no openssl, no /dev/urandom)"; }
+    say "   cluster-secrets key: made in $KEY_FILE (no sealed passwords yet)"
+  fi
+  if [ "$(id -u)" = 0 ]; then chown 999:"${GID_INSTALL:-999}" "$tmp" 2>/dev/null || true; else group_own "$tmp"; fi
+  chmod 0440 "$tmp" && mv -f "$tmp" "$KEY_FILE"
+}
+
+# --- a snapshot of the data before an upgrade, and putting it back (0.3.113) ----------------------
+# backups/pre-upgrade-<time>.tgz (0600, in a 0700 folder) of the core's data volume, made before
+# anything is switched and named in .data-previous, so --rollback can say which one to restore.
+# The last 5 are kept. ELASTICPRO_NO_SNAPSHOT=1 skips it (a volume too big to copy each time —
+# then back it up your own way first).
+SNAP_DIR=backups
+DATA_MARK=.data-previous
+data_snapshot() {   # IMAGE
+  local vol name
+  [ "${ELASTICPRO_NO_SNAPSHOT:-0}" != 1 ] || { say "! no data snapshot before this upgrade (ELASTICPRO_NO_SNAPSHOT=1)"; return 0; }
+  vol=$(data_volume || true); [ -n "$vol" ] || return 0
+  name=$SNAP_DIR/pre-upgrade-$(date +%Y%m%d-%H%M%S).tgz
+  if [ "$DRY" = 1 ]; then say "  would: snapshot the data volume $vol to $name (0600)"; return 0; fi
+  ( umask 077; mkdir -p "$SNAP_DIR" ) && chmod 0700 "$SNAP_DIR"
+  if ! ( umask 077; docker run --rm --network none --user 0 --cap-drop ALL --cap-add DAC_READ_SEARCH --security-opt no-new-privileges:true \
+           -v "$vol:/d:ro" --entrypoint tar "$1" -czf - -C /d . > "$name" ) || [ ! -s "$name" ]; then
+    rm -f "$name"
+    fail "could not snapshot the data volume $vol to $name — nothing changed (ELASTICPRO_NO_SNAPSHOT=1 upgrades without one)"
+  fi
+  chmod 0600 "$name"
+  printf '%s\n' "$name" > "$DATA_MARK"
+  say "   data snapshot: $name ($(du -h "$name" | cut -f1)) — deploy/deploy.sh --restore-data $name puts it back"
+}
+restore_data() {   # FILE
+  local f=$1 vol img
+  [ -f "$f" ] || fail "$f is not here (the snapshots are in deploy/$SNAP_DIR/)"
+  case $f in *.tgz) ;; *) fail "$f is not a data snapshot (pre-upgrade-<time>.tgz)" ;; esac
+  tar -tzf "$f" >/dev/null 2>&1 || fail "$f is not a readable .tgz — nothing changed"
+  vol=$(data_volume || true); [ -n "$vol" ] || fail "this install has no core data volume to restore into"
+  img=$CURRENT; docker image inspect "$img" >/dev/null 2>&1 || fail "the core image $img is not on this machine"
+  say "== restoring the data volume $vol from $f (the core and the worker stop meanwhile)"
+  # shellcheck disable=SC2046
+  if [ "$DRY" = 1 ]; then say "  would: stop $(app_services), empty $vol, unpack $f into it, start them"; exit 0; fi
+  # shellcheck disable=SC2046
+  docker compose stop $(app_services)
+  docker run --rm -i --network none --user 0 --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER \
+    --security-opt no-new-privileges:true -v "$vol:/d" --entrypoint sh "$img" \
+    -c 'find /d -mindepth 1 -delete && tar -xzf - -C /d && chown -R 999:999 /d' < "$f" \
+    || fail "unpacking $f failed — the volume may be half restored: run this again, or --restore-data another snapshot"
+  # shellcheck disable=SC2046
+  docker compose up -d $(app_services)
+  if wait_healthy; then say "✓ data restored from $f, core healthy"; exit 0; fi
+  fail "core not healthy after restoring $f — docker compose logs core"
+}
+
+# --- the edge, checked before the switch and after it (0.3.113) -----------------------------------
+# The new nginx runs as uid 101 on a read-only root: a key it cannot read, or a config the image
+# refuses, would leave the stack without an edge. So the release's nginx image is asked first —
+# `nginx -t` with this install's files, as it will run — and nothing switches when it says no.
+edge_check() {   # IMAGE CONF — the nginx image and the nginx.conf the stack will run
+  local out gid
+  [ -f "$2" ] || return 0
+  gid=${GID_INSTALL:-$(env_get ELASTICPRO_GID)}
+  if [ "$DRY" = 1 ]; then say "  would: check the $TARGET nginx.conf and the TLS files with nginx -t in $1, as uid 101"; return 0; fi
+  # A copy beside the real one: inside the install folder, which Docker can always mount.
+  local probe=nginx/.nginx.conf.check
+  cp "$2" "$probe" && group_own "$probe" && chmod 0640 "$probe" || return 1
+  if ! out=$(docker run --rm --network none --user 101 --group-add "${gid:-1000}" --read-only \
+        --tmpfs /tmp --tmpfs /var/cache/nginx --tmpfs /run --cap-drop ALL --security-opt no-new-privileges:true \
+        --add-host core:127.0.0.1 --add-host oauth2-proxy:127.0.0.1 \
+        -v "$PWD/$probe:/etc/nginx/nginx.conf:ro" -v "$PWD/tls:/etc/nginx/tls:ro" \
+        -v "$PWD/nginx/allow-ui:/etc/nginx/allow-ui:ro" -v "$PWD/nginx/allow-host:/etc/nginx/allow-host:ro" \
+        -v "$PWD/nginx/rate-exempt:/etc/nginx/rate-exempt:ro" -v "$PWD/nginx/auth:/etc/nginx/auth:ro" \
+        $([ ! -f nginx/htpasswd ] || printf -- '-v %s' "$PWD/nginx/htpasswd:/etc/nginx/htpasswd:ro") \
+        --entrypoint nginx "$1" -t 2>&1); then
+    rm -f "$probe"
+    printf '  %s\n' "$out" | tail -4 >&2
+    return 1
+  fi
+  rm -f "$probe"
+}
+edge_healthy() {
+  local t=0 id h
+  while [ "$t" -lt 90 ]; do
+    id=$(docker compose ps -q nginx 2>/dev/null)
+    [ -n "$id" ] || return 0     # no edge in this stack
+    h=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$id" 2>/dev/null || echo missing)
+    case $h in healthy|none) return 0 ;; unhealthy) return 1 ;; esac
+    sleep 3; t=$((t + 3))
+  done
+  return 1
+}
+
+# --- --preflight: this host against the CIS baseline (0.3.113) -------------------------------------
+# Warnings only; changes nothing; exit 0. deploy/PRODUCTION.md (Host baseline) says how to fix each.
+preflight() {
+  local n=0 info f end
+  warn() { say "  ! $*"; n=$((n + 1)); }
+  say "== preflight: this host against deploy/PRODUCTION.md (Host baseline, CIS Docker / Linux L2)"
+  if info=$(docker info --format '{{json .SecurityOptions}} live-restore={{.LiveRestoreEnabled}} log={{.LoggingDriver}}' 2>/dev/null); then
+    case $info in *userns*) ;; *) warn "the Docker daemon runs without user namespaces (userns-remap) — CIS Docker 2.10" ;; esac
+    case $info in *live-restore=true*) ;; *) warn "live-restore is off in /etc/docker/daemon.json — CIS Docker 2.15" ;; esac
+    case $info in *log=json-file*|*log=local*|*log=journald*|*log=syslog*|*log=fluentd*) ;; *) warn "Docker's log driver is not one that keeps or forwards logs" ;; esac
+  else
+    warn "docker info failed — is this user allowed to use Docker?"
+  fi
+  f=/etc/docker/daemon.json
+  if [ -r "$f" ]; then
+    grep -q '"userland-proxy"[[:space:]]*:[[:space:]]*false' "$f" || warn "$f does not set \"userland-proxy\": false — CIS Docker 2.16"
+    grep -q '"no-new-privileges"[[:space:]]*:[[:space:]]*true' "$f" || warn "$f does not set \"no-new-privileges\": true — CIS Docker 2.17"
+    grep -q '"icc"[[:space:]]*:[[:space:]]*false' "$f" || warn "$f does not set \"icc\": false (default bridge) — CIS Docker 2.2"
+  else
+    warn "$f is missing or not readable — the daemon runs on defaults (CIS Docker 2.x)"
+  fi
+  if command -v auditctl >/dev/null 2>&1; then
+    { auditctl -l 2>/dev/null || true; } | grep -q docker || warn "auditd has no rule for Docker's files (/usr/bin/dockerd, /var/lib/docker, /etc/docker) — CIS Docker 1.1.3–1.1.18 (or not readable without root)"
+  else
+    warn "auditd is not installed — CIS Linux 6.3"
+  fi
+  if ! { command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; } \
+     && ! { command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state 2>/dev/null | grep -q running; } \
+     && ! { command -v nft >/dev/null 2>&1 && [ -n "$(nft list ruleset 2>/dev/null | head -1)" ]; }; then
+    warn "no host firewall found active (ufw, firewalld, nftables) — or not readable without root"
+  fi
+  if [ -f "$CONFIG" ]; then
+    grep -q '^ALLOWED_UI_IPS=.' "$CONFIG" || [ -n "$(env_get LISTEN_ADDR)" ] || warn "ALLOWED_UI_IPS is empty and the edge listens on every address (LISTEN_ADDR empty): anyone who reaches the port gets the sign-in page"
+    grep -q '^ALLOWED_DOMAINS=.' "$CONFIG" || warn "ALLOWED_DOMAINS is empty: a TLS hello for any name gets the certificate (SNI not enforced)"
+  fi
+  f=tls/fullchain.pem
+  if [ -f "$f" ] && command -v openssl >/dev/null 2>&1; then
+    ! openssl x509 -in "$f" -noout -subject 2>/dev/null | grep -q 'elasticpro.trial' || warn "$f is the trial certificate (self-signed) — put your own in tls/ (PRODUCTION.md, Certificates)"
+    if ! openssl x509 -in "$f" -noout -checkend 2592000 >/dev/null 2>&1; then
+      end=$(openssl x509 -in "$f" -noout -enddate 2>/dev/null | cut -d= -f2)
+      warn "$f expires within 30 days (${end:-unknown})"
+    fi
+  fi
+  for f in tls/privkey.pem "$KEY_FILE" .env "$CONFIG"; do
+    [ -f "$f" ] || continue
+    case $(stat -c %a "$f" 2>/dev/null || stat -f %Lp "$f" 2>/dev/null) in
+      *[1-7]) warn "$f is readable or writable by others (chmod o-rwx $f)" ;;
+    esac
+  done
+  [ -s "$KEY_FILE" ] || warn "$KEY_FILE is not there yet: the cluster-secrets key still sits in the data volume (the next --upgrade moves it)"
+  grep -q '^LOGSHIP_TARGET=.' "$CONFIG" 2>/dev/null || warn "LOGSHIP_TARGET is empty: the activity log is not shipped off this host (12 months off-host retention is yours to provide — PRODUCTION.md, Log shipping)"
+  if [ "$n" = 0 ]; then say "✓ preflight: nothing to report"; else say "== preflight: $n thing(s) to look at — deploy/PRODUCTION.md, Host baseline (CIS L2)"; fi
   return 0
 }
 
@@ -932,10 +1686,14 @@ admin_report() {
 # A dry --apply-config only validates and renders, which needs no Docker.
 docker compose version >/dev/null 2>&1 || { [ "$APPLY$DRY" = 11 ] || fail "Docker Compose v2 is needed (docker compose …)"; }
 [ -f .env ] || fail "deploy/.env is missing — a first install starts with README.md (Install)"
+if [ "$PREFLIGHT" = 1 ]; then preflight; exit 0; fi
+# A script that an older one put in place checks its own bytes first (0.3.113).
+self_check
 # Only a compose file that still has the db service (PostgreSQL, gone from the stack) needs it.
 ! has_db "$COMPOSE" || [ -f secrets/db_password ] || [ "$APPLY$DRY" = 11 ] || fail "deploy/secrets/db_password is missing and deploy/$COMPOSE still has the db service that reads it — put the password file back, or take the unused db service out of $COMPOSE"
 # Before any compose command: the core mounts it, and Docker makes a directory of a missing file.
 ensure_config
+host_hygiene
 
 if [ "$APPLY" = 1 ]; then
   apply_config restart
@@ -943,9 +1701,12 @@ if [ "$APPLY" = 1 ]; then
   exit 0
 fi
 
-CURRENT=$(env_get ELASTICPRO_IMAGE)
+# .env names the core image, or the compose file's default does (a versioned tag since 0.3.113).
+CURRENT=$(image_of ELASTICPRO_IMAGE)
 CURRENT=${CURRENT:-elasticpro-core:latest}
 PREVIOUS_BEFORE=$(env_get ELASTICPRO_IMAGE_PREVIOUS)
+
+[ -z "$RESTORE_DATA" ] || restore_data "$RESTORE_DATA"
 
 # --- rollback only ----------------------------------------------------------------------
 # Every image the last deploy changed goes back: the core always, and nginx and Redis too when
@@ -991,10 +1752,32 @@ if [ "$ROLLBACK" = 1 ]; then
       say "! $COMPOSE_MARK does not name a backup that is here — $COMPOSE stays as it is"
     fi
   fi
+  # nginx.conf goes back with it (0.3.113): the old compose file's nginx cannot run the new one.
+  if [ -f "$NGINX_MARK" ]; then
+    prev=$(head -1 "$NGINX_MARK")
+    case $prev in
+      */*) prev= ;;
+      nginx.conf.bak-*) ;;
+      *) prev= ;;
+    esac
+    if [ -n "$prev" ] && [ -f "nginx/$prev" ]; then
+      say "   $NGINX_CONF: back to nginx/$prev"
+      nginx_put "nginx/$prev"; STACK=1; NGX_BACK=1
+    else
+      say "! $NGINX_MARK does not name a backup that is here — $NGINX_CONF stays as it is"
+    fi
+  fi
+  # The data is not rolled back: the core reads what newer releases wrote. When it cannot, the
+  # snapshot taken before the upgrade is named here, and how to put it back.
+  if [ -f "$DATA_MARK" ] && [ -f "$(head -1 "$DATA_MARK")" ]; then
+    say "   the data from before the upgrade is in $(head -1 "$DATA_MARK") — only if the core needs it: deploy/deploy.sh --restore-data $(head -1 "$DATA_MARK")"
+  fi
   # --remove-orphans: going back to a compose file without the worker (or forward again to one
   # without the db) takes that container away. Never a volume.
   # shellcheck disable=SC2046
   if [ "$STACK" = 1 ]; then run docker compose up -d --remove-orphans; else run docker compose up -d $(app_services); fi
+  # A bind-mounted file put back under the same image is not picked up without a recreate.
+  [ "${NGX_BACK:-0}" = 0 ] || run docker compose up -d --force-recreate nginx >/dev/null 2>&1 || true
   [ "$DRY" = 1 ] || { wait_healthy && say "✓ core healthy on $PREV"; } || fail "core not healthy on $PREV either — docker compose logs core"
   exit 0
 fi
@@ -1036,9 +1819,9 @@ sync_nginx() {
     # Checked inside the running container, which has the certificates and the password
     # file this config refers to: a bare `nginx -t` in a throwaway container fails on a
     # missing TLS certificate and reads as a broken config.
-    local cid check
-    cid=$(docker compose ps -q nginx)
-    if docker cp nginx/nginx.conf "$cid:/tmp/nginx.new.conf" >/dev/null 2>&1; then
+    local check
+    # Piped in, not docker cp: the edge's root is read-only (0.3.113); /tmp is its tmpfs.
+    if docker compose exec -T nginx sh -c 'cat > /tmp/nginx.new.conf' < nginx/nginx.conf >/dev/null 2>&1; then
       if ! check=$(docker compose exec -T nginx nginx -t -c /tmp/nginx.new.conf 2>&1); then
         say "✗ the new nginx.conf is not valid — leaving nginx on the old one:"
         printf '  %s\n' "$check" | tail -3 >&2
@@ -1099,12 +1882,13 @@ if [ -n "$UPGRADE" ]; then
   # A compose file without the worker, or still with the db: the release's comes in too (or,
   # without the worker, the script stops here, nothing changed, and says why).
   compose_plan "$TARGET" "$NOW"
+  nginx_plan "$TARGET" "$NOW"
   scraper_plan "$TARGET"
   # A db container the compose file no longer has (the file came by git or rsync): this restart
   # takes it away too.
   LEFTOVER_DB=0
   [ "$DROP_DB" = 1 ] || ! db_leftover || { LEFTOVER_DB=1; say "   a db container (PostgreSQL) is still there, but deploy/$COMPOSE no longer has the service — the restart removes it"; }
-  if [ -z "$PLAN" ] && [ -z "$COMPOSE_NEW" ] && [ "$LEFTOVER_DB" = 0 ] && [ -z "$SCRAPER" ]; then
+  if [ -z "$PLAN" ] && [ -z "$COMPOSE_NEW$NGINX_NEW" ] && [ "$LEFTOVER_DB" = 0 ] && [ -z "$SCRAPER" ]; then
     apply_config keep
     say "✓ already on $TARGET — nothing else to do (the core was not restarted: deploy.sh --apply-config does that)"
     exit 0
@@ -1122,7 +1906,7 @@ if [ -n "$UPGRADE" ]; then
   scraper_fetch "$TARGET" "$REG/elasticpro-core:$TARGET"
   # The images are current and only the scraper's code is not: the record of the last upgrade, which
   # --rollback reads, stays as it is, and nothing but the scraper restarts.
-  if [ -z "$PLAN" ] && [ -z "$COMPOSE_NEW" ] && [ "$LEFTOVER_DB" = 0 ]; then
+  if [ -z "$PLAN" ] && [ -z "$COMPOSE_NEW$NGINX_NEW" ] && [ "$LEFTOVER_DB" = 0 ]; then
     apply_config keep
     [ -n "$SCRAPER" ] || exit 0
     BACKUP=.env.bak-$(date +%Y%m%d-%H%M%S)
@@ -1139,13 +1923,27 @@ if [ -n "$UPGRADE" ]; then
   # After the pulls, so a release that is not published leaves everything as it was; before
   # the .env backup, so the way back keeps the port and memory limit config.txt asks for.
   apply_config keep
+  # The new edge, asked first (0.3.113): the release's nginx image with the nginx.conf it will run
+  # and this install's certificate and include files, as uid 101. A no changes nothing.
+  if target_hardened "$TARGET" && grep -Eq '^  nginx:' "${COMPOSE_NEW:-$COMPOSE}"; then
+    NGINX_TARGET=$(printf '%s\n' $PLAN | sed -n 's/^ELASTICPRO_NGINX_IMAGE=//p'); NGINX_TARGET=${NGINX_TARGET:-$(image_of ELASTICPRO_NGINX_IMAGE)}
+    edge_check "$NGINX_TARGET" "${NGINX_NEW:-$NGINX_CONF}" \
+      || fail "the $TARGET edge ($NGINX_TARGET, uid 101) does not start with this install's nginx.conf and tls/ files (above) — nothing changed. A key nginx cannot read: chgrp $(env_get ELASTICPRO_GID) tls/privkey.pem && chmod 0440 tls/privkey.pem"
+  fi
+  # The data as it was, before anything switches; then the cluster-secrets key out of the volume,
+  # when the compose file that will run reads it from secrets/.
+  SNAP_IMAGE=$CURRENT; docker image inspect "$SNAP_IMAGE" >/dev/null 2>&1 || SNAP_IMAGE=$REG/elasticpro-core:$TARGET
+  data_snapshot "$SNAP_IMAGE"
+  ! grep -q 'cluster-secret' "${COMPOSE_NEW:-$COMPOSE}" || ensure_cluster_key "$SNAP_IMAGE"
   BACKUP=.env.bak-$(date +%Y%m%d-%H%M%S)
   run cp .env "$BACKUP"
+  if [ -n "$NGINX_NEW" ]; then nginx_put "$NGINX_NEW"; else nginx_forget; fi
   if [ -n "$COMPOSE_NEW" ]; then
     compose_put "$COMPOSE_NEW"
     # Loaded with this install's .env and override files before anything restarts.
     if [ "$DRY" != 1 ] && ! err=$(docker compose config -q 2>&1); then
       compose_undo
+      nginx_undo
       printf '  %s\n' "$err" | tail -5 >&2
       fail "the $TARGET $COMPOSE does not load with this install's .env and override files — nothing else was changed"
     fi
@@ -1181,21 +1979,28 @@ if [ -n "$UPGRADE" ]; then
   [ "$DRY" = 1 ] && { say "(dry run: nothing was changed)"; exit 0; }
   say "== waiting for the core's health check (up to ${TIMEOUT}s)"
   if wait_healthy; then
-    say "✓ ElasticPro $TARGET is running and healthy"
     sync_nginx
-    scraper_check
-    scraper_tidy
-    say "  .env before this upgrade: $BACKUP${COMPOSE_BACKUP:+   ·   $COMPOSE before: $COMPOSE_BACKUP}   ·   undo: deploy/deploy.sh --rollback"
-    docker compose ps
-    admin_report
-    exit 0
+    if edge_healthy; then
+      say "✓ ElasticPro $TARGET is running and healthy"
+      scraper_check
+      scraper_tidy
+      say "  .env before this upgrade: $BACKUP${COMPOSE_BACKUP:+   ·   $COMPOSE before: $COMPOSE_BACKUP}${NGINX_BACKUP:+   ·   $NGINX_CONF before: $NGINX_BACKUP}   ·   undo: deploy/deploy.sh --rollback"
+      docker compose ps
+      admin_report
+      exit 0
+    fi
+    say "✗ the edge (nginx) is not healthy on $TARGET — last log lines:"
+    docker compose logs --tail 30 nginx || true
+  else
+    say "✗ core not healthy on $TARGET — last log lines:"
+    docker compose logs --tail 30 core || true
   fi
-  say "✗ core not healthy on $TARGET — last log lines:"
-  docker compose logs --tail 30 core || true
   say "== putting back the .env from before the upgrade"
   cp "$BACKUP" .env
   compose_undo
+  nginx_undo
   docker compose up -d --remove-orphans
+  [ -z "$NGINX_BACKUP" ] || docker compose up -d --force-recreate nginx >/dev/null 2>&1 || true
   # The way back gets the full wait, whatever --timeout the attempt had.
   [ "$TIMEOUT" -ge 180 ] || TIMEOUT=180
   if wait_healthy; then say "✓ back on ${NOW:-$CURRENT}, healthy"; else say "✗ not healthy on ${NOW:-$CURRENT} either — docker compose logs core"; fi
@@ -1220,12 +2025,15 @@ else
 fi
 
 # --- 4. switch --------------------------------------------------------------------------
+# The cluster-secrets key out of the data volume, when this compose file reads it from secrets/.
+! grep -q 'cluster-secret' "$COMPOSE" || ensure_cluster_key "$IMAGE"
 [ "$IMAGE" = "$CURRENT" ] || env_set ELASTICPRO_IMAGE_PREVIOUS "$CURRENT"
 env_set ELASTICPRO_IMAGE "$IMAGE"
 # This deploy moves the core alone; --rollback must not also undo an older upgrade's nginx,
 # nor its compose file.
 for key in $SUPPORT_KEYS $RETIRED_KEYS ELASTICPRO_UI_DIR ELASTICPRO_TOOLS_DIR; do env_del "${key}_PREVIOUS"; done
 compose_forget
+nginx_forget
 case $(env_get ELASTICPRO_UI_DIR) in
   "./$SCRAPER_DIRS/"*) [ -z "$(scraper_services)" ] || say "! the Zabbix scraper keeps the code it runs ($(env_get ELASTICPRO_UI_DIR)): this deploy moves the core only — remove ELASTICPRO_UI_DIR and ELASTICPRO_TOOLS_DIR from .env to run this checkout's ui and tools" ;;
 esac

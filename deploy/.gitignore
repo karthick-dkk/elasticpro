@@ -20,3 +20,17 @@ nginx/rate-exempt/config-txt.conf
 # deploy.sh --upgrade: the compose file it replaced, and which one --rollback puts back.
 docker-compose.yml.bak-*
 .compose-previous
+
+# 0.3.113: more that deploy.sh renders or keeps — the SNI default server and its names, single
+# sign-on, the log forwarder's config, nginx.conf's backups and the data snapshots.
+nginx/allow-host/config-txt.names
+nginx/allow-host/config-txt.server
+nginx/auth/oidc-*.inc
+nginx/nginx.conf.bak-*
+nginx/.nginx.conf.check
+.nginx-previous
+logship/fluent-bit.conf
+backups/
+.data-previous
+.env.bak-*
+deploy.sh.previous

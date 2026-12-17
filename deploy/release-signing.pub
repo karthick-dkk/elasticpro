@@ -1,0 +1,5 @@
+untrusted comment: PLACEHOLDER - not a key. deploy.sh never treats this file as a pass.
+# The release owner replaces this file with the minisign public key that signs each release's
+# SHA256SUMS.txt (SHA256SUMS.txt.minisig), made once with `minisign -G` and kept offline.
+# Until then deploy.sh --upgrade and tools/install.sh check releases by checksum, and by the
+# cosign keyless signature (SHA256SUMS.txt.bundle) when cosign is installed.

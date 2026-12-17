@@ -30,6 +30,23 @@
 #      already current; --rollback goes back and forward; code no longer needed is removed; a folder
 #      the operator named is left alone; an image without the code changes nothing; a stack without a
 #      scraper is untouched; a dry run makes nothing.
+#  11. the hardened stack as shipped (0.3.113): every service in the compose files drops all
+#      capabilities, has a read-only root and no-new-privileges, runs as a non-root user (only the
+#      one-shot *-init services as root) and the long-running ones have health checks; no password
+#      on a command line; the log forwarder mounts the activity-log volume read-only and never
+#      core-data; nginx.conf: server_tokens off, HSTS (also on 429), ECDHE+AEAD ciphers only,
+#      TLS 1.2/1.3, no tickets, Permissions-Policy, no CSP, dotfiles refused, 8443, no query in logs;
+#      base images pinned by digest.
+#  12. deploy.sh (0.3.113): release files must match SHA256SUMS.txt (deploy.sh, the compose file;
+#      tampered → refused with nothing pulled; no list → refused unless --allow-unverified); a
+#      script an older one put in place checks itself; config.txt renders the SNI default server
+#      (names only, not with an IP, not with SNI_STRICT=false), LISTEN_ADDR, single sign-on (half a
+#      setup refused) and log shipping (syslog TLS, https; a target with ; refused); .env and
+#      config.txt 0640, backups pruned to 5; --preflight only reports; an install from before the
+#      hardened stack is upgraded for real: compose file and nginx.conf replaced (an edited old
+#      nginx.conf refused), the new edge asked first (refused → nothing switched), a 0600 data
+#      snapshot, the cluster-secrets key moved out of the volume (0440), --rollback puts both
+#      files back and names the snapshot, --restore-data says what it would do.
 #
 # The mirror's releases are made from today's deploy/docker-compose.yml: the target is it as
 # it is, an older release is it without the worker (and with the db it had then) and with its
@@ -83,12 +100,29 @@ release() {
   sed -i.bak -E "s/(elasticpro-(nginx|postgres|redis)):[0-9]+\.[0-9]+\.[0-9]+/\1:$1/" "$f"
   case " ${2:-} " in *" worker "*) ;; *) sed -i.bak 's/^  worker:/  worker_was_not_here_yet:/' "$f" ;; esac
   rm -f "$f.bak"
+  mkdir -p "$(dirname "$f")/nginx"
+  # From before the unprivileged edge (0.3.113) when $2 has `old`: no hardening, nginx on 443.
+  if case " ${2:-} " in *" old "*) true ;; *) false ;; esac; then
+    sed -i.bak '/no-new-privileges/d' "$f"; rm -f "$f.bak"
+    sed -E 's/listen([[:space:]]+)8443/listen\1443/' deploy/nginx/nginx.conf > "$(dirname "$f")/nginx/nginx.conf"
+  else
+    cp deploy/nginx/nginx.conf "$(dirname "$f")/nginx/nginx.conf"
+  fi
 }
 release 9.9.0 worker      # the target: no db
 release 9.8.0 db          # running now
 release 9.7.0 db          # the one before (ELASTICPRO_IMAGE_PREVIOUS)
 release 9.6.0 "worker db" # a release with the worker and still the db
 release 9.1.0 db          # installed with, long ago
+release 9.5.0 "worker old" # before the hardened stack (section 11)
+
+# The target's release assets (0.3.113): what --upgrade puts in place comes from here, and must
+# match SHA256SUMS.txt. The raw mirror above only serves to compare with what releases shipped.
+sums() { ( cd "$T/assets/v$1" && sha256sum $(ls | grep -v '^SHA256SUMS') > SHA256SUMS.txt.new && mv SHA256SUMS.txt.new SHA256SUMS.txt ); }
+mkdir -p "$T/assets/v9.9.0"
+cp "$T/mirror/v9.9.0/deploy/docker-compose.yml" "$T/assets/v9.9.0/docker-compose.yml"
+cp "$T/mirror/v9.9.0/deploy/nginx/nginx.conf" "$T/assets/v9.9.0/nginx.conf"
+sums 9.9.0
 
 mkdir -p "$T/inst"
 cp -R deploy "$T/inst/deploy"
@@ -111,7 +145,7 @@ try() {
   cp "$file" "$T/inst/deploy/docker-compose.yml"
   cp "$file" "$T/before.yml"
   RC=0
-  OUT=$(cd "$T/inst/deploy" && ELASTICPRO_RELEASE_URL="file://$T/mirror" COMPOSE_PROJECT_NAME=ep-compose-check-none \
+  OUT=$(cd "$T/inst/deploy" && ELASTICPRO_RELEASE_URL="file://$T/mirror" ELASTICPRO_RELEASE_ASSETS_URL="file://$T/assets" COMPOSE_PROJECT_NAME=ep-compose-check-none \
         ./deploy.sh --upgrade=9.9.0 --dry-run "$@" 2>&1) || RC=$?
   cmp -s "$T/before.yml" "$T/inst/deploy/docker-compose.yml" || bad "a dry run changed the compose file ($*)"
 }
@@ -187,6 +221,16 @@ case "$1 ${2:-}" in
     case " $* " in *" -q "*) echo "shim-${*: -1}" ;; esac ;;
   "compose logs") [ "${SHIM_SEEDED:-0}" = 1 ] && echo '{"fields":{"message":"no accounts existed: created the first one, with the password from ELASTICPRO_INITIAL_ADMIN_PASSWORD_FILE"}}' ;;
   "volume ls") [ "${SHIM_FRESH:-0}" = 1 ] || echo shimproj_core-data ;;
+  "volume inspect") [ "${SHIM_FRESH:-0}" = 1 ] && exit 1 ;;
+  # 0.3.113: the data snapshot (tar to stdout), the look into the volume for the cluster-secrets
+  # key, the key itself, and the new edge's nginx -t (SHIM_EDGE_BAD=1: it refuses).
+  "run "*)
+    case " $* " in
+      *" tar "*) tar -czf - --files-from /dev/null ;;
+      *"cluster-secrets.key ]"*) echo "${SHIM_KEY_STATE:-none}" ;;
+      *" cat "*) printf '%064d\n' 7 ;;
+      *"--entrypoint nginx"*) [ "${SHIM_EDGE_BAD:-0}" = 1 ] && { echo "nginx: [emerg] cannot load certificate key"; exit 1; } ;;
+    esac ;;
   "inspect "*) echo healthy ;;
   "image inspect") grep -qxF "$3" "$SHIM_IMAGES"; exit $? ;;
   "create "*) echo shim-created ;;
@@ -211,13 +255,14 @@ printf '%s\n' karthickdk02/elasticpro-core:9.6.0 karthickdk02/elasticpro-nginx:9
 real() {
   RC=0
   : > "$T/shim.log"
-  OUT=$(cd "$R" && PATH="$T/bin:$PATH" SHIM_LOG="$T/shim.log" SHIM_IMAGES="$T/images" ELASTICPRO_RELEASE_URL="file://$T/mirror" \
+  OUT=$(cd "$R" && PATH="$T/bin:$PATH" SHIM_LOG="$T/shim.log" SHIM_IMAGES="$T/images" ELASTICPRO_RELEASE_URL="file://$T/mirror" ELASTICPRO_RELEASE_ASSETS_URL="file://$T/assets" \
         ./deploy.sh --timeout 5 "$@" 2>&1) || RC=$?
   LOG=$(cat "$T/shim.log")
 }
 env_is() { [ "$(sed -n "s/^$1=//p" "$R/.env" | tail -1)" = "$2" ]; }
 no_volume_touched() {
-  case $LOG in *"volume rm"*|*"compose down"*|*" -v "*|*"--volumes"*) bad "$1: a volume was removed: $LOG" ;; *) ok "$1: no volume was removed" ;; esac
+  # (`run … -v VOL:/d:ro` is a mount — the data snapshot, read-only — not a removal.)
+  if printf '%s\n' "$LOG" | grep -Eq 'volume rm|compose down|--volumes|^compose .*rm .*-v( |$)'; then bad "$1: a volume was removed: $LOG"; else ok "$1: no volume was removed"; fi
 }
 
 echo "== deploy.sh --upgrade from a compose file with the db, for real, then --rollback"
@@ -265,6 +310,8 @@ no_volume_touched "second rollback"
 # deploy.sh in the mirror: there the fetch failed and the installed script went on (checked too).
 echo "== deploy.sh --upgrade: the target release's deploy.sh does the upgrade"
 awk '{ print } /^set -euo pipefail$/ && !d { print "echo \"MIRROR-9.9.0-SCRIPT-RAN self=${ELASTICPRO_SELF_UPDATED:-}\""; d=1 }' deploy/deploy.sh > "$T/mirror/v9.9.0/deploy/deploy.sh"
+# Since 0.3.113 the script comes from the release's assets, listed in its SHA256SUMS.txt.
+cp "$T/mirror/v9.9.0/deploy/deploy.sh" "$T/assets/v9.9.0/deploy.sh"; sums 9.9.0
 S=$T/self/deploy
 mkdir -p "$T/self"
 cp -R "$T/inst/deploy" "$S"; cp Cargo.toml "$T/self/"
@@ -273,7 +320,7 @@ cp deploy/deploy.sh "$T/installed.sh"
 selfrun() {
   RC=0
   : > "$T/shim.log"; printf '%s\n' karthickdk02/elasticpro-core:9.8.0 karthickdk02/elasticpro-nginx:9.8.0 > "$T/images"
-  OUT=$(cd "$S" && PATH="$T/bin:$PATH" SHIM_LOG="$T/shim.log" SHIM_IMAGES="$T/images" ELASTICPRO_RELEASE_URL="file://$T/mirror" \
+  OUT=$(cd "$S" && PATH="$T/bin:$PATH" SHIM_LOG="$T/shim.log" SHIM_IMAGES="$T/images" ELASTICPRO_RELEASE_URL="file://$T/mirror" ELASTICPRO_RELEASE_ASSETS_URL="file://$T/assets" \
         "$@" 2>&1) || RC=$?
   LOG=$(cat "$T/shim.log")
 }
@@ -285,10 +332,27 @@ case $OUT in *MIRROR-9.9.0-SCRIPT-RAN*) bad "the dry run ran the fetched script:
 selfrun env ELASTICPRO_NO_SELF_UPDATE=1 ./deploy.sh --timeout 5 --upgrade=9.9.0 --dry-run
 case $OUT in *"9.9.0 deploy.sh"*|*MIRROR-9.9.0*) bad "ELASTICPRO_NO_SELF_UPDATE=1 still fetched the script: $OUT" ;; *) ok "ELASTICPRO_NO_SELF_UPDATE=1 keeps the installed script" ;; esac
 
-printf '#!/usr/bin/env bash\nif then fi --upgrade\n' > "$T/broken.sh"; cp "$T/mirror/v9.9.0/deploy/deploy.sh" "$T/good.sh"; cp "$T/broken.sh" "$T/mirror/v9.9.0/deploy/deploy.sh"
+printf '#!/usr/bin/env bash\nif then fi --upgrade\n' > "$T/broken.sh"; cp "$T/assets/v9.9.0/deploy.sh" "$T/good.sh"; cp "$T/broken.sh" "$T/assets/v9.9.0/deploy.sh"; sums 9.9.0
 selfrun ./deploy.sh --timeout 5 --upgrade=9.9.0 --dry-run
 case $OUT in *"is not a deploy script"*) ok "a fetched script that does not parse is refused; the installed one goes on" ;; *) bad "a broken fetched script was not refused: $OUT" ;; esac
-cp "$T/good.sh" "$T/mirror/v9.9.0/deploy/deploy.sh"
+cp "$T/good.sh" "$T/assets/v9.9.0/deploy.sh"; sums 9.9.0
+
+# 0.3.113: a script that does not match its checksum stops the upgrade — nothing changed.
+printf '\n# tampered\n' >> "$T/assets/v9.9.0/deploy.sh"
+selfrun ./deploy.sh --timeout 5 --upgrade=9.9.0
+moved=$(printf '%s\n' "$LOG" | grep -cE 'pull|up -d' || true)
+if [ $RC != 0 ] && case $OUT in *"deploy.sh of 9.9.0 does not match its checksum"*) true ;; *) false ;; esac \
+   && cmp -s "$S/deploy.sh" "$T/installed.sh" && [ ! -e "$S/deploy.sh.previous" ] && [ "$moved" = 0 ]; then
+  ok "a deploy.sh that does not match SHA256SUMS.txt is refused: nothing pulled or started, the script kept"
+else bad "a tampered deploy.sh (rc $RC, $moved pulls/ups): $OUT"; fi
+cp "$T/good.sh" "$T/assets/v9.9.0/deploy.sh"
+# No SHA256SUMS.txt at all: the script is not taken from the raw files unless --allow-unverified.
+mv "$T/assets/v9.9.0/SHA256SUMS.txt" "$T/sums.away"
+selfrun ./deploy.sh --timeout 5 --upgrade=9.9.0 --dry-run
+case $OUT in *"could not be fetched and verified (the release has no SHA256SUMS.txt"*) ok "no SHA256SUMS.txt: the raw script is not used" ;; *) bad "no sums (rc $RC): $OUT" ;; esac
+selfrun ./deploy.sh --timeout 5 --upgrade=9.9.0 --dry-run --allow-unverified
+case $OUT in *"deploy.sh of 9.9.0: NOT VERIFIED (--allow-unverified)"*) ok "--allow-unverified takes the raw script, and says NOT VERIFIED" ;; *) bad "--allow-unverified (rc $RC): $OUT" ;; esac
+mv "$T/sums.away" "$T/assets/v9.9.0/SHA256SUMS.txt"; sums 9.9.0
 
 selfrun ./deploy.sh --timeout 5 --upgrade=9.9.0
 [ $RC = 0 ] && ok "the upgrade ran" || bad "the self-updating upgrade (rc $RC): $OUT"
@@ -302,6 +366,16 @@ case $LOG in *"pull -q karthickdk02/elasticpro-core:9.9.0"*) ok "and the upgrade
 selfrun ./deploy.sh --timeout 5 --upgrade=9.9.0
 case $OUT in *"is in place (the old one"*) bad "the same script was put in place again: $OUT" ;; *) ok "a script already the target's is kept as it is" ;; esac
 
+# A script an OLDER deploy.sh put in place (0.3.112 fetched the raw file, unchecked) checks its
+# own bytes first; one that does not match puts the previous script back and stops.
+printf '\n# not what the release shipped\n' >> "$S/deploy.sh"; cp "$T/installed.sh" "$S/deploy.sh.previous"
+selfrun env ELASTICPRO_SELF_UPDATED=9.9.0 ./deploy.sh --timeout 5 --upgrade=9.9.0
+[ $RC != 0 ] && case $OUT in *"does not match the 9.9.0 SHA256SUMS.txt"*) true ;; *) false ;; esac && cmp -s "$S/deploy.sh" "$T/installed.sh" \
+  && ok "a script put in place unverified that does not match the release is refused, the previous one put back" || bad "self check (rc $RC): $OUT"
+cp "$T/assets/v9.9.0/deploy.sh" "$S/deploy.sh"
+selfrun env ELASTICPRO_SELF_UPDATED=9.9.0 ./deploy.sh --timeout 5 --upgrade=9.9.0 --dry-run
+case $OUT in *"this script matches the 9.9.0 SHA256SUMS.txt"*) ok "one that matches says so and goes on" ;; *) bad "self check of a good script (rc $RC): $OUT" ;; esac
+
 # --- 9. the first administrator on a fresh install (0.3.82) ------------------------------------
 echo "== deploy.sh on a fresh install: a random first-administrator password"
 grep -q -- '- ./secrets/admin:/run/elasticpro-admin:ro' deploy/docker-compose.yml && ok "the compose file mounts secrets/admin into the core, read-only" \
@@ -314,10 +388,14 @@ cp -R "$T/inst/deploy" "$F"; cp Cargo.toml "$T/fresh/"
 rm -rf "$F/secrets/admin"
 cp deploy/docker-compose.yml "$F/docker-compose.yml"
 printf 'ELASTICPRO_IMAGE=karthickdk02/elasticpro-core:9.9.0\nELASTICPRO_GID=%s\n' "$(id -g)" > "$F/.env"
+# Without a terminal: the first administrator's password is shown on /dev/tty and then deleted
+# (0.3.113); these checks read the file, so they run detached from any terminal (setsid).
+NOTTY=; command -v setsid >/dev/null 2>&1 && NOTTY=setsid
+
 fresh() {
   RC=0
   : > "$T/shim.log"; printf '%s\n' karthickdk02/elasticpro-core:9.9.0 > "$T/images"
-  OUT=$(cd "$F" && PATH="$T/bin:$PATH" SHIM_LOG="$T/shim.log" SHIM_IMAGES="$T/images" "$@" 2>&1) || RC=$?
+  OUT=$(cd "$F" && $NOTTY env PATH="$T/bin:$PATH" SHIM_LOG="$T/shim.log" SHIM_IMAGES="$T/images" "$@" 2>&1) || RC=$?
   LOG=$(cat "$T/shim.log")
 }
 PWF=$F/secrets/admin/initial_admin_password
@@ -395,7 +473,7 @@ scr_env() {   # VERSION [lines…]
 scr() {
   RC=0; : > "$T/shim.log"
   OUT=$(cd "$Z" && PATH="$T/bin:$PATH" SHIM_LOG="$T/shim.log" SHIM_IMAGES="$T/images" SHIM_SCRAPER=${SCRAPER_ON:-plan-scraper} SHIM_NO_TOOLS=${NO_TOOLS:-0} \
-        ELASTICPRO_NO_SELF_UPDATE=1 ELASTICPRO_RELEASE_URL="file://$T/mirror" ./deploy.sh --timeout 5 "$@" 2>&1) || RC=$?
+        ELASTICPRO_NO_SELF_UPDATE=1 ELASTICPRO_RELEASE_URL="file://$T/mirror" ELASTICPRO_RELEASE_ASSETS_URL="file://$T/assets" ./deploy.sh --timeout 5 "$@" 2>&1) || RC=$?
   LOG=$(cat "$T/shim.log")
 }
 zenv() { [ "$(sed -n "s/^$1=//p" "$Z/.env" | tail -1)" = "$2" ]; }
@@ -467,5 +545,202 @@ done
 for f in $(grep -ohE "from '\./lib/[a-z-]+\.mjs'" tools/elasticpro-scrape.mjs | sed "s/.*'\.\/\(.*\)'/\1/"); do
   grep -q "tools/$f" deploy/Dockerfile && ok "the image carries tools/$f, which the scraper imports" || bad "deploy/Dockerfile does not carry tools/$f, which tools/elasticpro-scrape.mjs imports"
 done
+
+# --- 11. the hardened stack (0.3.113): static checks of what ships --------------------------------
+echo "== the hardened stack: compose files and nginx.conf as shipped"
+# One line per service: name, then what it has (cap_drop ALL, read_only, no-new-privileges, user,
+# healthcheck), from each compose file the product ships.
+svc_facts() {
+  awk '/^services:/{f=1;next} /^[^ #]/{f=0}
+       f && /^  [a-z0-9_-]+:[[:space:]]*(#.*)?$/ { if (s) print s, h; s=$1; sub(/:.*/,"",s); h="" }
+       f && s && /^    cap_drop:[[:space:]]*\[ALL\]/ { h=h " capdrop" }
+       f && s && /^    read_only:[[:space:]]*true/ { h=h " ro" }
+       f && s && /no-new-privileges:true/ { h=h " nnp" }
+       f && s && /^    user:/ { u=$2; gsub(/"/,"",u); h=h " user=" u }
+       f && s && /^    healthcheck:/ { h=h " health" }
+       END { if (s) print s, h }' "$1"
+}
+for cf in deploy/docker-compose.yml deploy/zabbix/compose.plan.yml deploy/zabbix/compose.scraper.yml; do
+  while read -r name facts; do
+    # compose.plan.yml and compose.scraper.yml only add to `core` from the main file.
+    [ "$name" != core ] || [ "$cf" = deploy/docker-compose.yml ] || continue
+    for want in capdrop ro nnp; do
+      case " $facts " in *" $want "*) ;; *) bad "$cf: $name lacks ${want/capdrop/cap_drop: [ALL]}" ;; esac
+    done
+    u=$(printf '%s\n' $facts | sed -n 's/^user=//p')
+    case $name in
+      *-init) [ -n "$u" ] || bad "$cf: $name has no user" ;;    # one-shot chown as root, CHOWN only
+      *) case $u in ''|0|0:*|root|root:*) bad "$cf: $name runs as root (user: ${u:-not set})" ;; esac ;;
+    esac
+    case $name in nginx|redis|worker|plan-scraper|scraper)
+      case " $facts " in *" health "*) ;; *) bad "$cf: $name has no healthcheck" ;; esac ;;
+    esac
+  done < <(svc_facts "$cf")
+done
+ok "every service drops all capabilities, has a read-only root and no-new-privileges; none but the one-shot *-init runs as root; the long-running ones have health checks"
+grep -nE -- '--requirepass|requirepass [^#]|redis-cli[^"]* -a ' deploy/docker-compose.yml >/dev/null \
+  && bad "a password is on a command line in docker-compose.yml" || ok "no password on any command line (Redis reads an ACL file with its hash)"
+grep -q 'REDISCLI_AUTH' deploy/docker-compose.yml && ok "the Redis health check passes the password in REDISCLI_AUTH" || bad "the Redis health check does not use REDISCLI_AUTH"
+ls_vols=$(awk '/^  logship:/{f=1;next} f && /^  [a-z]/{f=0} f' deploy/docker-compose.yml)
+case $ls_vols in *core-data*) bad "logship mounts core-data (the core's credential files)" ;; *) ok "logship does not mount core-data" ;; esac
+printf '%s\n' "$ls_vols" | grep -q -- '- activity-log:/app/activity:ro' && ok "logship mounts the activity-log volume, read-only" || bad "logship does not mount activity-log read-only"
+[ "$(printf '%s\n' "$ls_vols" | grep -cE '^      - [a-z-]+:/' || true)" = 2 ] && ok "and no named volume but activity-log and its own state" || bad "logship mounts other volumes: $ls_vols"
+for s in core worker; do
+  awk -v s="  $s:" '$0==s{f=1;next} f && /^  [a-z]/{f=0} f' deploy/docker-compose.yml | grep -q -- '- activity-log:/app/activity' \
+    && ok "$s writes the activity log in its own volume (/app/activity)" || bad "$s does not mount activity-log at /app/activity"
+done
+grep -q 'ELASTICPRO_ACTIVITY_LOG: ${ELASTICPRO_ACTIVITY_LOG:-/app/activity/activity.jsonl}' deploy/docker-compose.yml \
+  && ok "ACTIVITY_LOG defaults to /app/activity/activity.jsonl" || bad "the activity log default is not /app/activity/activity.jsonl"
+[ "$(grep -c "is empty or not readable by uid 999" deploy/docker-compose.yml)" = 2 ] \
+  && ok "core and worker refuse to start on an empty or unreadable cluster-secrets key file" || bad "the key file does not fail closed in both entrypoints"
+grep -q '"${LISTEN_ADDR:-0.0.0.0}:${LISTEN:-443}:8443"' deploy/docker-compose.yml && ok "the edge binds LISTEN_ADDR, 8443 inside" || bad "the edge's port line"
+grep -q 'condition: service_healthy' deploy/docker-compose.yml && ok "nginx waits for a healthy core" || bad "nginx does not wait for a healthy core"
+grep -Eq 'image: \$\{ELASTICPRO_IMAGE:-karthickdk02/elasticpro-core:[0-9]+\.[0-9]+\.[0-9]+\}' deploy/docker-compose.yml \
+  && ok "the core's default image is a versioned tag" || bad "the core's default image is not a versioned tag"
+for f in deploy/images/nginx.Dockerfile deploy/images/redis.Dockerfile deploy/Dockerfile; do
+  grep -E '^FROM ' "$f" | grep -vq '@sha256:' && bad "$f: a base image is not pinned by digest" || ok "$f: every base image is pinned by digest"
+done
+N=deploy/nginx/nginx.conf
+grep -Eq '^[[:space:]]*server_tokens[[:space:]]+off;' "$N" && ok "nginx: server_tokens off" || bad "nginx: server_tokens is not off"
+[ "$(grep -c 'Strict-Transport-Security "max-age=15768000" always' "$N")" -ge 2 ] \
+  && ok "nginx: HSTS max-age=15768000 always, also on the 429 answer" || bad "nginx: HSTS missing or not on every answer"
+ciphers=$(sed -n 's/^[[:space:]]*ssl_ciphers[[:space:]]*\(.*\);/\1/p' "$N")
+[ -n "$ciphers" ] && ! printf '%s' "$ciphers" | tr ':' '\n' | grep -vqE '^ECDHE-(ECDSA|RSA)-(AES(128|256)-GCM-SHA(256|384)|CHACHA20-POLY1305)$' \
+  && ok "nginx: TLS 1.2 ciphers are ECDHE with AEAD only ($ciphers)" || bad "nginx: cipher list has other suites: $ciphers"
+grep -Eq '^[[:space:]]*ssl_protocols[[:space:]]+TLSv1\.2 TLSv1\.3;' "$N" && ok "nginx: TLS 1.2 and 1.3 only" || bad "nginx: ssl_protocols"
+grep -Eq '^[[:space:]]*ssl_session_tickets[[:space:]]+off;' "$N" && ok "nginx: session tickets off" || bad "nginx: session tickets"
+grep -Eq '^[[:space:]]*ssl_prefer_server_ciphers[[:space:]]+on;' "$N" && ok "nginx: server cipher order" || bad "nginx: ssl_prefer_server_ciphers"
+grep -q 'Permissions-Policy' "$N" && ok "nginx: Permissions-Policy" || bad "nginx: no Permissions-Policy"
+grep -q 'add_header Content-Security-Policy' "$N" && bad "nginx sets a CSP (the core owns it)" || ok "nginx sets no CSP (the core does, per page)"
+grep -q 'location ~ /\\.(?!well-known/)' "$N" && ok "nginx: dotfiles refused (but .well-known)" || bad "nginx: dotfile rule"
+grep -q 'include /etc/nginx/allow-host/\*.server;' "$N" && ok "nginx: reads the SNI default server deploy.sh renders" || bad "nginx: no allow-host/*.server include"
+grep -Eq '^[[:space:]]*listen[[:space:]]+8443 ssl;' "$N" && ok "nginx: listens on 8443 (unprivileged)" || bad "nginx: not on 8443"
+grep -q '"uri":"\$uri"' "$N" && ! grep -q '"\$request"' "$N" && ok "nginx: the access log has the path without the query (no ticket in logs)" || bad "nginx: the access log records the query"
+
+# --- 12. the hardened stack (0.3.113): deploy.sh ------------------------------------------------
+echo "== deploy.sh 0.3.113: config.txt renders the edge, single sign-on and log shipping"
+C=$T/cfg/deploy
+mkdir -p "$T/cfg"; cp -R "$T/inst/deploy" "$C"; cp Cargo.toml "$T/cfg/"
+cp deploy/docker-compose.yml "$C/docker-compose.yml"
+printf 'ELASTICPRO_IMAGE=karthickdk02/elasticpro-core:9.9.0\n' > "$C/.env"
+cp deploy/config.txt.example "$C/config.txt"
+cfg() {   # KEY=VALUE… then --apply-config, against the stand-in docker (nginx not running)
+  local kv
+  cp deploy/config.txt.example "$C/config.txt"
+  for kv in "$@"; do sed -i.tmp "s|^${kv%%=*}=.*|$kv|" "$C/config.txt"; rm -f "$C/config.txt.tmp"; done
+  RC=0; : > "$T/shim.log"
+  OUT=$(cd "$C" && PATH="$T/bin:$PATH" SHIM_LOG="$T/shim.log" ./deploy.sh --apply-config 2>&1) || RC=$?
+  LOG=$(cat "$T/shim.log")
+}
+cfg ALLOWED_DOMAINS=Elasticpro.Example.com,ep.example.com
+[ $RC = 0 ] && grep -q 'ssl_reject_handshake on;' "$C/nginx/allow-host/config-txt.server" && grep -q 'listen 8443 ssl default_server;' "$C/nginx/allow-host/config-txt.server" \
+  && grep -qx 'server_name elasticpro.example.com ep.example.com;' "$C/nginx/allow-host/config-txt.names" \
+  && ok "names only: a default server that refuses any other TLS name, and the names, lower case" || bad "SNI files (rc $RC): $OUT"
+cfg ALLOWED_DOMAINS=ep.example.com,10.0.0.5
+[ $RC = 0 ] && [ ! -e "$C/nginx/allow-host/config-txt.server" ] && [ ! -e "$C/nginx/allow-host/config-txt.names" ] \
+  && ok "an IP address in ALLOWED_DOMAINS (no SNI from a browser): no rejecting server" || bad "SNI with an IP (rc $RC): $OUT"
+cfg ALLOWED_DOMAINS=ep.example.com SNI_STRICT=false
+[ $RC = 0 ] && [ ! -e "$C/nginx/allow-host/config-txt.server" ] && ok "SNI_STRICT=false: no rejecting server" || bad "SNI_STRICT=false (rc $RC): $OUT"
+cfg
+case $OUT in *"ALLOWED_UI_IPS and ALLOWED_DOMAINS are both empty"*) ok "both empty: it warns" ;; *) bad "no warning with both empty: $OUT" ;; esac
+cfg LISTEN_ADDR=10.0.0.5
+[ $RC = 0 ] && grep -qx 'LISTEN_ADDR=10.0.0.5' "$C/.env" && ok "LISTEN_ADDR goes into .env" || bad "LISTEN_ADDR (rc $RC): $OUT"
+cfg LISTEN_ADDR=0.0.0.0.1
+[ $RC != 0 ] && case $OUT in *"LISTEN_ADDR"*"IPv4"*) true ;; *) false ;; esac && ok "a bad LISTEN_ADDR is refused" || bad "bad LISTEN_ADDR (rc $RC): $OUT"
+cfg OIDC_ISSUER_URL=https://idp.example.com/realms/ep
+[ $RC != 0 ] && case $OUT in *"needs OIDC_CLIENT_ID"*"needs PROXY_AUTH_HEADER=true"*"client secret"*) true ;; *) false ;; esac \
+  && [ ! -e "$C/nginx/auth/oidc-ui.inc" ] && ok "half a single sign-on setup is refused, every missing part named, nothing written" || bad "OIDC incomplete (rc $RC): $OUT"
+mkdir -p "$C/secrets/oidc"; printf '%s' not-a-real-secret > "$C/secrets/oidc/client_secret"
+cfg OIDC_ISSUER_URL=https://idp.example.com/realms/ep OIDC_CLIENT_ID=elasticpro OIDC_REDIRECT_URL=https://ep.example.com/oauth2/callback PROXY_AUTH_HEADER=true TRUSTED_PROXIES=172.16.0.0/12
+[ $RC = 0 ] && grep -q 'auth_request /oauth2/auth;' "$C/nginx/auth/oidc-ui.inc" && grep -q '@oidc_api_401' "$C/nginx/auth/oidc-api.inc" \
+  && grep -q 'return 202' "$C/nginx/auth/oidc-server.inc" && grep -q '^COMPOSE_PROFILES=.*oidc' "$C/.env" && grep -qx 'OIDC_CLIENT_ID=elasticpro' "$C/.env" \
+  && ok "single sign-on: nginx asks oauth2-proxy, the oidc profile is on, its settings in .env" || bad "OIDC on (rc $RC): $OUT"
+k=$C/secrets/oidc/cookie_secret
+[ "$(wc -c < "$k" | tr -d ' ')" = 32 ] && [ "$(stat -c %a "$k" 2>/dev/null || stat -f %Lp "$k")" = 440 ] && ok "a random cookie key, 0440" || bad "cookie key: $(ls -l "$k" 2>&1)"
+case $LOG in *"compose up -d oauth2-proxy"*) ok "oauth2-proxy is started" ;; *) bad "oauth2-proxy not started: $LOG" ;; esac
+cfg
+[ $RC = 0 ] && [ ! -e "$C/nginx/auth/oidc-ui.inc" ] && ! grep -q '^COMPOSE_PROFILES=.*oidc' "$C/.env" && ! grep -q '^OIDC_' "$C/.env" \
+  && case $LOG in *"--profile oidc rm -sf oauth2-proxy"*) true ;; *) false ;; esac \
+  && ok "OIDC_ISSUER_URL emptied: the files, the profile and the settings go, oauth2-proxy is removed" || bad "OIDC off (rc $RC): $OUT / $LOG"
+cfg LOGSHIP_TARGET=syslog+tls://siem.example.com:6514
+[ $RC = 0 ] && grep -q 'Path              /app/activity/activity.jsonl' "$C/logship/fluent-bit.conf" && grep -q 'Mode                   tls' "$C/logship/fluent-bit.conf" \
+  && grep -q 'tls.verify             On' "$C/logship/fluent-bit.conf" && grep -q '^COMPOSE_PROFILES=.*logship' "$C/.env" \
+  && ok "LOGSHIP_TARGET: fluent-bit tails the activity log to syslog over TLS, verified; the logship profile is on" || bad "logship (rc $RC): $OUT"
+cfg LOGSHIP_TARGET=https://logs.example.com:8443/ingest/ep LOGSHIP_TLS_VERIFY=false
+[ $RC = 0 ] && grep -q 'URI          /ingest/ep' "$C/logship/fluent-bit.conf" && grep -q 'Port         8443' "$C/logship/fluent-bit.conf" \
+  && grep -q 'tls.verify   Off' "$C/logship/fluent-bit.conf" && ok "an https target: JSON lines to its path" || bad "logship https (rc $RC): $(cat "$C/logship/fluent-bit.conf" 2>&1)"
+cfg 'LOGSHIP_TARGET=syslog+tcp://siem.example.com:514;rm'
+[ $RC != 0 ] && ok "a target with ; is refused" || bad "LOGSHIP_TARGET with ; accepted"
+m=$(stat -c %a "$C/.env" 2>/dev/null || stat -f %Lp "$C/.env"); [ "$m" = 640 ] && ok ".env is 0640 after a run" || bad ".env is $m"
+m=$(stat -c %a "$C/config.txt" 2>/dev/null || stat -f %Lp "$C/config.txt"); [ "$m" = 640 ] && ok "config.txt is 0640" || bad "config.txt is $m"
+for i in 1 2 3 4 5 6 7; do : > "$C/.env.bak-2026010${i}-000000"; done
+cfg
+[ "$(ls "$C"/.env.bak-* | wc -l | tr -d ' ')" -le 5 ] && ok "old .env backups are pruned to the last 5" || bad "backups not pruned: $(ls "$C"/.env.bak-*)"
+RC=0; OUT=$(cd "$C" && PATH="$T/bin:$PATH" SHIM_LOG="$T/shim.log" ./deploy.sh --preflight 2>&1) || RC=$?
+[ $RC = 0 ] && case $OUT in *"preflight"*) true ;; *) false ;; esac && ok "--preflight only reports, exit 0" || bad "--preflight (rc $RC): $OUT"
+
+echo "== deploy.sh 0.3.113: an install from before the hardened stack, upgraded for real"
+H=$T/hard/deploy
+mkdir -p "$T/hard"; cp -R "$T/inst/deploy" "$H"; cp Cargo.toml "$T/hard/"
+rm -rf "$H/secrets/db_password"
+cp "$T/mirror/v9.5.0/deploy/docker-compose.yml" "$H/docker-compose.yml"
+cp "$T/mirror/v9.5.0/deploy/nginx/nginx.conf" "$H/nginx/nginx.conf"
+hard_env() { printf 'ELASTICPRO_IMAGE=karthickdk02/elasticpro-core:9.5.0\nELASTICPRO_NGINX_IMAGE=karthickdk02/elasticpro-nginx:9.5.0\n' > "$H/.env"; }
+hard() {
+  RC=0; : > "$T/shim.log"
+  OUT=$(cd "$H" && PATH="$T/bin:$PATH" SHIM_LOG="$T/shim.log" SHIM_IMAGES="$T/images" ELASTICPRO_NO_SELF_UPDATE=1 \
+        ELASTICPRO_RELEASE_URL="file://$T/mirror" ELASTICPRO_RELEASE_ASSETS_URL="file://$T/assets" ./deploy.sh --timeout 5 "$@" 2>&1) || RC=$?
+  LOG=$(cat "$T/shim.log")
+}
+hard_env; printf '%s\n' karthickdk02/elasticpro-core:9.5.0 karthickdk02/elasticpro-nginx:9.5.0 > "$T/images"
+# A release asset that does not match SHA256SUMS.txt: refused, nothing changed.
+cp "$T/assets/v9.9.0/docker-compose.yml" "$T/compose.good"; printf '# tampered\n' >> "$T/assets/v9.9.0/docker-compose.yml"
+SHIM_KEY_STATE=key hard --upgrade=9.9.0
+[ $RC != 0 ] && case $OUT in *"docker-compose.yml of 9.9.0 does not match its checksum"*) true ;; *) false ;; esac \
+  && cmp -s "$H/docker-compose.yml" "$T/mirror/v9.5.0/deploy/docker-compose.yml" && [ -z "$(printf '%s\n' "$LOG" | grep -E 'pull|up -d' || true)" ] \
+  && ok "a compose file that does not match SHA256SUMS.txt is refused: nothing pulled, nothing changed" || bad "tampered compose (rc $RC): $OUT"
+cp "$T/compose.good" "$T/assets/v9.9.0/docker-compose.yml"
+# No checksum list: the old file cannot run the new images, and the raw one is not taken unasked.
+mv "$T/assets/v9.9.0/SHA256SUMS.txt" "$T/sums.away"
+hard --upgrade=9.9.0 --dry-run
+[ $RC != 0 ] && case $OUT in *"predates the hardened stack"*"could not be fetched and verified"*) true ;; *) false ;; esac \
+  && ok "no SHA256SUMS.txt and a compose file from before the hardened stack: refused, nothing changed" || bad "no sums, old compose (rc $RC): $OUT"
+mv "$T/sums.away" "$T/assets/v9.9.0/SHA256SUMS.txt"
+# An edited nginx.conf from before 8443: refused (the new image cannot run it).
+cp "$H/nginx/nginx.conf" "$T/ngx.old"; printf '# mine\n' >> "$H/nginx/nginx.conf"
+hard --upgrade=9.9.0 --dry-run
+[ $RC != 0 ] && case $OUT in *"nginx.conf predates the unprivileged edge"*"edited here"*) true ;; *) false ;; esac \
+  && ok "an edited nginx.conf from before the unprivileged edge is refused, and the way on is named" || bad "edited old nginx.conf (rc $RC): $OUT"
+cp "$T/ngx.old" "$H/nginx/nginx.conf"
+# The edge refuses the new config with this install's files: nothing switches.
+SHIM_EDGE_BAD=1 hard --upgrade=9.9.0
+[ $RC != 0 ] && case $OUT in *"does not start with this install's nginx.conf and tls/"*) true ;; *) false ;; esac \
+  && cmp -s "$H/docker-compose.yml" "$T/mirror/v9.5.0/deploy/docker-compose.yml" && cmp -s "$H/nginx/nginx.conf" "$T/ngx.old" \
+  && [ -z "$(printf '%s\n' "$LOG" | grep -E 'up -d' || true)" ] \
+  && ok "an edge that would not start (nginx -t as uid 101): refused before anything switched" || bad "edge check (rc $RC): $OUT"
+hard_env
+SHIM_KEY_STATE=key hard --upgrade=9.9.0
+[ $RC = 0 ] && ok "the upgrade ran" || bad "the hardened upgrade (rc $RC): $OUT"
+cmp -s "$H/docker-compose.yml" "$T/assets/v9.9.0/docker-compose.yml" && case $OUT in *"brings the hardened stack"*) true ;; *) false ;; esac \
+  && ok "the compose file as 9.5.0 shipped it is replaced by the hardened one" || bad "compose not replaced: $OUT"
+cmp -s "$H/nginx/nginx.conf" "$T/assets/v9.9.0/nginx.conf" && [ -f "$H/nginx/$(cat "$H/.nginx-previous" 2>/dev/null)" ] \
+  && ok "nginx.conf as 9.5.0 shipped it is replaced, the old one kept and named in .nginx-previous" || bad "nginx.conf not replaced: $OUT"
+case $LOG in *"--entrypoint nginx karthickdk02/elasticpro-nginx:9.9.0 -t"*) ok "the 9.9.0 edge was asked first (nginx -t, uid 101, read-only)" ;; *) bad "no edge check: $LOG" ;; esac
+case $LOG in *"--user 101"*"--read-only"*"--cap-drop ALL"*) ok "  … as it will run: uid 101, read-only, no capabilities" ;; *) bad "the edge check does not run as the edge will: $LOG" ;; esac
+snap=$(head -1 "$H/.data-previous" 2>/dev/null || true)
+[ -n "$snap" ] && [ -s "$H/$snap" ] && [ "$(stat -c %a "$H/$snap" 2>/dev/null || stat -f %Lp "$H/$snap")" = 600 ] \
+  && [ "$(stat -c %a "$H/backups" 2>/dev/null || stat -f %Lp "$H/backups")" = 700 ] \
+  && ok "a data snapshot was taken first: $snap, 0600 in a 0700 folder" || bad "no snapshot ($snap): $OUT"
+key=$H/secrets/cluster-secret/key
+[ "$(cat "$key" 2>/dev/null)" = "$(printf '%064d' 7)" ] && [ "$(stat -c %a "$key" 2>/dev/null || stat -f %Lp "$key")" = 440 ] \
+  && ok "the cluster-secrets key is moved out of the data volume, the same key, 0440" || bad "cluster key: $(ls -l "$key" 2>&1) $OUT"
+sleep 1
+hard --rollback
+[ $RC = 0 ] && cmp -s "$H/nginx/nginx.conf" "$T/ngx.old" && cmp -s "$H/docker-compose.yml" "$T/mirror/v9.5.0/deploy/docker-compose.yml" \
+  && ok "--rollback puts the old compose file and nginx.conf back" || bad "--rollback (rc $RC): $OUT"
+case $OUT in *"--restore-data $snap"*) ok "--rollback names the data snapshot and how to restore it" ;; *) bad "--rollback does not name the snapshot: $OUT" ;; esac
+hard --restore-data "$snap" --dry-run
+[ $RC = 0 ] && case $OUT in *"would: stop core worker, empty shimproj_core-data, unpack $snap"*) true ;; *) false ;; esac \
+  && ok "--restore-data says what it would do" || bad "--restore-data dry run (rc $RC): $OUT"
 
 [ $fail = 0 ] && echo "ok" || { echo "FAILED"; exit 1; }
