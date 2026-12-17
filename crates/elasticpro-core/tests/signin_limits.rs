@@ -122,7 +122,7 @@ async fn a_new_password_must_meet_the_rules_and_a_user_may_set_only_their_own_fe
     drop(c);
     let path = dir.0.join("users.json");
     let mut file: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    let list = file.as_array_mut().or_else(|| file.get_mut("accounts").and_then(Value::as_array_mut)).expect("an account list");
+    let list = file.as_array_mut().expect("users.json is the list of accounts");
     for a in list.iter_mut().filter(|a| a["name"] == json!("bob")) {
         a["must_change"] = json!(true);
     }

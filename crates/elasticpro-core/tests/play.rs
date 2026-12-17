@@ -246,7 +246,10 @@ async fn a_display_link_shows_play_and_nothing_else() {
     let l = &list["links"][0];
     assert_eq!(l["lastSeen"]["from"], json!("10.1.1.1"), "{list}");
     assert_eq!(l["sessions"], json!(1));
-    assert_eq!(l["expires"], json!("permanent"), "permanent is the default");
+    // Since 0.3.113 a link made without a length lasts 90 days; permanent must be asked for.
+    let left = l["expiresAt"].as_u64().expect("an end date by default") - elasticpro_core::fleet::now_ms();
+    assert!((89 * 86_400_000..=90 * 86_400_000).contains(&left), "90 days: {left}");
+    assert_eq!(l["permanent"], json!(false));
     assert!(l.get("url").is_none() && !list.to_string().contains(&secret), "{list}");
     assert!(!std::fs::read_to_string(dir.join("play-links.json")).unwrap().contains(&secret), "only a hash is kept");
 }

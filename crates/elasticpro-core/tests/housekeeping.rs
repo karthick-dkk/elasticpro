@@ -271,7 +271,8 @@ async fn orphaned_zabbix_frame_sessions_expire_and_active_and_ordinary_ones_do_n
     // The shipped limits (8 h idle, 24 h in all): past its lifetime even the protected
     // session goes, and the status names both limits.
     c.set_session_limits(SessionLimits::default());
-    let fresh = admin_session(&c).await;
+    let fresh = c.handle(json!({ "type": "LOGIN", "name": "Admin", "password": PASSWORD })).await["session"]
+        .as_str().expect("a session").to_string();
     let st = c.handle(json!({ "type": "HOUSEKEEPING_GET", "session": fresh })).await;
     assert_eq!((st["sessionIdleHours"].clone(), st["sessionMaxHours"].clone()), (json!(8), json!(24)), "{st}");
     let next_day = now_ms() + 25 * 3600 * 1000;
@@ -284,6 +285,8 @@ async fn orphaned_zabbix_frame_sessions_expire_and_active_and_ordinary_ones_do_n
 async fn expired_api_tokens_are_deleted_after_thirty_days_and_others_are_kept() {
     let dir = TempDir::new("hk-tokens");
     let c = core(&dir, Edition::Hosted);
+    // The session limits off: the run below is 40 days on, and the admin's session is needed after it.
+    c.set_session_limits(SessionLimits { idle_secs: None, max_secs: 20 * 365 * 86_400 });
     let admin = admin_session(&c).await;
     let mut secrets = std::collections::HashMap::new();
     for (name, days) in [("short", Some(1u64)), ("medium", Some(20)), ("forever", None)] {

@@ -1693,7 +1693,7 @@ fn password_core(s: &str) -> String {
 /// The shortest unit the whole password repeats, when it is a repetition at all.
 fn repeated_unit(s: &str) -> Option<String> {
     let c: Vec<char> = s.chars().collect();
-    (1..=c.len() / 2).find(|&p| c.len() % p == 0 && c.chunks(p).all(|ch| ch == &c[..p])).map(|p| c[..p].iter().collect())
+    (1..=c.len() / 2).find(|&p| c.len().is_multiple_of(p) && c.chunks(p).all(|ch| ch == &c[..p])).map(|p| c[..p].iter().collect())
 }
 
 /// A well-known password, a word from the list dressed up with digits, symbols or letter
@@ -3688,9 +3688,9 @@ mod tests {
     fn a_changed_password_invalidates_the_old_one() {
         let s = store();
         s.add("alice", "correct-horse-staple", Role::User).unwrap();
-        s.set_password("alice", "battery-staple").unwrap();
+        s.set_password("alice", "plum-orchard-violet-47").unwrap();
         assert_eq!(s.verify("alice", "correct-horse-staple").unwrap_err(), AuthError::BadCredentials);
-        assert!(s.verify("alice", "battery-staple").is_ok());
+        assert!(s.verify("alice", "plum-orchard-violet-47").is_ok());
     }
 
     #[test]
@@ -4740,8 +4740,9 @@ mod tests {
         let ss = Sessions::open(Some(path));
         let before = ss.map.read().get(&hash).cloned().unwrap();
         assert_eq!((before.last_seen, before.frame, before.seen()), (0, false, 1000));
-        // Unclassified, so it is an ordinary session: only the session limits can end it.
-        ss.set_limits(NO_LIMITS);
+        // Unclassified, so it is an ordinary session: only the session limits can end it (here
+        // none that a session begun in 1970 is past).
+        ss.set_limits(SessionLimits { idle_secs: None, max_secs: 100 * 365 * 86_400 });
         assert!(ss.reap(now(), &policy(), None, false).is_empty());
         let s = ss.resolve("legacy-token").unwrap();
         assert!(s.last_seen > 1000);
