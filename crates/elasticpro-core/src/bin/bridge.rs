@@ -35,10 +35,14 @@ pub const USER_HEADER: &str = "x-auth-user";
 /// (which is also what keeps cookie-authenticated POSTs to /bridge safe from forgery).
 /// The session itself lives on the server (`sessions.json`, token hashes only); nothing
 /// about it is ever written to localStorage or sessionStorage.
+///
+/// A person's cookie lives exactly as long as the session may (`Core::session_cookie_max_age`,
+/// the absolute lifetime, 24 hours by default): the server ends it then whatever the browser
+/// holds, and the browser forgets it at the same moment.
 const SESSION_COOKIE: &str = "ep_session";
-/// How long the browser keeps the cookie: 400 days, the longest browsers honour. The
-/// session does not expire on the server; this only stops a browser forgetting it first.
-const SESSION_COOKIE_MAX_AGE: u64 = 400 * 86400;
+/// A display link's (Play's) cookie: the TV's session lives as long as its link, which the
+/// server checks at every request, so the browser keeps it as long as browsers honour.
+const DISPLAY_COOKIE_MAX_AGE: u64 = 400 * 86400;
 
 fn session_cookie(headers: &HeaderMap) -> Option<String> {
     headers.get_all(axum::http::header::COOKIE).iter()
@@ -297,19 +301,34 @@ async fn worker_health(State(core): State<Arc<Core>>) -> Json<serde_json::Value>
     Json(core.worker_health())
 }
 
+/// The Content-Security-Policy every response carries, `frame-ancestors` last.
+///
+/// Scripts, styles, fonts, images and requests come from this server only. No inline script:
+/// the one the page had (the Zabbix theme stamp) is `js/theme-boot.js`. No `'unsafe-inline'`
+/// for styles either: the UI sets styles through the CSSOM (`el.style`, lib/dom.js), which CSP
+/// does not govern, and has no `style` attribute in markup and no `<style>` element.
+/// `data:` images are the icons drawn inline; `blob:` downloads are exports the page builds.
+/// No plugin, no `<base>`, forms post only here.
+pub const CSP_BASE: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; \
+                            font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'";
+
+/// The whole policy, given who may frame the app.
+pub fn csp(frame_ancestors: &str) -> String {
+    format!("{CSP_BASE}; frame-ancestors {frame_ancestors}")
+}
+
 /// Who may show this app in a frame: the paired Zabbix frontend, or nobody. Set here
 /// rather than in nginx because only the core knows what it is paired with; a value the
-/// server's configuration sets (`ELASTICPRO_FRAME_ANCESTORS`) still wins. Every other security
-/// header stays nginx's.
+/// server's configuration sets (`ELASTICPRO_FRAME_ANCESTORS`) still wins. Sent as part of the
+/// full policy (`csp`); every other security header stays nginx's.
 async fn frame_ancestors(
     State(core): State<Arc<Core>>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     let mut res = next.run(req).await;
-    let v = format!("frame-ancestors {}", core.frame_ancestors());
-    let v = axum::http::HeaderValue::from_str(&v)
-        .unwrap_or_else(|_| axum::http::HeaderValue::from_static("frame-ancestors 'none'"));
+    let v = axum::http::HeaderValue::from_str(&csp(&core.frame_ancestors()))
+        .unwrap_or_else(|_| axum::http::HeaderValue::from_str(&csp("'none'")).expect("a static policy is a valid header"));
     res.headers_mut().insert(axum::http::header::CONTENT_SECURITY_POLICY, v);
     res
 }
@@ -416,9 +435,16 @@ async fn bridge(
             obj.insert("session".into(), serde_json::Value::String(tok));
         }
     }
-    // A name in X-Auth-User counts only from the authenticating proxy the operator named.
-    let user = if app.proxy_auth && app.core.zabbix_link().peer_is_trusted_proxy(Some(peer.ip())) {
+    // A name in X-Auth-User counts only from the authenticating proxy the operator named —
+    // and so do the IdP groups beside it (ELASTICPRO_PROXY_AUTH_GROUPS_HEADER, docs/OIDC.md).
+    let from_proxy = app.proxy_auth && app.core.zabbix_link().peer_is_trusted_proxy(Some(peer.ip()));
+    let user = if from_proxy {
         headers.get(USER_HEADER).and_then(|v| v.to_str().ok()).map(str::trim).filter(|u| !u.is_empty())
+    } else {
+        None
+    };
+    let groups: Option<String> = if from_proxy {
+        app.core.proxy_groups_header().and_then(|h| headers.get(h.as_str()).and_then(|v| v.to_str().ok()).map(String::from))
     } else {
         None
     };
@@ -474,7 +500,7 @@ async fn bridge(
             let session = msg.get("session").and_then(|v| v.as_str());
             match session.and_then(|s| app.core.caller_for_session(s)) {
                 Some(c) => (Some(c), Reauth::Session(session.unwrap_or_default().to_string())),
-                None => match user.and_then(|u| app.core.caller_for_proxy_user(u)) {
+                None => match user.and_then(|u| app.core.caller_for_proxy_request(u, groups.as_deref())) {
                     Some(c) => (Some(c), Reauth::Proxy(user.unwrap_or_default().to_string())),
                     None => (None, Reauth::None),
                 },
@@ -521,7 +547,8 @@ async fn bridge(
     // same cookie, with the same attributes.
     if matches!(t.as_str(), "LOGIN" | "BOOTSTRAP_ADMIN" | "PLAY_EXCHANGE") && out.get("ok") == Some(&serde_json::json!(true)) {
         if let Some(tok) = out.as_object_mut().and_then(|o| o.remove("session")).and_then(|v| v.as_str().map(String::from)) {
-            cookie = Some(set_cookie(&tok, SESSION_COOKIE_MAX_AGE));
+            let max_age = if t == "PLAY_EXCHANGE" { DISPLAY_COOKIE_MAX_AGE } else { app.core.session_cookie_max_age() };
+            cookie = Some(set_cookie(&tok, max_age));
             out["cookie"] = serde_json::json!(true);
         }
     } else if t == "LOGOUT" {
