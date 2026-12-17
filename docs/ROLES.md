@@ -233,6 +233,38 @@ Clears the pin, No access included: the next sign-in follows the map (a lifted N
 them sign in again at once; a lifted role keeps its value until that sign-in). Refused for the
 last administrator able to sign in.
 
+### `USER_SET_BREAK_GLASS` `{ name, breakGlass }` (0.3.113)
+
+Admin only. Flags a **local** administrator as a break-glass account: under
+`LOCAL_LOGIN=break-glass-only` (docs/SETTINGS.md) only flagged accounts may use the sign-in
+form. Refused for an account another system signs in (Zabbix, the identity provider).
+`USER_LIST` rows carry `breakGlass`; the list carries `breakGlassAdmins` (the count able to
+sign in that way) and `identity` (the settings below).
+
+### `USER_SET_PASSWORD` for one's own fenced password (0.3.113)
+
+Still admin only for anyone else's password. A person of any role whose account must change
+its password (`mustChange`: the first sign-in, the public default, `PASSWORD_MAX_DAYS`) may
+set **their own**, and nothing else: their session is locked to that screen until they do.
+
+## Identity-provider sign-in (0.3.113, docs/OIDC.md)
+
+With `PROXY_AUTH_HEADER=true`, `TRUSTED_PROXIES` naming the authenticating proxy, and
+`PROXY_AUTH_GROUPS_HEADER` set, a person signed in by the identity provider gets an account
+of their own (`source: "proxy"`, shown as "identity provider" on the Accounts page), made at
+their first request. Their role, in this order:
+
+1. set by hand on the Accounts page (pinned, as for Zabbix accounts; No access included);
+2. the highest role any of their groups maps to in `PROXY_AUTH_ROLE_MAP`
+   (`group=role`, roles `admin`, `operator`, `user`, `guest`);
+3. `PROXY_AUTH_DEFAULT_ROLE`: `user` (read-only) when unset, or `guest`, or `none` (not let
+   in). Never `admin` or `operator`: an unmapped person is not given write rights.
+
+Re-read on every request, so a group removed in the identity provider takes the role away at
+the next page load. Such an account never takes the name of a local or Zabbix account (that
+request is refused), has no password here, and is blocked or locked on the Accounts page
+like any other. In this mode the header is not matched against local names.
+
 ## What the Zabbix modules send (2.1.20)
 
 `POST /sso/zabbix` (the sign-in) and `GET /sso/zabbix/role` (Cluster Management's "who may
