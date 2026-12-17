@@ -256,7 +256,7 @@ signed_era() { ! older "${1#v}" "$FIRST_SIGNED_VERSION"; }
 # The release workflow's certificate for exactly that tag: a signed list from another release
 # (replayed to bring back an older, vulnerable file) does not verify as this one.
 cosign_identity() {   # VERSION
-  printf '^https://github\\.com/%s/\\.github/workflows/[^@]+@refs/tags/v%s$' \
+  printf '^https://github\\.com/%s/\\.github/workflows/[^@]+@refs/tags/v?%s$' \
     "$(printf '%s' "$REPO" | sed 's/\./\\./g')" "$(printf '%s' "${1#v}" | sed 's/\./\\./g')"
 }
 has_verifier() { command -v cosign >/dev/null 2>&1 || command -v minisign >/dev/null 2>&1; }
@@ -1906,6 +1906,8 @@ if [ "$PULL" = 1 ]; then
   run git -C .. pull --ff-only
 fi
 if [ -z "$IMAGE" ]; then
+  # An install from the release's deploy bundle (install.sh, 0.3.113) has no source to build.
+  [ -f ../Cargo.toml ] || fail "no source here to build from (../Cargo.toml) — this install came from a release bundle: use --upgrade[=VERSION], or --image IMAGE"
   VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' ../Cargo.toml | head -1)
   COMMIT=$(git -C .. rev-parse --short HEAD 2>/dev/null || date +%Y%m%d%H%M)
   [ -z "$(git -C .. status --porcelain -- crates ui Cargo.toml Cargo.lock deploy/Dockerfile 2>/dev/null)" ] || COMMIT=$COMMIT-dirty

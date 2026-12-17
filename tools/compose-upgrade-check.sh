@@ -155,7 +155,7 @@ done
 [ "$iss" = https://token.actions.githubusercontent.com ] || exit 1
 tag=$(cut -d: -f2 "$b"); sha=$(cut -d: -f3 "$b")
 ve=$(printf '%s' "${tag#v}" | sed 's/\./\\./g')
-[ "$id" = "^https://github\\.com/karthick-dkk/elasticpro/\\.github/workflows/[^@]+@refs/tags/v${ve}\$" ] || exit 1
+[ "$id" = "^https://github\\.com/karthick-dkk/elasticpro/\\.github/workflows/[^@]+@refs/tags/v?${ve}\$" ] || exit 1
 [ "$(sha256sum "$blob" | cut -c1-64)" = "$sha" ] || exit 1
 EOF
 chmod +x "$T/cbin/cosign"
@@ -970,5 +970,32 @@ inst
 [ $RC != 0 ] && [ ! -e "$ID/deploy" ] && case $OUT in *"holds links or special files"*) true ;; *) false ;; esac \
   && ok "install.sh: a bundle with a link in it — nothing unpacked" || bad "bundle with a link (rc $RC): $OUT"
 cp "$T/bundle.good" "$T/assets/v9.9.0/elasticpro-deploy-9.9.0.tar.gz"; sums 9.9.0
+
+# --- 14. a whole install from the real deploy bundle (0.3.113) -----------------------------------
+# The bundle as the release publishes it — this checkout's deploy/ and nothing else beside it (no
+# Cargo.toml, no crates/) — through trial-setup, the key, the first administrator and
+# deploy.sh --apply-config, against the stand-in docker.
+echo "== tools/install.sh 0.3.113: a whole install from deploy/ alone"
+mkdir -p "$T/realb" "$T/assets/v9.9.1"
+cp -R deploy "$T/realb/deploy"
+rm -rf "$T/realb/deploy/.env" "$T/realb/deploy/secrets" "$T/realb/deploy/config.txt" "$T/realb/deploy/nginx/htpasswd" "$T/realb/deploy/backups" \
+       "$T/realb/deploy"/tls/*.pem "$T/realb/deploy"/.[a-z]*-previous
+tar -czf "$T/assets/v9.9.1/elasticpro-deploy-9.9.1.tar.gz" -C "$T/realb" deploy
+cp "$T/realb/deploy/docker-compose.yml" "$T/realb/deploy/deploy.sh" "$T/assets/v9.9.1/"; cp "$T/realb/deploy/nginx/nginx.conf" "$T/assets/v9.9.1/"
+sums 9.9.1
+printf '{"tag_name": "v9.9.1"}\n' > "$T/api-v9.9.1.json"
+n=$((n + 1)); ID=$T/idest$n; RC=0; : > "$T/shim.log"
+OUT=$(PATH="$T/ibin:$T/bin:$PATH" SHIM_NET="$T" SHIM_LOG="$T/shim.log" SHIM_IMAGES="$T/images" SHIM_FRESH=1 SHIM_SEEDED=1 \
+      bash tools/install.sh --version v9.9.1 --dir "$ID" -y --domains ep.example.com,10.0.0.9 < /dev/null 2>&1) || RC=$?
+[ $RC = 0 ] && case $OUT in *"Hosted stack is up"*"Putting config.txt in force"*) true ;; *) false ;; esac \
+  && ok "install.sh: from the bundle alone to a running stack and config.txt in force" || bad "whole install from the bundle (rc $RC): $OUT"
+[ ! -e "$ID/Cargo.toml" ] && [ ! -e "$ID/crates" ] && ok "  … with nothing but deploy/ installed" || bad "more than deploy/ installed: $(ls "$ID")"
+grep -qx 'ALLOWED_DOMAINS=ep.example.com,10.0.0.9' "$ID/deploy/config.txt" && ok "  … ALLOWED_DOMAINS from --domains" || bad "ALLOWED_DOMAINS: $(grep ALLOWED_DOMAINS "$ID/deploy/config.txt")"
+[ "$(wc -c < "$ID/deploy/secrets/cluster-secret/key" 2>/dev/null | tr -d ' ')" = 64 ] && ok "  … a new cluster-secrets key (fresh, project known)" || bad "no key from the bundle install: $OUT"
+grep -q '^ELASTICPRO_GID=' "$ID/deploy/.env" && ok "  … ELASTICPRO_GID in .env" || bad "no ELASTICPRO_GID in .env"
+case $OUT in *"failed — run it again"*|*"✗"*) bad "  … something failed on the way: $OUT" ;; *) ok "  … and nothing on the way failed" ;; esac
+RC=0; OUT=$(cd "$ID/deploy" && PATH="$T/bin:$PATH" SHIM_LOG="$T/shim.log" ./deploy.sh 2>&1) || RC=$?
+[ $RC != 0 ] && case $OUT in *"no source here to build from"*"--upgrade"*) true ;; *) false ;; esac \
+  && ok "  … a plain deploy.sh there says it has no source and names --upgrade / --image" || bad "build without source (rc $RC): $OUT"
 
 [ $fail = 0 ] && echo "ok" || { echo "FAILED"; exit 1; }

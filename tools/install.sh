@@ -7,7 +7,7 @@
 #   V=0.3.113; U=https://github.com/karthick-dkk/elasticpro/releases/download/v$V
 #   curl -fsSLO "$U/install.sh" && curl -fsSLO "$U/SHA256SUMS.txt" && curl -fsSLO "$U/SHA256SUMS.txt.bundle"
 #   cosign verify-blob --bundle SHA256SUMS.txt.bundle \
-#     --certificate-identity-regexp "^https://github\.com/karthick-dkk/elasticpro/\.github/workflows/[^@]+@refs/tags/v${V//./\\.}\$" \
+#     --certificate-identity-regexp "^https://github\.com/karthick-dkk/elasticpro/\.github/workflows/[^@]+@refs/tags/v?${V//./\\.}\$" \
 #     --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS.txt
 #   sha256sum -c --ignore-missing SHA256SUMS.txt          # install.sh: OK
 #   bash install.sh --version v$V --domains elasticpro.example.com
@@ -283,7 +283,7 @@ if [ "$MODE" = hosted ]; then
     [ "$(printf '%s\n%s\n' "$FIRST_SIGNED_VERSION" "${1#v}" | sort -V | head -1)" = "$FIRST_SIGNED_VERSION" ]
   }
   # The release workflow's certificate for exactly this tag, nothing looser.
-  cosign_identity() { printf '^https://github\\.com/%s/\\.github/workflows/[^@]+@refs/tags/v%s$' "$(printf '%s' "$REPO" | sed 's/\./\\./g')" "$(printf '%s' "${1#v}" | sed 's/\./\\./g')"; }
+  cosign_identity() { printf '^https://github\\.com/%s/\\.github/workflows/[^@]+@refs/tags/v?%s$' "$(printf '%s' "$REPO" | sed 's/\./\\./g')" "$(printf '%s' "${1#v}" | sed 's/\./\\./g')"; }
   VERIFY_FAIL=""
   # Fetches and checks the bundle into $VDIR. 0 verified; 1 not verifiable (VERIFY_FAIL says why).
   # A bundle or a list that is THERE and does not verify stops the install outright.
@@ -529,7 +529,7 @@ if [ "$MODE" = hosted ]; then
   ADDRS=$(hostname -I 2>/dev/null | tr ' ' '\n' \
     | grep -E '^[0-9]+\.' \
     | grep -vE '^(127\.|169\.254\.|172\.1[6-9]\.|172\.2[0-9]\.|172\.3[01]\.)' \
-    | tr '\n' ' ')
+    | tr '\n' ' ' || true)   # none routable (or no -I) is not a failure
   if [ -n "${ADDRS// /}" ]; then
     # The port belongs in the URL whenever it is not 443: an install on 8443 that prints
     # a bare https:// URL sends the operator to whatever else answers on 443.
