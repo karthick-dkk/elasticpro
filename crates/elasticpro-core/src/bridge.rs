@@ -4150,14 +4150,13 @@ impl Core {
     }
 
     /// Everything prime() keeps of a cluster but its credential (judged on its own, below), so a
-    /// field added later counts by default. Only the URL's scheme and host are compared without
-    /// case (the parser lowers them, as the client does); its path and query keep theirs.
+    /// field added later counts by default. The URL is compared as sent, only a trailing `/`
+    /// aside — the finest of the comparisons prime() makes with it (the anonymous carry-over
+    /// compares it so; `destination_of`, which a kept credential is bound to, also trims and
+    /// lowers it). Two URLs equal here are equal there, so no PRIME that passes as a read moves
+    /// a credential or an anonymous decision; host case or an explicit default port is a change.
     fn spec_shape(c: &ClusterSpec) -> Value {
-        let trimmed = c.url.trim().trim_end_matches('/');
-        let url = match reqwest::Url::parse(trimmed) {
-            Ok(u) => u.to_string().trim_end_matches('/').to_string(),
-            Err(_) => trimmed.to_string(),
-        };
+        let url = c.url.trim_end_matches('/').to_string();
         serde_json::to_value(ClusterSpec { auth_header: None, url, ..c.clone() }).unwrap_or(Value::Null)
     }
 
@@ -4165,7 +4164,11 @@ impl Core {
         // The list as prime() keeps it: by id, the last of a repeated id winning.
         let incoming: HashMap<&str, &ClusterSpec> = p.clusters.iter().map(|c| (c.id.as_str(), c)).collect();
         let clusters_differ = incoming.len() != cur.clusters.len()
-            || incoming.iter().any(|(id, c)| cur.clusters.get(*id).is_none_or(|o| Self::spec_shape(o) != Self::spec_shape(c)));
+            || incoming.iter().any(|(id, c)| cur.clusters.get(*id).is_none_or(|o| Self::spec_shape(o) != Self::spec_shape(c)
+                // The destination a kept credential is bound to, as prime() compares it: nearly
+                // implied by the line above (not for whitespace around a trailing `/`), and
+                // checked so the gate and the action can never drift apart.
+                || spec_destination(o) != spec_destination(c)));
         // As prime() sets it: config.txt's UI_READ_ONLY, else read-only unless the page says no.
         let read_only = crate::settings::get().flag("UI_READ_ONLY").unwrap_or(p.read_only != Some(false));
         // A credential withdrawn: "" for the shared one while one is held; "" (or blank) for a
@@ -7284,8 +7287,8 @@ mod prime_change_tests {
         let held = Primed { clusters: [("a".to_string(), spec("a", "https://a:9200")), ("b".to_string(), spec("b", "https://b:9200"))].into(),
                             read_only: true, shared_auth: None };
         let msg = |v: Value| serde_json::from_value::<PrimeMsg>(v).unwrap();
-        let same = msg(json!({ "clusters": [{ "id": "b", "url": "https://B:9200/" }, { "id": "a", "url": "https://a:9200" }], "readOnly": true }));
-        assert!(!Core::prime_differs(&held, &same), "order, case and a trailing slash are the same list");
+        let same = msg(json!({ "clusters": [{ "id": "b", "url": "https://b:9200/" }, { "id": "a", "url": "https://a:9200" }], "readOnly": true }));
+        assert!(!Core::prime_differs(&held, &same), "order and a trailing slash are the same list");
         for differs in [
             json!({ "clusters": [{ "id": "a", "url": "https://a:9200" }] }),
             json!({ "clusters": [{ "id": "a", "url": "https://a:9200" }, { "id": "b", "url": "https://elsewhere:9200" }] }),
@@ -7312,7 +7315,7 @@ mod prime_change_tests {
         let with = |k: &str, v: Value| { let mut c = base.clone(); c[k] = v; msg(json!({ "clusters": [c] })) };
 
         assert!(!Core::prime_differs(&held, &msg(json!({ "clusters": [base.clone()] }))), "the same cluster, its credential not sent");
-        assert!(!Core::prime_differs(&held, &with("url", json!("HTTPS://ES.Example:9200/prefix/"))), "scheme and host have no case");
+        assert!(!Core::prime_differs(&held, &with("url", json!("https://es.example:9200/prefix/"))), "a trailing slash");
         assert!(!Core::prime_differs(&held, &msg(json!({ "clusters": [{ "id": "a", "url": "https://old:9200" }, base.clone()] }))),
                 "a repeated id: the last one is what prime() keeps");
         for (field, value) in [
@@ -7333,6 +7336,51 @@ mod prime_change_tests {
                        "{field} = {value} must reach the comparison");
             assert!(Core::prime_differs(&held, &changed), "{field} = {value}");
         }
+    }
+
+    /// 0.3.113 review: the gate compares a URL at least as finely as prime() does when it decides
+    /// whether a kept credential or an anonymous decision carries on (`destination_of` lowers the
+    /// URL but keeps an explicit port; the anonymous carry-over compares the text). Host case and
+    /// an explicit default port are both changes, for a cluster with its own credential and for
+    /// one connected without one alike; where prime() does move a header, that is checked too.
+    #[tokio::test]
+    async fn a_url_prime_would_treat_as_another_destination_is_a_change() {
+        let dir = std::env::temp_dir().join(format!("ep-prime-url-{}-{}", std::process::id(), crate::auth::random_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let c = Core::new_with_server_zbx(Some(dir.clone()), Edition::Hosted, 1, crate::zbx_link::ServerZbx::default());
+        let prime = |own: &str, anon: &str| json!({ "type": "PRIME", "readOnly": true, "clusters": [
+            { "id": "own", "url": own, "authHeader": "Basic ZTpw" }, { "id": "anon", "url": anon, "authHeader": "" } ] });
+        let (own0, anon0) = ("https://own.example", "https://anon.example");
+        let first = prime(own0, anon0);
+        assert_eq!(c.prime(first.clone()).await["ok"], json!(true));
+        // A later page load: the page holds no credential of its own.
+        let later = |own: &str, anon: &str| { let mut m = prime(own, anon);
+            for k in 0..2 { m["clusters"][k].as_object_mut().unwrap().remove("authHeader"); } m };
+        let headers = |c: &Arc<Core>| { let p = c.primed.read(); (p.clusters["own"].auth_header.clone(), p.clusters["anon"].auth_header.clone()) };
+        let held = headers(&c);
+        assert_eq!(held, (Some("Basic ZTpw".into()), Some(String::new())));
+        let same = later("https://own.example/", "https://anon.example/");
+        assert!(!c.prime_changes_state(&same).await, "only a trailing slash");
+        c.prime(same).await;
+        assert_eq!(headers(&c), held, "and prime() keeps both as they were");
+
+        // (what, own URL, anon URL, whether prime() then holds other headers)
+        for (what, own, anon, moves) in [
+            ("own: host case", "https://OWN.example", anon0, false),
+            ("own: explicit default port", "https://own.example:443", anon0, true),
+            // the text differs, the destination (lowered) does not: carried over by the latter
+            ("anon: host case", own0, "https://ANON.example", false),
+            ("anon: explicit default port", own0, "https://anon.example:443", true),
+        ] {
+            assert_eq!(c.prime(first.clone()).await["ok"], json!(true));
+            let m = later(own, anon);
+            assert!(c.prime_changes_state(&m).await, "{what} is a change");
+            c.prime(m).await;
+            // Where prime() treats it as another destination, the held credential or the
+            // anonymous decision does not carry over: passing that as a read would hide it.
+            assert_eq!(headers(&c) != held, moves, "{what}: {:?}", headers(&c));
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A credential taken away is a change; one already taken away, repeated, is not.
