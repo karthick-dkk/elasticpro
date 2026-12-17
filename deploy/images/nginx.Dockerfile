@@ -13,11 +13,18 @@
 # reviewed like any other.
 #
 # The `apk upgrade` stays: the upstream image is only rebuilt periodically, so between rebuilds
-# it ships Alpine packages that already have fixes. It is the only change made to the image —
-# no configuration, no added packages.
+# it ships Alpine packages that already have fixes. The image also ships four dynamic nginx modules
+# (xslt, geoip, image-filter, njs) that are pinned to the nginx version it was built with, which
+# keeps `apk upgrade` from ever updating nginx itself (the image's world file also pins
+# nginx=<built version>, so nginx is unpinned with `apk add -u`). The stack's nginx.conf loads none of them
+# (no load_module), so they are removed: a smaller image and nginx can be patched. No
+# configuration is changed and nothing is added.
 FROM nginxinc/nginx-unprivileged:1.30-alpine@sha256:f5116ed4606f3eb015dd4a8e28cb9b351476dc0ad4bc6e9f93b19cec130cdf03
 USER root
-RUN apk --no-cache upgrade
+RUN apk --no-cache del nginx-module-xslt nginx-module-geoip nginx-module-image-filter nginx-module-njs \
+ && apk --no-cache add -u nginx \
+ && apk --no-cache upgrade \
+ && ! nginx -v 2>&1 | grep -q "nginx/1.30.6$"
 # Back to the unprivileged user before the image is finished: nothing above runs at start.
 USER 101
 EXPOSE 8443
