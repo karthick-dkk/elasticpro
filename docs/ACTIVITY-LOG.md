@@ -79,7 +79,7 @@ file unreadable to the shipper. At the size limit it is renamed to `activity.jso
 | `ACTIVITY_LOG_KEEP` | `ELASTICPRO_ACTIVITY_LOG_KEEP` | `40` (0.3.113; was 5) | rotated files kept: 40 × 50 MB = 2 GB at most, a year at up to ~12 000 events a day |
 | `ACTIVITY_LOG_KEEP_DAYS` | `ELASTICPRO_ACTIVITY_LOG_KEEP_DAYS` | `365` (0.3.113) | housekeeping deletes rotated files older than this; a rotation that must drop a younger one says so (`retentionShort` in the health payload) |
 | `ACTIVITY_LOG_STDOUT` | `ELASTICPRO_ACTIVITY_STDOUT` | **on** (0.3.113; was off) | each event also on stdout, target `activity`; `false` turns it off |
-| `ACTIVITY_LOG_FAIL` | `ELASTICPRO_ACTIVITY_LOG_FAIL` | `open` | `closed`: while the file cannot be written, refuse every change (an Elasticsearch write, a configuration, account, role or token change) with `audit_unavailable` (EP-316); reads and sign-ins carry on |
+| `ACTIVITY_LOG_FAIL` | `ELASTICPRO_ACTIVITY_LOG_FAIL` | `open` | `closed`: while the file cannot be written, refuse every change (an Elasticsearch write, a configuration, account, role or token change, a jump host's passphrase or password) with `audit_unavailable` (EP-316); reads and sign-ins carry on. A message type not listed as a read is a change. `PRIME` (each page load) goes through only when it repeats what the core holds: one that carries a credential or changes the clusters or jump hosts is a change |
 
 ## Tamper evidence: the hash chain
 
@@ -101,12 +101,23 @@ the server so that what it did itself never looks like tampering:
 **What the check refuses besides an edited, removed or inserted line:**
 
 - a file whose head was cut: its first chained line continues from a hash that is not in the
-  file, and is not a `start` or `rotation` anchor;
+  file. Only a `rotation` anchor may begin a file that way, and only with the file before it
+  (`.1`) there to continue from — or the server's note that it removed it (below). A `start`,
+  `dropped` or `write_error` anchor there means the lines before it were cut;
+- a file that begins with a rotation whose previous file is gone with nothing recording its
+  removal (`previousMissing: true`);
 - a file that does not continue from the rotated file before it (`continuesPrevious: false`):
   the head was cut, or the file was replaced by another (a fresh log starts from zero);
 - unchained lines anywhere except before a chain whose first line is a `start` anchor from
   zero hash (what a version before 0.3.113 wrote, before its first start);
 - a file with lines and no chain at all.
+
+**Files the server removes itself.** A rotation pushes the oldest kept file out
+(`ACTIVITY_LOG_KEEP`; with 0 it deletes the file it rotates), and housekeeping deletes rotated
+files older than `ACTIVITY_LOG_KEEP_DAYS`. Before each removal the server adds the removed file's
+last `hash` to `activity.jsonl.link` (`{removed: [{file, lastHash, at, by}]}`, the last 200), and
+the check of the file that followed it continues from there. A file whose predecessor is gone
+with no such note fails (`previousMissing`). Ship the note with the log.
 
 **What a chain does not catch.** The hash is a plain SHA-256, not keyed: someone who can write
 the file can rewrite **all** of it — every line after the one they changed, re-hashed — and the

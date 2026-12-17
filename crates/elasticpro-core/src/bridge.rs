@@ -1487,7 +1487,7 @@ impl Core {
             self.play_exchange(&msg, source).into()
         } else if let Some(refused) = self.display_source_refusal(caller.as_ref(), source) {
             refused.into()
-        } else if self.activity.refuse(&msg) {
+        } else if self.activity.refuse_with(&msg, t == "PRIME" && self.activity.refusing_changes() && self.prime_changes_state(&msg).await) {
             // ACTIVITY_LOG_FAIL=closed: no change goes through unrecorded (docs/ACTIVITY-LOG.md).
             json!({ "ok": false, "kind": "audit_unavailable",
                     "message": "the activity log cannot be written, and ACTIVITY_LOG_FAIL=closed refuses changes until it can — reads still work" }).into()
@@ -4106,6 +4106,32 @@ impl Core {
         for (_, r) in ts.drain() {
             r.tunnel.close().await;
         }
+    }
+
+    /// Whether a `PRIME` would change what the core holds — its clusters (id, address, route,
+    /// certificate setting), read-only switch or jump hosts — beyond the credentials
+    /// `activity::prime_carries_credentials` already judges. A page load that repeats what is
+    /// held is a read; `ACTIVITY_LOG_FAIL=closed` refuses the rest while the log cannot be written.
+    async fn prime_changes_state(&self, msg: &Value) -> bool {
+        // One that does not parse changes nothing: prime() refuses it.
+        let Ok(p) = serde_json::from_value::<PrimeMsg>(msg.clone()) else { return false };
+        let clusters_differ = { let cur = self.primed.read(); Self::prime_differs(&cur, &p) };
+        if clusters_differ {
+            return true;
+        }
+        let ts = self.tunnels.read().await;
+        ts.len() != p.jump_hosts.len() || p.jump_hosts.iter().any(|j| ts.get(&j.id).is_none_or(|r| {
+            let o = &r.tunnel.spec;
+            o.host != j.host || o.port != j.port || o.user != j.user || o.key_file != j.key_file
+        }))
+    }
+
+    fn prime_differs(cur: &Primed, p: &PrimeMsg) -> bool {
+        let key = |c: &ClusterSpec| (c.url.trim().trim_end_matches('/').to_ascii_lowercase(), c.via.clone().unwrap_or_default(),
+                                     c.tls.clone().unwrap_or_default());
+        cur.clusters.len() != p.clusters.len()
+            || p.clusters.iter().any(|c| cur.clusters.get(&c.id).is_none_or(|o| key(o) != key(c)))
+            || p.read_only.is_some_and(|r| r != cur.read_only)
     }
 
     async fn prime(self: &Arc<Self>, msg: Value) -> Value {
@@ -7204,5 +7230,30 @@ pub(crate) fn secret_macro_credential(c: &crate::zabbix_api::ZbxCluster, held: O
             "password not set: the default Elasticsearch credential is a Secret macro, which Zabbix never returns, and \
              ElasticPro has not been given it — set it on Cluster Management → Settings → Default Elasticsearch credential".to_string()
         })),
+    }
+}
+
+#[cfg(test)]
+mod prime_change_tests {
+    use super::*;
+
+    #[test]
+    fn a_prime_that_repeats_the_held_list_changes_nothing_and_any_difference_does() {
+        let spec = |id: &str, url: &str| ClusterSpec { id: id.into(), url: url.into(), ..Default::default() };
+        let held = Primed { clusters: [("a".to_string(), spec("a", "https://a:9200")), ("b".to_string(), spec("b", "https://b:9200"))].into(),
+                            read_only: true, shared_auth: None };
+        let msg = |v: Value| serde_json::from_value::<PrimeMsg>(v).unwrap();
+        let same = msg(json!({ "clusters": [{ "id": "b", "url": "https://B:9200/" }, { "id": "a", "url": "https://a:9200" }], "readOnly": true }));
+        assert!(!Core::prime_differs(&held, &same), "order, case and a trailing slash are the same list");
+        for differs in [
+            json!({ "clusters": [{ "id": "a", "url": "https://a:9200" }] }),
+            json!({ "clusters": [{ "id": "a", "url": "https://a:9200" }, { "id": "b", "url": "https://elsewhere:9200" }] }),
+            json!({ "clusters": [{ "id": "a", "url": "https://a:9200" }, { "id": "b", "url": "https://b:9200", "via": "j1" }] }),
+            json!({ "clusters": [{ "id": "a", "url": "https://a:9200" }, { "id": "b", "url": "https://b:9200", "tls": "insecure" }] }),
+            json!({ "clusters": [{ "id": "a", "url": "https://a:9200" }, { "id": "c", "url": "https://b:9200" }] }),
+            json!({ "clusters": [{ "id": "a", "url": "https://a:9200" }, { "id": "b", "url": "https://b:9200" }], "readOnly": false }),
+        ] {
+            assert!(Core::prime_differs(&held, &msg(differs.clone())), "{differs}");
+        }
     }
 }

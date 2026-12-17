@@ -117,7 +117,9 @@ pub const SELF_RECORDED: &[&str] = &["HOUSEKEEPING_RUN"];
 pub const CHANGES: &[&str] = &["ES", "WRITE_UNLOCK", "TRUST_CERT", "UNTRUST_CERT", "TRUST_HOSTKEY",
     "UNTRUST_HOSTKEY", "CONFIG_WRITE", "FILE_WRITE", "CLUSTER_SAVE", "ZABBIX_CLUSTER_SAVE", "ZABBIX_CONFLICT_DECIDE",
     "AUTOMATIONS_SAVE", "FORGET", "ZABBIX_ROLEMAP_SET", "CREDENTIAL_SET", "CREDENTIAL_CLEAR", "CREDENTIAL_PROMOTE",
-    "ZABBIX_LINK_SET", "ZABBIX_PAIR_BEGIN", "ZABBIX_UNPAIR", "HOUSEKEEPING_RUN", "SECRET_KEY_ROTATE"];
+    "ZABBIX_LINK_SET", "ZABBIX_PAIR_BEGIN", "ZABBIX_UNPAIR", "HOUSEKEEPING_RUN", "SECRET_KEY_ROTATE",
+    // A jump host's passphrase or password, and its tunnel built again with it.
+    "TUNNEL_SECRET"];
 
 /// Messages that only read. An explicit list (0.3.113): anything **not** on it, on [`POLLS`] or
 /// on [`SIGN_INS`] counts as a change, so a message type added later is refused by
@@ -141,11 +143,27 @@ pub const READS: &[&str] = &[
     "ZABBIX_USERS",
 ];
 
-/// Signing in and out, and the per-page session set-up: never refused while the log cannot be
-/// written (an administrator locked out could not fix the disk); still recorded in the ring and
-/// on stdout. `PRIME` hands the page's cluster list to the core on every load.
-pub const SIGN_INS: &[&str] = &["LOGIN", "LOGOUT", "SSO_EXCHANGE", "SSO_ZABBIX", "BOOTSTRAP_ADMIN", "PLAY_EXCHANGE",
-    "TUNNEL_SECRET", "PRIME"];
+/// Signing in and out: never refused while the log cannot be written (an administrator locked
+/// out could not fix the disk); still recorded in the ring and on stdout.
+pub const SIGN_INS: &[&str] = &["LOGIN", "LOGOUT", "SSO_EXCHANGE", "SSO_ZABBIX", "BOOTSTRAP_ADMIN", "PLAY_EXCHANGE"];
+
+/// Judged by what they carry, not by their type: `PRIME` hands the page's cluster list to the
+/// core on every load. One that repeats what the core holds is a read; one that carries a
+/// credential ([`prime_carries_credentials`]) or changes the clusters or jump hosts (the core
+/// compares, `bridge.rs`) is a change.
+pub const BY_CONTENT: &[&str] = &["PRIME"];
+
+/// Whether a `PRIME` carries a secret: a cluster's or the shared `Authorization` header, a jump
+/// host's passphrase or password, or a withdrawn "no credential, on purpose" (`dropAnonymous`).
+pub fn prime_carries_credentials(msg: &Value) -> bool {
+    let text = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+    let any = |list: &str, fields: &[&str]| msg.get(list).and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|c| fields.iter().any(|f| c.get(*f).is_some_and(text))));
+    msg.get("sharedAuthHeader").is_some_and(text)
+        || any("clusters", &["authHeader"])
+        || any("jumpHosts", &["passphrase", "password"])
+        || msg.get("dropAnonymous").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+}
 
 /// Sign-ins and token changes: their `audit` line is the one the account handlers used to write
 /// themselves (message `login` / `login refused` / `api token created` / `api token revoked`).
@@ -212,6 +230,10 @@ pub fn refuses_when_unwritable(msg: &Value) -> bool {
     }
     if CHANGES.contains(&t) {
         return true;
+    }
+    if t == "PRIME" {
+        // The part that needs no state; the core adds "the list differs" (`refuse_with`).
+        return prime_carries_credentials(msg);
     }
     !(READS.contains(&t) || POLLS.contains(&t) || SIGN_INS.contains(&t))
 }
@@ -607,7 +629,18 @@ impl ActivityLog {
 
     /// Whether `msg` is refused now under `ACTIVITY_LOG_FAIL=closed`; counts it when it is.
     pub fn refuse(&self, msg: &Value) -> bool {
-        if !self.cfg.fail_closed || self.writable() || !refuses_when_unwritable(msg) {
+        self.refuse_with(msg, false)
+    }
+
+    /// Whether changes are being refused now (fail-closed and the file cannot be written): the
+    /// caller then judges what needs state (a `PRIME` that changes the cluster list).
+    pub fn refusing_changes(&self) -> bool {
+        self.cfg.fail_closed && !self.writable()
+    }
+
+    /// [`ActivityLog::refuse`], with `changes`: the caller found that `msg` changes state.
+    pub fn refuse_with(&self, msg: &Value, changes: bool) -> bool {
+        if !self.refusing_changes() || !(changes || refuses_when_unwritable(msg)) {
             return false;
         }
         self.security.refused_unwritable.fetch_add(1, Ordering::Relaxed);
@@ -809,6 +842,9 @@ pub struct Verified {
     /// The first chained line's `prev_hash` and whether the previous file (`.1`) ends with it.
     pub starts_from: Option<String>,
     pub continues_previous: Option<bool>,
+    /// The file starts with a rotation, and the file before it is gone with nothing recording
+    /// that the server removed it (`activity.jsonl.link`).
+    pub previous_missing: bool,
     pub last_hash: Option<String>,
     pub checked_at: u64,
 }
@@ -819,7 +855,7 @@ impl Verified {
             "ok": self.ok, "file": self.file, "lines": self.lines, "legacyLines": self.legacy, "chained": self.chained,
             "anchors": self.anchors, "statedLost": self.stated_lost, "torn": self.torn,
             "firstBroken": self.first_broken.as_ref().map(|(l, why)| json!({ "line": l, "reason": why })),
-            "startsFrom": self.starts_from, "continuesPrevious": self.continues_previous,
+            "startsFrom": self.starts_from, "continuesPrevious": self.continues_previous, "previousMissing": self.previous_missing,
             "lastHash": self.last_hash, "checkedAt": self.checked_at,
         })
     }
@@ -841,7 +877,8 @@ fn anchor_facts(line: &str) -> Option<(String, u64)> {
 /// with no newline is a write in progress and is not judged.
 pub fn verify_text(text: &str, file: &str, previous_last: Option<&str>) -> Verified {
     let mut r = Verified { ok: true, file: file.to_string(), lines: 0, legacy: 0, chained: 0, anchors: 0, stated_lost: 0, torn: 0,
-        first_broken: None, starts_from: None, continues_previous: None, last_hash: None, checked_at: crate::fleet::now_ms() };
+        first_broken: None, starts_from: None, continues_previous: None, previous_missing: false, last_hash: None,
+        checked_at: crate::fleet::now_ms() };
     let complete = match text.rfind('\n') { Some(i) => &text[..=i], None => "" };
     let lines: Vec<&str> = complete.lines().collect();
     let mut prev: Option<String> = None;
@@ -874,10 +911,18 @@ pub fn verify_text(text: &str, file: &str, previous_last: Option<&str>) -> Verif
                             r.first_broken = Some((n, "the file does not continue from the previous file's last line (its head was cut, or the file was replaced)".into()));
                             break;
                         }
-                        if !zero && r.continues_previous.is_none() && anchor.is_none() {
-                            // Continuing from something that is not here, and not a line the
-                            // server writes when it starts or rotates: the head was cut.
-                            r.first_broken = Some((n, "the first line continues from a line that is not here and is not a start or rotation (its head was cut)".into()));
+                        if !zero && previous_last.is_none() {
+                            // Continuing from something that is not here. Only a rotation's
+                            // first line may (its file is `.1`), and only when `.1` is there or
+                            // the server noted removing it — then `previous_last` is known. A
+                            // start, dropped or write_error anchor, or an event, here: the head
+                            // was cut (a second start in a file cut down to it, for one).
+                            if anchor.as_deref() == Some("rotation") {
+                                r.previous_missing = true;
+                                r.first_broken = Some((n, "the file begins with a rotation, but the file before it is gone and nothing recorded its removal".into()));
+                            } else {
+                                r.first_broken = Some((n, "the first line continues from a line that is not here and is not a rotation (its head was cut)".into()));
+                            }
                             break;
                         }
                     }
@@ -919,7 +964,9 @@ pub fn verify_text(text: &str, file: &str, previous_last: Option<&str>) -> Verif
     r
 }
 
-/// [`verify_text`] over a file, with the previous rotated file's last hash for the link.
+/// [`verify_text`] over a file — the live log or a rotated `.N` — with the last hash of the file
+/// before it (`.1`, or `.N+1`) for the link; when that file is gone, a last hash the server noted
+/// on removing it ([`note_removed`]) stands in, if it is the one this file continues from.
 pub fn verify_file(path: &Path) -> Verified {
     let name = path.display().to_string();
     let text = match std::fs::read(path) {
@@ -931,8 +978,61 @@ pub fn verify_file(path: &Path) -> Verified {
             return v;
         }
     };
-    let previous_last = last_hash_of(&numbered(path, 1));
+    let (live, n) = live_and_number(path);
+    let prev_file = numbered(&live, n + 1);
+    let previous_last = if prev_file.exists() {
+        last_hash_of(&prev_file)
+    } else {
+        first_prev(&text).filter(|p| removed_hashes(&live).contains(p))
+    };
     verify_text(&text, &name, previous_last.as_deref())
+}
+
+/// The live log a path belongs to and its number (0 for the live file, N for `.N`).
+fn live_and_number(path: &Path) -> (PathBuf, usize) {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    match name.rsplit_once('.') {
+        Some((stem, num)) if !stem.is_empty() && !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) => {
+            (path.with_file_name(stem), num.parse().unwrap_or(0))
+        }
+        _ => (path.to_path_buf(), 0),
+    }
+}
+
+/// The `prev_hash` of the first chained line of `text`.
+fn first_prev(text: &str) -> Option<String> {
+    text.lines().find_map(unchain).map(|(p, _, _)| p)
+}
+
+/// Where the server notes the last hash of each log file it removes itself — a rotation pushing
+/// the oldest out (`ACTIVITY_LOG_KEEP`, or the live file itself with 0), housekeeping
+/// (`ACTIVITY_LOG_KEEP_DAYS`) — so the file that followed it still has a line to continue from:
+/// `{log}.link`, `{removed: [{file, lastHash, at, by}]}`, the last 200.
+pub fn link_path(live: &Path) -> PathBuf {
+    let mut s = live.as_os_str().to_os_string();
+    s.push(".link");
+    PathBuf::from(s)
+}
+
+/// Before the server removes `removed`: note its last hash.
+fn note_removed(live: &Path, removed: &Path, by: &str) {
+    let Some(h) = last_hash_of(removed) else { return };
+    let name = removed.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut list: Vec<Value> = std::fs::read(link_path(live)).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v["removed"].as_array().cloned()).unwrap_or_default();
+    list.push(json!({ "file": name, "lastHash": h, "at": crate::fleet::now_ms(), "by": by }));
+    let skip = list.len().saturating_sub(200);
+    let body = json!({ "removed": list.split_off(skip) }).to_string();
+    if let Err(e) = std::fs::write(link_path(live), body + "\n") {
+        tracing::warn!(target: "audit", error = %e, "activity log: could not note the removed file's last hash; the next check will say its predecessor is missing");
+    }
+}
+
+/// The last hashes [`note_removed`] kept, oldest first.
+fn removed_hashes(live: &Path) -> Vec<String> {
+    let Some(v) = std::fs::read(link_path(live)).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return vec![] };
+    v["removed"].as_array().into_iter().flatten()
+        .filter_map(|e| e["lastHash"].as_str().filter(|h| is_hex64(h)).map(String::from)).collect()
 }
 
 /// The `hash` of the last complete line of `path`, if it carries one.
@@ -1022,7 +1122,8 @@ impl Writer {
             // complete line — read before the file is opened, which finishes a torn last line
             // with a newline — or, for an empty file, from the rotated file before it.
             let live_empty = std::fs::metadata(&self.path).map(|m| m.len() == 0).unwrap_or(true);
-            let prev = last_hash_of(&self.path).or_else(|| if live_empty { last_hash_of(&numbered(&self.path, 1)) } else { None });
+            let before = numbered(&self.path, 1);
+            let prev = last_hash_of(&self.path).or_else(|| if !live_empty { None } else if before.exists() { last_hash_of(&before) } else { removed_hashes(&self.path).pop() });
             if let Some(o) = extra.as_object_mut() {
                 o.insert("continues".into(), json!(prev.is_some()));
             }
@@ -1172,12 +1273,16 @@ fn numbered(path: &Path, n: usize) -> PathBuf {
 /// in days of the file that was deleted to make room, if one was.
 fn rotate(path: &Path, keep: usize) -> std::io::Result<Option<u64>> {
     if keep == 0 {
+        note_removed(path, path, "rotation");
         std::fs::remove_file(path)?;
         return Ok(Some(0));
     }
     let last = numbered(path, keep);
     let evicted = std::fs::metadata(&last).ok().and_then(|m| m.modified().ok())
         .map(|t| std::time::SystemTime::now().duration_since(t).unwrap_or_default().as_secs() / 86_400);
+    if evicted.is_some() {
+        note_removed(path, &last, "rotation");
+    }
     let _ = std::fs::remove_file(&last);
     for n in (1..keep).rev() {
         let from = numbered(path, n);
@@ -1233,6 +1338,7 @@ pub fn prune_rotated(live: &Path, keep_days: u64, now: std::time::SystemTime, dr
             continue;
         }
         if !dry_run {
+            note_removed(live, &e.path(), "housekeeping");
             if let Err(err) = std::fs::remove_file(e.path()) {
                 tracing::warn!(target: "audit", file = %e.path().display(), error = %err, "housekeeping: could not delete a rotated activity log");
                 continue;
@@ -1360,7 +1466,7 @@ mod tests {
             if looks_read(t) && !CHANGES.contains(t) {
                 assert!(listed_read, "{t} looks like a read: list it in READS (or POLLS)");
             }
-            if *t != "ES" {
+            if *t != "ES" && !BY_CONTENT.contains(t) {
                 assert_eq!(refuses_when_unwritable(&msg), CHANGES.contains(t) || !listed_read, "{t}");
             }
         }
@@ -1372,6 +1478,20 @@ mod tests {
         assert!(refuses_when_unwritable(&json!({ "type": "HOUSEKEEPING_RUN" })), "a change, though a timer reads its sibling");
         assert!(!refuses_when_unwritable(&json!({ "type": "ES", "method": "POST", "path": "/l/_search" })));
         assert!(refuses_when_unwritable(&json!({ "type": "ES", "method": "DELETE", "path": "/l" })));
+        // A jump host's secret is a change; so is a PRIME that carries any credential.
+        assert!(refuses_when_unwritable(&json!({ "type": "TUNNEL_SECRET", "jumpId": "j", "password": "x" })));
+        assert!(!refuses_when_unwritable(&json!({ "type": "PRIME", "clusters": [{ "id": "a", "url": "https://a:9200" }] })),
+                "a page load without secrets: the core compares the list");
+        for carrying in [
+            json!({ "type": "PRIME", "clusters": [{ "id": "a", "url": "https://a:9200", "authHeader": "Basic eDp5" }] }),
+            json!({ "type": "PRIME", "clusters": [], "sharedAuthHeader": "ApiKey abc" }),
+            json!({ "type": "PRIME", "clusters": [], "jumpHosts": [{ "id": "j", "host": "h", "user": "u", "passphrase": "p" }] }),
+            json!({ "type": "PRIME", "clusters": [], "dropAnonymous": ["a"] }),
+        ] {
+            assert!(refuses_when_unwritable(&carrying), "{carrying}");
+        }
+        // An explicit empty header ("none, on purpose") carries no secret.
+        assert!(!refuses_when_unwritable(&json!({ "type": "PRIME", "clusters": [{ "id": "a", "url": "u", "authHeader": "" }], "sharedAuthHeader": "" })));
     }
 
     #[test]
@@ -1685,6 +1805,82 @@ mod tests {
     }
 
     #[test]
+    fn a_file_cut_down_to_a_later_start_is_a_cut_head() {
+        let d = tmp("cutstart");
+        let p = d.join(FILE_NAME);
+        let log = ActivityLog::new(cfg(Some(p.clone()), 1 << 20, 1));
+        for i in 0..3 { log.record(es(&format!("u{i}"))); }
+        log.flush();
+        drop(log);
+        // A restart: a second start anchor, continuing from the last line.
+        let log = ActivityLog::new(cfg(Some(p.clone()), 1 << 20, 1));
+        log.record(es("after"));
+        log.flush();
+        drop(log);
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(verify_text(&text, "x", None).ok);
+        let lines: Vec<&str> = text.lines().collect();
+        let second_start = lines.iter().enumerate().skip(1)
+            .find(|(_, l)| anchor_facts(l).is_some_and(|(why, _)| why == "start")).map(|(i, _)| i).unwrap();
+        let cut = lines[second_start..].join("\n") + "\n";
+        let v = verify_text(&cut, "x", None);
+        assert_eq!(v.first_broken.as_ref().map(|b| b.0), Some(1), "{v:?}");
+        assert!(v.first_broken.unwrap().1.contains("head was cut"));
+        // A dropped or write_error anchor at the head, continuing from nothing here: the same.
+        let shared = Arc::new(Shared::default());
+        let q = d.join("dropped.jsonl");
+        let mut w = Writer::new(cfg(Some(q.clone()), 1 << 20, 1), q.clone(), shared.clone());
+        w.write_pending();
+        shared.dropped.store(2, Ordering::Relaxed);
+        w.line(&es("b").to_json().to_string());
+        let t = std::fs::read_to_string(&q).unwrap();
+        let from_dropped = t.lines().skip(1).collect::<Vec<_>>().join("\n") + "\n";
+        assert!(anchor_facts(from_dropped.lines().next().unwrap()).is_some_and(|(why, _)| why == "dropped"));
+        assert_eq!(verify_text(&from_dropped, "x", None).first_broken.map(|b| b.0), Some(1));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_rotated_file_that_vanished_is_named_unless_the_server_noted_removing_it() {
+        let d = tmp("prevgone");
+        let p = d.join(FILE_NAME);
+        let log = ActivityLog::new(cfg(Some(p.clone()), 2000, 3));
+        for i in 0..30 { log.record(es(&format!("u{i}"))); }
+        log.flush();
+        drop(log);
+        assert!(verify_file(&p).ok);
+        // Deleted by hand: the live file still begins with a rotation, from a file that is gone.
+        let one = numbered(&p, 1);
+        let kept = std::fs::read(&one).unwrap();
+        std::fs::remove_file(&one).unwrap();
+        let v = verify_file(&p);
+        assert!(!v.ok && v.previous_missing, "{v:?}");
+        assert!(v.first_broken.unwrap().1.contains("gone"));
+        // Removed by housekeeping: it notes the last hash first, and the chain still holds.
+        std::fs::write(&one, &kept).unwrap();
+        let old = std::time::SystemTime::now() + Duration::from_secs(400 * 86_400);
+        let gone = prune_rotated(&p, 30, old, false).unwrap();
+        assert!(gone.iter().any(|r| r.path == one), "{gone:?}");
+        assert!(link_path(&p).exists());
+        let v = verify_file(&p);
+        assert!(v.ok && !v.previous_missing && v.continues_previous == Some(true), "{v:?}");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn with_no_rotated_files_kept_the_chain_continues_through_the_note() {
+        let d = tmp("keep0");
+        let p = d.join(FILE_NAME);
+        let log = ActivityLog::new(cfg(Some(p.clone()), 1500, 0));
+        for i in 0..20 { log.record(es(&format!("u{i}"))); }
+        log.flush();
+        assert!(!numbered(&p, 1).exists() && link_path(&p).exists(), "keep 0: nothing rotated is kept, the last hash is");
+        let v = log.verify_now().unwrap();
+        assert!(v.ok && v.continues_previous == Some(true), "{v:?}");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
     fn a_rotation_starts_the_new_file_with_an_anchor_that_continues_the_old_one() {
         let d = tmp("rotchain");
         let p = d.join(FILE_NAME);
@@ -1776,6 +1972,16 @@ mod tests {
         assert!(!refused(json!({ "type": "USER_LIST" })));
         assert!(!refused(json!({ "type": "ACTIVITY_VERIFY" })));
         assert_eq!(log.security_figures()["refusedAuditUnwritable"], 5);
+        // A jump host's secret, and a PRIME carrying a credential, are changes.
+        assert!(refused(json!({ "type": "TUNNEL_SECRET", "jumpId": "j", "passphrase": "p" })));
+        assert!(refused(json!({ "type": "PRIME", "clusters": [{ "id": "a", "url": "https://a", "authHeader": "Basic eDp5" }] })));
+        // A PRIME without one goes through when it repeats what is held, not when the core found
+        // that it changes the list (bridge.rs, prime_changes_state).
+        let plain = json!({ "type": "PRIME", "clusters": [{ "id": "a", "url": "https://a" }] });
+        assert!(log.refusing_changes());
+        assert!(!log.refuse_with(&plain, false));
+        assert!(log.refuse_with(&plain, true));
+        assert_eq!(log.security_figures()["refusedAuditUnwritable"], 8);
         // Open (the default) never refuses.
         let open_log = ActivityLog::new(cfg(Some(d.join("blocker").join(FILE_NAME)), 1 << 20, 1));
         open_log.record(es("x"));
