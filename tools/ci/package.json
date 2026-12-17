@@ -1,0 +1,9 @@
+{
+  "name": "elasticpro-ci-tools",
+  "private": true,
+  "description": "Test-only Node dependencies for CI (jsdom for tools/unit-check, render-check, behaviour-check). Never shipped. Install with: npm ci --prefix tools/ci",
+  "license": "MIT",
+  "dependencies": {
+    "jsdom": "31.1.0"
+  }
+}

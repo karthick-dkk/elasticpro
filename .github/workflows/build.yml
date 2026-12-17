@@ -40,7 +40,7 @@ jobs:
     outputs:
       version: ${{ steps.pick.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # Through env, not interpolation into the script — see docker.yml.
       - id: pick
         env:
@@ -77,7 +77,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # The widgets are not in this repository: they live in the modules project, and the
       # release carries the commit pinned in deploy/zabbix/MODULES_REF (first line that is
@@ -89,7 +89,7 @@ jobs:
           [[ $ref =~ ^[0-9a-f]{40}$ ]] || { echo "deploy/zabbix/MODULES_REF must hold a full 40-character commit SHA, got: $ref" >&2; exit 1; }
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: karthick-dkk/integration-zabbix-elasticpro
           ref: ${{ steps.modules_ref.outputs.ref }}
@@ -102,7 +102,7 @@ jobs:
         run: tools/check-modules-pin.sh --modules-src modules-src
 
       # The shared-code freshness check in the tarball tool runs under node.
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
 
@@ -132,8 +132,12 @@ jobs:
           # The product's own installer, so both are fetched the same way — from the
           # release rather than from whatever is on main at the time.
           cp tools/install.sh dist/
+          # deploy.sh and the compose file as release assets too, so an upgrade fetches them
+          # from the release and checks them against SHA256SUMS.txt (and its signature) instead
+          # of trusting whatever a raw URL serves (CIS F01 / SOC 2 S7).
+          cp deploy/deploy.sh deploy/docker-compose.yml dist/
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: zabbix-modules
           path: dist/*
@@ -144,7 +148,7 @@ jobs:
       # "Latest release" badge.
       - name: create the release and attach the Zabbix modules
         if: github.ref_type == 'tag'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           name: ElasticPro ${{ github.ref_name }}
           draft: false
@@ -160,7 +164,14 @@ jobs:
               stack, the default).
             - The Zabbix modules: `elasticpro-zabbix-modules-*.tar.gz`, its `.sha256`,
               and `zabbix-modules-install.sh`.
-            - `SHA256SUMS.txt` covering every file attached here.
+            - `deploy.sh` and `docker-compose.yml` for the hosted stack.
+            - An SPDX SBOM per image: `sbom-elasticpro-{core,nginx,redis}-<version>.spdx.json`.
+            - `SHA256SUMS.txt` covering every file attached here, signed keylessly with
+              Sigstore cosign: `SHA256SUMS.txt.sig`, `SHA256SUMS.txt.pem` and the offline
+              bundle `SHA256SUMS.txt.cosign.bundle` (plus `SHA256SUMS.txt.minisig` when the
+              release owner has configured a minisign key). Verify before running anything:
+              see [docs/RELEASE-SIGNING.md](https://github.com/karthick-dkk/elasticpro/blob/main/docs/RELEASE-SIGNING.md).
+            - The images are signed (cosign) and carry SLSA provenance and an SBOM.
 
             Desktop builds (Windows, macOS, Linux installers and the portable zip) ended
             with 0.3.51 and are not part of this release. The last ones are on the
@@ -173,23 +184,34 @@ jobs:
             dist/elasticpro-zabbix-modules-*.tar.gz.sha256
             dist/zabbix-modules-install.sh
             dist/install.sh
+            dist/deploy.sh
+            dist/docker-compose.yml
 
-  # Two things no single producer job can do: say whether the release ended up carrying
-  # every asset, and publish one checksum list covering all of them. SECURITY.md tells
-  # people to check SHA256SUMS.txt, and a missing asset is only visible if something
-  # names it.
+  # Three things no single producer job can do: say whether the release ended up carrying
+  # every asset, attach an SBOM of every image, and publish one checksum list covering all of
+  # it, signed. SECURITY.md and docs/RELEASE-SIGNING.md tell people to verify SHA256SUMS.txt
+  # and its signature before running anything, and deploy.sh --upgrade / install.sh do so.
   #
   # always(), so a release that is short an asset says which one instead of this job being
   # skipped along with the job that failed.
   release-assets:
     name: release checksums
-    needs: [zabbix-modules]
+    needs: [version, zabbix-modules]
     if: ${{ always() && github.ref_type == 'tag' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    # Most of this is waiting for docker.yml (a separate workflow on the same tag) to publish
+    # the images, which takes up to an hour when the core was not prebuilt.
+    timeout-minutes: 120
+    permissions:
+      contents: write   # upload assets
+      id-token: write   # cosign keyless: the certificate names this workflow at this tag
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
-      # No checkout: gh talks to the release over the API and nothing here reads the tree.
-      - name: check the release is complete, then publish its checksums
+      # Checkout for tools/ci only; the assets come from the release itself.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: the release exists
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
@@ -201,40 +223,63 @@ jobs:
             echo "::error::no release for $TAG — the zabbix modules job creates it and did not get that far"
             exit 1
           }
-          mkdir -p assets
-          # Not fatal on its own: an empty release makes this exit non-zero, and the
-          # check below is what names what is missing.
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir assets --clobber || true
-          # A re-run would otherwise hash the list it published last time into the new one.
-          rm -f assets/SHA256SUMS.txt
-          cd assets
+          [ -n "$VERSION" ] || { echo "::error::no version from the version job"; exit 1; }
 
-          # What a complete release looks like. The archive and its checksum are what
-          # zabbix-modules-install.sh downloads; install.sh is the product installer.
-          missing=()
-          for pat in 'elasticpro-zabbix-modules-*.tar.gz' \
-                     'elasticpro-zabbix-modules-*.tar.gz.sha256' \
-                     'zabbix-modules-install.sh' 'install.sh'; do
-            # shellcheck disable=SC2086
-            set -- $pat
-            [ -e "$1" ] || missing+=("$pat")
+      # docker.yml publishes the images; SBOMs are taken from the images as published, by
+      # digest, so each file describes exactly what `docker pull <image>:<version>` gets.
+      - name: wait for the three images
+        id: images
+        run: |
+          set -euo pipefail
+          deadline=$((SECONDS + 100*60))
+          for repo in elasticpro-core elasticpro-nginx elasticpro-redis; do
+            ref="karthickdk02/${repo}:${VERSION}"
+            until digest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' 2>/dev/null | jq -r .digest) \
+                  && [ "${digest#sha256:}" != "$digest" ]; do
+              [ $SECONDS -lt $deadline ] || { echo "::error::$ref was not published within 100 minutes — see the docker workflow for this tag"; exit 1; }
+              echo "waiting for $ref ..."; sleep 60
+            done
+            echo "$ref -> $digest"
+            echo "${repo#elasticpro-}=karthickdk02/${repo}@${digest}" >> "$GITHUB_OUTPUT"
           done
-          if [ ${#missing[@]} -gt 0 ]; then
-            for m in "${missing[@]}"; do echo "::error::release $TAG has no $m"; done
-            echo "::error::the zabbix modules job failed or changed a file name — do not announce this release"
-            exit 1
-          fi
 
-          # One line per asset, in the format sha256sum -c reads, so verifying a download
-          # is `sha256sum --ignore-missing -c SHA256SUMS.txt` and nothing more.
-          sha256sum -- * > ../SHA256SUMS.txt
-          cat ../SHA256SUMS.txt
-          gh release upload "$TAG" ../SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber
+      - name: SBOM elasticpro-core
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
+        with:
+          image: ${{ steps.images.outputs.core }}
+          format: spdx-json
+          output-file: sbom/sbom-elasticpro-core-${{ env.VERSION }}.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - name: SBOM elasticpro-nginx
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
+        with:
+          image: ${{ steps.images.outputs.nginx }}
+          format: spdx-json
+          output-file: sbom/sbom-elasticpro-nginx-${{ env.VERSION }}.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - name: SBOM elasticpro-redis
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
+        with:
+          image: ${{ steps.images.outputs.redis }}
+          format: spdx-json
+          output-file: sbom/sbom-elasticpro-redis-${{ env.VERSION }}.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - name: attach the SBOMs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: gh release upload "$TAG" sbom/*.spdx.json --repo "$GITHUB_REPOSITORY" --clobber
 
-          {
-            echo "### Release $TAG"
-            echo ""
-            echo '```'
-            cat ../SHA256SUMS.txt
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
+        with:
+          cosign-release: v2.5.2
+
+      - name: check the release is complete, then publish its signed checksums
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: tools/ci/release-sums.sh "$TAG" "$VERSION"

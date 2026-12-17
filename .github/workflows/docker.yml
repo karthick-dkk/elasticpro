@@ -25,6 +25,11 @@ env:
   IMAGE: karthickdk02/elasticpro-core
   PREBUILT: ghcr.io/${{ github.repository }}-build
 
+# Least privilege by default; the jobs that sign (support-images, manifest) add id-token and
+# attestations for themselves.
+permissions:
+  contents: read
+
 concurrency:
   group: docker-${{ github.ref }}
   cancel-in-progress: true
@@ -42,9 +47,9 @@ jobs:
     outputs:
       prebuilt: ${{ steps.find.outputs.prebuilt }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -88,7 +93,7 @@ jobs:
           - { arch: amd64, runner: ubuntu-24.04,     platform: linux/amd64 }
           - { arch: arm64, runner: ubuntu-24.04-arm, platform: linux/arm64 }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # Fail here, with a sentence, rather than forty lines later inside docker login.
       # Through env, not interpolation: a value substituted straight into a run block is
@@ -105,9 +110,9 @@ jobs:
             exit 1
           fi
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -117,14 +122,18 @@ jobs:
       # the tag was never moved.
       - name: build and push by digest
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: deploy/Dockerfile
           platforms: ${{ matrix.platform }}
           # The Dockerfile caps jobs at 2 for small servers; a runner can use its cores.
           build-args: CARGO_BUILD_JOBS=4
-          provenance: false
+          # SLSA provenance of the build (mode=max: every step, its inputs and the source
+          # commit) and an SPDX SBOM, both as attestation manifests beside the image. The
+          # manifest job keeps them when it joins the two architectures.
+          provenance: mode=max
+          sbom: true
           # No gha cache: a tag's cache can be read by no other tag, so it only cost its export.
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
 
@@ -134,7 +143,7 @@ jobs:
           digest="${{ steps.build.outputs.digest }}"
           touch "/tmp/digests/${digest#sha256:}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: digest-${{ matrix.arch }}
           path: /tmp/digests/*
@@ -159,6 +168,11 @@ jobs:
     name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    # id-token: the OIDC identity cosign and the provenance attestation are bound to.
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -166,7 +180,7 @@ jobs:
           - { name: nginx,    dockerfile: nginx.Dockerfile,    repo: elasticpro-nginx }
           - { name: redis,    dockerfile: redis.Dockerfile,    repo: elasticpro-redis }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: check the credentials exist
         env:
@@ -196,9 +210,9 @@ jobs:
           tools/version.sh --tag "$version" > /dev/null || exit 1
           echo "VERSION=${version#v}" >> "$GITHUB_ENV"
 
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -216,14 +230,61 @@ jobs:
           echo "TAGS=$tags" >> "$GITHUB_ENV"
           echo "REPO=$repo" >> "$GITHUB_ENV"
 
-      - uses: docker/build-push-action@v6
+      # Scanned before anything is pushed: the amd64 image is built into the local daemon
+      # first (seconds: one `apk upgrade`), and a HIGH or CRITICAL finding stops the job, so
+      # no tag ever moves onto an image that fails the gate. tools/ci/trivy.sh is the same
+      # scanner, pinned by digest, that security.yml runs on every pull request.
+      - name: build amd64 locally for the scan
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: ./deploy/images
+          file: ./deploy/images/${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ep-scan/${{ matrix.name }}:release
+          provenance: false
+      - name: trivy gate (HIGH/CRITICAL fails, nothing pushed yet)
+        env:
+          LOCAL: ep-scan/${{ matrix.name }}:release
+        run: tools/ci/trivy.sh image "$LOCAL"
+
+      - name: build and push
+        id: push
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: ./deploy/images
           file: ./deploy/images/${{ matrix.dockerfile }}
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ env.TAGS }}
-          provenance: false
+          # SLSA provenance (mode=max) and an SPDX SBOM as attestation manifests.
+          provenance: mode=max
+          sbom: true
+
+      # Keyless signature over the manifest-list digest: the certificate names this workflow
+      # at this tag (Fulcio, GitHub OIDC) and the signature is logged in Rekor. Consumers verify
+      # with the command in docs/RELEASE-SIGNING.md; no key exists to leak or rotate.
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
+        with:
+          cosign-release: v2.5.2
+      - name: sign the image (cosign keyless)
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [ -n "$DIGEST" ] || { echo "::error::build-push-action returned no digest"; exit 1; }
+          cosign sign --yes "${REPO}@${DIGEST}"
+          echo "signed ${REPO}@${DIGEST}"
+      # GitHub artifact attestation (SLSA build provenance, Sigstore-signed), pushed to the
+      # registry beside the image and listed on the repository's Attestations page:
+      # `gh attestation verify oci://<image> --repo <owner>/<repo>`.
+      - name: attest provenance
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
+        with:
+          subject-name: index.docker.io/${{ env.REPO }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
 
       - name: prove both architectures are in it
         run: |
@@ -241,13 +302,16 @@ jobs:
     # A prebuilt image skips the image job; a failed one must not publish.
     if: ${{ !cancelled() && needs.plan.result == 'success' && (needs.image.result == 'success' || (needs.image.result == 'skipped' && needs.plan.outputs.prebuilt != '')) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: read
+      # cosign keyless signature and the provenance attestation (see support-images).
+      id-token: write
+      attestations: write
     steps:
       # The version check below reads Cargo.toml; this job had no checkout.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # Worked out once and put in the environment. It used to be re-derived in each of
       # the three steps below, which is two more places for the rule to drift. First step
       # in the job, so a dispatch with nothing to publish fails before the registry is
@@ -277,25 +341,49 @@ jobs:
           tools/version.sh --tag "$version" > /dev/null || exit 1
           echo "VERSION=${version#v}" >> "$GITHUB_ENV"
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         if: needs.plan.outputs.prebuilt == ''
         with:
           path: /tmp/digests
           pattern: digest-*
           merge-multiple: true
+      # The amd64 digest on its own as well, for the scan below (the merged directory does not
+      # say which digest is which architecture).
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.plan.outputs.prebuilt == ''
+        with:
+          name: digest-amd64
+          path: /tmp/digest-amd64
 
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         if: needs.plan.outputs.prebuilt != ''
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The core is scanned before the tag moves: the digests above are pushed but untagged,
+      # so a HIGH or CRITICAL finding here leaves :VERSION and :latest where they were.
+      # amd64 only (same Dockerfile and Alpine packages on both legs).
+      - name: trivy gate on the core (HIGH/CRITICAL fails, no tag moved yet)
+        env:
+          FOUND: ${{ needs.plan.outputs.prebuilt }}
+          TRIVY_PLATFORM: linux/amd64
+        run: |
+          set -euo pipefail
+          if [ -n "$FOUND" ]; then
+            ref=${FOUND%% *}          # images.yml lists amd64 first
+          else
+            ref="${IMAGE}@sha256:$(ls /tmp/digest-amd64)"
+          fi
+          echo "scanning $ref"
+          tools/ci/trivy.sh image "$ref"
 
       - name: tag the manifest list
         env:
@@ -340,6 +428,33 @@ jobs:
               || { echo "::error::${IMAGE}:${version} has no linux/$arch"; exit 1; }
           done
           echo "✓ ${IMAGE}:${version} carries linux/amd64 and linux/arm64"
+
+      # Signed and attested by digest, once the tag points at it (see support-images for what
+      # each of the two is). The digest is read back from the registry, so what is signed is
+      # exactly what `docker pull ${IMAGE}:${VERSION}` resolves to.
+      - name: the published digest
+        id: published
+        run: |
+          set -euo pipefail
+          digest=$(docker buildx imagetools inspect "${IMAGE}:${VERSION}" --format '{{json .Manifest}}' | jq -r .digest)
+          case "$digest" in sha256:*) ;; *) echo "::error::no digest for ${IMAGE}:${VERSION}"; exit 1 ;; esac
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
+        with:
+          cosign-release: v2.5.2
+      - name: sign the image (cosign keyless)
+        env:
+          DIGEST: ${{ steps.published.outputs.digest }}
+        run: |
+          set -euo pipefail
+          cosign sign --yes "${IMAGE}@${DIGEST}"
+          echo "signed ${IMAGE}@${DIGEST}"
+      - name: attest provenance
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
+        with:
+          subject-name: index.docker.io/${{ env.IMAGE }}
+          subject-digest: ${{ steps.published.outputs.digest }}
+          push-to-registry: true
 
       - name: summary
         run: |

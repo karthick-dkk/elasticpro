@@ -1,0 +1,26 @@
+# Trivy findings accepted on purpose (tools/ci/trivy.sh passes this as --ignorefile).
+#
+# Rules, so this file never becomes a place where findings disappear:
+#   - an entry needs a row in docs/RISK-REGISTER.md (statement names it: "R-xx"),
+#   - an entry needs expired_at no more than 90 days out; Trivy stops honouring it after
+#     that date, and the weekly scheduled scan fails until someone reviews it again,
+#   - scope it as narrowly as Trivy allows (paths / purls), never a whole severity.
+#
+# At 0.3.113 the filesystem scan is clean at HIGH/CRITICAL. The accepted MEDIUM advisory (rsa, RUSTSEC-2023-0071 / CVE-2023-49092)
+# is below the gate and is tracked in .cargo/audit.toml, deny.toml and RISK-REGISTER R-01.
+#
+# Example entry:
+# vulnerabilities:
+#   - id: CVE-2099-0001
+#     paths: ["Cargo.lock"]
+#     statement: "R-07: not reachable, see docs/RISK-REGISTER.md"
+#     expired_at: 2027-03-01
+vulnerabilities:
+  # busybox ash heap overflow in ifsbreakup() (DoS). Present in all three images (core on
+  # alpine:3.22, nginx and redis on their upstream Alpine bases) and in the 0.3.112 images
+  # already shipped. Trivy lists fixed builds (r22 / r32 / r33), but on 2026-12-17 the Alpine
+  # repositories did not serve them yet: `apk upgrade` in the Dockerfiles stays on the
+  # vulnerable build. Re-check weekly; delete this entry the day a rebuild picks the fix up.
+  - id: CVE-2026-38754
+    statement: "R-04: shell not reachable with untrusted input; Alpine fix not yet published; see docs/RISK-REGISTER.md"
+    expired_at: 2027-01-17
