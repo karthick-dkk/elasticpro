@@ -608,3 +608,32 @@ async fn a_kept_backup_round_trips_across_a_key_rotation() {
     let reopened = elasticpro_core::cluster_secrets::ClusterSecrets::open_with(Some(&dir.0), None);
     assert_eq!(reopened.get("*").map(|h| h.password).as_deref(), Some(DEFAULT_PW), "the restored credential opens after a restart");
 }
+
+/// 0.3.113 review: mail settings saved while the key rotates lose nothing — each save's server
+/// and password are what is kept, and the password opens under the key that stays.
+#[tokio::test]
+async fn mail_settings_saved_during_key_rotations_lose_nothing() {
+    use elasticpro_core::report::mail::{seal_aad, MailFile};
+    let _turn = TURN.lock().await;
+    let dir = TempDir::new("mail-rotate");
+    let (c, _) = hosted(&dir, &config());
+    let s = admin(&c).await;
+    for i in 0..6 {
+        let host = format!("smtp{i}.example.org");
+        let pw = format!("mail-pw-{i}");
+        let save = send(&c, &s, json!({ "type": "MAIL_SETTINGS_SET", "host": host, "port": 587, "security": "starttls",
+                                        "auth": "password", "user": "u", "password": pw, "from": "ep@example.org" }));
+        let rot = send(&c, &s, json!({ "type": "SECRET_KEY_ROTATE" }));
+        let (save, rot) = tokio::join!(save, rot);
+        assert_eq!(save["ok"], json!(true), "{save}");
+        assert_eq!(rot["ok"], json!(true), "{rot}");
+        assert_eq!(rot["key"]["olderKeyIds"], json!([]), "{rot}");
+        let key_id = rot["key"]["keyId"].as_str().unwrap().to_string();
+        let f: MailFile = serde_json::from_slice(&std::fs::read(dir.join("mail.json")).unwrap()).unwrap();
+        assert_eq!(f.host, host, "the save's server is kept");
+        let sealed = f.password.clone().expect("the password is kept");
+        assert!(sealed.contains(&format!("kid:{key_id}:")), "sealed under the key that stays: {sealed}");
+        let reopened = elasticpro_core::cluster_secrets::ClusterSecrets::open_with(Some(&dir.0), None);
+        assert_eq!(reopened.open_own(&seal_aad(f.password_for.as_deref().unwrap()), &sealed).as_deref(), Some(pw.as_str()));
+    }
+}

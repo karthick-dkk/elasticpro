@@ -121,13 +121,25 @@ impl KeyStore {
     pub fn reseal(&self) -> Result<usize, String> {
         let (Some(ring), Ok(dir)) = (&self.ring, self.dir()) else { return Ok(0) };
         let mut n = 0;
-        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        // A file that cannot be read stops the run (the older key stays): it may hold a key
+        // sealed under it. Only "not there" is nothing to do.
+        let entries = match std::fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
+        };
+        for e in entries {
+            let e = e.map_err(|e| format!("{}: {e}", dir.display()))?;
             let p = e.path();
             if !p.is_file() {
                 continue;
             }
             let name = p.file_name().and_then(|f| f.to_str()).unwrap_or("").to_string();
-            let Ok(text) = std::fs::read_to_string(&p) else { continue };
+            let text = match std::fs::read_to_string(&p) {
+                Ok(t) => t,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("{}: {e}", p.display())),
+            };
             let sealed = crate::crypto::is_sealed(text.trim());
             if sealed && !ring.needs_reseal(text.trim()) {
                 continue;

@@ -1819,7 +1819,10 @@ and the backup directory is read again; if any still names the old key's id, the
 `BACKUP_EXPORT_DIR` are left out of that check: they are meant to keep the old key. A copy made
 by hand inside the data or backup directory (a `.bak`, an old `.epbak`) holds the old key in use
 until it is moved out — to `BACKUP_EXPORT_DIR`, or off the host together with the old key — so
-move it, then rotate again.
+move it, then rotate again. A value sealed before key ids (`enc:v1:key:`) found there keeps the
+older key too, since it may be under it. A file or directory that cannot be read stops the
+check — the older key stays and the answer names the path — and so does a backup, an uploaded
+key or the worker token that cannot be read while they are sealed again.
 
 ### Compliance mode (0.3.113)
 

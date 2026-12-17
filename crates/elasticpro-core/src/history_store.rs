@@ -468,25 +468,30 @@ impl HistoryStore {
     /// `cluster_secrets::KeyRing`). A test that was current stays current: only the sealing
     /// changed, not anything the test ran against. `Ok(true)` when it was sealed again.
     pub(crate) fn reseal_secret(&self, ring: &crate::cluster_secrets::KeyRing) -> Result<bool, String> {
-        let s = self.stored.read().clone();
-        let (Some(sealed), Some(kind)) = (s.sealed.clone(), s.sealed_auth) else { return Ok(false) };
-        if !ring.needs_reseal(&sealed) {
+        if !self.stored.read().sealed.as_deref().is_some_and(|s| ring.needs_reseal(s)) {
             return Ok(false);
         }
-        let Some(r) = ring.reseal(&seal_aad(&s.sealed_for, kind), &sealed) else { return Ok(false) };
-        let new = r?;
-        let was_current = s.test_current();
+        // Read, sealed again and written under the store's own lock: whatever is kept when the
+        // rotation gets there is what is sealed again, never a copy read before.
+        let mut changed = false;
         self.update(|st| {
-            st.sealed = Some(new.clone());
+            let (Some(sealed), Some(kind)) = (st.sealed.clone(), st.sealed_auth) else { return Ok(()) };
+            if !ring.needs_reseal(&sealed) {
+                return Ok(());
+            }
+            let Some(r) = ring.reseal(&seal_aad(&st.sealed_for, kind), &sealed) else { return Ok(()) };
+            let was_current = st.test_current();
+            st.sealed = Some(r?);
             if was_current {
                 let fp = st.fingerprint();
                 if let Some(t) = st.test.as_mut() {
                     t.fingerprint = fp;
                 }
             }
+            changed = true;
             Ok(())
         })?;
-        Ok(true)
+        Ok(changed)
     }
 
     fn save(&self, s: &Stored) -> Result<(), String> {

@@ -918,6 +918,11 @@ The files {} ({}) are larger than the {cap_mb} MB a mail may carry (UI_REPORT_MA
         let s = crate::settings::get();
         let by = who(caller);
         {
+            // The whole read-modify-write under the key rotation's shared hold, taken before the
+            // settings lock (the order a rotation takes them in): a rotation runs wholly before
+            // this reads the file, or wholly after it is written (cluster_secrets.rs, sealing).
+            let ring = self.cluster_secrets.ring();
+            let _sealing = ring.sealing();
             let _g = self.reports.settings_lock.lock();
             let mut file: MailFile = self.reports.read_json(mail::FILE);
             let before = mail::effective(&file, s);
@@ -1016,9 +1021,6 @@ The files {} ({}) are larger than the {cap_mb} MB a mail may carry (UI_REPORT_MA
                 file.password = None;
                 file.password_for = None;
             }
-            // From sealing to the file being written: a key rotation waits (cluster_secrets.rs).
-            let ring = self.cluster_secrets.ring();
-            let _sealing = ring.sealing();
             if let Some(p) = typed {
                 // Sealed for the server these settings end with, and for no other.
                 let dest = mail::effective(&file, s).destination();

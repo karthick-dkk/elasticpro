@@ -230,7 +230,12 @@ pub fn token_with(data: &Path, ring: Option<&crate::cluster_secrets::KeyRing>) -
 /// there is no token file yet.
 pub fn reseal_token(data: &Path, ring: &crate::cluster_secrets::KeyRing) -> Result<bool, String> {
     let p = data.join(TOKEN_FILE);
-    let Ok(raw) = std::fs::read_to_string(&p) else { return Ok(false) };
+    let raw = match std::fs::read_to_string(&p) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        // Unreadable is not "no token": the older key stays until it is sealed again.
+        Err(e) => return Err(format!("{}: {e}", p.display())),
+    };
     let raw = raw.trim();
     if crate::crypto::is_sealed(raw) && !ring.needs_reseal(raw) {
         return Ok(false);
