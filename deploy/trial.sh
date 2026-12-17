@@ -15,6 +15,7 @@
 #      worker is back; the job names any cluster that failed
 # and, since 0.3.113 (deploy/PRODUCTION.md, Host baseline):
 #   9. HSTS, Permissions-Policy, nosniff, no version in Server, TLS 1.1, dotfiles and non-token Bearers refused;
+#      forged X-Auth-User / X-Auth-Groups (and other proxy identity headers) reach the core empty;
 #      core, worker, nginx (and Redis) non-root, all capabilities dropped, read-only, no new
 #      privileges, a pids limit; nginx healthy; no Redis password on a command line; the log
 #      forwarder mounts only the activity log; with ALLOWED_DOMAINS=localhost an unknown TLS
@@ -341,6 +342,52 @@ fi
 ls_cfg=$(docker compose --profile logship config logship 2>/dev/null || true)
 printf '%s' "$ls_cfg" | grep -q 'core-data' && bad "the log forwarder mounts core-data" || ok "the log forwarder does not mount core-data"
 printf '%s' "$ls_cfg" | grep -A2 'source: activity-log' | grep -q 'read_only: true' && ok "  … and reads activity-log read-only" || bad "the log forwarder's activity-log mount: $ls_cfg"
+# Forged identity headers never reach the core (0.3.113): this nginx.conf and image, in throwaway
+# containers on a throwaway network, in front of a stand-in core that echoes what it was sent. A
+# client that names a person or a group (X-Auth-User, X-Auth-Groups, X-Forwarded-Groups and the
+# other proxy headers) gets them dropped on every route; nginx -t first.
+HN=ep-trial-hdr-$$; HD=$(mktemp -d "$PWD/.trial-hdr.XXXXXX"); chmod 0755 "$HD"
+GID_T=$(sed -n 's/^ELASTICPRO_GID=//p' .env | tail -1); GID_T=${GID_T:-1000}
+cat > "$HD/core.conf" <<'NGX'
+worker_processes 1; pid /tmp/nginx.pid; error_log /dev/stderr warn;
+events {}
+http {
+  client_body_temp_path /tmp/cb; proxy_temp_path /tmp/p; fastcgi_temp_path /tmp/f; uwsgi_temp_path /tmp/u; scgi_temp_path /tmp/s;
+  access_log off;
+  server { listen 8765; location / { default_type text/plain;
+    return 200 "u=[$http_x_auth_user] g=[$http_x_auth_groups] fg=[$http_x_forwarded_groups] fu=[$http_x_forwarded_user] fe=[$http_x_forwarded_email] aru=[$http_x_auth_request_user] arg=[$http_x_auth_request_groups] ru=[$http_remote_user] xru=[$http_x_remote_user]\n"; } }
+}
+NGX
+chmod 0644 "$HD/core.conf"
+EDGE_RUN="--user 101 --group-add $GID_T --read-only --tmpfs /tmp:mode=1777 --tmpfs /var/cache/nginx:mode=1777 --tmpfs /run:mode=1777 --cap-drop ALL --security-opt no-new-privileges:true --ulimit nofile=16384:16384 \
+  -v $PWD/nginx/nginx.conf:/etc/nginx/nginx.conf:ro -v $PWD/nginx/rate-exempt:/etc/nginx/rate-exempt:ro -v $PWD/nginx/allow-ui:/etc/nginx/allow-ui:ro \
+  -v $PWD/nginx/allow-host:/etc/nginx/allow-host:ro -v $PWD/nginx/auth:/etc/nginx/auth:ro -v $PWD/tls:/etc/nginx/tls:ro"
+if docker network create "$HN" >/dev/null 2>&1; then
+  docker run -d --rm --name "$HN-core" --network "$HN" --network-alias core --user 101 --read-only --tmpfs /tmp:mode=1777 \
+    -v "$HD/core.conf:/etc/nginx/nginx.conf:ro" "$ELASTICPRO_NGINX_IMAGE" >/dev/null
+  # shellcheck disable=SC2086
+  if docker run --rm --network "$HN" $EDGE_RUN --add-host oauth2-proxy:127.0.0.1 --entrypoint nginx "$ELASTICPRO_NGINX_IMAGE" -t >/dev/null 2>&1; then
+    ok "nginx -t passes for this nginx.conf, as the edge runs (uid 101, read-only, no capabilities)"
+  else bad "nginx -t fails for this nginx.conf"; fi
+  # shellcheck disable=SC2086
+  docker run -d --rm --name "$HN-edge" --network "$HN" $EDGE_RUN "$ELASTICPRO_NGINX_IMAGE" >/dev/null
+  forged=(-H 'X-Auth-User: Admin' -H 'X-Auth-Groups: admins' -H 'X-Forwarded-Groups: admins' -H 'X-Forwarded-User: Admin'
+          -H 'X-Forwarded-Email: admin@example.com' -H 'X-Auth-Request-User: Admin' -H 'X-Auth-Request-Groups: admins'
+          -H 'Remote-User: Admin' -H 'X-Remote-User: Admin')
+  want='u=[] g=[] fg=[] fu=[] fe=[] aru=[] arg=[] ru=[] xru=[]'
+  for i in $(seq 1 20); do docker exec "$HN-edge" curl -sk -o /dev/null https://127.0.0.1:8443/ 2>/dev/null && break; sleep 1; done
+  for route in / /events /bridge; do
+    m=GET; [ "$route" != /bridge ] || m=POST
+    got=$(docker exec "$HN-edge" curl -sk -X "$m" "${forged[@]}" -H 'content-type: application/json' -d '{"type":"PING"}' "https://127.0.0.1:8443$route" 2>&1 | head -1)
+    [ "$got" = "$want" ] && ok "forged X-Auth-User / X-Auth-Groups (and the other proxy headers) on $route reach the core empty" \
+      || bad "forged identity headers on $route reached the core: $got"
+  done
+  docker stop "$HN-edge" "$HN-core" >/dev/null 2>&1 || true
+  docker network rm "$HN" >/dev/null 2>&1 || true
+else
+  bad "could not make a throwaway network for the header check"
+fi
+rm -rf "$HD"
 # Unknown SNI: ALLOWED_DOMAINS=localhost for a moment, through deploy.sh, then back.
 if [ -f config.txt ] && [ -x deploy.sh ]; then
   cp -p config.txt config.txt.trial-saved

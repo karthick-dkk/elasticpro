@@ -1131,7 +1131,7 @@ render_fragment() {   # DIR KEY
 # --- 0.3.113: the SNI default server, single sign-on, log shipping ---------------------------------
 # More files config.txt renders, under nginx/ (the edge reads them) or logship/ (the log
 # forwarder does). Each is written only when it should exist and removed when it should not.
-EXTRA_FILES="allow-host/config-txt.names allow-host/config-txt.server auth/oidc-server.inc auth/oidc-ui.inc auth/oidc-api.inc"
+EXTRA_FILES="allow-host/config-txt.names allow-host/config-txt.server auth/oidc-server.inc auth/oidc-ui.inc auth/oidc-api.inc auth/headers-server.inc"
 LOGSHIP_CONF=logship/fluent-bit.conf
 # ALLOWED_DOMAINS lists names only (no IP address: a browser opening https://<IP> sends no name in
 # the TLS hello, SNI) and SNI_STRICT is not false: a TLS hello for any other name, or for none, is
@@ -1209,6 +1209,17 @@ render_extra() {   # REL — the text of nginx/REL; nothing when it should not e
         '  proxy_set_header X-Request-ID $request_id;' \
         '  proxy_set_header X-Auth-User "";' \
         '  proxy_set_header X-Auth-Groups "";' \
+        '  proxy_set_header X-Forwarded-Groups "";' \
+        '  proxy_set_header X-Forwarded-User "";' \
+        '  proxy_set_header X-Forwarded-Email "";' \
+        '  proxy_set_header X-Forwarded-Preferred-Username "";' \
+        '  proxy_set_header X-Auth-Request-User "";' \
+        '  proxy_set_header X-Auth-Request-Email "";' \
+        '  proxy_set_header X-Auth-Request-Groups "";' \
+        '  proxy_set_header X-Auth-Request-Preferred-Username "";' \
+        '  proxy_set_header X-Remote-User "";' \
+        '  proxy_set_header Remote-User "";' \
+        '  include /etc/nginx/auth/headers-*.inc;' \
         '  proxy_set_header Cookie "";' \
         '  proxy_hide_header X-Auth-User;' \
         '  proxy_hide_header X-Auth-Groups;' \
@@ -1228,6 +1239,19 @@ render_extra() {   # REL — the text of nginx/REL; nothing when it should not e
         'auth_request_set $ep_auth_groups $upstream_http_x_auth_request_groups;'
       # /bridge answers its 401 itself (@bridge_unauth, nginx.conf), as JSON.
       [ "$1" = auth/oidc-api.inc ] || printf '%s\n' 'error_page 401 = @oidc_sign_in;' ;;
+    auth/headers-server.inc)
+      # The groups header the core reads (PROXY_AUTH_GROUPS_HEADER), when it is not one nginx.conf
+      # already sets: it gets the verified groups (empty without single sign-on), never the client's.
+      local h; h=$(cfg_get PROXY_AUTH_GROUPS_HEADER)
+      [ -n "$h" ] || return 0
+      if ! [[ $h =~ ^[A-Za-z0-9-]+$ ]]; then say "  ! PROXY_AUTH_GROUPS_HEADER=$h is not a header name — nginx does not set it" >&2; return 0; fi
+      case $(printf '%s' "$h" | tr 'A-Z' 'a-z') in
+        x-auth-groups) return 0 ;;   # nginx.conf sends the verified groups there already
+        x-auth-user|x-forwarded-groups|x-forwarded-user|x-forwarded-email|x-forwarded-preferred-username|x-auth-request-user|x-auth-request-email|x-auth-request-groups|x-auth-request-preferred-username|x-remote-user|remote-user)
+          say "  ! PROXY_AUTH_GROUPS_HEADER=$h: nginx always sends that header empty (a client could set it) — set PROXY_AUTH_GROUPS_HEADER=X-Auth-Groups, where nginx puts the verified groups" >&2
+          return 0 ;;
+      esac
+      printf '%s\n' "$FRAGMENT_HEADER" "proxy_set_header $h \$ep_auth_groups;" ;;
   esac
 }
 # The log forwarder's config (the logship profile): the activity log, tailed from where it stopped

@@ -716,6 +716,20 @@ grep -q '"uri":"\$uri"' "$N" && ! grep -q '"\$request"' "$N" && ok "nginx: the a
   && ok "nginx: an API token is \"Bearer elasticpro_\" + 64 hex, case-sensitive; any other bearer, any case, is marked bad" || bad "nginx: the token maps"
 [ "$(grep -c 'if (\$ep_bearer_bad)     { return 401; }' "$N")" = 3 ] && ok "nginx: a bad bearer is refused on /, /events and /bridge" || bad "nginx: bad bearer not refused everywhere"
 grep -q 'error_page 401 = @bridge_unauth;' "$N" && grep -q 'location @bridge_unauth' "$N" && ok "nginx: /bridge answers 401 as JSON" || bad "nginx: /bridge 401"
+grep -Eq '^    server core:8765 resolve;' "$N" && grep -Eq '^    zone core ' "$N" \
+  && ok "nginx: the core's address is looked up again while running (a recreated core is no 502)" || bad "nginx: upstream core is resolved once at start"
+# Proxy identity headers: X-Auth-User / X-Auth-Groups only from the verified variables, every
+# other known one sent empty — at server level, and no location sets its own list (which would
+# drop all of them there).
+grep -Eq '^    proxy_set_header +X-Auth-User \$ep_auth_user;' "$N" && grep -Eq '^    proxy_set_header +X-Auth-Groups \$ep_auth_groups;' "$N" \
+  && ok "nginx: X-Auth-User / X-Auth-Groups carry only what nginx verified" || bad "nginx: X-Auth-User / X-Auth-Groups not from \$ep_auth_*"
+miss=""
+for h in X-Forwarded-Groups X-Forwarded-User X-Forwarded-Email X-Forwarded-Preferred-Username X-Auth-Request-User X-Auth-Request-Email X-Auth-Request-Groups X-Auth-Request-Preferred-Username X-Remote-User Remote-User; do
+  grep -Eq "^    proxy_set_header +$h \"\";" "$N" || miss="$miss $h"
+done
+[ -z "$miss" ] && ok "nginx: every other proxy identity header is sent empty, always" || bad "nginx: not blanked:$miss"
+[ -z "$(grep -nE '^      +proxy_set_header' "$N" || true)" ] && ok "nginx: no location sets its own proxy headers (all inherit the blanking)" \
+  || bad "nginx: a location sets its own proxy_set_header and loses the identity blanking: $(grep -nE '^      +proxy_set_header' "$N")"
 o2=$(awk '/^  oauth2-proxy:/{f=1;next} f && /^  [a-z]/{f=0} f' deploy/docker-compose.yml)
 case $o2 in *'OAUTH2_PROXY_SKIP_JWT_BEARER_TOKENS: "false"'*) ok "oauth2-proxy: a bearer token is never a sign-in" ;; *) bad "oauth2-proxy: SKIP_JWT_BEARER_TOKENS not false" ;; esac
 case $o2 in *'WHITELIST_DOMAINS:'*) bad "oauth2-proxy: a whitelist domain lets it redirect off this site" ;; *) ok "oauth2-proxy: redirects after sign-in stay on this site (no whitelist domains)" ;; esac
@@ -767,7 +781,7 @@ grep -qx 'error_page 418 = @bridge_token;' "$C/nginx/auth/oidc-api.inc" && grep 
   && ok "single sign-on: an API token skips it on /bridge only — never on pages or the event stream" || bad "token bypass placement: api=$(cat "$C/nginx/auth/oidc-api.inc") ui=$(cat "$C/nginx/auth/oidc-ui.inc")"
 tb=$(awk '/^location @bridge_token \{/{f=1} f{print} f&&/^\}/{exit}' "$si")
 case $tb in *'proxy_set_header Cookie "";'*'proxy_hide_header Set-Cookie;'*) ok "single sign-on: a token request carries no browser session in and gets none back" ;; *) bad "@bridge_token keeps cookies: $tb" ;; esac
-case $tb in *'X-Auth-User "";'*) ok "single sign-on: a token request sends the core no user name" ;; *) bad "@bridge_token X-Auth-User: $tb" ;; esac
+case $tb in *'X-Auth-User "";'*'X-Auth-Groups "";'*'X-Forwarded-Groups "";'*'Remote-User "";'*'include /etc/nginx/auth/headers-*.inc;'*) ok "single sign-on: a token request sends the core no user name or groups (any header)" ;; *) bad "@bridge_token identity headers: $tb" ;; esac
 grep -qF 'return 302 /oauth2/start?rd=%2F;' "$si" && ! grep -q 'rd=\$uri' "$si" && ok "single sign-on: after sign-in, back to a fixed path (no request value in the redirect)" || bad "sign-in redirect: $(grep 302 "$si")"
 grep -q 'error_page 401 = @oidc_sign_in;' "$C/nginx/auth/oidc-ui.inc" && ! grep -q 'error_page 401' "$C/nginx/auth/oidc-api.inc" \
   && ok "single sign-on: pages go to sign-in; /bridge answers its own JSON 401" || bad "401 handling"
@@ -806,6 +820,23 @@ cfg
 [ "$(ls "$C"/.env.bak-* | wc -l | tr -d ' ')" -le 5 ] && ok "old .env backups are pruned to the last 5" || bad "backups not pruned: $(ls "$C"/.env.bak-*)"
 RC=0; OUT=$(cd "$C" && PATH="$T/bin:$PATH" SHIM_LOG="$T/shim.log" ./deploy.sh --preflight 2>&1) || RC=$?
 [ $RC = 0 ] && case $OUT in *"preflight"*) true ;; *) false ;; esac && ok "--preflight only reports, exit 0" || bad "--preflight (rc $RC): $OUT"
+# PROXY_AUTH_GROUPS_HEADER (the core's key, 0.3.113) naming another header: nginx sets THAT one from
+# the verified groups too, so a client cannot fill it. (Its config.txt.example line comes with the
+# core's key; added to this copy's example so the run knows it.)
+grep -q '^PROXY_AUTH_GROUPS_HEADER=' "$C/config.txt.example" || printf 'PROXY_AUTH_GROUPS_HEADER=\n' >> "$C/config.txt.example"
+cphdr() {
+  cp deploy/config.txt.example "$C/config.txt"; printf 'PROXY_AUTH_GROUPS_HEADER=%s\n' "$1" >> "$C/config.txt"
+  RC=0; OUT=$(cd "$C" && PATH="$T/bin:$PATH" SHIM_LOG="$T/shim.log" ./deploy.sh --apply-config 2>&1) || RC=$?
+}
+cphdr X-IdP-Groups
+[ $RC = 0 ] && grep -qx 'proxy_set_header X-IdP-Groups $ep_auth_groups;' "$C/nginx/auth/headers-server.inc" \
+  && ok "a groups header of another name is set by nginx from the verified groups (empty without sign-on)" || bad "custom groups header (rc $RC): $OUT"
+cphdr X-Forwarded-Groups
+[ $RC = 0 ] && [ ! -e "$C/nginx/auth/headers-server.inc" ] && case $OUT in *"set PROXY_AUTH_GROUPS_HEADER=X-Auth-Groups"*) true ;; *) false ;; esac \
+  && ok "X-Forwarded-Groups (always sent empty) is named, and X-Auth-Groups suggested" || bad "X-Forwarded-Groups as groups header (rc $RC): $OUT"
+cphdr 'X-Bad;Header'
+[ ! -e "$C/nginx/auth/headers-server.inc" ] && ok "a groups header that is not a header name is never written into nginx" || bad "bad header name written: $(cat "$C/nginx/auth/headers-server.inc")"
+cphdr ''
 
 echo "== deploy.sh 0.3.113: an install from before the hardened stack, upgraded for real"
 H=$T/hard/deploy
