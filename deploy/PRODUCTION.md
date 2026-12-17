@@ -380,7 +380,7 @@ with `ALLOWED_UI_IPS` (nginx answers 403) and in the `DOCKER-USER` chain.
 **Disk encryption** — the data volume (`/var/lib/docker/volumes`) and `deploy/` hold sealed cluster
 passwords, the session store and keys: put them on an encrypted volume (LUKS, or the cloud provider's
 encrypted disks). The data snapshots in `deploy/backups/` (0600) and any copy of them are as
-sensitive as the volume.
+sensitive as the volume (since 0.3.113 without the cluster-secrets key; older ones with it).
 
 **Log shipping** — set `LOGSHIP_TARGET` in `config.txt` (`deploy/logship/README.md`): the activity
 log goes to your SIEM as it is written. Keeping it **12 months off this host** is an operator
@@ -394,10 +394,13 @@ warns about the trial certificate and about one that expires within 30 days. OCS
 configured and works with a CA-issued certificate (it does nothing with a self-signed one).
 The cluster-secrets key is `secrets/cluster-secret/key`, out of the data volume since 0.3.113: 0660
 with this install's group (0640 owned by uid 999 when installed as root), because the core rewrites
-it on a key rotation — its folder is mounted read-write into the core only. Back it up with
-`deploy/secrets/`, separately from the volume snapshots. After an upgrade `deploy.sh` removes the old
-copy from the data volume once the core is seen using the file; if it says it kept it, fix what it
-names and run `deploy/deploy.sh --remove-old-key`. The core also reads `tls/fullchain.pem` (never the
+it in place on a key rotation. Its folder belongs to you (root, as root), 0750: the core reads it
+but can create, replace or link nothing there, and `deploy.sh` refuses a link or a folder where the
+key should be. Back the key up with `deploy/secrets/`, separately from the volume snapshots. After
+an upgrade `deploy.sh` removes the old copy from the data volume once the core is seen using the
+file; if it says it kept it, fix what it names and run `deploy/deploy.sh --remove-old-key`. Data
+snapshots made from 0.3.113 on leave the key out (restoring one needs `secrets/cluster-secret/key`);
+older ones still hold it, and `deploy.sh` names them once the volume copy is gone. The core also reads `tls/fullchain.pem` (never the
 key) to alert before the certificate expires: after renewing it, run `deploy.sh` so the core is
 recreated and sees the new file.
 

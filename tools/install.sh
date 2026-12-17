@@ -412,23 +412,33 @@ if [ "$MODE" = hosted ]; then
   fi
 
   # The key that seals the cluster passwords Zabbix hands over, outside the data volume
-  # (0.3.113): made here on a fresh install. The core reads it and rewrites it on a key rotation:
-  # 0660 with this install's group, or as root 0640 owned by the core (uid 999) — deploy.sh's
-  # key_perms rule, which every deploy applies again.
+  # (0.3.113): made here on a fresh install. The core reads it and rewrites it in place on a key
+  # rotation: 0660 with this install's group, or as root 0640 owned by the core (uid 999) —
+  # deploy.sh's key_perms rule, which every deploy applies again. The folder stays this user's
+  # (root's, as root), 0750: the core can write the key and create nothing beside it. Made in a
+  # folder of this run's own and renamed into place, never written through a name already there.
   # Only when the project is known and Docker says, without failing, that it has no data volume:
   # a new key beside a volume whose passwords were sealed with another would make them unreadable.
   CORE_PROJ=$(docker compose config 2>/dev/null | sed -n 's/^name: *//p' | head -1)
   if [ -d secrets ] || mkdir -p secrets; then chmod 0750 secrets tls 2>/dev/null || true; fi
   if [ ! -s secrets/cluster-secret/key ] && [ -n "$CORE_PROJ" ] \
      && CORE_VOLS=$(docker volume ls -q 2>/dev/null) && ! grep -qxF "${CORE_PROJ}_core-data" <<< "$CORE_VOLS"; then
-    mkdir -p secrets/cluster-secret && chmod 0750 secrets/cluster-secret
-    (umask 077; openssl rand -hex 32 | tr -d '\n' > secrets/cluster-secret/key) || die "could not make secrets/cluster-secret/key (openssl)"
-    chgrp "$IGID" secrets/cluster-secret secrets/cluster-secret/key 2>/dev/null || true
-    if [ "$(id -u)" = 0 ]; then
-      chown 999:"$IGID" secrets/cluster-secret secrets/cluster-secret/key && chmod 0640 secrets/cluster-secret/key
-    else
-      chmod 0660 secrets/cluster-secret/key
-    fi
+    { [ ! -L secrets ] && [ ! -L secrets/cluster-secret ] && [ ! -L secrets/cluster-secret/key ] \
+        && { [ ! -e secrets/cluster-secret/key ] || [ -f secrets/cluster-secret/key ]; }; } \
+      || die "secrets/cluster-secret (or its key) is a link or not a plain file — look at it and remove it, then run this again"
+    [ -d secrets/cluster-secret ] || mkdir -p secrets/cluster-secret
+    [ "$(id -u)" != 0 ] || chown -h 0 secrets/cluster-secret
+    chgrp -h "$IGID" secrets/cluster-secret 2>/dev/null || true
+    chmod 0750 secrets/cluster-secret
+    KTMP=$(mktemp -d secrets/.cluster-key.XXXXXX) || die "could not write in secrets/"
+    chmod 0700 "$KTMP"
+    (umask 077; openssl rand -hex 32 | tr -d '\n' > "$KTMP/key") && [ "$(wc -c < "$KTMP/key" | tr -d ' ')" = 64 ] \
+      || { rm -rf "$KTMP"; die "could not make secrets/cluster-secret/key (openssl)"; }
+    chgrp "$IGID" "$KTMP/key" 2>/dev/null || true
+    if [ "$(id -u)" = 0 ]; then chown 999:"$IGID" "$KTMP/key" && chmod 0640 "$KTMP/key"
+    else chmod 0660 "$KTMP/key"; fi
+    mv -f "$KTMP/key" secrets/cluster-secret/key || { rm -rf "$KTMP"; die "could not put the key in secrets/cluster-secret/key"; }
+    rm -rf "$KTMP"
     ok "Made the cluster-secrets key (deploy/secrets/cluster-secret/key) — back it up with deploy/secrets/"
   fi
 
@@ -456,9 +466,13 @@ if [ "$MODE" = hosted ]; then
   # the directory's own owner can do unaided.
   env_set ELASTICPRO_GID "$IGID"
   # As root the folder may still be root's group: give config/ the containers' group first.
-  [ "$(id -u)" != 0 ] || chgrp -R "$IGID" config 2>/dev/null || true
+  # -h, and -R's own no-follow: config/ is writable by the core, so a link put there is changed
+  # itself, never what it points at.
+  [ "$(id -u)" != 0 ] || chgrp -hR "$IGID" config 2>/dev/null || true
   if chmod g+rwxs config 2>/dev/null; then
-    chmod g+rw config/* 2>/dev/null || true
+    # chmod follows links: as root never by path inside a folder the core can write (it saves by
+    # replacing a file, so its own files need nothing from here).
+    [ "$(id -u)" = 0 ] || chmod g+rw config/* 2>/dev/null || true
     ok "config/ is writable by the app and by you"
   else
     warn "could not make config/ group-writable."

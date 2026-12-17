@@ -124,8 +124,10 @@ services:
       # a copy of that volume (a backup, a snapshot) never carries both halves. deploy.sh makes
       # it (secrets/cluster-secret/key, 0660, this install's group — 0640 owned by uid 999 when
       # installed as root); missing is fine — the core then uses the key in its data directory,
-      # as before, and says so at start. Read-write for the core alone: a key rotation
-      # (SECRET_KEY_ROTATE) writes the new key into this file. The worker mounts it read-only.
+      # as before, and says so at start. Read-write for the core alone, so a key rotation
+      # (SECRET_KEY_ROTATE) rewrites this file in place; the FOLDER is not the core's (deploy.sh
+      # keeps it 0750, owned by the install's user), so the core can write the key and nothing
+      # else here — no new name, no link. The worker mounts it read-only.
       - ./secrets/cluster-secret:/run/elasticpro-cluster-key
       # The certificate nginx serves — the public chain only, never tls/privkey.pem — so the core
       # can say when it expires (the TLS-expiry alert, compliance.rs). A file mount follows the

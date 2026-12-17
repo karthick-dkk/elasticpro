@@ -508,6 +508,19 @@ case $OUT in *"made a random password for the first administrator"*) ok "it says
 # The cluster-secrets key (0.3.113): new only when the project is known and has no data volume.
 [ "$(wc -c < "$F/secrets/cluster-secret/key" 2>/dev/null | tr -d ' ')" = 64 ] \
   && ok "a fresh install (project known, no data volume) gets a new cluster-secrets key" || bad "no key on a fresh install: $OUT"
+kd=$F/secrets/cluster-secret
+[ "$(stat -c '%u %a' "$kd" 2>/dev/null || stat -f '%u %Lp' "$kd")" = "$(id -u) 750" ] && [ -z "$(ls -A "$F/secrets" | grep '^\.cluster-key\.' || true)" ] \
+  && ok "  … its folder is this user's, 0750 (the core writes the key, nothing beside it); no temp folder left" || bad "key folder: $(ls -ld "$kd" "$F"/secrets/.cluster-key.* 2>&1)"
+# A link where the key should be (a container that could once write the folder): refused, and
+# what it points at is left exactly as it was — never chowned, chmodded or written through.
+L=$T/keylink/deploy; mkdir -p "$T/keylink"; cp -R "$F" "$L"; cp Cargo.toml "$T/keylink/"
+printf 'bait\n' > "$T/keybait"; chmod 0604 "$T/keybait"
+rm -f "$L/secrets/cluster-secret/key"; ln -s "$T/keybait" "$L/secrets/cluster-secret/key"
+RC=0; OUT=$(cd "$L" && $NOTTY env PATH="$T/bin:$PATH" SHIM_LOG="$T/shim.log" SHIM_IMAGES="$T/images" SHIM_FRESH=1 SHIM_SEEDED=1 \
+  ./deploy.sh --timeout 5 --image karthickdk02/elasticpro-core:9.9.0 2>&1) || RC=$?
+[ $RC != 0 ] && [ "$(cat "$T/keybait")" = bait ] && [ "$(stat -c '%u %a' "$T/keybait" 2>/dev/null || stat -f '%u %Lp' "$T/keybait")" = "$(id -u) 604" ] \
+  && case $OUT in *"is not a plain file"*) true ;; *) false ;; esac \
+  && ok "a link where the key should be: refused, and the file it points at untouched" || bad "key link (rc $RC): $(ls -l "$T/keybait") $OUT"
 F2=$T/noproj/deploy; mkdir -p "$T/noproj"; cp -R "$T/inst/deploy" "$F2"; cp Cargo.toml "$T/noproj/"
 rm -rf "$F2/secrets/cluster-secret"; cp deploy/docker-compose.yml "$F2/docker-compose.yml"; cp "$F/.env" "$F2/.env"
 RC=0; OUT=$(cd "$F2" && $NOTTY env PATH="$T/bin:$PATH" SHIM_LOG="$T/shim.log" SHIM_IMAGES="$T/images" SHIM_FRESH=1 SHIM_NOPROJ=1 SHIM_SEEDED=1 \
@@ -932,6 +945,8 @@ snap=$(head -1 "$H/.data-previous" 2>/dev/null || true)
 [ -n "$snap" ] && [ -s "$H/$snap" ] && [ "$(stat -c %a "$H/$snap" 2>/dev/null || stat -f %Lp "$H/$snap")" = 600 ] \
   && [ "$(stat -c %a "$H/backups" 2>/dev/null || stat -f %Lp "$H/backups")" = 700 ] \
   && ok "a data snapshot was taken first: $snap, 0600 in a 0700 folder" || bad "no snapshot ($snap): $OUT"
+case $LOG in *"--exclude=cluster-secrets.key"*) case $OUT in *"without the cluster-secrets key"*) true ;; *) false ;; esac ;; *) false ;; esac \
+  && ok "  … without the cluster-secrets key (the key file holds the same one)" || bad "the snapshot carries the key: $OUT"
 key=$H/secrets/cluster-secret/key
 km=660; [ "$(id -u)" != 0 ] || km=640
 [ "$(cat "$key" 2>/dev/null)" = "$(printf '%064d' 7)" ] && [ "$(stat -c %a "$key" 2>/dev/null || stat -f %Lp "$key")" = "$km" ] \

@@ -34,8 +34,9 @@
 # health as well as the core's, and goes back when either fails; moves the cluster-secrets key
 # out of the data volume into secrets/cluster-secret/key (the same key: nothing to re-enter), and
 # once the new stack is healthy and the core is seen using that file, removes the old copy from the
-# volume (any doubt: kept, and --remove-old-key does it later with the same checks). --rollback to
-# a core from before 0.3.113 puts the key back into the volume first.
+# volume (any doubt: kept, and --remove-old-key does it later with the same checks); the snapshot
+# leaves the key out once secrets/cluster-secret/key holds the same one. --rollback to a core from
+# before 0.3.113 puts the key back into the volume first (and so does --restore-data).
 #
 # deploy/config.txt is the one settings file (config.txt.example lists every key and the
 # rules: KEY=VALUE, empty = not managed, a value = managed and wins). --apply-config checks
@@ -1669,7 +1670,8 @@ host_hygiene() {
   [ ! -f .env ] || { group_own .env; chmod 0640 .env 2>/dev/null || true; }
   [ ! -f "$CONFIG" ] || tighten 0640 "$CONFIG"
   [ ! -d secrets ] || chmod 0750 secrets 2>/dev/null || true    # mounted by subfolder, never whole
-  for d in tls ssh secrets/*/; do [ ! -d "$d" ] || tighten 0750 "${d%/}"; done
+  # The key folder has its own rule (key_dir_perms, below): never through the loops here.
+  for d in tls ssh secrets/*/; do [ ! -d "$d" ] || [ "${d%/}" = "$KEY_DIR" ] || tighten 0750 "${d%/}"; done
   [ ! -d config ] || tighten o-rwx config
   # The TLS key: nginx (uid 101) reads it through the group; nobody else.
   for f in tls/privkey.pem tls/*.key; do [ ! -f "$f" ] || tighten g+r,g-wx,o-rwx "$f"; done
@@ -1685,14 +1687,20 @@ host_hygiene() {
   # jump-host keys and the log forwarder's config: group-readable, nothing for others. As root in a
   # folder of root's group, this is what lets the non-root containers read them at all.
   for f in secrets/* secrets/*/* ssh/* logship/*; do
-    [ -f "$f" ] && [ "$f" != "$KEY_FILE" ] || continue
+    case $f in "$KEY_DIR"/*|secrets/.cluster-key.*) continue ;; esac
+    [ -f "$f" ] || continue
     tighten g+r,g-wx,o-rwx "$f"
   done
   [ ! -d logship ] || tighten 0750 logship
-  # The cluster-secrets key: read and written by the core (a rotation writes it), the same rule
-  # ensure_cluster_key makes it with.
-  [ ! -d "$KEY_DIR" ] || key_dir_perms
-  [ ! -f "$KEY_FILE" ] || key_perms "$KEY_FILE"
+  # The cluster-secrets key: read and rewritten by the core (a rotation), the same rule
+  # ensure_cluster_key makes it with — the folder closed to the core first, the file only then,
+  # and only a plain file (key_file_ok).
+  key_dir_perms
+  if key_file_ok; then key_perms "$KEY_FILE"
+  elif [ -L "$KEY_FILE" ] || { [ -e "$KEY_FILE" ] && [ ! -f "$KEY_FILE" ]; }; then
+    say "! $KEY_FILE is not a plain file (a link, or a folder) — not touched; look at it and remove it"
+  fi
+  ! key_dir_ok || key_dir_strays
   if [ -n "$HYG_SKIPPED" ]; then
     say "! left readable by others, because their group is not $(eff_gid) — the group the containers run with (ELASTICPRO_GID in .env):$HYG_SKIPPED"
     say "  To close that: chgrp -R $(eff_gid) on them (or set ELASTICPRO_GID in .env to their group), then deploy again."
@@ -1709,18 +1717,45 @@ host_hygiene() {
 # (retire_volume_key); --rollback to a release before this one puts it back first (key_to_volume).
 KEY_DIR=secrets/cluster-secret
 KEY_FILE=$KEY_DIR/key
-# The core (uid 999) reads the key and writes it on a rotation (SECRET_KEY_ROTATE), through its
-# mount of this folder, which is read-write for the core alone. As root: the core's own file, 0640,
-# in a folder it owns (so it can replace the file atomically). Otherwise: this install's group with
-# write, 0660, and the core rewrites it in place. Never readable by others. One rule, used where
-# the key is made and on every run (host_hygiene).
-key_perms() {   # PATH
-  if [ "$(id -u)" = 0 ]; then chown 999:"$(eff_gid)" "$1" 2>/dev/null || true; chmod 0640 "$1" 2>/dev/null || true
+# The core (uid 999) reads the key and rewrites it on a rotation (SECRET_KEY_ROTATE). The FILE is
+# the only thing it can write here: the folder belongs to whoever runs deploy.sh (root, as root),
+# 0750, this install's group, so the core can never create, replace or link a name in it — and
+# nothing done here by path, as root, can be pointed at another file by a container. A rotation
+# then rewrites the file in place (cluster_secrets.rs write_file: atomic only where the folder is
+# writable, else in place). As root the file is the core's own, 0640; otherwise this install's
+# group with write, 0660. Never readable by others. One rule, used where the key is made and on
+# every run (host_hygiene).
+key_dir_ok() { [ -d "$KEY_DIR" ] && [ ! -L "$KEY_DIR" ] && [ ! -L secrets ]; }
+# The folder is closed to the core: owned by this user (or root), nothing for group or others to
+# write. Only then is anything in it touched by path.
+key_dir_closed() {
+  local s m
+  key_dir_ok || return 1
+  s=$(stat -c '%u %a' "$KEY_DIR" 2>/dev/null || stat -f '%u %Lp' "$KEY_DIR" 2>/dev/null) || return 1
+  case ${s%% *} in "$(id -u)"|0) ;; *) return 1 ;; esac
+  m=00${s#* }; m=${m: -2}
+  case $m in *[2367]*) return 1 ;; esac
+}
+# The key itself, a plain file in a closed folder — never a link or a folder put there.
+key_file_ok() { key_dir_closed && [ -f "$KEY_FILE" ] && [ ! -L "$KEY_FILE" ]; }
+key_dir_perms() {
+  key_dir_ok || return 0
+  if [ "$(id -u)" = 0 ]; then chown -h 0:"$(eff_gid)" "$KEY_DIR" 2>/dev/null || true; else group_own "$KEY_DIR"; fi
+  chmod 0750 "$KEY_DIR" 2>/dev/null || true
+}
+key_perms() {   # PATH — the key file, once key_file_ok (or a file in a folder of this run's own)
+  if [ "$(id -u)" = 0 ]; then chown -h 999:"$(eff_gid)" "$1" 2>/dev/null || true; chmod 0640 "$1" 2>/dev/null || true
   else group_own "$1"; chmod 0660 "$1" 2>/dev/null || true; fi
 }
-key_dir_perms() {
-  if [ "$(id -u)" = 0 ]; then chown 999:"$(eff_gid)" "$KEY_DIR" 2>/dev/null || true; fi
-  chmod 0750 "$KEY_DIR" 2>/dev/null || true
+# What is in the key folder besides the key: said, never touched (a leftover, or something a
+# container put there while the folder was still open to it).
+key_dir_strays() {
+  local f out=
+  for f in "$KEY_DIR"/* "$KEY_DIR"/.[!.]* "$KEY_DIR"/..?*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    [ "$f" = "$KEY_FILE" ] || out="$out $f"
+  done
+  [ -z "$out" ] || say "! not the cluster-secrets key, in $KEY_DIR:$out — nothing there is touched; look at them and remove them by hand"
 }
 data_volume() { local p; p=$(compose_project); [ -n "$p" ] && docker volume inspect "${p}_core-data" >/dev/null 2>&1 && printf '%s' "${p}_core-data"; }
 # Reads one file out of the data volume, read-only, as root with only the right to read.
@@ -1729,26 +1764,39 @@ volume_cat() {   # VOLUME IMAGE FILE
     -v "$1:/d:ro" --entrypoint cat "$2" "/d/$3" 2>/dev/null
 }
 ensure_cluster_key() {   # IMAGE — one that is on this machine, to read the volume with
-  local vol tmp
+  local vol tmpd tmp
+  if [ "$DRY" = 1 ]; then
+    [ -s "$KEY_FILE" ] || say "  would: put the cluster-secrets key in $KEY_FILE (0660, or 0640 owned by the core as root) — the one in the data volume, or a new one on a fresh install"
+    return 0
+  fi
+  # The folder first, closed to the core; only then anything in it.
+  if [ ! -e "$KEY_DIR" ] && [ ! -L "$KEY_DIR" ]; then mkdir -p "$KEY_DIR" 2>/dev/null || true; fi
+  key_dir_perms
+  if [ -L "$KEY_FILE" ] || { [ -e "$KEY_FILE" ] && [ ! -f "$KEY_FILE" ]; } || { { [ -e "$KEY_DIR" ] || [ -L "$KEY_DIR" ]; } && ! key_dir_ok; }; then
+    fail "$KEY_FILE (or its folder) is not a plain file — a link, or a folder; nothing there is touched. Look at it, remove it, and run this again"
+  fi
   if [ -s "$KEY_FILE" ]; then
-    [ "$DRY" = 1 ] || key_perms "$KEY_FILE"
+    if key_file_ok; then key_perms "$KEY_FILE"
+    else say "! $KEY_DIR is open to others than $(id -un) — the key's mode is not set; as its owner or root: chmod 0750 $KEY_DIR (or chown it to $(id -u)), then deploy again"; fi
+    key_dir_strays
     return 0
   fi
-  if [ "$DRY" = 1 ]; then say "  would: put the cluster-secrets key in $KEY_FILE (0660, or 0640 owned by the core as root) — the one in the data volume, or a new one on a fresh install"; return 0; fi
-  mkdir -p "$KEY_DIR" 2>/dev/null && chmod 0750 "$KEY_DIR" 2>/dev/null || true; group_own "$KEY_DIR"
-  tmp=$KEY_DIR/.key.new
+  if ! key_dir_closed || [ ! -w "$KEY_DIR" ]; then
+    say "! cannot write in $KEY_DIR (Docker makes a missing mount folder as root) — the cluster-secrets key stays in the data volume for now; as root: chown $(id -u):$(id -g) $KEY_DIR && chmod 0750 $KEY_DIR, then deploy again"
+    return 0
+  fi
+  # Made and checked in a folder of this run's own, beside $KEY_DIR (same file system, outside the
+  # core's mount), then renamed into place.
+  tmpd=$(mktemp -d "secrets/.cluster-key.XXXXXX" 2>/dev/null) || { say "! cannot write in secrets/ — the cluster-secrets key stays in the data volume for now"; return 0; }
+  chmod 0700 "$tmpd"; tmp=$tmpd/key
   vol=$(data_volume || true)
-  if ! ( umask 077; : > "$tmp" ) 2>/dev/null; then
-    say "! cannot write in $KEY_DIR (Docker makes a missing mount folder as root) — the cluster-secrets key stays in the data volume for now; as root: chown $(id -u):$(id -g) $KEY_DIR, then deploy again"
-    return 0
-  fi
   if [ -z "$vol" ]; then
     # A new key only when Docker says, without failing, that this project has no data volume: a
     # project that cannot be told, or a Docker that cannot answer, is not "no volume".
     local proj listed
     proj=$(compose_project)
     if [ -z "$proj" ] || ! listed=$(docker volume ls -q 2>/dev/null) || grep -qxF "${proj}_core-data" <<< "$listed"; then
-      rm -f "$tmp"
+      rm -rf "$tmpd"
       say "! could not tell whether this install has a data volume (project \"${proj:-?}\") — $KEY_FILE is not made; the core keeps its key where it is"
       return 0
     fi
@@ -1761,23 +1809,25 @@ ensure_cluster_key() {   # IMAGE — one that is on this machine, to read the vo
     seen=$(docker run --rm --network none --user 0 --cap-drop ALL --cap-add DAC_READ_SEARCH --security-opt no-new-privileges:true \
       -v "$vol:/d:ro" --entrypoint sh "$1" -c 'if [ -s /d/cluster-secrets.key ]; then echo key; elif [ -e /d/cluster-secrets.json ]; then echo sealed; else echo none; fi' 2>/dev/null || true)
     case $seen in
-      key) volume_cat "$vol" "$1" cluster-secrets.key | tr -d '[:space:]' > "$tmp" || true ;;
+      key) ( umask 077; volume_cat "$vol" "$1" cluster-secrets.key | tr -d '[:space:]' > "$tmp" ) || true ;;
       none) ;;
-      sealed) rm -f "$tmp"; say "! the data volume has sealed cluster passwords but no key file beside them (the key comes from ELASTICPRO_CLUSTER_SECRET_KEY*) — $KEY_FILE is not made"; return 0 ;;
-      *) rm -f "$tmp"; say "! could not look in the data volume $vol with $1 — the cluster-secrets key stays there for now ($KEY_FILE not made)"; return 0 ;;
+      sealed) rm -rf "$tmpd"; say "! the data volume has sealed cluster passwords but no key file beside them (the key comes from ELASTICPRO_CLUSTER_SECRET_KEY*) — $KEY_FILE is not made"; return 0 ;;
+      *) rm -rf "$tmpd"; say "! could not look in the data volume $vol with $1 — the cluster-secrets key stays there for now ($KEY_FILE not made)"; return 0 ;;
     esac
-    [ "$seen" != key ] || [ "$(wc -c < "$tmp" | tr -d ' ')" = 64 ] || { rm -f "$tmp"; say "! the key in the data volume could not be read whole — it stays there ($KEY_FILE not made)"; return 0; }
+    [ "$seen" != key ] || [ "$(wc -c < "$tmp" | tr -d ' ')" = 64 ] || { rm -rf "$tmpd"; say "! the key in the data volume could not be read whole — it stays there ($KEY_FILE not made)"; return 0; }
   fi
   if [ -s "$tmp" ]; then
     say "   cluster-secrets key: moved out of the data volume into $KEY_FILE (the same key — nothing to re-enter)"
   else
-    { openssl rand -hex 32 2>/dev/null || od -An -N32 -tx1 /dev/urandom | tr -d ' \n'; } | tr -d '[:space:]' > "$tmp"
-    [ "$(wc -c < "$tmp" | tr -d ' ')" = 64 ] || { rm -f "$tmp"; fail "could not make a random cluster-secrets key (no openssl, no /dev/urandom)"; }
+    ( umask 077; { openssl rand -hex 32 2>/dev/null || od -An -N32 -tx1 /dev/urandom | tr -d ' \n'; } | tr -d '[:space:]' > "$tmp" )
+    [ "$(wc -c < "$tmp" | tr -d ' ')" = 64 ] || { rm -rf "$tmpd"; fail "could not make a random cluster-secrets key (no openssl, no /dev/urandom)"; }
     say "   cluster-secrets key: made in $KEY_FILE (no sealed passwords yet)"
   fi
   key_perms "$tmp"
-  mv -f "$tmp" "$KEY_FILE"
-  [ "$(id -u)" != 0 ] || key_dir_perms
+  # rename(2) replaces the name itself: never written through whatever is there.
+  mv -f "$tmp" "$KEY_FILE" || { rm -rf "$tmpd"; fail "could not put the cluster-secrets key in $KEY_FILE"; }
+  rm -rf "$tmpd"
+  key_dir_strays
 }
 
 # The copy left in the data volume. Until it goes, a copy of the volume (a backup, a snapshot)
@@ -1809,11 +1859,12 @@ retire_volume_key() {   # IMAGE auto|asked
   if [ "$DRY" = 1 ]; then say "  would: remove the old copy of the cluster-secrets key from $vol, if the core uses $KEY_FILE and it is the same key"; return 0; fi
   state=$(volume_key_state "$1" "$vol" || true)
   case $state in
-    none) [ "$2" = auto ] || say "✓ the data volume $vol holds no cluster-secrets key"; return 0 ;;
+    none) [ "$2" = auto ] || { say "✓ the data volume $vol holds no cluster-secrets key"; snapshot_key_note; }; return 0 ;;
     '') why="the data volume could not be read with $1" ;;
     empty) why="the file there is empty, so it cannot be compared with $KEY_FILE" ;;
     *)
       if [ ! -s "$KEY_FILE" ]; then why="$KEY_FILE is missing or empty"
+      elif ! key_file_ok; then why="$KEY_FILE is not a plain file in a folder only $(id -un) can write"
       else
         mine=$(key_sha "$KEY_FILE" 2>/dev/null || true)
         if [ "${#mine}" != 64 ]; then why="$KEY_FILE cannot be read here"
@@ -1826,7 +1877,8 @@ retire_volume_key() {   # IMAGE auto|asked
   if [ -z "$why" ] && docker run --rm --network none --user 0 --cap-drop ALL --cap-add DAC_OVERRIDE --security-opt no-new-privileges:true \
        -v "$vol:/d" --entrypoint rm "$1" -f /d/cluster-secrets.key >/dev/null 2>&1 \
      && [ "$(volume_key_state "$1" "$vol" || true)" = none ]; then
-    say "   cluster-secrets key: the old copy in the data volume is removed — it is only in $KEY_FILE now (back that up with deploy/secrets/, apart from the volume)"
+    say "   cluster-secrets key: the old copy in the data volume is removed — the core reads it from $KEY_FILE (back that up with deploy/secrets/, apart from the volume)"
+    snapshot_key_note
     return 0
   fi
   say "! the cluster-secrets key is still also in the data volume $vol (${why:-it could not be removed}) — a copy of the volume carries both halves until it goes; once that is fixed: deploy/deploy.sh --remove-old-key"
@@ -1835,25 +1887,27 @@ retire_volume_key() {   # IMAGE auto|asked
 # --rollback to a core from before 0.3.113 (or to a compose file that does not mount the key): that
 # core knows only the key beside its data and would make a NEW one there, leaving every sealed
 # password unreadable. So the key goes back into the volume first; any doubt and nothing changes.
+# KTV_DONE: what to say instead of "nothing changed" when called after a change (restore_data).
 key_to_volume() {   # IMAGE COMPOSE-FILE-TO-RUN
   local vol v state
   v=$(version_of "$1")
   if grep -q 'cluster-secret' "$2" 2>/dev/null && [ -n "$v" ] && ! older "$v" 0.3.113; then return 0; fi
   [ -s "$KEY_FILE" ] || return 0
   vol=$(data_volume || true); [ -n "$vol" ] || return 0
+  key_file_ok || fail "$KEY_FILE is not a plain file in a folder only $(id -un) can write — not read; the older core needs the key put back into $vol first${KTV_DONE:- — nothing changed}"
   state=$(volume_key_state "$1" "$vol" || true)
   case $state in
     none) ;;
-    '') fail "could not look in the data volume $vol with $1 to put the cluster-secrets key back for the older core — nothing changed" ;;
+    '') fail "could not look in the data volume $vol with $1 to put the cluster-secrets key back for the older core${KTV_DONE:- — nothing changed}" ;;
     *) return 0 ;;    # a key is still there
   esac
   [ "$(tr -d '[:space:]' < "$KEY_FILE" | wc -c | tr -d ' ')" = 64 ] \
-    || fail "$KEY_FILE holds more than one key (a rotation in progress?) — an older core can use only one; finish the rotation first. Nothing changed"
+    || fail "$KEY_FILE holds more than one key (a rotation in progress?) — an older core can use only one; finish the rotation first${KTV_DONE:- — nothing changed}"
   if [ "$DRY" = 1 ]; then say "  would: put the cluster-secrets key back into $vol (the older core reads it only there)"; return 0; fi
   tr -d '[:space:]' < "$KEY_FILE" | docker run --rm -i --network none --user 999 --cap-drop ALL --security-opt no-new-privileges:true \
     -v "$vol:/d" --entrypoint sh "$1" -c 'umask 077; set -C; cat > /d/cluster-secrets.key' >/dev/null 2>&1 \
     && [ "$(volume_key_state "$1" "$vol" || true)" = "$(key_sha "$KEY_FILE")" ] \
-    || fail "could not put the cluster-secrets key back into $vol for the older core — nothing changed (it would make a new key and lose the sealed passwords)"
+    || fail "could not put the cluster-secrets key back into $vol for the older core${KTV_DONE:- — nothing changed} (it would make a new key and lose the sealed passwords)"
   say "   cluster-secrets key: put back into the data volume for the older core (the next upgrade moves it out again)"
 }
 
@@ -1862,23 +1916,59 @@ key_to_volume() {   # IMAGE COMPOSE-FILE-TO-RUN
 # anything is switched and named in .data-previous, so --rollback can say which one to restore.
 # The last 5 are kept. ELASTICPRO_NO_SNAPSHOT=1 skips it (a volume too big to copy each time —
 # then back it up your own way first).
+# The cluster-secrets key is left OUT of the snapshot when the stack that will run reads it from
+# $KEY_FILE and that file holds the very same key (ensure_cluster_key runs first): a snapshot is a
+# copy of the volume, and it must not carry both halves. --restore-data then relies on $KEY_FILE
+# (and puts the key back into the volume for a core from before 0.3.113). Otherwise the key stays
+# in, and the run says so.
 SNAP_DIR=backups
 DATA_MARK=.data-previous
-data_snapshot() {   # IMAGE
-  local vol name
+SNAP_KEY=cluster-secrets.key
+# The data snapshots here that still hold a copy of the key (made before it left the volume).
+snapshots_with_key() {
+  local f out=
+  for f in "$SNAP_DIR"/pre-upgrade-*.tgz; do
+    [ -f "$f" ] || continue
+    if tar -tzf "$f" 2>/dev/null | grep -E "(^|/)$SNAP_KEY\$" >/dev/null; then out="$out $f"; fi
+  done
+  printf '%s' "$out"
+}
+# Said once the key has left the volume: the copies that remain, so nobody believes there are none.
+snapshot_key_note() {
+  local held; held=$(snapshots_with_key)
+  [ -z "$held" ] || say "! these data snapshots still hold a copy of the cluster-secrets key (made before it left the volume):$held — keep them as safe as the key, or delete them once this release is good (--restore-data needs them only to go back to the data they hold)"
+}
+data_snapshot() {   # IMAGE KEYFILE — KEYFILE=1: the stack that will run reads the key from $KEY_FILE
+  local vol name st mine skip=0 ex=
   [ "${ELASTICPRO_NO_SNAPSHOT:-0}" != 1 ] || { say "! no data snapshot before this upgrade (ELASTICPRO_NO_SNAPSHOT=1)"; return 0; }
   vol=$(data_volume || true); [ -n "$vol" ] || return 0
   name=$SNAP_DIR/pre-upgrade-$(date +%Y%m%d-%H%M%S).tgz
-  if [ "$DRY" = 1 ]; then say "  would: snapshot the data volume $vol to $name (0600)"; return 0; fi
+  if [ "$DRY" = 1 ]; then say "  would: snapshot the data volume $vol to $name (0600), without the cluster-secrets key when $KEY_FILE holds the same one"; return 0; fi
+  if [ "${2:-0}" = 1 ] && key_file_ok; then
+    st=$(volume_key_state "$1" "$vol" || true); mine=$(key_sha "$KEY_FILE" 2>/dev/null || true)
+    if [ "${#mine}" = 64 ] && [ "$st" = "$mine" ]; then skip=1; ex=--exclude=$SNAP_KEY; fi
+  fi
   ( umask 077; mkdir -p "$SNAP_DIR" ) && chmod 0700 "$SNAP_DIR"
+  # One more try with the key in, should the image's tar refuse --exclude: a snapshot that holds the
+  # key (and says so, below) is better than an upgrade that cannot go on.
+  # shellcheck disable=SC2086
   if ! ( umask 077; docker run --rm --network none --user 0 --cap-drop ALL --cap-add DAC_READ_SEARCH --security-opt no-new-privileges:true \
+           -v "$vol:/d:ro" --entrypoint tar "$1" -czf - $ex -C /d . > "$name" ) || [ ! -s "$name" ]; then
+    if [ -z "$ex" ] || ! ( umask 077; docker run --rm --network none --user 0 --cap-drop ALL --cap-add DAC_READ_SEARCH --security-opt no-new-privileges:true \
            -v "$vol:/d:ro" --entrypoint tar "$1" -czf - -C /d . > "$name" ) || [ ! -s "$name" ]; then
-    rm -f "$name"
-    fail "could not snapshot the data volume $vol to $name — nothing changed (ELASTICPRO_NO_SNAPSHOT=1 upgrades without one)"
+      rm -f "$name"
+      fail "could not snapshot the data volume $vol to $name — nothing changed (ELASTICPRO_NO_SNAPSHOT=1 upgrades without one)"
+    fi
   fi
   chmod 0600 "$name"
   printf '%s\n' "$name" > "$DATA_MARK"
   say "   data snapshot: $name ($(du -h "$name" | cut -f1)) — deploy/deploy.sh --restore-data $name puts it back"
+  if tar -tzf "$name" 2>/dev/null | grep -E "(^|/)$SNAP_KEY\$" >/dev/null; then
+    if [ "$skip" = 1 ]; then say "! … it still holds the cluster-secrets key (the image's tar did not leave it out) — keep it as safe as $KEY_FILE"
+    else say "   … it holds the cluster-secrets key too ($KEY_FILE is not yet the key the core reads) — keep it as safe as the key"; fi
+  elif [ "$skip" = 1 ]; then
+    say "   … without the cluster-secrets key: restoring it relies on $KEY_FILE (back that up with deploy/secrets/)"
+  fi
 }
 restore_data() {   # FILE
   local f=$1 vol img
@@ -1887,6 +1977,12 @@ restore_data() {   # FILE
   tar -tzf "$f" >/dev/null 2>&1 || fail "$f is not a readable .tgz — nothing changed"
   vol=$(data_volume || true); [ -n "$vol" ] || fail "this install has no core data volume to restore into"
   img=$CURRENT; docker image inspect "$img" >/dev/null 2>&1 || fail "the core image $img is not on this machine"
+  # A snapshot made without the key needs the key in $KEY_FILE: else the core would start on a new
+  # one and every sealed password in the snapshot would stay shut.
+  if ! tar -tzf "$f" 2>/dev/null | grep -E "(^|/)$SNAP_KEY\$" >/dev/null && tar -tzf "$f" 2>/dev/null | grep -E '(^|/)cluster-secrets\.json$' >/dev/null; then
+    { [ -s "$KEY_FILE" ] && key_file_ok; } \
+      || fail "$f holds sealed cluster passwords but not their key, and $KEY_FILE is not here (or not a plain file) — put the key back in $KEY_FILE from your backup of deploy/secrets/ first. Nothing changed"
+  fi
   say "== restoring the data volume $vol from $f (the core and the worker stop meanwhile)"
   # shellcheck disable=SC2046
   if [ "$DRY" = 1 ]; then say "  would: stop $(app_services), empty $vol, unpack $f into it, start them"; exit 0; fi
@@ -1896,6 +1992,9 @@ restore_data() {   # FILE
     --security-opt no-new-privileges:true -v "$vol:/d" --entrypoint sh "$img" \
     -c 'find /d -mindepth 1 -delete && tar -xzf - -C /d && chown -R 999:999 /d' < "$f" \
     || fail "unpacking $f failed — the volume may be half restored: run this again, or --restore-data another snapshot"
+  # A snapshot without the key (0.3.113 and later) and a core that reads it only from the volume
+  # (a --rollback to before 0.3.113): the key goes back in before that core starts and makes a new one.
+  KTV_DONE=" — the data IS restored, the core and the worker are stopped; fix that and run --restore-data again" key_to_volume "$img" "$COMPOSE"
   # shellcheck disable=SC2046
   docker compose up -d $(app_services)
   if wait_healthy; then say "✓ data restored from $f, core healthy"; exit 0; fi
@@ -2287,11 +2386,13 @@ if [ -n "$UPGRADE" ]; then
     edge_check "$NGINX_TARGET" "${NGINX_NEW:-$NGINX_CONF}" \
       || fail "the $TARGET edge ($NGINX_TARGET, uid 101) does not start with this install's nginx.conf and tls/ files (above) — nothing changed. A key nginx cannot read: chgrp $(eff_gid) tls/privkey.pem && chmod 0440 tls/privkey.pem (as its owner, or root)"
   fi
-  # The data as it was, before anything switches; then the cluster-secrets key out of the volume,
-  # when the compose file that will run reads it from secrets/.
+  # The cluster-secrets key copied out of the volume, when the compose file that will run reads it
+  # from secrets/; then the data as it was, before anything switches.
   SNAP_IMAGE=$CURRENT; docker image inspect "$SNAP_IMAGE" >/dev/null 2>&1 || SNAP_IMAGE=$REG/elasticpro-core:$TARGET
-  data_snapshot "$SNAP_IMAGE"
-  ! grep -q 'cluster-secret' "${COMPOSE_NEW:-$COMPOSE}" || ensure_cluster_key "$SNAP_IMAGE"
+  # The key first, so the snapshot can leave it out when $KEY_FILE holds the same one (data_snapshot).
+  KEYFILE_RUNS=0
+  if grep -q 'cluster-secret' "${COMPOSE_NEW:-$COMPOSE}"; then ensure_cluster_key "$SNAP_IMAGE"; KEYFILE_RUNS=1; fi
+  data_snapshot "$SNAP_IMAGE" "$KEYFILE_RUNS"
   BACKUP=.env.bak-$(date +%Y%m%d-%H%M%S)
   run cp .env "$BACKUP"
   if [ -n "$NGINX_NEW" ]; then nginx_put "$NGINX_NEW"; else nginx_forget; fi
