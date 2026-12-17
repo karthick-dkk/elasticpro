@@ -203,7 +203,8 @@ pub struct ActivityEvent {
 
 fn category(action: &str) -> &'static str {
     match action {
-        "login" | "logout" | "sso_exchange" | "sso_zabbix" | "bootstrap_admin" => "authentication",
+        "login" | "logout" | "sso_exchange" | "sso_zabbix" | "bootstrap_admin" | "proxy_signin_refused" => "authentication",
+        "proxy_account_created" => "iam",
         a if a.starts_with("user_") || a.starts_with("token_") => "iam",
         "es" | "prime" | "forget" => "database",
         a if a.starts_with("config_") || a.starts_with("zabbix_") || a.starts_with("policy_")
@@ -331,6 +332,26 @@ impl ActivityEvent {
             method: method.map(String::from),
             path: path.map(|p| clip(p.split('?').next().unwrap_or(p), 512)),
             via: "system".into(),
+            edition: edition_name(edition).to_string(),
+            ..ActivityEvent::default()
+        }
+    }
+
+    /// A sign-in the authenticating proxy vouched for, or refused (`via` and `authMethod`
+    /// `proxy`): `login` (a session's worth of requests begins), `proxy_account_created` (the
+    /// account made at the first identity-provider sign-in), `proxy_signin_refused`. Only the
+    /// account name the proxy sent goes in, cleaned and clipped — never a header's other
+    /// contents, a group list or a token.
+    pub fn proxy(action: &str, ok: bool, user: Option<&str>, role: Option<&str>, source: Option<IpAddr>, edition: Edition) -> ActivityEvent {
+        let name = user.map(|n| n.trim().chars().filter(|c| !c.is_control()).take(64).collect::<String>()).filter(|n| !n.is_empty());
+        ActivityEvent {
+            action: action.to_string(),
+            ok,
+            user: name,
+            role: role.map(String::from),
+            source_ip: source,
+            via: "proxy".into(),
+            auth_method: Some("proxy".into()),
             edition: edition_name(edition).to_string(),
             ..ActivityEvent::default()
         }
@@ -686,14 +707,14 @@ impl ActivityLog {
         let s = &self.security;
         let bump = |c: &AtomicU64| { c.fetch_add(1, Ordering::Relaxed); };
         match ev.action.as_str() {
-            "login" | "sso_exchange" | "sso_zabbix" | "bootstrap_admin" if !ev.ok => {
+            "login" | "sso_exchange" | "sso_zabbix" | "bootstrap_admin" | "proxy_signin_refused" if !ev.ok => {
                 bump(&s.failed_logins);
                 if ev.kind.as_deref() == Some("locked") {
                     bump(&s.lockouts);
                 }
             }
             "user_set_locked" if ev.ok => bump(&s.lockouts),
-            "user_set_role" | "user_unpin_role" | "user_add" | "user_remove" | "zabbix_rolemap_set" if ev.ok => bump(&s.role_changes),
+            "user_set_role" | "user_unpin_role" | "user_add" | "user_remove" | "zabbix_rolemap_set" | "proxy_account_created" if ev.ok => bump(&s.role_changes),
             "write_unlock" if ev.ok => bump(&s.write_unlocks),
             "delay_sink_set" | "history_store_arm" if ev.ok => bump(&s.arms),
             "token_create" | "token_revoke" if ev.ok => bump(&s.token_changes),

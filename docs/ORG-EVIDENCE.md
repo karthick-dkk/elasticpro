@@ -188,7 +188,7 @@ store) with their dates. An auditor samples them across the report period.
 
   | Key | Where | Rotation |
   |---|---|---|
-  | Cluster-secret key (AES-256) | `secrets/cluster-secret/key`, outside the data volume *(0.3.113)* | yearly and on staff change or suspicion: `SECRET_KEY_ROTATE` (audited). Escrow a copy in the password manager. |
+  | Cluster-secret key (AES-256) | `secrets/cluster-secret/key`, outside the data volume *(0.3.113)*. Fresh installs: no key in the data volume. Upgraded installs: a copy stays in the volume (`cluster-secrets.key`) until it is removed — record the date it was removed; volume archives made before then hold the key and are kept as key material (docs/HANDBOOK.md, "The copy left in the data volume after an upgrade") | yearly and on staff change or suspicion: `SECRET_KEY_ROTATE` (audited). Escrow a copy in the password manager. |
   | TLS certificate and private key | `deploy/tls/` (0400 key) | before expiry (Zabbix warns at 30 days, *0.3.113*); yearly |
   | Redis password | `secrets/redis/` | yearly |
   | Initial admin password | `secrets/admin/` (deleted after first use, *0.3.113*) | one-time |

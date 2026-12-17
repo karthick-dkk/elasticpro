@@ -93,6 +93,59 @@ async fn idp_people_get_accounts_with_mapped_roles_and_only_break_glass_admins_u
     assert_eq!(c.caller_for_proxy_request("carol@corp", Some("ep-view")).unwrap().role, Role::User, "mapped again: access back");
     assert!(c.caller_for_proxy_user("carol@corp").is_some());
 
+    // 0.3.113 review: identity-provider sign-ins are in the hash-chained activity log, not only
+    // on stdout — the account made, the sign-in (once per vouch window, not per request), every
+    // refusal (counted with the failed sign-ins the security push sends) — names only, never a
+    // group list or a header's other contents.
+    let dir3 = TempDir::new("idp-activity");
+    let c = Core::new_with_rounds(Some(dir3.0.clone()), Edition::Hosted, 1);
+    let src: Option<std::net::IpAddr> = Some("10.1.2.3".parse().unwrap());
+    let failed_before = c.activity_security_figures()["failedLogins"].as_u64().unwrap();
+    assert_eq!(c.caller_for_proxy_request_from("erin@corp", Some("ep-ops, secret-project-x"), src).unwrap().role, Role::Operator);
+    c.caller_for_proxy_request_from("erin@corp", Some("ep-ops"), src).expect("the next request of the same visit");
+    for _ in 0..5 {
+        assert!(c.caller_for_proxy_request_from("frank@corp", Some("marketing"), src).is_none(), "maps to nothing");
+    }
+    assert!(c.caller_for_proxy_request_from("Admin", Some("ep-admins"), src).is_none(), "a local account's name");
+    // The two refusals the HTTP layer makes (src/bin/bridge.rs), through the same call.
+    c.record_proxy_refusal(None, "duplicate_identity_header", "proxy identity refused: identity header sent more than once", src,
+                           Some(json!({ "userHeaders": 2, "groupHeaders": 1 })), true);
+    c.record_proxy_refusal(None, "duplicate_identity_header", "proxy identity refused: identity header sent more than once", src,
+                           Some(json!({ "userHeaders": 2, "groupHeaders": 1 })), true);
+    for _ in 0..2 {
+        c.record_proxy_refusal(Some("gina"), "unauthenticated", "sign-in refused: single sign-on is on and the proxy vouched for nobody",
+                               src, Some(json!({ "msgType": "LOGIN" })), false);
+    }
+    c.flush_activity();
+    let text = std::fs::read_to_string(dir3.join("activity.jsonl")).expect("the activity log");
+    let events: Vec<serde_json::Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let of = |action: &str, user: Option<&str>| events.iter()
+        .filter(|e| e["event"]["action"] == json!(action) && e["user"]["name"].as_str() == user).cloned().collect::<Vec<_>>();
+
+    let made = of("proxy_account_created", Some("erin@corp"));
+    assert_eq!(made.len(), 1, "{text}");
+    assert_eq!(made[0]["event"]["outcome"], json!("success"));
+    assert_eq!(made[0]["user"]["roles"], json!(["operator"]));
+    assert_eq!((made[0]["elasticpro"]["via"].as_str(), made[0]["elasticpro"]["auth_method"].as_str()), (Some("proxy"), Some("proxy")));
+    assert_eq!(made[0]["source"]["ip"], json!("10.1.2.3"));
+    assert_eq!(made[0]["elasticpro"]["detail"]["groups"], json!(2), "how many groups, never which");
+    let signins = of("login", Some("erin@corp"));
+    assert_eq!(signins.len(), 1, "one sign-in for the visit, not one per request: {text}");
+    assert_eq!((signins[0]["event"]["outcome"].as_str(), signins[0]["elasticpro"]["auth_method"].as_str()), (Some("success"), Some("proxy")));
+    for (who, n) in [(Some("frank@corp"), 1), (Some("Admin"), 1), (None, 1), (Some("gina"), 2)] {
+        let refused = of("proxy_signin_refused", who);
+        assert_eq!(refused.len(), n, "{who:?}: the same refusal once per vouch window, a sign-in message every time: {text}");
+        assert!(refused.iter().all(|e| e["event"]["outcome"] == json!("failure") && e["error"]["type"].is_string()
+            && e["elasticpro"]["via"] == json!("proxy")), "{refused:?}");
+    }
+    assert_eq!(of("proxy_signin_refused", Some("frank@corp"))[0]["error"]["type"], json!("no_access"));
+    assert_eq!(of("proxy_signin_refused", None)[0]["elasticpro"]["detail"]["userHeaders"], json!(2));
+    assert_eq!(c.activity_security_figures()["failedLogins"].as_u64().unwrap() - failed_before, 5, "each refusal recorded is a failed sign-in");
+    for secret in ["secret-project-x", "marketing", "ep-ops", "ep-admins"] {
+        assert!(!text.contains(secret), "no group name in the log: {secret}");
+    }
+    assert!(c.activity_verify_now().expect("a chain check").ok, "and the chain holds");
+
     for k in ["ELASTICPRO_PROXY_AUTH_GROUPS_HEADER", "ELASTICPRO_PROXY_AUTH_ROLE_MAP", "ELASTICPRO_PROXY_AUTH_DEFAULT_ROLE", "ELASTICPRO_LOCAL_LOGIN",
               "ELASTICPRO_PROXY_AUTH_REVALIDATE_MINUTES"] {
         std::env::remove_var(k);

@@ -234,6 +234,9 @@ pub struct Core {
     /// an event stream opened on the proxy's word closes once this is older than
     /// `IdentityConfig::proxy_stream_secs` (`proxy_vouch_fresh`).
     proxy_vouched: parking_lot::Mutex<HashMap<String, u64>>,
+    /// When a proxy sign-in was last refused, per name and reason (`record_proxy_refusal`): a
+    /// page that keeps asking as a refused person is one activity event per vouch window.
+    proxy_refused: parking_lot::Mutex<HashMap<String, u64>>,
     /// The operator's write unlock. Session-only on purpose: never written to disk and
     /// never surviving a restart, so the app always starts read-only.
     writes_unlocked: std::sync::atomic::AtomicBool,
@@ -1008,6 +1011,7 @@ impl Core {
                 s
             },
             proxy_vouched: parking_lot::Mutex::new(HashMap::new()),
+            proxy_refused: parking_lot::Mutex::new(HashMap::new()),
             tokens,
             keys: crate::vault_files::KeyStore::with_ring(data_dir.as_deref(), sealer.clone()),
             history: crate::vault_files::ConfigHistory::new(data_dir.as_deref()),
@@ -1355,11 +1359,57 @@ impl Core {
     /// header, the older rule: `caller_for_proxy_user`. Every refusal and every account made
     /// is in the sign-in log, via `proxy`.
     pub fn caller_for_proxy_request(&self, name: &str, groups: Option<&str>) -> Option<Caller> {
-        let c = self.caller_for_proxy_request_inner(name, groups);
+        self.caller_for_proxy_request_from(name, groups, None)
+    }
+
+    /// [`Core::caller_for_proxy_request`], with the address the request came from for the
+    /// activity log. In the hash-chained activity log (never only on stdout): the account made
+    /// at the first identity-provider sign-in (`proxy_account_created`), every refusal
+    /// (`proxy_signin_refused`, counted with the failed sign-ins), and a sign-in (`login`, via
+    /// `proxy`) whenever the proxy vouches for a name it had not vouched for within the vouch
+    /// window (`IdentityConfig::proxy_stream_secs`) — the start of a session's worth of requests,
+    /// not every request.
+    pub fn caller_for_proxy_request_from(&self, name: &str, groups: Option<&str>, source: Option<std::net::IpAddr>) -> Option<Caller> {
+        let c = self.caller_for_proxy_request_inner(name, groups, source);
         if let Some(c) = &c {
-            self.proxy_vouched.lock().insert(c.name.to_ascii_lowercase(), auth::now());
+            let now = auth::now();
+            let window = self.users.identity().proxy_stream_secs;
+            let fresh = self.proxy_vouched.lock().insert(c.name.to_ascii_lowercase(), now).is_none_or(|t| now.saturating_sub(t) >= window);
+            if fresh {
+                self.users.record_login(&c.name, "proxy", Ok(()));
+                self.activity.record(crate::activity::ActivityEvent::proxy("login", true, Some(&c.name), Some(c.role.as_str()), source, self.edition));
+            }
         }
         c
+    }
+
+    /// A sign-in through the authenticating proxy, refused: a hash-chained activity event
+    /// (`proxy_signin_refused`, counted with the failed sign-ins the security push sends) with
+    /// the name the proxy sent, if any, and why — never a header's value beyond that name, never
+    /// a token. `once_per_window`: the same name and reason at most once per vouch window, for
+    /// refusals that a polling page repeats on every request. Returns whether it was recorded.
+    pub fn record_proxy_refusal(&self, name: Option<&str>, kind: &str, reason: &str, source: Option<std::net::IpAddr>,
+                                detail: Option<Value>, once_per_window: bool) -> bool {
+        if once_per_window {
+            let now = auth::now();
+            let window = self.users.identity().proxy_stream_secs;
+            let key = format!("{}|{kind}", name.unwrap_or("").trim().to_ascii_lowercase());
+            let mut seen = self.proxy_refused.lock();
+            if seen.get(&key).is_some_and(|t| now.saturating_sub(*t) < window) {
+                return false;
+            }
+            if seen.len() >= 10_000 {
+                seen.retain(|_, t| now.saturating_sub(*t) < window);
+            }
+            seen.insert(key, now);
+        }
+        let mut ev = crate::activity::ActivityEvent::proxy("proxy_signin_refused", false, name, None, source, self.edition);
+        ev.kind = Some(kind.to_string());
+        ev.error_code = Some(crate::errors::code_for(kind).to_string()).filter(|c| c != crate::errors::UNKNOWN);
+        ev.reason = Some(reason.chars().take(300).collect());
+        ev.detail = detail;
+        self.activity.record(ev);
+        true
     }
 
     /// Whether the proxy vouched for this name recently enough for a stream opened on its word
@@ -1369,10 +1419,15 @@ impl Core {
         self.proxy_vouched.lock().get(&name.trim().to_ascii_lowercase()).is_some_and(|t| at.saturating_sub(*t) < limit)
     }
 
-    fn caller_for_proxy_request_inner(&self, name: &str, groups: Option<&str>) -> Option<Caller> {
+    fn caller_for_proxy_request_inner(&self, name: &str, groups: Option<&str>, source: Option<std::net::IpAddr>) -> Option<Caller> {
         let id = self.users.identity();
         if id.groups_header.is_none() {
-            return self.caller_for_proxy_user(name);
+            let c = self.caller_for_proxy_user(name);
+            if c.is_none() && self.record_proxy_refusal(Some(name), "unauthenticated",
+                "the proxy vouched for a name with no usable account here", source, None, true) {
+                self.users.record_login(name, "proxy", Err(&auth::AuthError::BadCredentials));
+            }
+            return c;
         }
         let groups = groups.map(auth::IdentityConfig::parse_groups).unwrap_or_default();
         let role = id.role_for_groups(&groups);
@@ -1381,13 +1436,22 @@ impl Core {
                 if made {
                     tracing::info!(target: "audit", user = %a.name, role = a.role.as_str(), groups = %groups.join(","),
                                    "account made at first sign-in through the identity provider");
-                    self.users.record_login(&a.name, "proxy", Ok(()));
+                    let mut ev = crate::activity::ActivityEvent::proxy("proxy_account_created", true, Some(&a.name), Some(a.role.as_str()), source, self.edition);
+                    ev.target_user = ev.user.clone();
+                    ev.reason = Some("account made at the first sign-in through the identity provider".into());
+                    // How many groups mapped it, never which: the names stay with the IdP.
+                    ev.detail = Some(json!({ "groups": groups.len() }));
+                    self.activity.record(ev);
                 }
                 Some(Caller { name: a.name, role: a.role, must_change: false, scope: a.scope, play: None })
             }
             Err(e) => {
                 tracing::warn!(target: "audit", user = %name.trim(), reason = e.kind(), groups = %groups.join(","),
                                "identity-provider sign-in refused");
+                if self.record_proxy_refusal(Some(name), e.kind(), &format!("identity-provider sign-in refused: {e}"), source,
+                                             Some(json!({ "groups": groups.len() })), true) {
+                    self.users.record_login(name, "proxy", Err(&e));
+                }
                 None
             }
         }

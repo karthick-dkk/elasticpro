@@ -12,7 +12,7 @@ anywhere except the bounded caches below (aggregate figures, index and node list
 | Place | What it is | Mounted from (deploy) |
 |---|---|---|
 | `/app/data` | the data volume: settings, accounts, caches, backups | a Docker volume |
-| `ELASTICPRO_CLUSTER_SECRET_KEY_FILE` (`/run/elasticpro-key/cluster_secret.key`) | the key every secret at rest is sealed under | `deploy/secrets/` on the host, **not** the data volume |
+| `ELASTICPRO_CLUSTER_SECRET_KEY_FILE` (`/run/elasticpro-cluster-key/key`) | the key every secret at rest is sealed under | `deploy/secrets/cluster-secret/key` on the host, **not** the data volume — but an install upgraded to 0.3.113 still has a copy at `/app/data/cluster-secrets.key` until it is removed (docs/HANDBOOK.md, "The copy left in the data volume after an upgrade") |
 | `ACTIVITY_LOG` (default `/app/activity/activity.jsonl` when `/app/activity` exists, else `/app/data/activity.jsonl`) | the activity log, hash-chained, mode 0640 | a volume of its own at `/app/activity` (hosted), else the data volume |
 | `/run/elasticpro-tls/fullchain.pem` | the certificate nginx serves (public), read for its expiry date | `deploy/tls/fullchain.pem`, read-only; the private key is never mounted into the core |
 | Redis (hosted, optional) | a copy of the fleet cache for other tools on the box | the `redis` service |
