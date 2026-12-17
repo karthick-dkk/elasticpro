@@ -75,17 +75,33 @@ const WHO = {
 
 let failures = 0;
 let visited = 0;
+let engineSeen = 0;
 for (const name of BROWSERS) {
   const browser = await pw[name].launch();
   const run = async (who, ids, press) => {
     const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     // Collected in the page, from before the first script runs.
-    await ctx.addInitScript(() => {
+    // WebKit's Linux build (the one Playwright drives) refuses a style of its own on every
+    // <select> — even one with no style attribute, made with createElement — as a
+    // style-src-attr violation whose target is the <select>, or the document while the select is
+    // not (or no longer) in it. That is the engine's, not the page's: counted apart (`__engine`)
+    // and named in a note. The page's own inline styles are still caught: by Chromium, which has
+    // no such artefact, for every element, and by WebKit for every connected element but a
+    // <select>.
+    const engineSelect = name === 'webkit';
+    await ctx.addInitScript((skipSelect) => {
       window.__csp = [];
+      window.__engine = 0;
       document.addEventListener('securitypolicyviolation', (e) => {
-        window.__csp.push(`${e.violatedDirective || e.effectiveDirective}: ${e.blockedURI || '(inline)'} ${e.sourceFile ? `at ${e.sourceFile}:${e.lineNumber}` : ''}`.trim());
+        const d = e.violatedDirective || e.effectiveDirective;
+        if (skipSelect && d === 'style-src-attr' && e.target && (e.target.nodeName === 'SELECT' || e.target.nodeType === 9)) {
+          window.__engine++;
+          return;
+        }
+        const t = e.target && e.target.nodeName ? ` on <${e.target.nodeName.toLowerCase()}${e.target.className && typeof e.target.className === 'string' ? `.${e.target.className.trim().split(/\s+/).join('.')}` : ''}${e.target.hasAttribute && e.target.hasAttribute('style') ? ` style="${e.target.getAttribute('style')}"` : ''}>` : '';
+        window.__csp.push(`${d}: ${e.blockedURI || '(inline)'}${t} ${e.sourceFile ? `at ${e.sourceFile}:${e.lineNumber}` : ''}`.trim());
       });
-    });
+    }, engineSelect);
     if (CONFIG) await ctx.addInitScript((p) => { try { localStorage.setItem('elasticpro.configPath', p); } catch { /* none */ } }, path.resolve(CONFIG));
     await ctx.route(`${BASE}/bridge`, async (route) => {
       const t = ((route.request().postData() || '').match(/"type"\s*:\s*"([A-Z_]+)"/) || [])[1];
@@ -104,9 +120,12 @@ for (const name of BROWSERS) {
     await sleep(2500);
     // The detector must be seen to fire, or zero violations means nothing: one inline style
     // attribute, parsed from HTML, is exactly what the policy refuses.
-    await page.evaluate(() => { const d = document.createElement('div'); d.innerHTML = '<span style="color:red">x</span>'; document.body.append(d); d.remove(); });
+    // Left in the page until it is read: WebKit reports a detached element's refusal against
+    // the document, which the <select> rule below would not count.
+    await page.evaluate(() => { const d = document.createElement('div'); d.id = 'csp-probe'; d.innerHTML = '<span style="color:red">x</span>'; document.body.append(d); });
     await sleep(400);
-    const probe = await page.evaluate(() => window.__csp.splice(0));
+    const probe = await page.evaluate(() => { document.getElementById('csp-probe')?.remove(); return window.__csp.splice(0); });
+    await page.evaluate(() => { window.__engine = 0; });
     consoleRefusals.splice(0);
     if (!probe.length) {
       failures++;
@@ -115,7 +134,15 @@ for (const name of BROWSERS) {
     const report = async (label) => {
       visited++;
       const v = await page.evaluate(() => window.__csp.splice(0));
+      const engine = await page.evaluate(() => { const n = window.__engine; window.__engine = 0; return n; });
+      engineSeen += engine;
+      // Each engine <select> refusal also logs one "Refused to apply a stylesheet" line.
       const c = consoleRefusals.splice(0);
+      for (let i = 0; i < engine; i++) {
+        const k = c.findIndex((t) => /^Refused to apply a stylesheet because its hash/.test(t));
+        if (k < 0) break;
+        c.splice(k, 1);
+      }
       const bad = [...v, ...c];
       if (bad.length) {
         failures++;
@@ -153,5 +180,6 @@ for (const name of BROWSERS) {
   if (errs.length) console.log(`note ${name}: ${errs.length} page error(s), not CSP: ${[...new Set(errs)].slice(0, 5).join(' | ')}`);
   await browser.close();
 }
+if (engineSeen) console.log(`note: ${engineSeen} WebKit refusal(s) of the engine's own <select> style — not the page's, not counted (Chromium counts every element)`);
 console.log(`\ncsp-check: ${visited} views, ${failures} with a violation`);
 process.exit(failures ? 1 : 0);
