@@ -267,7 +267,399 @@ zabbix_export:
               newvalue: warning
             - value: '2'
               newvalue: critical
+    - uuid: 8566fba65a794c658bc0663fc9aa08be
+      template: 'ElasticPro security'
+      name: 'ElasticPro security'
+      description: 'ElasticPro security figures: failed sign-ins, lockouts, role changes, write unlocks, activity log health and hash chain, TLS certificate expiry, compliance notices. Pushed once a minute by the ElasticPro core (history.push) when ZABBIX_METRICS_HOST names this host. Link to that host, not to cluster hosts.'
+      vendor:
+        name: ElasticPro
+        version: 7.0-1
+      groups:
+        - name: Templates/Applications
+      items:
+        - uuid: fbc68cdf0098496f9bf587df93fefbc7
+          name: 'Security figures (raw)'
+          type: TRAP
+          key: elasticpro.security.raw
+          value_type: TEXT
+          history: 1d
+          trends: '0'
+          description: 'The JSON value the ElasticPro core pushes once a minute. The items below are read from it.'
+          tags:
+            - tag: component
+              value: elasticpro-security
+        - uuid: 6b93adaa1d394ffd87fce19aefa3992c
+          name: 'Failed sign-ins per minute'
+          type: DEPENDENT
+          key: 'elasticpro.security[failed_logins]'
+          delay: '0'
+          value_type: UNSIGNED
+          description: 'Sign-ins refused (wrong password, unknown user, locked account).'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.failed_logins_total
+              error_handler: DISCARD_VALUE
+            - type: SIMPLE_CHANGE
+              parameters:
+                - ''
+          master_item:
+            key: elasticpro.security.raw
+          tags:
+            - tag: component
+              value: elasticpro-security
+        - uuid: 66cb39f1ebf44c3fbbf1406925c2f14e
+          name: 'Account lockouts per minute'
+          type: DEPENDENT
+          key: 'elasticpro.security[lockouts]'
+          delay: '0'
+          value_type: UNSIGNED
+          description: 'Accounts locked after repeated failed sign-ins.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.lockouts_total
+              error_handler: DISCARD_VALUE
+            - type: SIMPLE_CHANGE
+              parameters:
+                - ''
+          master_item:
+            key: elasticpro.security.raw
+          tags:
+            - tag: component
+              value: elasticpro-security
+        - uuid: bc46b2e2f382496799ee663c90e92f50
+          name: 'Account and role changes per minute'
+          type: DEPENDENT
+          key: 'elasticpro.security[role_changes]'
+          delay: '0'
+          value_type: UNSIGNED
+          description: 'Accounts created, deleted, re-roled or scoped; operator role map edits.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.role_changes_total
+              error_handler: DISCARD_VALUE
+            - type: SIMPLE_CHANGE
+              parameters:
+                - ''
+          master_item:
+            key: elasticpro.security.raw
+          tags:
+            - tag: component
+              value: elasticpro-security
+        - uuid: 30accbb5ddff4c8e9cb04fadec92bf39
+          name: 'Write unlocks per minute'
+          type: DEPENDENT
+          key: 'elasticpro.security[write_unlocks]'
+          delay: '0'
+          value_type: UNSIGNED
+          description: 'The write guard unlocked by an administrator.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.write_unlocks_total
+              error_handler: DISCARD_VALUE
+            - type: SIMPLE_CHANGE
+              parameters:
+                - ''
+          master_item:
+            key: elasticpro.security.raw
+          tags:
+            - tag: component
+              value: elasticpro-security
+        - uuid: ae3b7b71400049b081dc26331ca50732
+          name: 'Unattended writers armed per minute'
+          type: DEPENDENT
+          key: 'elasticpro.security[arms]'
+          delay: '0'
+          value_type: UNSIGNED
+          description: 'The log-delay measurement or the history store armed to write.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.arms_total
+              error_handler: DISCARD_VALUE
+            - type: SIMPLE_CHANGE
+              parameters:
+                - ''
+          master_item:
+            key: elasticpro.security.raw
+          tags:
+            - tag: component
+              value: elasticpro-security
+        - uuid: 533df11c2d1e4960a3ab2806f85e7e3f
+          name: 'Activity log lines lost per minute'
+          type: DEPENDENT
+          key: 'elasticpro.security[audit_lost]'
+          delay: '0'
+          value_type: UNSIGNED
+          description: 'Activity events dropped (queue full) or not written (disk). The log states each loss in the file.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.audit_lost_total
+              error_handler: DISCARD_VALUE
+            - type: SIMPLE_CHANGE
+              parameters:
+                - ''
+          master_item:
+            key: elasticpro.security.raw
+          tags:
+            - tag: component
+              value: elasticpro-security
+        - uuid: d78bff0f7a624fd6a031c25102b8c6b8
+          name: 'Changes refused, activity log unwritable, per minute'
+          type: DEPENDENT
+          key: 'elasticpro.security[audit_refused]'
+          delay: '0'
+          value_type: UNSIGNED
+          description: 'ACTIVITY_LOG_FAIL=closed refused a change because the log could not be written.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.audit_refused_total
+              error_handler: DISCARD_VALUE
+            - type: SIMPLE_CHANGE
+              parameters:
+                - ''
+          master_item:
+            key: elasticpro.security.raw
+          tags:
+            - tag: component
+              value: elasticpro-security
+        - uuid: 0534f100f16146feb28d2072535bdbf7
+          name: 'Activity log writable'
+          type: DEPENDENT
+          key: 'elasticpro.security[audit_writable]'
+          delay: '0'
+          value_type: UNSIGNED
+          description: '1 the activity log file can be written, 0 it cannot.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.audit_writable
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: elasticpro.security.raw
+          tags:
+            - tag: component
+              value: elasticpro-security
+        - uuid: 4712b029736843219ac391e959151229
+          name: 'Activity log hash chain intact'
+          type: DEPENDENT
+          key: 'elasticpro.security[audit_chain_ok]'
+          delay: '0'
+          value_type: UNSIGNED
+          description: '1 the last check of the live file found the chain intact, 0 it found an edit, a removal or an insertion. Checked hourly.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.audit_chain_ok
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: elasticpro.security.raw
+          tags:
+            - tag: component
+              value: elasticpro-security
+        - uuid: d7d2082e7d8c43a7b33fd39d15c22dc6
+          name: 'TLS certificate days left'
+          type: DEPENDENT
+          key: 'elasticpro.security[tls_days]'
+          delay: '0'
+          value_type: FLOAT
+          units: d
+          description: 'Days until the certificate nginx serves expires (the mounted fullchain.pem). Absent: no file mounted.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls_cert_days_left
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: elasticpro.security.raw
+          tags:
+            - tag: component
+              value: elasticpro-security
+        - uuid: c35ee3d2867f467aa90b4b0202c1690e
+          name: 'Settings that turn a security check off'
+          type: DEPENDENT
+          key: 'elasticpro.security[compliance_notices]'
+          delay: '0'
+          value_type: UNSIGNED
+          description: 'How many settings in force turn a check off (insecure TLS, plain http credentials, unencrypted mail). The detail item lists them by id and count, e.g. cluster_tls_insecure=3; cluster names stay in ElasticPro (System health).'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.compliance_notices
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: elasticpro.security.raw
+          tags:
+            - tag: component
+              value: elasticpro-security
+        - uuid: 841d40015d9646fdb4dd68272f6c6c60
+          name: 'Settings that turn a security check off (ids and counts)'
+          type: DEPENDENT
+          key: 'elasticpro.security.detail[compliance]'
+          delay: '0'
+          value_type: TEXT
+          trends: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.compliance_notice_ids
+              error_handler: DISCARD_VALUE
+            - type: DISCARD_UNCHANGED_HEARTBEAT
+              parameters:
+                - 1h
+          master_item:
+            key: elasticpro.security.raw
+          tags:
+            - tag: component
+              value: elasticpro-security
+      macros:
+        - macro: '{$EP.SEC.FAILED_LOGINS.MAX}'
+          value: '20'
+          description: 'Failed sign-ins in 5 minutes above which a problem opens.'
+        - macro: '{$EP.SEC.TLS.DAYS.WARN}'
+          value: '30'
+          description: 'Days before the served certificate expires: warning.'
+        - macro: '{$EP.SEC.TLS.DAYS.CRIT}'
+          value: '7'
+          description: 'Days before the served certificate expires: high.'
+        - macro: '{$EP.SEC.NODATA}'
+          value: '10m'
+          description: 'No security figures for this long: a problem (the push stopped, or the core is down).'
   triggers:
+    - uuid: 13f309ced45043668b00d0c174e83bf1
+      expression: 'sum(/ElasticPro security/elasticpro.security[failed_logins],5m)>{$EP.SEC.FAILED_LOGINS.MAX}'
+      name: 'ElasticPro: many failed sign-ins in 5 minutes'
+      priority: WARNING
+      manual_close: YES
+      description: 'Someone may be guessing passwords. Activity page, filter Failed only.'
+      tags:
+        - tag: source
+          value: elasticpro
+        - tag: scope
+          value: security
+    - uuid: 78a052ad46b9459f803575293af823d5
+      expression: 'sum(/ElasticPro security/elasticpro.security[lockouts],15m)>0'
+      name: 'ElasticPro: an account was locked out'
+      priority: WARNING
+      manual_close: YES
+      description: 'An account was locked after repeated failed sign-ins. Activity page names it.'
+      tags:
+        - tag: source
+          value: elasticpro
+        - tag: scope
+          value: security
+    - uuid: 1ba1b30c3a0e4094b59e95cda0946f65
+      expression: 'sum(/ElasticPro security/elasticpro.security[role_changes],5m)>0'
+      name: 'ElasticPro: accounts or roles changed'
+      priority: INFO
+      manual_close: YES
+      description: 'An administrator changed an account, a role or a scope. Expected after planned work; otherwise look at the Activity page.'
+      tags:
+        - tag: source
+          value: elasticpro
+        - tag: scope
+          value: security
+    - uuid: 08de112512bc47569955e0b509500306
+      expression: 'sum(/ElasticPro security/elasticpro.security[write_unlocks],5m)>0'
+      name: 'ElasticPro: writes to clusters were unlocked'
+      priority: INFO
+      manual_close: YES
+      description: 'An administrator unlocked the write guard.'
+      tags:
+        - tag: source
+          value: elasticpro
+        - tag: scope
+          value: security
+    - uuid: 7b99fae399c9414aab28ac0c2119ab0b
+      expression: 'sum(/ElasticPro security/elasticpro.security[arms],5m)>0'
+      name: 'ElasticPro: an unattended writer was armed'
+      priority: INFO
+      manual_close: YES
+      description: 'The log-delay measurement or the history store was armed to write.'
+      tags:
+        - tag: source
+          value: elasticpro
+        - tag: scope
+          value: security
+    - uuid: 56b0cd3af3ef4b7bbc68fcd9db5eae89
+      expression: 'sum(/ElasticPro security/elasticpro.security[audit_lost],5m)>0'
+      name: 'ElasticPro: activity log lines were lost'
+      priority: HIGH
+      description: 'The activity log dropped or could not write events. The file says where (anchor lines). Check the data volume space.'
+      tags:
+        - tag: source
+          value: elasticpro
+        - tag: scope
+          value: security
+    - uuid: 07f39375b05b4a39842857cf99c4e87d
+      expression: 'last(/ElasticPro security/elasticpro.security[audit_writable])=0'
+      name: 'ElasticPro: the activity log cannot be written'
+      priority: HIGH
+      description: 'Changes are not being recorded (ACTIVITY_LOG_FAIL=closed refuses them). Check the data volume space and permissions.'
+      tags:
+        - tag: source
+          value: elasticpro
+        - tag: scope
+          value: security
+    - uuid: 9e1f8fc8e4e94851ba8c602f6c0503b6
+      expression: 'last(/ElasticPro security/elasticpro.security[audit_chain_ok])=0'
+      name: 'ElasticPro: the activity log hash chain is broken'
+      priority: HIGH
+      description: 'A line of the live activity log was edited, removed or inserted. Compare with the off-host copy; see docs/ACTIVITY-LOG.md.'
+      tags:
+        - tag: source
+          value: elasticpro
+        - tag: scope
+          value: security
+    - uuid: d877801745c645d4bdf7c1a081287e68
+      expression: 'last(/ElasticPro security/elasticpro.security[tls_days])<{$EP.SEC.TLS.DAYS.WARN}'
+      name: 'ElasticPro: the TLS certificate expires in {ITEM.LASTVALUE1}'
+      priority: WARNING
+      description: 'Renew the certificate in deploy/tls/ and reload nginx.'
+      dependencies:
+        - name: 'ElasticPro: the TLS certificate expires in {ITEM.LASTVALUE1}'
+          expression: 'last(/ElasticPro security/elasticpro.security[tls_days])<{$EP.SEC.TLS.DAYS.CRIT}'
+      tags:
+        - tag: source
+          value: elasticpro
+        - tag: scope
+          value: security
+    - uuid: 2417087e3f3b430b9d6c0445b042a7bd
+      expression: 'last(/ElasticPro security/elasticpro.security[tls_days])<{$EP.SEC.TLS.DAYS.CRIT}'
+      name: 'ElasticPro: the TLS certificate expires in {ITEM.LASTVALUE1}'
+      priority: HIGH
+      description: 'Renew the certificate in deploy/tls/ now and reload nginx.'
+      tags:
+        - tag: source
+          value: elasticpro
+        - tag: scope
+          value: security
+    - uuid: 3c249bc7f3494a24bc2eaba15fa9793c
+      expression: 'last(/ElasticPro security/elasticpro.security[compliance_notices])>0'
+      name: 'ElasticPro: {ITEM.LASTVALUE1} setting(s) turn a security check off'
+      priority: INFO
+      manual_close: YES
+      description: 'Settings such as tls: insecure or security: none are in force. The detail item lists them by id and count; System health in ElasticPro names the clusters. COMPLIANCE_MODE=strict refuses them.'
+      tags:
+        - tag: source
+          value: elasticpro
+        - tag: scope
+          value: security
+    - uuid: 761444f507424b729cd46a127e209b58
+      expression: 'nodata(/ElasticPro security/elasticpro.security.raw,{$EP.SEC.NODATA})=1'
+      name: 'ElasticPro: no security figures for {$EP.SEC.NODATA}'
+      priority: WARNING
+      description: 'The core stopped pushing (down, or the Zabbix API pairing broke). Request Centre shows the push status.'
+      tags:
+        - tag: source
+          value: elasticpro
+        - tag: scope
+          value: security
     - uuid: a0616c0993b54beea35b7fdec76969b1
       expression: 'find(/ElasticPro alerts/elasticpro.alert.detail[disk],,"regexp","^critical: ")=1'
       name: 'Disk usage above threshold — {ITEM.LASTVALUE1}'

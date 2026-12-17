@@ -35,6 +35,30 @@ pub struct BackupState {
     pub(crate) busy: tokio::sync::Mutex<()>,
 }
 
+/// `BACKUP_EXPORT_DIR` (config.txt): a directory off this host (an NFS or SMB mount, a synced
+/// folder) that every kept backup is also copied to, 0600, under the same name. ElasticPro never
+/// prunes it: its retention is the operator's. A kept copy's credentials are sealed under this
+/// server's key, so the export alone does not open them — keep the key file elsewhere again
+/// (docs/RESTORE.md).
+pub const EXPORT_DIR_ENV: &str = "ELASTICPRO_BACKUP_EXPORT_DIR";
+
+/// Copy a kept backup to the export directory, when one is set. A failure is said (audit line
+/// `backup export failed`) and never fails the backup itself: the local copy is written.
+pub fn export_copy(dir: Option<&str>, name: &str, text: &str) -> Option<Result<std::path::PathBuf, String>> {
+    let dir = Path::new(dir.map(str::trim).filter(|d| !d.is_empty())?);
+    let res = if dir.is_dir() {
+        let p = dir.join(name);
+        crate::cluster_secrets::write_private(&p, text.as_bytes()).map(|_| p).map_err(|e| format!("{}: {e}", dir.display()))
+    } else {
+        Err(format!("{} is not a directory (is the export share mounted?)", dir.display()))
+    };
+    match &res {
+        Ok(p) => tracing::info!(target: "audit", name, to = %p.display(), "backup exported"),
+        Err(e) => tracing::warn!(target: "audit", name, error = %e, "backup export failed; the copy on this server was written"),
+    }
+    Some(res)
+}
+
 impl BackupState {
     pub fn open(data_dir: Option<&Path>, edition: Edition) -> BackupState {
         let dir = data_dir.map(|d| d.join(DIR));
@@ -96,6 +120,7 @@ impl BackupState {
             Some(n) => format!("{stem}-{}{EXT}", n + 1),
         };
         crate::volume::store::write_atomic(&d.join(&chosen), text.as_bytes())?;
+        export_copy(std::env::var(EXPORT_DIR_ENV).ok().as_deref(), &chosen, text);
         Ok(chosen)
     }
 
@@ -1382,6 +1407,24 @@ fn kept_outcome(k: &KeptNow) -> crate::jobs::Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kept_backup_is_copied_to_the_export_directory_when_one_is_set() {
+        assert!(export_copy(None, "a.epbak", "x").is_none(), "unset: nothing");
+        assert!(export_copy(Some("  "), "a.epbak", "x").is_none());
+        let d = std::env::temp_dir().join(format!("ep-export-{}-{}", std::process::id(), crate::auth::random_hex(4)));
+        let e = export_copy(Some(d.to_str().unwrap()), "a.epbak", "x").unwrap().unwrap_err();
+        assert!(e.contains("not a directory"), "an unmounted share is said: {e}");
+        std::fs::create_dir_all(&d).unwrap();
+        let p = export_copy(Some(d.to_str().unwrap()), "elasticpro-backup-1.epbak", "body").unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "body");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        std::fs::remove_dir_all(d).ok();
+    }
 
     /// A manual backup kept in the same second as a scheduled one is the newer of the two, so
     /// a keep of 1 removes the scheduled one, never the copy just made (by name order alone,

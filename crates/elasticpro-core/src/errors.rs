@@ -73,6 +73,10 @@ const TABLE: &[(&str, &str)] = &[
     ("corrupt", "EP-314"),
     ("tampered", "EP-314"),
     ("too_large", "EP-315"),
+    ("audit_unavailable", "EP-316"),
+    ("compliance_refused", "EP-317"),
+    ("key_rotation_failed", "EP-318"),
+    ("address_refused", "EP-319"),
     // 4xx: reaching a cluster
     ("timeout", "EP-401"),
     ("tls_untrusted", "EP-402"),

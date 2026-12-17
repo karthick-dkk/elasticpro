@@ -21,6 +21,19 @@
 //! What is never possible: reading a password back out through any message. The status is who
 //! set it and when.
 //!
+//! **Key ring and rotation (0.3.113).** The key is held in a [`KeyRing`]: the current key, and
+//! older ones only while a rotation or a migration is under way. Every value is sealed under the
+//! current key with its id written in front (`crypto::seal_with_kid`); a value sealed before ids
+//! existed (`enc:v1:key:`) is opened by trying each key. The key file may hold several keys, one
+//! per line, the current one first. `SECRET_KEY_ROTATE` makes a new key, writes the file as
+//! "new, then old" (so both open everything if anything stops half way), seals every secret the
+//! core keeps again under the new key (this file, `mail.json`, `history-store.json`,
+//! `zabbix-link.json`, the uploaded jump-host keys, the worker token, the kept backups), and only
+//! then writes the file with the new key alone. The same re-seal runs at start when the ring
+//! holds an older key — the key that used to sit beside this file (`cluster-secrets.key`) once a
+//! key file outside the data directory is configured: it is used to open, everything is sealed
+//! again under the configured key, and the file beside the data is deleted.
+//!
 //! Since 0.3.42 the hosted core keeps every credential of its own config clusters here too, not
 //! only the ones Zabbix hands over: an admin types a cluster's password once (or the default
 //! once, `"*"`, which every cluster without its own uses), and it is kept under
@@ -111,10 +124,278 @@ impl std::fmt::Debug for Held {
 
 pub struct ClusterSecrets {
     path: Option<PathBuf>,
-    key: [u8; 32],
+    ring: std::sync::Arc<KeyRing>,
     stored: RwLock<Stored>,
-    /// Why the store is not usable (a key that would not open the file), or None.
+}
+
+/// Where the key came from: it decides whether it can be rotated, and whether it sits beside
+/// what it seals.
+#[derive(Clone, Debug, PartialEq)]
+pub enum KeySource {
+    /// Made in memory for this process (tests, the desktop editions): nothing outlives it.
+    Memory,
+    /// `ELASTICPRO_CLUSTER_SECRET_KEY`: cannot be rotated from here.
+    Env,
+    /// `ELASTICPRO_CLUSTER_SECRET_KEY_FILE`.
+    File(PathBuf),
+    /// `cluster-secrets.key` in the data directory, beside the encrypted file (the fallback).
+    Beside(PathBuf),
+}
+
+struct Keys {
+    current: [u8; 32],
+    /// Keys still accepted for opening: the one being rotated away from, a retired key beside
+    /// the data being migrated away from. Empty in the steady state.
+    older: Vec<[u8; 32]>,
+}
+
+/// The key (and, during a rotation, the keys) every secret the core keeps is sealed under.
+/// Shared by everything that seals: `ClusterSecrets` itself, the Zabbix link file, the uploaded
+/// jump-host keys, the worker token, backups.
+pub struct KeyRing {
+    keys: RwLock<Keys>,
+    source: KeySource,
+    /// The retired key beside the data, being migrated away from (deleted once done).
+    legacy_beside: Option<PathBuf>,
+    /// The data directory: a key file inside it is beside what it seals.
+    data_dir: Option<PathBuf>,
+    /// Why nothing can be kept (a configured key that is too short, a key file that could not be
+    /// made), or None.
     problem: RwLock<Option<String>>,
+    /// Held exclusively by a rotation from its first step to its last ([`KeyRing::rotation`]);
+    /// shared by everything that seals a value and stores it ([`KeyRing::sealing`]), so no value
+    /// is sealed under a key that the rotation then retires before the value is on disk.
+    rotation: RwLock<()>,
+    /// One rotation at a time: a second one is refused, not queued.
+    rotating: parking_lot::Mutex<()>,
+    /// The thread running the rotation: what it seals needs no shared hold (it has the lock).
+    rotator: parking_lot::Mutex<Option<std::thread::ThreadId>>,
+}
+
+/// A rotation in progress ([`KeyRing::rotation`]). Dropping it ends the rotation.
+pub struct Rotation<'a> {
+    ring: &'a KeyRing,
+    _one: parking_lot::MutexGuard<'a, ()>,
+    _all: parking_lot::RwLockWriteGuard<'a, ()>,
+}
+
+impl Drop for Rotation<'_> {
+    fn drop(&mut self) {
+        *self.ring.rotator.lock() = None;
+    }
+}
+
+/// Keys from a key file's text: one per line (blank lines and `#` comments skipped), the
+/// current one first. At least one.
+pub fn keys_from(text: &str) -> Result<Vec<[u8; 32]>, String> {
+    let keys = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(key_from).collect::<Result<Vec<_>, _>>()?;
+    if keys.is_empty() {
+        return Err("the cluster secret key file is empty".into());
+    }
+    Ok(keys)
+}
+
+/// A key file's text for these keys: hex, one per line, the current one first.
+fn keys_text(current: &[u8; 32], older: &[[u8; 32]]) -> String {
+    std::iter::once(current).chain(older.iter()).map(|k| hex::encode(k) + "\n").collect()
+}
+
+impl KeyRing {
+    fn memory() -> KeyRing {
+        let mut key = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut key);
+        KeyRing { keys: RwLock::new(Keys { current: key, older: vec![] }), source: KeySource::Memory, legacy_beside: None, data_dir: None,
+                  problem: RwLock::new(None), rotation: RwLock::new(()), rotating: Default::default(), rotator: Default::default() }
+    }
+
+    /// The current key's id (`crypto::key_id`).
+    pub fn current_id(&self) -> String {
+        crate::crypto::key_id(&self.keys.read().current)
+    }
+
+    /// Ids of the older keys still accepted for opening.
+    pub fn older_ids(&self) -> Vec<String> {
+        self.keys.read().older.iter().map(crate::crypto::key_id).collect()
+    }
+
+    pub fn source(&self) -> &KeySource {
+        &self.source
+    }
+
+    pub fn problem(&self) -> Option<String> {
+        self.problem.read().clone()
+    }
+
+    /// Whether values sealed now outlive the process: a key from the environment or a file.
+    pub fn persisted(&self) -> bool {
+        self.source != KeySource::Memory
+    }
+
+    /// The key sits where a copy of the data directory carries it too.
+    pub fn beside_data(&self) -> bool {
+        match &self.source {
+            KeySource::Beside(_) => true,
+            KeySource::File(p) => self.data_dir.as_ref().is_some_and(|d| {
+                let canon = |x: &Path| std::fs::canonicalize(x).unwrap_or_else(|_| x.to_path_buf());
+                canon(p).starts_with(canon(d))
+            }),
+            _ => false,
+        }
+    }
+
+    /// Start a rotation: refused while another one runs; waits for every seal-and-store in
+    /// progress to finish, and holds every new one off until the returned guard is dropped.
+    pub fn rotation(&self) -> Result<Rotation<'_>, String> {
+        let one = self.rotating.try_lock().ok_or_else(|| "a key rotation is already running; wait for it to finish".to_string())?;
+        let all = self.rotation.write();
+        *self.rotator.lock() = Some(std::thread::current().id());
+        Ok(Rotation { ring: self, _one: one, _all: all })
+    }
+
+    /// Whether this thread runs the rotation in progress.
+    pub fn in_rotation(&self) -> bool {
+        *self.rotator.lock() == Some(std::thread::current().id())
+    }
+
+    /// Hold this from before sealing a value until it is stored: a rotation waits for it, and
+    /// it waits for a rotation. `None` on the rotation's own thread (it holds the lock already).
+    /// Never held across an `.await`.
+    pub fn sealing(&self) -> Option<parking_lot::RwLockReadGuard<'_, ()>> {
+        if self.in_rotation() {
+            return None;
+        }
+        // Recursive: a caller that already holds it (put → seal) is never stopped by a
+        // rotation that is waiting for it.
+        Some(self.rotation.read_recursive())
+    }
+
+    /// Seal under the current key, its id in front.
+    pub fn seal(&self, aad: &str, plain: &str) -> Result<String, String> {
+        let _sealing = self.sealing();
+        if let Some(p) = self.problem() {
+            return Err(p);
+        }
+        crate::crypto::seal_with_kid(plain, &self.keys.read().current, aad)
+    }
+
+    /// Open with the key the value names, or (a value sealed before key ids) any key held.
+    pub fn open(&self, aad: &str, sealed: &str) -> Option<String> {
+        let k = self.keys.read();
+        let all = std::iter::once(&k.current).chain(k.older.iter());
+        match crate::crypto::sealed_key_id(sealed) {
+            Some(id) => all.into_iter().find(|key| crate::crypto::key_id(key) == id)
+                .and_then(|key| crate::crypto::open_with_key(sealed, key, aad).ok()),
+            None => all.into_iter().find_map(|key| crate::crypto::open_with_key(sealed, key, aad).ok()),
+        }
+    }
+
+    /// Whether a sealed value is under anything but the current key (or names no key).
+    pub fn needs_reseal(&self, sealed: &str) -> bool {
+        crate::crypto::sealed_key_id(sealed) != Some(self.current_id().as_str())
+    }
+
+    /// Open under any key held and seal again under the current one. `None`: it does not open.
+    pub fn reseal(&self, aad: &str, sealed: &str) -> Option<Result<String, String>> {
+        let plain = self.open(aad, sealed)?;
+        Some(self.seal(aad, &plain))
+    }
+
+    /// The file the key is kept in, when it can be written from here.
+    fn file(&self) -> Option<&Path> {
+        match &self.source {
+            KeySource::File(p) | KeySource::Beside(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// Write the key file: atomically beside itself when its directory can be written, else in
+    /// place (a key file bind-mounted on its own cannot be renamed over).
+    fn write_file(&self, text: &str) -> Result<(), String> {
+        let Some(p) = self.file() else {
+            return Err("the key comes from ELASTICPRO_CLUSTER_SECRET_KEY (an environment value), which cannot be changed from here: \
+                        put it in a file and name it in ELASTICPRO_CLUSTER_SECRET_KEY_FILE to rotate it".into());
+        };
+        if write_private(p, text.as_bytes()).is_ok() {
+            return Ok(());
+        }
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new().write(true).truncate(true).open(p)
+            .map_err(|e| format!("cannot write the key file {}: {e} — it must be writable by the core to rotate (docs/HANDBOOK.md \"Key rotation\")", p.display()))?;
+        f.write_all(text.as_bytes()).and_then(|_| f.sync_all()).map_err(|e| format!("cannot write the key file {}: {e}", p.display()))
+    }
+
+    /// Step one of a rotation: a new key becomes current, the old one stays for opening, and the
+    /// file says both (new first) before anything is sealed under the new one.
+    pub fn begin_rotation(&self) -> Result<String, String> {
+        if let Some(p) = self.problem() {
+            return Err(p);
+        }
+        if self.source == KeySource::Memory {
+            return Err("this edition keeps no key at rest, so there is nothing to rotate".into());
+        }
+        let mut new = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut new);
+        let (cur, mut older) = { let k = self.keys.read(); (k.current, k.older.clone()) };
+        older.insert(0, cur);
+        self.write_file(&keys_text(&new, &older))?;
+        *self.keys.write() = Keys { current: new, older };
+        Ok(crate::crypto::key_id(&new))
+    }
+
+    /// The last step: every secret is sealed under the current key, so the file keeps it alone,
+    /// the older keys are forgotten and a retired key beside the data is deleted.
+    pub fn finish(&self) -> Result<Vec<String>, String> {
+        let retired = self.older_ids();
+        if !retired.is_empty() && self.file().is_some() {
+            let cur = self.keys.read().current;
+            self.write_file(&keys_text(&cur, &[]))?;
+        }
+        self.keys.write().older.clear();
+        if let Some(b) = &self.legacy_beside {
+            if b.exists() {
+                std::fs::remove_file(b).map_err(|e| format!("cannot delete the retired key {}: {e}", b.display()))?;
+                tracing::warn!(target: "audit", file = %b.display(), "cluster secrets: the key that sat beside the data was retired and deleted");
+            }
+        }
+        Ok(retired)
+    }
+
+    /// Read the key file again (the report worker, after the core rotated). Keeps what is held
+    /// when the file cannot be read.
+    pub fn reload(&self) {
+        let Some(p) = self.file() else { return };
+        match std::fs::read_to_string(p).map_err(|e| e.to_string()).and_then(|t| keys_from(&t)) {
+            Ok(mut ks) => {
+                let current = ks.remove(0);
+                let mut k = self.keys.write();
+                // Keys this process held stay accepted for opening until it ends: a value it
+                // read before the rotation finished may still be under one of them.
+                let mut older: Vec<[u8; 32]> = ks;
+                for o in std::iter::once(k.current).chain(k.older.iter().copied()) {
+                    if o != current && !older.contains(&o) {
+                        older.push(o);
+                    }
+                }
+                *k = Keys { current, older };
+            }
+            Err(e) => tracing::warn!(error = %e, "cluster secrets: the key file could not be read again; keeping the key held"),
+        }
+    }
+
+    /// For SECRET_KEY_STATUS and the security state: never a key.
+    pub fn status(&self) -> serde_json::Value {
+        let (source, file) = match &self.source {
+            KeySource::Memory => ("memory", None),
+            KeySource::Env => ("environment", None),
+            KeySource::File(p) => ("file", Some(p.display().to_string())),
+            KeySource::Beside(p) => ("beside-data", Some(p.display().to_string())),
+        };
+        serde_json::json!({
+            "source": source, "file": file, "keyId": self.current_id(), "olderKeyIds": self.older_ids(),
+            "besideData": self.beside_data(), "rotatable": self.file().is_some() && self.problem().is_none(),
+            "migrating": self.legacy_beside.as_ref().is_some_and(|b| b.exists()), "problem": self.problem(),
+        })
+    }
 }
 
 /// A key from configuration: 64 hex characters as they are, anything else of 32+ characters hashed.
@@ -184,73 +465,146 @@ pub(crate) fn write_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> std::io
 impl ClusterSecrets {
     /// In memory only, under a random key: what tests and the portable build get.
     pub fn in_memory() -> ClusterSecrets {
-        let mut key = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut key);
-        ClusterSecrets { path: None, key, stored: RwLock::new(Stored { v: 1, ..Default::default() }), problem: RwLock::new(None) }
+        ClusterSecrets { path: None, ring: std::sync::Arc::new(KeyRing::memory()), stored: RwLock::new(Stored { v: 1, ..Default::default() }) }
     }
 
     /// The store in `dir`, its key from the environment or (failing that) beside it.
     pub fn open(dir: Option<&Path>) -> ClusterSecrets {
-        let configured = std::env::var("ELASTICPRO_CLUSTER_SECRET_KEY").ok().filter(|v| !v.trim().is_empty())
-            .or_else(|| std::env::var("ELASTICPRO_CLUSTER_SECRET_KEY_FILE").ok().and_then(|p| std::fs::read_to_string(p).ok()));
-        ClusterSecrets::open_with(dir, configured.as_deref())
+        let env = std::env::var("ELASTICPRO_CLUSTER_SECRET_KEY").ok().filter(|v| !v.trim().is_empty());
+        let file = std::env::var("ELASTICPRO_CLUSTER_SECRET_KEY_FILE").ok().filter(|v| !v.trim().is_empty()).map(PathBuf::from);
+        ClusterSecrets::open_from(dir, env.as_deref(), file.as_deref())
     }
 
-    /// `open`, with the configured key given rather than read from the environment.
+    /// `open`, with the configured key given rather than read from the environment (tests).
     pub fn open_with(dir: Option<&Path>, configured_key: Option<&str>) -> ClusterSecrets {
+        ClusterSecrets::open_from(dir, configured_key, None)
+    }
+
+    /// The store in `dir` with its key from `env_key` (a value), else `key_file` (made there, 0600,
+    /// when missing), else `cluster-secrets.key` beside the data (made when missing).
+    pub fn open_from(dir: Option<&Path>, env_key: Option<&str>, key_file: Option<&Path>) -> ClusterSecrets {
         let Some(dir) = dir else { return ClusterSecrets::in_memory() };
         let mut problem = None;
-        let key = match configured_key.map(key_from) {
-            Some(Ok(k)) => k,
-            Some(Err(why)) => {
-                problem = Some(why.clone());
-                tracing::warn!("cluster secrets: {why}; the passwords Zabbix hands over cannot be kept");
-                [0u8; 32]
+        let beside = dir.join(KEY_FILE);
+        let make = |p: &Path| -> Result<Vec<[u8; 32]>, String> {
+            let mut k = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut k);
+            // The core and the report worker may start at once on a fresh volume: one key is
+            // made, and both use it (docs/WORKER.md).
+            let b = crate::worker::create_once(p, || (hex::encode(k) + "\n").into_bytes()).map_err(|e| format!("cannot write {}: {e}", p.display()))?;
+            keys_from(&String::from_utf8_lossy(&b)).map_err(|why| format!("{}: {why}", p.display()))
+        };
+        // A key file made just now (first start with ELASTICPRO_CLUSTER_SECRET_KEY_FILE set).
+        let mut made_file = false;
+        let (source, loaded) = match (env_key, key_file) {
+            (Some(t), _) => (KeySource::Env, keys_from(t)),
+            // Set means configured: a file that is there but cannot be read, or is empty, is a
+            // configuration error that stops sealing and the start — never "no key", and never
+            // a fall-back to a key beside the data. Only a file that does not exist yet, in a
+            // directory that does, is made (the first start); see the orphan check below.
+            (None, Some(f)) => {
+                let got = match std::fs::read_to_string(f) {
+                    Ok(t) => keys_from(&t).map_err(|why| format!("ELASTICPRO_CLUSTER_SECRET_KEY_FILE={}: {why}", f.display())),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => match f.parent().filter(|d| !d.as_os_str().is_empty() && !d.is_dir()) {
+                        Some(d) => Err(format!("ELASTICPRO_CLUSTER_SECRET_KEY_FILE={}: its directory {} does not exist (is the key volume mounted?)", f.display(), d.display())),
+                        None => { made_file = true; make(f) }
+                    },
+                    Err(e) => Err(format!("ELASTICPRO_CLUSTER_SECRET_KEY_FILE={}: cannot be read: {e}", f.display())),
+                };
+                (KeySource::File(f.to_path_buf()), got)
             }
-            None => {
-                let kp = dir.join(KEY_FILE);
-                match std::fs::read_to_string(&kp).ok().and_then(|t| key_from(&t).ok()) {
-                    Some(k) => k,
-                    None => {
-                        let mut k = [0u8; 32];
-                        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut k);
-                        if kp.exists() {
-                            if let Err(e) = write_private(&kp, hex::encode(k).as_bytes()) {
-                                problem = Some(format!("cannot write {}: {e}", kp.display()));
-                            }
-                        } else {
-                            // The core and the report worker may start at once on a fresh volume:
-                            // one key is made, and both use it (docs/WORKER.md).
-                            match crate::worker::create_once(&kp, || hex::encode(k).into_bytes()) {
-                                Ok(b) => match key_from(&String::from_utf8_lossy(&b)) {
-                                    Ok(won) => k = won,
-                                    Err(why) => problem = Some(format!("{}: {why}", kp.display())),
-                                },
-                                Err(e) => problem = Some(format!("cannot write {}: {e}", kp.display())),
-                            }
+            (None, None) => {
+                let got = match std::fs::read_to_string(&beside) {
+                    Ok(t) => match keys_from(&t) {
+                        Ok(k) => Ok(k),
+                        // An unreadable key beside the data is replaced, as before 0.3.113.
+                        Err(_) => {
+                            let mut k = [0u8; 32];
+                            rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut k);
+                            write_private(&beside, hex::encode(k).as_bytes()).map(|_| vec![k]).map_err(|e| format!("cannot write {}: {e}", beside.display()))
                         }
-                        tracing::warn!(key = %kp.display(),
-                            "cluster secrets: no ELASTICPRO_CLUSTER_SECRET_KEY_FILE set, so the key was made beside the encrypted file; \
-                             set one outside the data directory");
-                        k
-                    }
-                }
+                    },
+                    Err(_) => make(&beside),
+                };
+                (KeySource::Beside(beside.clone()), got)
             }
         };
+        let mut keys = match loaded {
+            Ok(k) => k,
+            Err(why) => {
+                tracing::warn!("cluster secrets: {why}; the passwords Zabbix hands over cannot be kept");
+                problem = Some(why);
+                vec![[0u8; 32]]
+            }
+        };
+        let current = keys.remove(0);
+        let mut older = keys;
+        // A key file outside the data is configured, and the key that used to sit beside the
+        // data is still there: it opens what was sealed before, until the start-up re-seal
+        // (`Core::reseal_all_secrets`) has sealed everything again and deletes it.
+        let mut legacy_beside = None;
+        if source != KeySource::Beside(beside.clone()) {
+            if let Ok(old) = std::fs::read_to_string(&beside).map_err(|e| e.to_string()).and_then(|t| keys_from(&t)) {
+                for k in old {
+                    if k != current && !older.contains(&k) {
+                        older.push(k);
+                    }
+                }
+                legacy_beside = Some(beside.clone());
+                tracing::warn!(key = %beside.display(), "cluster secrets: the key beside the data is being retired — everything is sealed again under the configured key, then it is deleted");
+            }
+        }
+        let ring = KeyRing { keys: RwLock::new(Keys { current, older }), source, legacy_beside, data_dir: Some(dir.to_path_buf()), problem: RwLock::new(problem),
+                             rotation: RwLock::new(()), rotating: Default::default(), rotator: Default::default() };
+        if ring.problem().is_none() && ring.beside_data() {
+            tracing::warn!(key = ?ring.file(),
+                "cluster secrets: the key sits in the data directory, beside what it seals — a copy of the volume carries both halves; \
+                 set ELASTICPRO_CLUSTER_SECRET_KEY_FILE to a file outside it (deploy.sh does, in deploy/secrets/)");
+        }
         let path = dir.join(FILE);
         let stored = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Stored>(&b).ok()).unwrap_or(Stored { v: 1, ..Default::default() });
-        let s = ClusterSecrets { path: Some(path), key, stored: RwLock::new(stored), problem: RwLock::new(problem) };
+        // A key file made just now while secrets sealed under a key id nobody holds are kept:
+        // the real key file is missing (a mount that did not happen), not new. Making a key then
+        // would orphan every secret, so it is undone and the start refused.
+        if made_file {
+            let held: Vec<String> = std::iter::once(ring.current_id()).chain(ring.older_ids()).collect();
+            let orphan = stored.clusters.values().filter_map(|e| crate::crypto::sealed_key_id(&e.sealed)).find(|id| !held.iter().any(|h| h.as_str() == *id));
+            if let (Some(id), KeySource::File(f)) = (orphan, &ring.source) {
+                let _ = std::fs::remove_file(f);
+                *ring.problem.write() = Some(format!(
+                    "ELASTICPRO_CLUSTER_SECRET_KEY_FILE={} did not exist, but {} holds secrets sealed under key {id}: \
+                     the key file is missing (not mounted?), not new — put it back; a new key would make them unreadable",
+                    f.display(), path.display()));
+            }
+        }
+        if let Some(p) = ring.problem() {
+            tracing::error!(target: "audit", "cluster secrets: {p}");
+        }
+        let s = ClusterSecrets { path: Some(path), ring: std::sync::Arc::new(ring), stored: RwLock::new(stored) };
         // A key that opens none of what is kept is said once, at start: the file is left as it is.
-        let bad = s.stored.read().clusters.iter().filter(|(n, e)| crate::crypto::open_with_key(&e.sealed, &s.key, n).is_err()).count();
+        let bad = s.stored.read().clusters.iter().filter(|(n, e)| s.ring.open(n, &e.sealed).is_none()).count();
         if bad > 0 {
             tracing::warn!(entries = bad, "cluster secrets: the key does not open {bad} kept password(s) — was the key changed?");
         }
         s
     }
 
-    /// Read the kept passwords again (the report worker, after the core changed one). The key
-    /// is not read again: it is fixed for the life of the process.
+    /// The key ring, for everything else that seals a secret of the core's own.
+    pub fn ring(&self) -> std::sync::Arc<KeyRing> {
+        self.ring.clone()
+    }
+
+    /// The ring when values sealed under it outlive the process (hosted, a working key): what
+    /// the Zabbix link, the uploaded keys and the worker token seal with. `None` elsewhere, and
+    /// they keep their files as before.
+    pub fn sealer(&self) -> Option<std::sync::Arc<KeyRing>> {
+        (self.can_seal_own().is_ok()).then(|| self.ring.clone())
+    }
+
+    /// Read the kept passwords again (the report worker, after the core changed one), and the
+    /// key file with them (a rotation writes both).
     pub fn reload(&self) {
+        self.ring.reload();
         let Some(p) = &self.path else { return };
         match std::fs::read(p) {
             Ok(b) => match serde_json::from_slice::<Stored>(&b) {
@@ -260,6 +614,32 @@ impl ClusterSecrets {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => *self.stored.write() = Stored { v: 1, ..Default::default() },
             Err(e) => tracing::warn!(error = %e, "cluster secrets: the file could not be read again; keeping what is held"),
         }
+    }
+
+    /// Seal every entry again under the current key. Returns (sealed again, left as they were
+    /// because no key opens them).
+    pub fn reseal_entries(&self) -> Result<(usize, usize), String> {
+        let mut st = self.stored.write();
+        let (mut done, mut dead) = (0, 0);
+        let mut next = st.clusters.clone();
+        for (name, e) in next.iter_mut() {
+            if !self.ring.needs_reseal(&e.sealed) {
+                continue;
+            }
+            match self.ring.reseal(name, &e.sealed) {
+                Some(r) => { e.sealed = r?; done += 1; }
+                None => dead += 1,
+            }
+        }
+        if done > 0 {
+            if let Some(p) = &self.path {
+                let shadow = Stored { v: 1, clusters: next.clone(), default_cleared: st.default_cleared.clone() };
+                let bytes = serde_json::to_vec_pretty(&shadow).map_err(|e| e.to_string())?;
+                write_private(p, &bytes).map_err(|e| format!("cannot write {}: {e}", p.display()))?;
+            }
+            st.clusters = next;
+        }
+        Ok((done, dead))
     }
 
     fn valid_name(cluster: &str) -> bool {
@@ -273,7 +653,7 @@ impl ClusterSecrets {
     }
 
     fn put(&self, cluster: &str, user: &str, password: &str, bound: &str, by: &str, now: u64) -> Result<(), String> {
-        if let Some(p) = self.problem.read().clone() {
+        if let Some(p) = self.ring.problem() {
             return Err(p);
         }
         if !ClusterSecrets::valid_name(cluster) {
@@ -282,8 +662,11 @@ impl ClusterSecrets {
         if password.is_empty() || password.len() > MAX_PASSWORD {
             return Err(format!("the password must be 1–{MAX_PASSWORD} bytes"));
         }
-        let sealed = crate::crypto::seal_with_key(password, &self.key, cluster)?;
+        // Sealed and stored under one hold of the rotation lock and the store's own: a rotation
+        // either sees this entry when it seals everything again, or runs before it is sealed.
+        let _sealing = self.ring.sealing();
         let mut st = self.stored.write();
+        let sealed = self.ring.seal(cluster, password)?;
         st.v = 1;
         if cluster == DEFAULT {
             st.default_cleared = None;
@@ -300,7 +683,7 @@ impl ClusterSecrets {
     pub fn get(&self, cluster: &str) -> Option<Held> {
         let st = self.stored.read();
         let e = st.clusters.get(cluster)?;
-        let password = crate::crypto::open_with_key(&e.sealed, &self.key, cluster).ok()?;
+        let password = self.ring.open(cluster, &e.sealed)?;
         Some(Held { user: e.user.clone(), password })
     }
 
@@ -415,7 +798,7 @@ impl ClusterSecrets {
     }
 
     fn remove_marked(&self, cluster: &str, mark: Option<Cleared>) -> Result<bool, String> {
-        if let Some(p) = self.problem.read().clone() {
+        if let Some(p) = self.ring.problem() {
             return Err(p);
         }
         let mut st = self.stored.write();
@@ -448,7 +831,7 @@ impl ClusterSecrets {
     /// desktop editions keep the store in memory under a key that dies with the process, so
     /// a password sealed there would not open after a restart — refused, with the reason.
     pub fn can_seal_own(&self) -> Result<(), String> {
-        if self.path.is_none() {
+        if self.path.is_none() || !self.ring.persisted() {
             return Err("this edition keeps no key for secrets at rest (the hosted server does), so a password cannot be stored here; use a mail server without authentication".into());
         }
         match self.problem() {
@@ -463,14 +846,14 @@ impl ClusterSecrets {
         if plain.is_empty() || plain.len() > MAX_PASSWORD {
             return Err(format!("the password must be 1–{MAX_PASSWORD} bytes"));
         }
-        crate::crypto::seal_with_key(plain, &self.key, aad)
+        self.ring.seal(aad, plain)
     }
 
     /// Seal something larger than a password under the server's key (a backup's credentials
     /// blob, `backup`). Same key and sealing as `seal_own`, without its password-sized cap.
     pub(crate) fn seal_blob(&self, aad: &str, plain: &str) -> Result<String, String> {
         self.can_seal_own()?;
-        crate::crypto::seal_with_key(plain, &self.key, aad)
+        self.ring.seal(aad, plain)
     }
 
     /// Every entry, opened: for a backup's credentials blob, and nowhere else. `bound` is the
@@ -478,20 +861,20 @@ impl ClusterSecrets {
     pub(crate) fn export(&self) -> Vec<(String, Held, String)> {
         let st = self.stored.read();
         st.clusters.iter().filter_map(|(name, e)| {
-            let password = crate::crypto::open_with_key(&e.sealed, &self.key, name).ok()?;
+            let password = self.ring.open(name, &e.sealed)?;
             Some((name.clone(), Held { user: e.user.clone(), password }, e.bound.clone()))
         }).collect()
     }
 
     /// The inverse of `seal_own`; `None` when it does not open (another key, another `aad`).
     pub fn open_own(&self, aad: &str, sealed: &str) -> Option<String> {
-        crate::crypto::open_with_key(sealed, &self.key, aad).ok()
+        self.ring.open(aad, sealed)
     }
 
     /// Why nothing can be kept (a configured key that is too short, a key file that could not be
     /// written), or `None` when the store works.
     pub fn problem(&self) -> Option<String> {
-        self.problem.read().clone()
+        self.ring.problem()
     }
 }
 
@@ -740,4 +1123,150 @@ mod tests {
         assert!(key_from(&"z".repeat(32)).is_ok());
         assert!(key_from("too short").is_err());
     }
+
+    #[test]
+    fn a_rotation_keeps_both_keys_until_it_finishes_and_then_only_the_new_one() {
+        let d = dir();
+        let kf = d.join("keydir").join("cluster_secret.key");
+        std::fs::create_dir_all(kf.parent().unwrap()).unwrap();
+        let s = ClusterSecrets::open_from(Some(&d), None, Some(&kf));
+        assert!(kf.exists(), "a configured key file that is missing is made");
+        assert!(!d.join(KEY_FILE).exists(), "and nothing beside the data");
+        s.set("prod-es", "elastic", "hunter2", "alice", 1).unwrap();
+        let own = s.seal_own("mail.json:password:x", "mailpw").unwrap();
+        let old_id = s.ring().current_id();
+        assert_eq!(crate::crypto::sealed_key_id(&own), Some(old_id.as_str()), "sealed values name their key");
+        let new_id = s.ring().begin_rotation().unwrap();
+        assert_ne!(new_id, old_id);
+        assert_eq!(keys_from(&std::fs::read_to_string(&kf).unwrap()).unwrap().len(), 2, "both keys on disk while it runs");
+        // Half way: another process opening the store sees both and opens everything.
+        let other = ClusterSecrets::open_from(Some(&d), None, Some(&kf));
+        assert_eq!(other.get("prod-es").unwrap().password, "hunter2");
+        assert_eq!(s.reseal_entries().unwrap(), (1, 0));
+        assert!(std::fs::read_to_string(d.join(FILE)).unwrap().contains(&format!("enc:v1:kid:{new_id}:")));
+        let own2 = s.ring().reseal("mail.json:password:x", &own).unwrap().unwrap();
+        assert_eq!(s.ring().finish().unwrap(), vec![old_id.clone()]);
+        assert_eq!(keys_from(&std::fs::read_to_string(&kf).unwrap()).unwrap().len(), 1, "the old key is gone from the file");
+        let again = ClusterSecrets::open_from(Some(&d), None, Some(&kf));
+        assert_eq!(again.get("prod-es").unwrap().password, "hunter2");
+        assert_eq!(again.open_own("mail.json:password:x", &own2).as_deref(), Some("mailpw"));
+        assert_eq!(again.open_own("mail.json:password:x", &own), None, "what was not sealed again no longer opens");
+        // The worker re-reads the key file and opens what the core sealed since.
+        other.reload();
+        assert_eq!(other.get("prod-es").unwrap().password, "hunter2");
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn a_password_saved_during_a_rotation_is_sealed_under_the_key_that_stays() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let d = dir();
+        let kf = d.join("keydir").join("cluster_secret.key");
+        std::fs::create_dir_all(kf.parent().unwrap()).unwrap();
+        let s = std::sync::Arc::new(ClusterSecrets::open_from(Some(&d), None, Some(&kf)));
+        s.set("a", "elastic", "before", "x", 1).unwrap();
+        let old_id = s.ring().current_id();
+        let begun = std::sync::Arc::new(AtomicBool::new(false));
+        let put_done = std::sync::Arc::new(AtomicBool::new(false));
+        let rot = {
+            let (s, begun, put_done) = (s.clone(), begun.clone(), put_done.clone());
+            std::thread::spawn(move || {
+                let ring = s.ring();
+                let _r = ring.rotation().unwrap();
+                let new_id = ring.begin_rotation().unwrap();
+                begun.store(true, Ordering::SeqCst);
+                // The save on the other thread is under way now; it must wait for this rotation.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                assert!(!put_done.load(Ordering::SeqCst), "a save went through in the middle of a rotation");
+                // A second rotation is refused while this one runs.
+                let s2 = s.clone();
+                let second = std::thread::spawn(move || s2.ring().rotation().err()).join().unwrap();
+                assert!(second.is_some_and(|e| e.contains("already running")));
+                s.reseal_entries().unwrap();
+                ring.finish().unwrap();
+                new_id
+            })
+        };
+        while !begun.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        s.set("b", "elastic", "during", "y", 2).unwrap();
+        put_done.store(true, Ordering::SeqCst);
+        let new_id = rot.join().unwrap();
+        assert!(s.ring().older_ids().is_empty(), "the old key is gone");
+        let st = std::fs::read_to_string(d.join(FILE)).unwrap();
+        assert!(!st.contains(&format!("enc:v1:kid:{old_id}:")), "nothing left under the retired key: {st}");
+        // Both open after a restart, with the new key alone.
+        let again = ClusterSecrets::open_from(Some(&d), None, Some(&kf));
+        assert_eq!(again.ring().current_id(), new_id);
+        assert_eq!(again.get("a").unwrap().password, "before");
+        assert_eq!(again.get("b").unwrap().password, "during");
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn the_key_beside_the_data_is_retired_once_a_key_file_is_configured() {
+        let d = dir();
+        let old = ClusterSecrets::open_with(Some(&d), None);
+        assert!(old.ring().beside_data());
+        old.set("*", "elastic", "def", "bob", 1).unwrap();
+        let kf = d.join("..").join(format!("ep-key-{}", rand::random::<u32>()));
+        let s = ClusterSecrets::open_from(Some(&d), None, Some(&kf));
+        assert!(!s.ring().beside_data());
+        assert_eq!(s.get("*").unwrap().password, "def", "the retired key still opens what it sealed");
+        assert_eq!(s.ring().status()["migrating"], true);
+        s.reseal_entries().unwrap();
+        s.ring().finish().unwrap();
+        assert!(!d.join(KEY_FILE).exists(), "deleted after everything was sealed again");
+        assert_eq!(ClusterSecrets::open_from(Some(&d), None, Some(&kf)).get("*").unwrap().password, "def");
+        std::fs::remove_file(&kf).ok();
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn a_configured_key_file_that_cannot_be_used_is_an_error_never_a_fall_back() {
+        let d = dir();
+        // Present but empty.
+        let kf = d.join("empty.key");
+        std::fs::write(&kf, "\n").unwrap();
+        let s = ClusterSecrets::open_from(Some(&d), None, Some(&kf));
+        let p = s.ring().problem().expect("an empty key file is an error");
+        assert!(p.contains("ELASTICPRO_CLUSTER_SECRET_KEY_FILE") && p.contains("empty.key"), "{p}");
+        assert!(s.sealer().is_none() && s.can_seal_own().is_err() && s.set("a", "u", "p", "x", 1).is_err(), "nothing is sealed");
+        assert!(!d.join(KEY_FILE).exists(), "and no key is made beside the data");
+        // Present but not readable as a file (a directory stands in for a broken mount).
+        let not_file = d.join("dir.key");
+        std::fs::create_dir_all(&not_file).unwrap();
+        let p = ClusterSecrets::open_from(Some(&d), None, Some(&not_file)).ring().problem().expect("unreadable is an error");
+        assert!(p.contains("cannot be read") && p.contains("dir.key"), "{p}");
+        // Its directory missing: the key volume is not mounted.
+        let p = ClusterSecrets::open_from(Some(&d), None, Some(&d.join("nope").join("k"))).ring().problem().expect("no directory is an error");
+        assert!(p.contains("does not exist"), "{p}");
+        assert!(!d.join(KEY_FILE).exists());
+        // Missing, while secrets sealed under another key are kept: refused, and no key is left made.
+        let kd = d.join("keys");
+        std::fs::create_dir_all(&kd).unwrap();
+        let first = ClusterSecrets::open_from(Some(&d), None, Some(&kd.join("k1")));
+        assert!(first.ring().problem().is_none());
+        first.set("prod", "elastic", "pw", "x", 1).unwrap();
+        std::fs::remove_file(kd.join("k1")).unwrap();
+        let lost = ClusterSecrets::open_from(Some(&d), None, Some(&kd.join("k1")));
+        let p = lost.ring().problem().expect("a vanished key file is not a new one");
+        assert!(p.contains("missing"), "{p}");
+        assert!(!kd.join("k1").exists(), "the key made in error is removed again");
+        // Unset: the documented fall-back beside the data still works.
+        assert!(ClusterSecrets::open_from(Some(&dir()), None, None).ring().problem().is_none());
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn a_key_from_the_environment_cannot_be_rotated_from_here() {
+        let d = dir();
+        let s = ClusterSecrets::open_with(Some(&d), Some(&"k".repeat(40)));
+        assert!(s.ring().begin_rotation().unwrap_err().contains("ELASTICPRO_CLUSTER_SECRET_KEY_FILE"));
+        assert_eq!(s.ring().status()["rotatable"], false);
+        assert!(ClusterSecrets::in_memory().ring().begin_rotation().is_err());
+        std::fs::remove_dir_all(d).ok();
+    }
 }
+

@@ -464,6 +464,36 @@ impl HistoryStore {
         self.path.is_some()
     }
 
+    /// Seal the kept secret again under the ring's current key (a key rotation,
+    /// `cluster_secrets::KeyRing`). A test that was current stays current: only the sealing
+    /// changed, not anything the test ran against. `Ok(true)` when it was sealed again.
+    pub(crate) fn reseal_secret(&self, ring: &crate::cluster_secrets::KeyRing) -> Result<bool, String> {
+        if !self.stored.read().sealed.as_deref().is_some_and(|s| ring.needs_reseal(s)) {
+            return Ok(false);
+        }
+        // Read, sealed again and written under the store's own lock: whatever is kept when the
+        // rotation gets there is what is sealed again, never a copy read before.
+        let mut changed = false;
+        self.update(|st| {
+            let (Some(sealed), Some(kind)) = (st.sealed.clone(), st.sealed_auth) else { return Ok(()) };
+            if !ring.needs_reseal(&sealed) {
+                return Ok(());
+            }
+            let Some(r) = ring.reseal(&seal_aad(&st.sealed_for, kind), &sealed) else { return Ok(()) };
+            let was_current = st.test_current();
+            st.sealed = Some(r?);
+            if was_current {
+                let fp = st.fingerprint();
+                if let Some(t) = st.test.as_mut() {
+                    t.fingerprint = fp;
+                }
+            }
+            changed = true;
+            Ok(())
+        })?;
+        Ok(changed)
+    }
+
     fn save(&self, s: &Stored) -> Result<(), String> {
         let Some(p) = &self.path else { return Ok(()) };
         let bytes = serde_json::to_vec_pretty(s).map_err(|e| e.to_string())?;
@@ -1351,6 +1381,11 @@ impl Core {
                                "message": format!("that address is the monitored cluster {id:?}'s: the history store is a dedicated endpoint, never a monitored cluster") });
             }
         }
+        // From sealing to the store being written, with no await in between: a key rotation
+        // waits (cluster_secrets.rs, KeyRing::sealing).
+        let ring = self.cluster_secrets.ring();
+        let res = {
+        let _sealing = ring.sealing();
         let mut sealed_now: Option<(String, String)> = None;
         if let Some(secret) = &incoming.secret {
             let probe = Stored { url: incoming.url.clone(), via: incoming.via.clone(), tls: incoming.tls.clone(), ..Stored::default() };
@@ -1360,7 +1395,7 @@ impl Core {
                 Err(e) => return json!({ "ok": false, "kind": "bad_request", "message": format!("the credential cannot be kept: {e}") }),
             }
         }
-        let res = self.history_store.update(|s| {
+        self.history_store.update(|s| {
             let before = s.fingerprint();
             s.url = incoming.url;
             s.auth = incoming.auth;
@@ -1387,7 +1422,8 @@ impl Core {
                 s.armed_at = None;
             }
             Ok(())
-        });
+        })
+        };
         match res {
             Ok(s) => {
                 // What waits for a stream that is now off is not sent later.

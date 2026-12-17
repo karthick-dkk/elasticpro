@@ -19,6 +19,8 @@ const PROGRESS_EVERY_SECS: u64 = 2;
 /// The core/worker split as one process sees it.
 pub(crate) struct WorkerSide {
     data: Option<PathBuf>,
+    /// The key ring the token file is sealed under (`None`: kept in plain text, as before 0.3.113).
+    keys: Option<std::sync::Arc<crate::cluster_secrets::KeyRing>>,
     /// The shared secret, once read (or made).
     token: parking_lot::Mutex<Option<String>>,
     url: parking_lot::Mutex<String>,
@@ -39,7 +41,7 @@ pub(crate) struct WorkerSide {
 }
 
 impl WorkerSide {
-    pub(crate) fn new(data: Option<&Path>, role: Role) -> WorkerSide {
+    pub(crate) fn new(data: Option<&Path>, role: Role, keys: Option<std::sync::Arc<crate::cluster_secrets::KeyRing>>) -> WorkerSide {
         let watch = |name: &str| data.map(|d| Watch::primed(&d.join(name))).unwrap_or_default();
         let ring = match (role, data) {
             (Role::Worker, Some(d)) => worker::RequestRing::load(d),
@@ -47,6 +49,7 @@ impl WorkerSide {
         };
         let side = WorkerSide {
             data: data.map(Path::to_path_buf),
+            keys,
             token: parking_lot::Mutex::new(None),
             url: parking_lot::Mutex::new(worker::url()),
             ring: parking_lot::Mutex::new(ring),
@@ -73,7 +76,7 @@ impl WorkerSide {
         let mut t = self.token.lock();
         if t.is_none() {
             let d = self.data.as_deref()?;
-            match worker::token(d) {
+            match worker::token_with(d, self.keys.as_deref()) {
                 Ok(v) => *t = Some(v),
                 Err(e) => tracing::warn!(error = %e, "report worker: the shared token could not be read or made"),
             }

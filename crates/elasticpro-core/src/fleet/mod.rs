@@ -347,6 +347,14 @@ impl Core {
         };
         if !gone.is_empty() {
             tracing::info!(clusters = ?gone, "fleet cache: dropping clusters that are no longer configured");
+            // The purge is a record (docs/DATA-INVENTORY.md): one activity event per cluster
+            // whose cached data (memory, disk, Redis) is removed with it.
+            for c in &gone {
+                let mut ev = crate::activity::ActivityEvent::system("cluster_data_purged", self.edition(), Some(c), None, None,
+                    "the cluster is no longer configured: its cached data is removed from memory, the disk cache and Redis".into());
+                ev.detail = Some(serde_json::json!({ "stores": ["memory", "disk", "redis"] }));
+                self.record_system_event(ev);
+            }
             let disk = self.fleet.disk.clone();
             let keep2 = keep.clone();
             tokio::task::spawn_blocking(move || disk.prune(&keep2));

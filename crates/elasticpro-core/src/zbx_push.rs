@@ -32,6 +32,14 @@
 //! * **Aggregates only.** No cluster name, id or address and no URL is in the value: it goes
 //!   to a Zabbix whose readers need not be the people who may see every cluster. Per-cluster
 //!   load stays in the Request Centre, which scopes it.
+//! * **Security figures (0.3.113).** A second value goes to a second trapper item on the same
+//!   host, `elasticpro.security.raw` ([`SECURITY_KEY`]), for the "ElasticPro security" template
+//!   (deploy/zabbix/template-elasticpro-alerts.yaml): failed sign-ins, lockouts, role changes,
+//!   write unlocks and arms as running totals since the start (the template turns them into
+//!   per-minute changes), whether the activity log can be written and how many lines it lost,
+//!   the last hash-chain check, the served certificate's days left and the compliance notices.
+//!   Counts and states only — no user name, no cluster. A Zabbix without that item refuses this
+//!   push; that is reported on its own and never slows the request figures.
 
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -43,6 +51,10 @@ use crate::gate::{Load, Window};
 
 /// The trapper item the value goes to. The template's master item has this key.
 pub const MASTER_KEY: &str = "elasticpro.gate.raw";
+/// The trapper item the security figures go to (template "ElasticPro security").
+pub const SECURITY_KEY: &str = "elasticpro.security.raw";
+/// How old the last activity-log chain check may be before the push runs a new one.
+pub const VERIFY_EVERY: Duration = Duration::from_secs(60 * 60);
 /// The environment variable `ZABBIX_METRICS_HOST` (config.txt) becomes.
 pub const HOST_ENV: &str = "ELASTICPRO_ZABBIX_METRICS_HOST";
 /// A token for the push alone. Server-only, a file, like the other Zabbix tokens.
@@ -149,6 +161,40 @@ pub fn payload(f: &Figures) -> Value {
     })
 }
 
+/// The value pushed to [`SECURITY_KEY`]. Pure, so the shape is tested. `figures` is
+/// `ActivityLog::security_figures`; unknown values (no chain check yet, no certificate file)
+/// are left out, not sent as 0. `notices` go as ids and counts only ([`Notice::export`]): no
+/// cluster name or address leaves the host in this value.
+///
+/// [`Notice::export`]: crate::compliance::Notice::export
+pub fn security_payload(figures: &Value, tls_days_left: Option<i64>, mode: &str, notices: &[crate::compliance::Notice], clock: u64) -> Value {
+    let n = |k: &str| figures.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let mut v = json!({
+        "schema": SCHEMA,
+        "version": crate::VERSION,
+        "clock": clock,
+        "failed_logins_total": n("failedLogins"),
+        "lockouts_total": n("lockouts"),
+        "role_changes_total": n("roleChanges"),
+        "write_unlocks_total": n("writeUnlocks"),
+        "arms_total": n("arms"),
+        "token_changes_total": n("tokenChanges"),
+        "audit_lost_total": n("auditLost"),
+        "audit_refused_total": n("refusedAuditUnwritable"),
+        "audit_writable": u8::from(figures.get("auditWritable").and_then(Value::as_bool).unwrap_or(true)),
+        "compliance_strict": u8::from(mode == "strict"),
+        "compliance_notices": notices.len(),
+        "compliance_notice_ids": notices.iter().map(crate::compliance::Notice::export).collect::<Vec<_>>().join(", "),
+    });
+    if let Some(ok) = figures.get("auditChainOk").and_then(Value::as_u64) {
+        v["audit_chain_ok"] = json!(ok);
+    }
+    if let Some(d) = tls_days_left {
+        v["tls_cert_days_left"] = json!(d);
+    }
+    v
+}
+
 /// How long to wait before the next attempt after `consecutive` failures in a row: the
 /// interval, doubled per failure, at most [`MAX_BACKOFF`]. 0 failures: the interval.
 pub fn backoff(every: Duration, consecutive: u32) -> Duration {
@@ -177,6 +223,9 @@ pub struct PushStatus {
     pub consecutive_failures: u32,
     pub last_error: Option<String>,
     pub next_at: Option<u64>,
+    /// The security figures' own push ([`SECURITY_KEY`]): its last error, `None` once it works.
+    pub security_last_error: Option<String>,
+    pub security_pushes: u64,
 }
 
 fn now_ms() -> u64 {
@@ -255,8 +304,40 @@ impl Core {
         });
     }
 
+    /// The security figures, after a fresh activity-log chain check when the last is older than
+    /// [`VERIFY_EVERY`]. Its own result: a Zabbix without the item does not stop the request figures.
+    async fn push_security(self: &Arc<Self>, zapi: &crate::zabbix_api::Zabbix, host: &str) {
+        let stale = self.activity_status().pointer("/lastVerify/checkedAt").and_then(Value::as_u64)
+            .is_none_or(|at| now_ms().saturating_sub(at) > VERIFY_EVERY.as_millis() as u64);
+        if stale {
+            let me = self.clone();
+            let _ = tokio::task::spawn_blocking(move || me.activity_verify_now()).await;
+        }
+        let notices = self.compliance_notices();
+        let now = now_ms() / 1000;
+        let value = security_payload(&self.activity_security_figures(),
+                                     crate::compliance::cert_days_left(&crate::compliance::tls_cert_path(), now as i64),
+                                     crate::compliance::mode().as_str(), &notices, now).to_string();
+        let res = match tokio::time::timeout(PUSH_TIMEOUT, zapi.push_history(host, SECURITY_KEY, &value, now)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(e.message),
+            Err(_) => Err(format!("no answer within {} s", PUSH_TIMEOUT.as_secs())),
+        };
+        let mut s = self.zbx_push.lock();
+        match res {
+            Ok(()) => { s.security_pushes += 1; s.security_last_error = None; }
+            Err(why) => {
+                if s.security_last_error.as_deref() != Some(why.as_str()) {
+                    tracing::warn!(target: "audit", host = %host, error = %why,
+                                   "zabbix push: the security figures were refused (link the \"ElasticPro security\" template to this host)");
+                }
+                s.security_last_error = Some(why);
+            }
+        }
+    }
+
     /// One push. Returns how long to wait before the next.
-    async fn zabbix_push_once(&self, host: &str, token_file: Option<&std::path::Path>, every: Duration) -> Duration {
+    async fn zabbix_push_once(self: &Arc<Self>, host: &str, token_file: Option<&std::path::Path>, every: Duration) -> Duration {
         let zapi = self.zbx_api();
         // Not paired and no API configured: nothing to push to, whatever token there is.
         if zapi.url().is_none() || (token_file.is_none() && !zapi.configured()) {
@@ -291,6 +372,7 @@ impl Core {
             Ok(Err(e)) => Err(e.message),
             Err(_) => Err(format!("no answer within {} s", PUSH_TIMEOUT.as_secs())),
         };
+        self.push_security(&zapi, host).await;
         if let Some(run) = logged {
             run.end(match &res {
                 Ok(()) => crate::jobs::Outcome::completed(Some(1)),
@@ -375,6 +457,45 @@ mod tests {
         assert_eq!(p["memory"]["inflight_pused"], json!(0.0));
         assert_eq!(p["memory"]["limit_bytes"], json!(1u64 << 30));
         assert_eq!(p["clusters"], json!(32));
+    }
+
+    #[test]
+    fn the_security_value_carries_totals_and_leaves_unknown_out() {
+        let figs = json!({ "failedLogins": 7, "lockouts": 1, "roleChanges": 2, "writeUnlocks": 3, "arms": 1,
+                           "tokenChanges": 0, "auditLost": 4, "refusedAuditUnwritable": 0, "auditWritable": false });
+        let v = security_payload(&figs, None, "off", &[crate::compliance::Notice { id: "defaults_tls_insecure", count: 1, text: "x".into() }], 1_700_000_000);
+        assert_eq!(v["failed_logins_total"], 7);
+        assert_eq!(v["lockouts_total"], 1);
+        assert_eq!(v["role_changes_total"], 2);
+        assert_eq!(v["write_unlocks_total"], 3);
+        assert_eq!(v["audit_lost_total"], 4);
+        assert_eq!(v["audit_writable"], 0);
+        assert_eq!(v["compliance_strict"], 0);
+        assert_eq!(v["compliance_notices"], 1);
+        assert!(v.get("audit_chain_ok").is_none(), "not checked yet is not 0");
+        assert!(v.get("tls_cert_days_left").is_none(), "no certificate is not 0 days");
+        let mut figs = figs;
+        figs["auditChainOk"] = json!(1);
+        let v = security_payload(&figs, Some(12), "strict", &[], 1);
+        assert_eq!((v["audit_chain_ok"].clone(), v["tls_cert_days_left"].clone(), v["compliance_strict"].clone()), (json!(1), json!(12), json!(1)));
+    }
+
+    #[test]
+    fn the_security_value_names_no_cluster_only_ids_and_counts() {
+        use crate::compliance::Notice;
+        let notices = [
+            Notice { id: "cluster_tls_insecure", count: 3, text: "3 cluster(s) set to tls: insecure: prod-eu-secret, billing-es, 10.20.30.40".into() },
+            Notice { id: "http_with_credentials", count: 1, text: "1 cluster(s) send a credential over http://: hr-cluster".into() },
+            Notice { id: "smtp_unencrypted", count: 1, text: "the mail server smtp.internal.example is set to security: none".into() },
+        ];
+        let v = security_payload(&json!({}), None, "off", &notices, 1);
+        assert_eq!(v["compliance_notices"], 3);
+        assert_eq!(v["compliance_notice_ids"], "cluster_tls_insecure=3, http_with_credentials=1, smtp_unencrypted=1");
+        let all = v.to_string();
+        for name in ["prod-eu-secret", "billing-es", "10.20.30.40", "hr-cluster", "smtp.internal.example", "set to tls"] {
+            assert!(!all.contains(name), "{name} left the host: {all}");
+        }
+        assert!(v.get("compliance_notice_text").is_none());
     }
 
     #[test]

@@ -288,6 +288,37 @@ fn credential_parts(old: &Value) -> Map<String, Value> {
     }).unwrap_or_default()
 }
 
+/// The address and compliance rules a saved cluster must meet (compliance.rs):
+/// - an address that is new or changed is never link-local and, with `ALLOWED_CLUSTER_CIDRS`
+///   set, inside it (`address_refused`);
+/// - with `COMPLIANCE_MODE=strict`, no `tls: insecure` and no credential over `http://`
+///   (`compliance_refused`).
+///
+/// `address_changed`: the URL or the route (jump host) differs from the one saved (always true
+/// for a new cluster);
+/// `credential`: the cluster signs in with a credential of its own (in the entry, in the URL,
+/// or kept on the server).
+pub fn compliance_check(entry: &Value, address_changed: bool, credential: bool, strict: bool, allowed: &[String]) -> Result<(), Refusal> {
+    let url = entry.get("url").and_then(Value::as_str).unwrap_or("");
+    if address_changed {
+        crate::compliance::check_cluster_address(url, !route_of(entry).is_empty(), allowed)
+            .map_err(|why| Refusal::new("address_refused", format!("this address is refused: {why}")))?;
+    }
+    if !strict {
+        return Ok(());
+    }
+    let tls = entry.get("tls").and_then(Value::as_str).map(|t| crate::tls::TlsMode::parse(Some(t)));
+    if tls == Some(crate::tls::TlsMode::Insecure) {
+        return Err(Refusal::new("compliance_refused", "COMPLIANCE_MODE=strict refuses tls: insecure — trust the certificate on the Certificates page instead"));
+    }
+    let authority = url.split_once("://").map(|(_, r)| r.split(['/', '?', '#']).next().unwrap_or("")).unwrap_or("");
+    let in_url = authority.contains('@');
+    if url.trim().to_ascii_lowercase().starts_with("http://") && (credential || in_url) {
+        return Err(Refusal::new("compliance_refused", "COMPLIANCE_MODE=strict refuses a credential over http:// — use https://, or remove the credential"));
+    }
+    Ok(())
+}
+
 /// Apply one operator's save to the parsed config.
 ///
 /// `replace` names the cluster being edited (its name before the edit); `None` adds one.
@@ -334,6 +365,19 @@ pub fn apply(raw: &mut Value, incoming: &Value, replace: Option<&str>, sees: &dy
         }));
     }
     let mut entry = clean;
+    {
+        let old = pos.map(|i| &list[i]);
+        let url_of = |c: &Value| address_key(c.get("url").and_then(Value::as_str).unwrap_or(""));
+        // The address is judged again when the URL changes or the route does: a cluster moved
+        // from a jump host to direct is resolved here for the first time.
+        let now = Value::Object(entry.clone());
+        let changed = old.is_none_or(|o| url_of(o) != url_of(&now) || route_of(o) != route_of(&now));
+        let credential = !credential_parts(&Value::Object(entry.clone())).is_empty()
+            || old.is_some_and(|o| !credential_parts(o).is_empty() || name_of(o).is_some_and(|n| kept_own(&cluster_id(n))))
+            || kept_own(&id);
+        compliance_check(&Value::Object(entry.clone()), changed, credential, crate::compliance::strict(),
+                         &crate::compliance::allowed_from_env())?;
+    }
     // Certificates off sends whichever credential the cluster uses — the shared one too — to
     // whoever answers at the address: an administrator's decision. One already off stays off.
     let insecure = |c: &Value| c.get("tls").and_then(Value::as_str).is_some_and(|t| t.trim().eq_ignore_ascii_case("insecure"));
@@ -452,6 +496,21 @@ mod tests {
         assert_eq!(list.len(), 3);
         assert_eq!(list[2], json!({ "name": "Gamma", "url": "https://gamma:9200", "note": "new" }), "trailing slash and _index gone");
         assert_eq!(raw["credentials"]["password"], json!("fleet-pw"), "nothing outside clusters[] moved");
+    }
+
+    #[test]
+    fn a_route_change_checks_the_address_again_as_a_url_change_does() {
+        // Written by hand, through a jump host, before the rules: an address that is refused.
+        let mut raw = json!({ "jump_hosts": { "jump1": { "host": "j1" }, "jump2": { "host": "j2" } },
+                              "clusters": [ { "name": "Meta", "url": "https://169.254.169.254:9200", "via": "jump1" } ] });
+        // Other fields change: neither the URL nor the route did, so it is not judged again.
+        apply(&mut raw, &json!({ "name": "Meta", "url": "https://169.254.169.254:9200", "via": "jump1", "note": "x" }), Some("Meta"), ALL, NONE_KEPT, ADMIN).unwrap();
+        // The route changes (direct now): judged, and refused.
+        let r = apply(&mut raw, &json!({ "name": "Meta", "url": "https://169.254.169.254:9200" }), Some("Meta"), ALL, NONE_KEPT, ADMIN).unwrap_err();
+        assert_eq!(r.kind, "address_refused", "{}", r.message);
+        // Another jump host: judged too.
+        let r = apply(&mut raw, &json!({ "name": "Meta", "url": "https://169.254.169.254:9200", "via": "jump2" }), Some("Meta"), ALL, NONE_KEPT, ADMIN).unwrap_err();
+        assert_eq!(r.kind, "address_refused");
     }
 
     #[test]

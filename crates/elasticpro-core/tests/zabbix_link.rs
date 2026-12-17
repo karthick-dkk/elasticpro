@@ -130,7 +130,8 @@ async fn the_store_is_private_and_written_whole() {
     }
     assert!(!dir.join("zabbix-link.json.tmp").exists(), "no temporary file is left behind");
     let on_disk: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
-    assert_eq!(on_disk["apiToken"], json!(TOKEN), "the file is where the token lives");
+    let at_rest = on_disk["apiToken"].as_str().unwrap();
+    assert!(at_rest.starts_with("enc:v1:kid:") && !at_rest.contains(TOKEN), "the file is where the token lives, sealed (0.3.113): {at_rest}");
     assert_eq!(on_disk["syncSecs"], json!(120));
 
     // A restart reads it back.

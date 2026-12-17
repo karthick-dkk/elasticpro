@@ -181,16 +181,73 @@ pub fn create_once(path: &Path, make: impl FnOnce() -> Vec<u8>) -> std::io::Resu
     }
 }
 
+/// Associated data the worker token is sealed with.
+const TOKEN_AAD: &str = "worker/token";
+
 /// The shared secret: `<data>/worker/token`, 32 random bytes as hex, made by whichever
 /// container starts first.
 pub fn token(data: &Path) -> Result<String, String> {
+    token_with(data, None)
+}
+
+/// As [`token`], with the file sealed under `ring` when one is given (0.3.113): a new token is
+/// written sealed, a plain one an older version wrote is opened as it is and sealed in place.
+/// A sealed file read without a ring, or with a ring whose keys do not open it, is an error.
+pub fn token_with(data: &Path, ring: Option<&crate::cluster_secrets::KeyRing>) -> Result<String, String> {
     let p = data.join(TOKEN_FILE);
-    let b = create_once(&p, || crate::auth::random_hex(32).into_bytes()).map_err(|e| format!("{}: {e}", p.display()))?;
-    let t = String::from_utf8_lossy(&b).trim().to_string();
+    // Sealed and written under one hold: a key rotation waits for the file (cluster_secrets.rs).
+    let _sealing = ring.and_then(|r| r.sealing());
+    let b = create_once(&p, || {
+        let fresh = crate::auth::random_hex(32);
+        match ring.map(|r| r.seal(TOKEN_AAD, &fresh)) {
+            Some(Ok(sealed)) => sealed.into_bytes(),
+            _ => fresh.into_bytes(),
+        }
+    }).map_err(|e| format!("{}: {e}", p.display()))?;
+    let raw = String::from_utf8_lossy(&b).trim().to_string();
+    let t = if crate::crypto::is_sealed(&raw) {
+        ring.and_then(|r| r.open(TOKEN_AAD, &raw))
+            .ok_or_else(|| format!("{}: sealed, and the key held does not open it", p.display()))?
+    } else {
+        if let Some(r) = ring {
+            if raw.len() >= 32 {
+                if let Ok(sealed) = r.seal(TOKEN_AAD, &raw) {
+                    if let Err(e) = crate::cluster_secrets::write_private(&p, sealed.as_bytes()) {
+                        tracing::warn!(error = %e, "report worker: could not seal the shared token at rest");
+                    }
+                }
+            }
+        }
+        raw
+    };
     if t.len() < 32 {
         return Err(format!("{}: the token is too short", p.display()));
     }
     Ok(t)
+}
+
+/// Seal the worker token under the ring's current key (rotation, migration). `Ok(false)` when
+/// there is no token file yet.
+pub fn reseal_token(data: &Path, ring: &crate::cluster_secrets::KeyRing) -> Result<bool, String> {
+    let p = data.join(TOKEN_FILE);
+    let raw = match std::fs::read_to_string(&p) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        // Unreadable is not "no token": the older key stays until it is sealed again.
+        Err(e) => return Err(format!("{}: {e}", p.display())),
+    };
+    let raw = raw.trim();
+    if crate::crypto::is_sealed(raw) && !ring.needs_reseal(raw) {
+        return Ok(false);
+    }
+    let plain = if crate::crypto::is_sealed(raw) {
+        ring.open(TOKEN_AAD, raw).ok_or_else(|| format!("{}: no key held opens it", p.display()))?
+    } else {
+        raw.to_string()
+    };
+    let sealed = ring.seal(TOKEN_AAD, &plain)?;
+    crate::cluster_secrets::write_private(&p, sealed.as_bytes()).map_err(|e| format!("{}: {e}", p.display()))?;
+    Ok(true)
 }
 
 /// The worker's address, as the core reaches it.
@@ -529,6 +586,28 @@ mod tests {
         assert_eq!(leftovers.len(), 1, "no temporary file is left behind: {leftovers:?}");
         assert_eq!(token(&d).unwrap(), got[0], "read again, not made again");
         std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn with_a_key_ring_the_token_is_sealed_at_rest_and_an_old_plain_one_is_sealed_in_place() {
+        let d = tmp();
+        let secrets = crate::cluster_secrets::ClusterSecrets::open_with(Some(&d), Some(&"k".repeat(40)));
+        let ring = secrets.sealer().unwrap();
+        // 0.3.112 made it plain.
+        let plain = token(&d).unwrap();
+        assert_eq!(token_with(&d, Some(&ring)).unwrap(), plain, "the same token, read as it was");
+        let raw = std::fs::read_to_string(d.join(TOKEN_FILE)).unwrap();
+        assert!(raw.starts_with("enc:v1:kid:") && !raw.contains(&plain), "and sealed in place: {raw}");
+        assert_eq!(token_with(&d, Some(&ring)).unwrap(), plain, "a sealed token reads back");
+        assert!(token(&d).is_err(), "a sealed file without a ring is an error, never a token");
+        assert!(!reseal_token(&d, &ring).unwrap(), "already under the current key");
+        // A fresh volume: made sealed from the first byte.
+        let fresh = tmp();
+        let t = token_with(&fresh, Some(&ring)).unwrap();
+        assert_eq!(t.len(), 64);
+        assert!(std::fs::read_to_string(fresh.join(TOKEN_FILE)).unwrap().starts_with("enc:v1:kid:"));
+        std::fs::remove_dir_all(d).ok();
+        std::fs::remove_dir_all(fresh).ok();
     }
 
     #[test]

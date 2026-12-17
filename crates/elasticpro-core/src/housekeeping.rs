@@ -80,13 +80,15 @@ pub struct Config {
     /// Days a session may sit unused before it ends; 0 = never (Zabbix-frame sessions are
     /// the exception: they end after a day regardless).
     pub session_idle_days: u64,
-    /// Days a rotated activity log is kept; 0 = by size rotation only.
+    /// Days a rotated activity log is kept; 0 = by size rotation only. Default 365 since
+    /// 0.3.113 (`activity::DEFAULT_KEEP_DAYS`, the one definition): a year on the host, the
+    /// size cap (`activity::DEFAULT_KEEP` files) permitting.
     pub activity_keep_days: u64,
 }
 
 impl Default for Config {
     fn default() -> Config {
-        Config { minutes: DEFAULT_MINUTES, cache_days: DEFAULT_CACHE_DAYS, dry_run: false, session_idle_days: 0, activity_keep_days: 0 }
+        Config { minutes: DEFAULT_MINUTES, cache_days: DEFAULT_CACHE_DAYS, dry_run: false, session_idle_days: 0, activity_keep_days: crate::activity::DEFAULT_KEEP_DAYS }
     }
 }
 
@@ -985,7 +987,7 @@ mod tests {
     fn config_reads_the_five_settings_and_falls_back_on_nonsense() {
         let c = Config::from_lookup(|_| None);
         assert_eq!(c, Config::default());
-        assert_eq!((c.minutes, c.cache_days, c.dry_run, c.session_idle_days, c.activity_keep_days), (60, 2, false, 0, 0));
+        assert_eq!((c.minutes, c.cache_days, c.dry_run, c.session_idle_days, c.activity_keep_days), (60, 2, false, 0, 365));
         let env = |k: &str| match k {
             "ELASTICPRO_HOUSEKEEPING_MINUTES" => Some(" 15 ".to_string()),
             "ELASTICPRO_HOUSEKEEPING_CACHE_DAYS" => Some("5".into()),
