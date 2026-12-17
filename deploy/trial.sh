@@ -13,6 +13,12 @@
 #      a hosts collection leaves PING and an ES read answering in their normal time; the core
 #      says worker_unavailable; the checkpoint survives and the collection finishes when the
 #      worker is back; the job names any cluster that failed
+# and, since 0.3.113 (deploy/PRODUCTION.md, Host baseline):
+#   9. HSTS, Permissions-Policy, nosniff, no version in Server, TLS 1.1 and dotfiles refused;
+#      core, worker, nginx (and Redis) non-root, all capabilities dropped, read-only, no new
+#      privileges, a pids limit; nginx healthy; no Redis password on a command line; the log
+#      forwarder mounts only the activity log; with ALLOWED_DOMAINS=localhost an unknown TLS
+#      name, or none, is refused in the handshake (config.txt is put back after)
 #
 # Step 8's settings:
 #   TRIAL_ES_URL     a mock cluster to prime as trial-mock (tools/mock-es.mjs, MOCK_LATENCY_MS)
@@ -44,8 +50,17 @@ fail=0; ok(){ echo "  ✓ $1"; }; bad(){ echo "  ✗ $1"; fail=1; }
 # :latest — which docker.yml moves on every non-pre-release tag and is therefore always
 # resolvable. The core itself is still built from this checkout, which is the thing under
 # test.
-export ELASTICPRO_NGINX_IMAGE=${ELASTICPRO_NGINX_IMAGE:-karthickdk02/elasticpro-nginx:latest}
-export ELASTICPRO_REDIS_IMAGE=${ELASTICPRO_REDIS_IMAGE:-karthickdk02/elasticpro-redis:latest}
+# Since 0.3.113 the edge and Redis images changed with this checkout (unprivileged nginx on 8443,
+# Redis as 999), so :latest from before cannot run its nginx.conf: they are built here from
+# deploy/images/ unless the caller names images.
+if [ -z "${ELASTICPRO_NGINX_IMAGE:-}" ]; then
+  docker build -q -t elasticpro-nginx:trial -f images/nginx.Dockerfile images >/dev/null && export ELASTICPRO_NGINX_IMAGE=elasticpro-nginx:trial \
+    || export ELASTICPRO_NGINX_IMAGE=karthickdk02/elasticpro-nginx:latest
+fi
+if [ -z "${ELASTICPRO_REDIS_IMAGE:-}" ]; then
+  docker build -q -t elasticpro-redis:trial -f images/redis.Dockerfile images >/dev/null && export ELASTICPRO_REDIS_IMAGE=elasticpro-redis:trial \
+    || export ELASTICPRO_REDIS_IMAGE=karthickdk02/elasticpro-redis:latest
+fi
 
 # TRIAL_SKIP_BUILD=1: the image ELASTICPRO_IMAGE names was built already (with other build args).
 [ "${TRIAL_SKIP_BUILD:-}" = 1 ] || docker compose build core 2>&1 | tail -2
@@ -284,6 +299,59 @@ print(j.get('status'), json.dumps(j.get('failedClusters') or []))")
                  *) bad "the resumed job ended '$end' (want done)";; esac
   left=$(docker compose exec -T core sh -c "ls /app/data/volume/*/hosts/*.partial.json 2>/dev/null | wc -l" | tr -d ' \r')
   [ "${left:-0}" -lt "${cps:-0}" ] && ok "the checkpoints were taken up ($cps → $left)" || bad "checkpoints before $cps, after $left"
+fi
+
+echo "== 9. the hardened edge and containers (0.3.113) =="
+hdrs=$(curl -sk -D - -o /dev/null "https://127.0.0.1:$LISTEN/")
+printf '%s' "$hdrs" | grep -qi '^strict-transport-security: max-age=15768000' && ok "HSTS max-age=15768000" || bad "no HSTS header: $hdrs"
+printf '%s' "$hdrs" | grep -qi '^permissions-policy:' && ok "Permissions-Policy" || bad "no Permissions-Policy"
+printf '%s' "$hdrs" | grep -qi '^x-content-type-options: nosniff' && ok "nosniff" || bad "no X-Content-Type-Options"
+srv=$(printf '%s' "$hdrs" | sed -n 's/^[Ss]erver: *//p' | tr -d '\r')
+case $srv in *[0-9]*) bad "the Server header names a version: $srv" ;; *) ok "the Server header names no version (${srv:-none})" ;; esac
+if curl -sk --tls-max 1.1 -o /dev/null "https://127.0.0.1:$LISTEN/" 2>/dev/null; then bad "TLS 1.1 accepted"; else ok "TLS 1.1 refused"; fi
+code=$(curl -sk -o /dev/null -w '%{http_code}' "https://127.0.0.1:$LISTEN/.git/config")
+[ "$code" = 404 ] && ok "dotfiles refused (/.git/config -> 404)" || bad "/.git/config -> $code"
+for svc in core worker nginx redis; do
+  id=$(docker compose ps -q "$svc" 2>/dev/null); [ -n "$id" ] || continue
+  facts=$(docker inspect "$id" --format '{{.Config.User}}|{{.HostConfig.CapDrop}}|{{.HostConfig.ReadonlyRootfs}}|{{.HostConfig.SecurityOpt}}|{{.HostConfig.PidsLimit}}')
+  IFS='|' read -r user capdrop ro secopt pids <<< "$facts"
+  case $user in ''|0|0:*|root|root:*) bad "$svc runs as root (User '$user')" ;; *) ok "$svc runs as $user" ;; esac
+  case $capdrop in *ALL*) ok "  … all capabilities dropped" ;; *) bad "$svc CapDrop: $capdrop" ;; esac
+  [ "$ro" = true ] && ok "  … read-only root" || bad "$svc root is writable"
+  case $secopt in *no-new-privileges*) ok "  … no-new-privileges" ;; *) bad "$svc SecurityOpt: $secopt" ;; esac
+  [ -n "$pids" ] && [ "$pids" != 0 ] && [ "$pids" != "<nil>" ] && ok "  … pids limit $pids" || bad "$svc has no pids limit"
+done
+NG_ID=$(docker compose ps -q nginx)
+nh=missing
+for i in $(seq 1 20); do nh=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$NG_ID" 2>/dev/null); [ "$nh" = healthy ] && break; sleep 3; done
+[ "$nh" = healthy ] && ok "nginx healthy (its own health check)" || bad "nginx health: $nh"
+RD_ID=$(docker compose ps -q redis 2>/dev/null)
+if [ -n "$RD_ID" ] && [ -s secrets/redis/redis_password ]; then
+  pw=$(head -1 secrets/redis/redis_password)
+  docker inspect "$RD_ID" --format '{{.Config.Cmd}} {{.Config.Entrypoint}} {{.Args}}' | grep -qF "$pw" && bad "the Redis password is on its command line" \
+    || ok "the Redis password is on no command line"
+  docker compose exec -T redis sh -c 'ps -o args 2>/dev/null || cat /proc/1/cmdline' | grep -qF "$pw" && bad "the Redis password shows in ps" || ok "  … nor in ps"
+fi
+ls_cfg=$(docker compose --profile logship config logship 2>/dev/null || true)
+printf '%s' "$ls_cfg" | grep -q 'core-data' && bad "the log forwarder mounts core-data" || ok "the log forwarder does not mount core-data"
+printf '%s' "$ls_cfg" | grep -A2 'source: activity-log' | grep -q 'read_only: true' && ok "  … and reads activity-log read-only" || bad "the log forwarder's activity-log mount: $ls_cfg"
+# Unknown SNI: ALLOWED_DOMAINS=localhost for a moment, through deploy.sh, then back.
+if [ -f config.txt ] && [ -x deploy.sh ]; then
+  cp -p config.txt config.txt.trial-saved
+  sed -i.tmp 's|^ALLOWED_DOMAINS=.*|ALLOWED_DOMAINS=localhost|' config.txt && rm -f config.txt.tmp
+  if ./deploy.sh --apply-config >/tmp/trial-apply.$$ 2>&1; then
+    code=$(curl -sk -o /dev/null -w '%{http_code}' --resolve "localhost:$LISTEN:127.0.0.1" "https://localhost:$LISTEN/")
+    [ "$code" = 200 ] && ok "a listed name (localhost) is served" || bad "https://localhost -> $code"
+    if curl -sk -o /dev/null --resolve "evil.example:$LISTEN:127.0.0.1" "https://evil.example:$LISTEN/" 2>/dev/null; then bad "an unknown TLS name was answered"
+    else ok "an unknown TLS name is refused in the handshake"; fi
+    if curl -sk -o /dev/null "https://127.0.0.1:$LISTEN/" 2>/dev/null; then bad "a hello with no name (an IP address) was answered"
+    else ok "a hello without a name is refused too"; fi
+  else
+    bad "deploy.sh --apply-config with ALLOWED_DOMAINS=localhost failed: $(tail -5 /tmp/trial-apply.$$)"
+  fi
+  mv -f config.txt.trial-saved config.txt
+  ./deploy.sh --apply-config >/tmp/trial-apply.$$ 2>&1 || bad "putting config.txt back failed: $(tail -5 /tmp/trial-apply.$$)"
+  rm -f /tmp/trial-apply.$$
 fi
 
 docker compose ps --format '  {{.Service}}  {{.Status}}  {{.Ports}}'

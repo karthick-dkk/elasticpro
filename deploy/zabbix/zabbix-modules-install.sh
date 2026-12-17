@@ -21,6 +21,11 @@
 #
 # Options through the pipe: ... | sudo bash -s -- --dry-run
 #
+# The module folders are meant to be mounted read-only into the Zabbix web container (:ro).
+# The recommended path is: download the release archive and its .sha256, verify it
+# (sha256sum -c <archive>.sha256, run next to the file), then run this script with --tarball.
+# No sudo or chown beyond what the installer itself does is needed.
+#
 # What it does:
 #   1. downloads elasticpro-zabbix-modules-<ver>.tar.gz and its .sha256 from the GitHub
 #      release, and checks the SHA-256 before extracting anything;
@@ -51,10 +56,13 @@
 #                           so run this script from an ElasticPro checkout), or an extracted
 #                           release archive
 #   --tarball FILE          no download: a release archive you fetched yourself; its
-#                           FILE.sha256 is checked when it is next to it
+#                           FILE.sha256 must be next to it and match, or nothing is installed
+#   --allow-unverified      with --tarball: install even when there is no FILE.sha256 (a
+#                           .sha256 that does not match is still refused); loudly says so
 #   --modules-dir DIR       Zabbix's modules folder (skips detection; use with --owner)
 #   --owner UID:GID         owner of the installed files (default: root:<PHP's group> for
-#                           packages, 1997:1995 for the official Docker images)
+#                           packages, 0:1995 — root and the web group, so PHP
+#                           reads but cannot change the files — for the official Docker images)
 #   --container NAME        the Zabbix web container, when more than one is running
 #   --package               the package frontend, when a Zabbix web container runs here too
 #                           (with --zabbix-url the choice is made from its port instead)
@@ -103,6 +111,9 @@ FROM_DIR=
 TARBALL=
 MODULES_DIR=
 OWNER=
+ALLOW_UNVERIFIED=0
+DIR_MODE=0755    # folder and file modes of the installed modules; docker mode with the default
+FILE_MODE=0644   # owner (root:web group) tightens them to 0750/0640
 CONTAINER=
 FORCE_PACKAGE=0
 DATA_DIR=
@@ -127,6 +138,7 @@ while [ $# -gt 0 ]; do
     --from-dir) need_arg "$@"; FROM_DIR=$2; shift 2 ;;
     --tarball) need_arg "$@"; TARBALL=$2; shift 2 ;;
     --modules-dir) need_arg "$@"; MODULES_DIR=$2; shift 2 ;;
+    --allow-unverified) ALLOW_UNVERIFIED=1; shift ;;
     --owner) need_arg "$@"; OWNER=$2; shift 2 ;;
     --container) need_arg "$@"; CONTAINER=$2; shift 2 ;;
     --package) FORCE_PACKAGE=1; shift ;;
@@ -218,6 +230,8 @@ STAMP=$(date +%Y%m%d-%H%M%S)
 # <stamp>/<id> would nest the folder instead of keeping it beside the first.
 n=1; base=$STAMP
 while [ -e "$BACKUP_DIR/$STAMP" ]; do STAMP=$base-$n; n=$((n+1)); done
+# The backup folder holds config.php copies (with secrets): nobody but its owner may enter it.
+make_backup_dir() { install -d -m 0700 "$BACKUP_DIR" && install -d -m 0700 "$BACKUP_DIR/$STAMP"; }
 CURL_TLS=()
 [ "$INSECURE" = 1 ] && CURL_TLS=(-k)
 
@@ -264,7 +278,10 @@ elif [ -n "$TARBALL" ]; then
   step "package: $TARBALL"
   [ -f "$TARBALL" ] || fail "$TARBALL is not a file"
   if [ -f "$TARBALL.sha256" ]; then verify_and_extract "$TARBALL" "$TARBALL.sha256"
-  else note "no $TARBALL.sha256 beside it — not verified"; verify_and_extract "$TARBALL" ""; fi
+  elif [ "$ALLOW_UNVERIFIED" = 1 ]; then
+    note "NOT VERIFIED: no $TARBALL.sha256 beside it, installing it anyway because of --allow-unverified"
+    verify_and_extract "$TARBALL" ""
+  else fail "no $TARBALL.sha256 beside it — refusing to install an unverified archive (nothing changed); put the .sha256 next to it, or give --allow-unverified to install it without a check"; fi
 elif [ -n "$FROM_DIR" ]; then
   step "package: from $FROM_DIR"
   [ -d "$FROM_DIR" ] || fail "$FROM_DIR is not a folder"
@@ -412,7 +429,11 @@ else
     MODE=docker
     command -v docker >/dev/null 2>&1 || fail "--container given, but docker is not installed"
     docker inspect "$CONTAINER" >/dev/null 2>&1 || fail "no container named $CONTAINER (docker ps)"
-    [ -n "$OWNER" ] || OWNER=1997:1995   # the zabbix user and group in the official images
+    if [ -z "$OWNER" ]; then
+      # root owns the files, the web group (the zabbix group in the official images) may read
+      # them: PHP can read the modules but not change them.
+      OWNER=0:1995; DIR_MODE=0750; FILE_MODE=0640
+    fi
     ok "Docker: container $CONTAINER ($(docker inspect -f '{{.Config.Image}}' "$CONTAINER"))"
     while IFS=$'\t' read -r type src dest; do
       [ -n "$dest" ] || continue
@@ -504,12 +525,12 @@ content_sum() {
      | LC_ALL=C sort -z | xargs -0 -r sha256sum) | sha256sum | awk '{print $1}'
 }
 
-# Owner and modes: folders 0755, files 0644. config.php is left exactly as it was.
+# Owner and modes: folders $DIR_MODE, files $FILE_MODE (0755/0644; 0750/0640 for docker mode's default owner). config.php is left exactly as it was.
 set_perms() {
   local dir=$1
   chown -R "$OWNER" "$dir"
-  find "$dir" -type d -exec chmod 0755 {} +
-  find "$dir" -type f -exec chmod 0644 {} +
+  find "$dir" -type d -exec chmod "$DIR_MODE" {} +
+  find "$dir" -type f -exec chmod "$FILE_MODE" {} +
 }
 
 # The files a person put there: config.php and its copies, not the shipped example.
@@ -580,7 +601,7 @@ install_module() {
     fail "$dst holds a different module (its manifest.json is not \"$id\") — not touched"
   fi
   if [ -d "$dst" ] && [ -f "$dst/manifest.json" ] && [ "$(content_sum "$dst")" = "$(content_sum "$src")" ]; then
-    if [ "$DRY" = 1 ]; then say "  would: set owner $OWNER and modes 0755/0644 on $dst (config.php left as is)"; else set_perms_keep "$dst"; fi
+    if [ "$DRY" = 1 ]; then say "  would: set owner $OWNER and modes $DIR_MODE/$FILE_MODE on $dst (config.php left as is)"; else set_perms_keep "$dst"; fi
     INSTALLED+=("$id|$dst|already this version")
     ok "$id: already this version ($dst)"
     return
@@ -598,12 +619,12 @@ install_module() {
       cp -a "$src" "$stage"
       set_perms "$stage"
       if [ -f "$dst/manifest.json" ]; then
-        mkdir -p "$BACKUP_DIR/$STAMP"; cp -a "$dst" "$BACKUP_DIR/$STAMP/$id"; BACKED_UP=1
+        make_backup_dir; cp -a "$dst" "$BACKUP_DIR/$STAMP/$id"; BACKED_UP=1
       fi
       mkdir -p "$dst"
       find "$dst" -mindepth 1 -maxdepth 1 ! -name config.php ! \( -name 'config.php.*' ! -name config.php.example \) -exec rm -rf {} +
       cp -a "$stage/." "$dst/"
-      chown "$OWNER" "$dst"; chmod 0755 "$dst"
+      chown "$OWNER" "$dst"; chmod "$DIR_MODE" "$dst"
     fi
   else
     # Staged next to the modules folder (not in it, where Zabbix's Scan directory would see a
@@ -622,7 +643,7 @@ install_module() {
         mv "$dst" "$old"; STAGES+=("$old")
         mv "$stage" "$dst"
         if [ -f "$old/manifest.json" ]; then
-          mkdir -p "$BACKUP_DIR/$STAMP"; mv "$old" "$BACKUP_DIR/$STAMP/$id"; BACKED_UP=1
+          make_backup_dir; mv "$old" "$BACKUP_DIR/$STAMP/$id"; BACKED_UP=1
         fi
       else
         mv "$stage" "$dst"
@@ -636,8 +657,8 @@ install_module() {
 set_perms_keep() {
   local dir=$1
   find "$dir" ! -path "$dir/config.php" ! \( -path "$dir/config.php.*" ! -path "$dir/config.php.example" \) -exec chown "$OWNER" {} +
-  find "$dir" -type d -exec chmod 0755 {} +
-  find "$dir" -type f ! -path "$dir/config.php" ! \( -path "$dir/config.php.*" ! -path "$dir/config.php.example" \) -exec chmod 0644 {} +
+  find "$dir" -type d -exec chmod "$DIR_MODE" {} +
+  find "$dir" -type f ! -path "$dir/config.php" ! \( -path "$dir/config.php.*" ! -path "$dir/config.php.example" \) -exec chmod "$FILE_MODE" {} +
 }
 
 # --remove: the folder goes to the dated backup. --delete: it is gone, config.php with it.
@@ -655,7 +676,7 @@ uninstall_module() {
     else
       if [ "$DRY" = 1 ]; then say "  would: copy $dst to $BACKUP_DIR/$STAMP/$id and empty it (config.php kept; it is mounted into $CONTAINER)"
       else
-        mkdir -p "$BACKUP_DIR/$STAMP"; cp -a "$dst" "$BACKUP_DIR/$STAMP/$id"; BACKED_UP=1
+        make_backup_dir; cp -a "$dst" "$BACKUP_DIR/$STAMP/$id"; BACKED_UP=1
         find "$dst" -mindepth 1 -maxdepth 1 ! -name config.php ! \( -name 'config.php.*' ! -name config.php.example \) -exec rm -rf {} +
       fi
       INSTALLED+=("$id|$dst|removed (emptied; remove its volume line from the web container)")
@@ -673,7 +694,7 @@ uninstall_module() {
       else
         old=$(dirname "$(dirname "$dst")")/.ep-$id.old-$STAMP
         mv "$dst" "$old"; STAGES+=("$old")   # gone from Zabbix at once, even if the backup is on another disk
-        mkdir -p "$BACKUP_DIR/$STAMP"; mv "$old" "$BACKUP_DIR/$STAMP/$id"; BACKED_UP=1
+        make_backup_dir; mv "$old" "$BACKUP_DIR/$STAMP/$id"; BACKED_UP=1
       fi
     fi
     INSTALLED+=("$id|$dst|$verb")

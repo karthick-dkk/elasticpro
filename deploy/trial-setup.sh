@@ -7,6 +7,7 @@
 # if a file is already there it is left exactly as it is, so running this on a machine
 # that holds real credentials cannot destroy them.
 set -euo pipefail
+umask 027    # nothing made here is readable by others (0.3.113)
 cd "$(dirname "$0")"
 
 TRIAL_USER=${TRIAL_USER:-alice}
@@ -17,7 +18,7 @@ made=0
 
 if [ ! -s tls/fullchain.pem ] || [ ! -s tls/privkey.pem ]; then
   ./trial-cert.sh tls
-  echo "  made tls/ (self-signed, 825 days, valid for this host's names and addresses — NOT for a real deployment)"; made=1
+  echo "  made tls/ (self-signed, 365 days, valid for this host's names and addresses — NOT for a real deployment)"; made=1
 fi
 
 if [ ! -s nginx/htpasswd ]; then
