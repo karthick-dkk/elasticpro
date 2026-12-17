@@ -69,6 +69,10 @@ services:
       # value there wins over the Config page and over the defaults; empty keys are left
       # alone. A missing file or a directory means "no settings", not an error.
       ELASTICPRO_SETTINGS: /app/config.txt
+      # The activity log (the audit trail) in its own volume, apart from the data volume and
+      # the credentials kept there, so the `logship` profile can read the log and nothing else.
+      # ACTIVITY_LOG in config.txt still wins over this.
+      ELASTICPRO_ACTIVITY_LOG: ${ELASTICPRO_ACTIVITY_LOG:-/app/activity/activity.jsonl}
       RUST_LOG: info,audit=info
       # The core's local time: the daily volume run happens at UI_VOLUME_COLLECT_AT in it.
       # Set TZ in .env (Asia/Kolkata, Europe/Berlin, or a POSIX string like IST-5:30).
@@ -101,6 +105,7 @@ services:
       # what `deploy.sh --apply-config` does.
       - ./config.txt:/app/config.txt:ro
       - core-data:/app/data            # pins.json — trust decisions
+      - activity-log:/app/activity     # the activity log only (see activity-init)
       - ${SSH_KEYS_DIR:-./ssh}:/app/ssh:ro   # jump-host keys, read-only
       # Only ./secrets/redis, never the whole ./secrets directory — the core has no
       # business reading anything else kept there. Empty (the `cache` profile is
@@ -133,12 +138,40 @@ services:
     # already use — see hcvault.rs), this override can be dropped in favour of that.
     # The same for the first administrator's password file: pointed at when it EXISTS (-e, not -s:
     # an empty one must stop the core, never quietly mean "no file"), unless the variable is set
-    # already (an override of your own wins). And for the cluster-secrets key file.
-    entrypoint: ["sh", "-c", "if [ -s /run/elasticpro-secrets/redis_password ]; then pw=$$(sed -e 's|%|%25|g' -e 's|/|%2F|g' -e 's|@|%40|g' -e 's|:|%3A|g' -e 's|?|%3F|g' -e 's|#|%23|g' /run/elasticpro-secrets/redis_password); export ELASTICPRO_REDIS_URL=\"redis://:$${pw}@redis:6379/0\"; fi; if [ -z \"$${ELASTICPRO_INITIAL_ADMIN_PASSWORD_FILE:-}\" ] && [ -e /run/elasticpro-admin/initial_admin_password ]; then export ELASTICPRO_INITIAL_ADMIN_PASSWORD_FILE=/run/elasticpro-admin/initial_admin_password; fi; if [ -z \"$${ELASTICPRO_CLUSTER_SECRET_KEY_FILE:-}$${ELASTICPRO_CLUSTER_SECRET_KEY:-}\" ] && [ -s /run/elasticpro-cluster-key/key ]; then export ELASTICPRO_CLUSTER_SECRET_KEY_FILE=/run/elasticpro-cluster-key/key; fi; exec elasticpro-bridge /app/ui 8765"]
+    # already (an override of your own wins). And for the cluster-secrets key file — which fails
+    # CLOSED: a key file that is there but empty or unreadable stops the core with a clear line,
+    # instead of quietly meaning "no key file" and falling back to the key in the data volume.
+    # Only a missing file means that (an install from before 0.3.113).
+    depends_on:
+      activity-init:
+        condition: service_completed_successfully
+    entrypoint: ["sh", "-c", "if [ -s /run/elasticpro-secrets/redis_password ]; then pw=$$(sed -e 's|%|%25|g' -e 's|/|%2F|g' -e 's|@|%40|g' -e 's|:|%3A|g' -e 's|?|%3F|g' -e 's|#|%23|g' /run/elasticpro-secrets/redis_password); export ELASTICPRO_REDIS_URL=\"redis://:$${pw}@redis:6379/0\"; fi; if [ -z \"$${ELASTICPRO_INITIAL_ADMIN_PASSWORD_FILE:-}\" ] && [ -e /run/elasticpro-admin/initial_admin_password ]; then export ELASTICPRO_INITIAL_ADMIN_PASSWORD_FILE=/run/elasticpro-admin/initial_admin_password; fi; if [ -z \"$${ELASTICPRO_CLUSTER_SECRET_KEY_FILE:-}$${ELASTICPRO_CLUSTER_SECRET_KEY:-}\" ] && [ -e /run/elasticpro-cluster-key/key ]; then if [ ! -s /run/elasticpro-cluster-key/key ] || [ ! -r /run/elasticpro-cluster-key/key ]; then echo 'elasticpro: /run/elasticpro-cluster-key/key (deploy/secrets/cluster-secret/key) is empty or not readable by uid 999 - give it mode 0440 and group ELASTICPRO_GID, or remove it to use the key in the data volume; not starting' >&2; exit 1; fi; export ELASTICPRO_CLUSTER_SECRET_KEY_FILE=/run/elasticpro-cluster-key/key; fi; exec elasticpro-bridge /app/ui 8765"]
     networks: [internal]
     logging:
       driver: json-file
       options: { max-size: "50m", max-file: "10" }
+
+  # One-shot, before the core and the worker: the activity-log volume belongs to uid 999 and to
+  # the audit group (gid 4999), setgid, mode 2750 — the core writes the log there, files take
+  # the group, and the `logship` sidecar (uid 4998, group 4999) may read them and nothing else.
+  # A new volume belongs to root; this makes it so on every start, with only the two
+  # capabilities that needs, and is gone once it has run.
+  activity-init:
+    image: ${ELASTICPRO_IMAGE:-karthickdk02/elasticpro-core:0.3.112}
+    user: "0"
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, FOWNER]
+    # In the audit group itself, so it may set the setgid bit and look inside without
+    # DAC_OVERRIDE.
+    group_add: ["4999"]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 16
+    entrypoint: ["sh", "-c", "chown -R 999:4999 /a && chmod 2750 /a && find /a -type f -exec chmod 0640 {} +"]
+    volumes:
+      - activity-log:/a
+    network_mode: none
+    restart: "no"
 
   # The report worker (docs/WORKER.md): the same image as the core, in role `worker`. It reads
   # the clusters, credentials, SSH keys, config and config.txt from the same mounts (read-only
@@ -170,6 +203,7 @@ services:
       ELASTICPRO_DATA_DIR: /app/data
       ELASTICPRO_CONFIG: /app/config/config_cluster.json
       ELASTICPRO_SETTINGS: /app/config.txt
+      ELASTICPRO_ACTIVITY_LOG: ${ELASTICPRO_ACTIVITY_LOG:-/app/activity/activity.jsonl}
       RUST_LOG: info,audit=info
       # The schedules and the 06:00 hosts collection run in this container's local time: the
       # same TZ as the core.
@@ -183,11 +217,16 @@ services:
       - ./config:/app/config:ro
       - ./config.txt:/app/config.txt:ro
       - core-data:/app/data
+      - activity-log:/app/activity
       - ${SSH_KEYS_DIR:-./ssh}:/app/ssh:ro
       - ./secrets/redis:/run/elasticpro-secrets:ro
       - ./secrets/cluster-secret:/run/elasticpro-cluster-key:ro
-    # The cluster-secrets key, as for the core (the image's own command otherwise).
-    entrypoint: ["sh", "-c", "if [ -z \"$${ELASTICPRO_CLUSTER_SECRET_KEY_FILE:-}$${ELASTICPRO_CLUSTER_SECRET_KEY:-}\" ] && [ -s /run/elasticpro-cluster-key/key ]; then export ELASTICPRO_CLUSTER_SECRET_KEY_FILE=/run/elasticpro-cluster-key/key; fi; exec elasticpro-bridge /app/ui 8765"]
+    depends_on:
+      activity-init:
+        condition: service_completed_successfully
+    # The cluster-secrets key, as for the core, failing closed the same way (the image's own
+    # command otherwise).
+    entrypoint: ["sh", "-c", "if [ -z \"$${ELASTICPRO_CLUSTER_SECRET_KEY_FILE:-}$${ELASTICPRO_CLUSTER_SECRET_KEY:-}\" ] && [ -e /run/elasticpro-cluster-key/key ]; then if [ ! -s /run/elasticpro-cluster-key/key ] || [ ! -r /run/elasticpro-cluster-key/key ]; then echo 'elasticpro: /run/elasticpro-cluster-key/key (deploy/secrets/cluster-secret/key) is empty or not readable by uid 999 - give it mode 0440 and group ELASTICPRO_GID, or remove it to use the key in the data volume; not starting' >&2; exit 1; fi; export ELASTICPRO_CLUSTER_SECRET_KEY_FILE=/run/elasticpro-cluster-key/key; fi; exec elasticpro-bridge /app/ui 8765"]
     # Its own limits: a report that grows can only use these.
     mem_limit: ${ELASTICPRO_WORKER_MEM_LIMIT:-1g}
     cpus: ${ELASTICPRO_WORKER_CPUS:-1.0}
@@ -335,7 +374,7 @@ services:
       options: { max-size: "50m", max-file: "10" }
 
   # --- profile `logship`: the activity log, off this host (deploy/logship/README.md) ---------
-  # Fluent Bit tails the core's activity log (JSON lines, in the data volume, read-only here)
+  # Fluent Bit tails the core's activity log (JSON lines, in the activity-log volume, read-only)
   # and sends every line to LOGSHIP_TARGET in config.txt — syslog over TCP/TLS/UDP or HTTPS.
   # deploy.sh writes logship/fluent-bit.conf from config.txt and switches this profile on when
   # LOGSHIP_TARGET is set. What it has read is kept in the logship-state volume, so a restart
@@ -343,7 +382,7 @@ services:
   logship-init:
     image: ${ELASTICPRO_IMAGE:-karthickdk02/elasticpro-core:0.3.112}
     profiles: ["logship"]
-    # One-shot: hands the state volume to uid 999 (a new volume belongs to root). Root with the
+    # One-shot: hands the state volume to uid 4998 (a new volume belongs to root). Root with the
     # single capability that needs, nothing else, and gone once it has run.
     user: "0"
     read_only: true
@@ -351,7 +390,7 @@ services:
     cap_add: [CHOWN]
     security_opt: ["no-new-privileges:true"]
     pids_limit: 16
-    entrypoint: ["chown", "-R", "999:999", "/state"]
+    entrypoint: ["chown", "-R", "4998:4999", "/state"]
     volumes:
       - logship-state:/state
     network_mode: none
@@ -364,9 +403,10 @@ services:
     depends_on:
       logship-init:
         condition: service_completed_successfully
-    # uid 999 — the core's — because the activity log is the core's file, 0600. The group is
-    # given too: an image with no passwd entry for a bare uid would run it in group 0.
-    user: "999:999"
+    # Its own uid, in the audit group the activity-log volume belongs to (activity-init): it
+    # reads the log and nothing else — the data volume, with the credentials kept there, is not
+    # mounted here at all. This install's group, for its config file.
+    user: "4998:4999"
     group_add:
       - "${ELASTICPRO_GID:-1000}"
     read_only: true
@@ -380,7 +420,7 @@ services:
     cpu_shares: 256
     command: ["/fluent-bit/bin/fluent-bit", "-c", "/fluent-bit/etc/elasticpro/fluent-bit.conf"]
     volumes:
-      - core-data:/app/data:ro
+      - activity-log:/app/activity:ro
       - ./logship:/fluent-bit/etc/elasticpro:ro
       - logship-state:/state
     networks: [internal]
@@ -442,6 +482,7 @@ services:
 
 volumes:
   core-data:
+  activity-log:
   logship-state:
 
 networks:
