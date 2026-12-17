@@ -1794,12 +1794,27 @@ as they are and sealed at the first start.
 | | |
 |---|---|
 | `ELASTICPRO_CLUSTER_SECRET_KEY` | the key itself (64 hex, or 32+ characters hashed). Cannot be rotated from the app |
-| `ELASTICPRO_CLUSTER_SECRET_KEY_FILE` | a file, **outside the data volume** (deploy mounts `deploy/secrets/cluster-key/` at `/run/elasticpro-key/`). One key per line, the current one first. Made (0600) on the first start when the file does not exist yet but its directory does. **Set but unusable is an error, never a fall-back**: a file that cannot be read, is empty or holds no valid key, a directory that does not exist (the volume not mounted), or a file that is missing while secrets sealed under another key id are kept — the core and the worker refuse to start (exit 78) and say which file |
+| `ELASTICPRO_CLUSTER_SECRET_KEY_FILE` | a file, **outside the data volume** (deploy keeps it at `deploy/secrets/cluster-secret/key`, 0440 and this install's group, and mounts `deploy/secrets/cluster-secret/` at `/run/elasticpro-cluster-key/`; the compose entrypoint points the core and the worker at `/run/elasticpro-cluster-key/key` when it is there). One key per line, the current one first. Made (0600) on the first start when the file does not exist yet but its directory does. **Set but unusable is an error, never a fall-back**: a file that cannot be read, is empty or holds no valid key, a directory that does not exist (the volume not mounted), or a file that is missing while secrets sealed under another key id are kept — the core and the worker refuse to start (exit 78) and say which file |
 | neither | `cluster-secrets.key` beside the data (as before 0.3.113), with a warning at every start that the key sits beside what it seals |
 
-When a key file is configured and the old key beside the data is still there, the start opens
+When a key file is configured and a **different** key is still beside the data, the start opens
 everything with the old key, seals it again under the configured one and deletes the old key
 (activity `secret_key_migrated`). A start that cannot finish keeps the old key and tries again.
+
+**The copy left in the data volume after an upgrade.** `deploy.sh --upgrade` moves the key out of
+the volume by *copying* it to `deploy/secrets/cluster-secret/key` — the same key, so nothing is
+sealed again — and leaves `cluster-secrets.key` in the volume, so `--rollback` to a release before
+0.3.113 still finds it. The core does not delete a copy that holds the key it already uses
+(`SECRET_KEY_STATUS` shows `migrating: true` while it is there). Until it is gone, **the data volume
+still holds the key**: a volume archive, a snapshot or a `pre-upgrade-*.tgz` made meanwhile carries
+both halves — the sealed secrets and the key that opens them — and must be kept like the key.
+Remove the copy once you no longer need to roll back past 0.3.113 (`deploy.sh` is gaining a step
+for it; until then by hand: stop the stack,
+`docker run --rm -v <compose-project>_core-data:/data busybox rm /data/cluster-secrets.key`, start
+it, and check `SECRET_KEY_STATUS` says `besideData: false, migrating: false`). Archives made
+before the removal still hold the key: treat them as key material, or delete them. A completed
+rotation (`SECRET_KEY_ROTATE`) also deletes the copy — it needs the key folder mounted
+read-write, which the shipped compose file is being changed to.
 
 **Rotation.** `SECRET_KEY_STATUS` (admin) → `{ok, key: {source, file, keyId, olderKeyIds,
 besideData, rotatable, migrating, problem}}` — never a key. `SECRET_KEY_ROTATE` (admin, not one

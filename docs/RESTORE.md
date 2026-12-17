@@ -13,7 +13,7 @@ never keep the key with either of the others.
 |---|---|---|---|
 | ElasticPro backups (`.epbak`) | `<data>/backups/` (daily at 02:00, the last 14) | `BACKUP_EXPORT_DIR` copies every kept backup off this host | the credentials inside are sealed under the server key |
 | The data volume (accounts, sessions, tokens, caches) | the Docker volume | a volume archive before every upgrade (below) | secrets on it are sealed; account passwords are hashes |
-| The key file | `deploy/secrets/cluster-key/cluster_secret.key` on the host | copy it once to your password manager or vault, and again after every rotation | opens every sealed secret |
+| The key file | `deploy/secrets/cluster-secret/key` on the host (mounted at `/run/elasticpro-cluster-key/key`) | copy it once to your password manager or vault, and again after every rotation | opens every sealed secret |
 
 A backup does **not** hold accounts, sessions, API tokens, the Zabbix API token or display links
 (docs/HANDBOOK.md). Accounts come back from the volume archive; the rest is issued again.
@@ -44,9 +44,14 @@ in again). Its secrets are sealed under the key, which is not in it.
 ## Restore on a new host
 
 1. Install as for a new server (`deploy/README.md`), **without starting it yet**.
-2. Put the key file back: `deploy/secrets/cluster-key/cluster_secret.key`, mode 0600. Without it
-   the core refuses to start when one is configured — on purpose: starting with a new key would
-   leave every sealed secret unreadable.
+2. Put the key file back: `deploy/secrets/cluster-secret/key`, mode 0440, group the install's
+   `ELASTICPRO_GID` (the core runs as uid 999 and reads it through that group). Do this before
+   the first start: without the file the compose entrypoint does not point the core at a key
+   file, and the core falls back to `cluster-secrets.key` in the data volume — which a restored
+   volume holds only if it was archived before that copy was removed (docs/HANDBOOK.md, "The
+   copy left in the data volume after an upgrade") — or makes a new one, under which none of the
+   restored secrets opens. With `ELASTICPRO_CLUSTER_SECRET_KEY_FILE` set explicitly, a missing
+   or unreadable file stops the start instead, on purpose.
 3. If you have a volume archive: restore it into the new volume before the first start:
    ```bash
    docker run --rm -v <compose-project>_core-data:/data -v "$PWD/backups":/in busybox \
