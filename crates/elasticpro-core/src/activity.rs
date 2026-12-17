@@ -149,8 +149,10 @@ pub const SIGN_INS: &[&str] = &["LOGIN", "LOGOUT", "SSO_EXCHANGE", "SSO_ZABBIX",
 
 /// Judged by what they carry, not by their type: `PRIME` hands the page's cluster list to the
 /// core on every load. One that repeats what the core holds is a read; one that carries a
-/// credential ([`prime_carries_credentials`]) or changes the clusters or jump hosts (the core
-/// compares, `bridge.rs`) is a change.
+/// credential ([`prime_carries_credentials`]), or would leave the core holding anything else —
+/// any cluster field, the jump hosts, the read-only or certificate switch, a credential taken
+/// away (the core compares the state it would leave, `bridge.rs` `prime_changes_state`) — is a
+/// change.
 pub const BY_CONTENT: &[&str] = &["PRIME"];
 
 /// Whether a `PRIME` carries a secret: a cluster's or the shared `Authorization` header, a jump

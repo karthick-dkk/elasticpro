@@ -4108,30 +4108,74 @@ impl Core {
         }
     }
 
-    /// Whether a `PRIME` would change what the core holds — its clusters (id, address, route,
-    /// certificate setting), read-only switch or jump hosts — beyond the credentials
-    /// `activity::prime_carries_credentials` already judges. A page load that repeats what is
-    /// held is a read; `ACTIVITY_LOG_FAIL=closed` refuses the rest while the log cannot be written.
+    /// Whether a `PRIME` would change what the core holds — any field of any cluster, the
+    /// read-only switch, the certificate switch, the jump hosts, or a credential withdrawn —
+    /// beyond the credentials `activity::prime_carries_credentials` already judges. Judged by
+    /// the state it would leave, not by what it carries: a page load that repeats what is held
+    /// (an anonymous decision included) is a read; `ACTIVITY_LOG_FAIL=closed` refuses the rest
+    /// while the log cannot be written.
     async fn prime_changes_state(&self, msg: &Value) -> bool {
         // One that does not parse changes nothing: prime() refuses it.
         let Ok(p) = serde_json::from_value::<PrimeMsg>(msg.clone()) else { return false };
-        let clusters_differ = { let cur = self.primed.read(); Self::prime_differs(&cur, &p) };
-        if clusters_differ {
+        let held_differs = { let cur = self.primed.read(); Self::prime_differs(&cur, &p) };
+        if held_differs || self.prime_moves_trust_switch(&p) {
             return true;
         }
+        // A jump host as prime() compares it to keep its tunnel; a blank passphrase or password
+        // where another is held takes that one away.
+        let dropped = |sent: &Option<String>, held: &Option<String>| sent.as_deref().is_some_and(|s| s.trim().is_empty() && held.as_deref() != Some(s));
         let ts = self.tunnels.read().await;
         ts.len() != p.jump_hosts.len() || p.jump_hosts.iter().any(|j| ts.get(&j.id).is_none_or(|r| {
             let o = &r.tunnel.spec;
             o.host != j.host || o.port != j.port || o.user != j.user || o.key_file != j.key_file
+                || dropped(&j.passphrase, &o.passphrase) || dropped(&j.password, &o.password)
         }))
     }
 
+    /// `defaults.tls: insecure` as a `PRIME` sets it (prime()): `UI_TLS` when config.txt says,
+    /// else what the page sent, absent meaning off. Before `COMPLIANCE_MODE=strict`, which
+    /// keeps it off whatever this says (`PinStore::set_accept_all`).
+    fn trust_switch_wanted(sent: Option<bool>) -> bool {
+        match crate::settings::get().text("UI_TLS") {
+            Some(tls) => tls == "insecure",
+            None => sent == Some(true),
+        }
+    }
+
+    /// Whether this `PRIME` would turn the certificate switch on or off. Only a core with no
+    /// config file of its own takes the switch from a `PRIME`.
+    fn prime_moves_trust_switch(&self, p: &PrimeMsg) -> bool {
+        self.config_hint.is_none()
+            && (Self::trust_switch_wanted(p.accept_all_certificates) && !crate::compliance::strict()) != self.pins.accept_all()
+    }
+
+    /// Everything prime() keeps of a cluster but its credential (judged on its own, below), so a
+    /// field added later counts by default. Only the URL's scheme and host are compared without
+    /// case (the parser lowers them, as the client does); its path and query keep theirs.
+    fn spec_shape(c: &ClusterSpec) -> Value {
+        let trimmed = c.url.trim().trim_end_matches('/');
+        let url = match reqwest::Url::parse(trimmed) {
+            Ok(u) => u.to_string().trim_end_matches('/').to_string(),
+            Err(_) => trimmed.to_string(),
+        };
+        serde_json::to_value(ClusterSpec { auth_header: None, url, ..c.clone() }).unwrap_or(Value::Null)
+    }
+
     fn prime_differs(cur: &Primed, p: &PrimeMsg) -> bool {
-        let key = |c: &ClusterSpec| (c.url.trim().trim_end_matches('/').to_ascii_lowercase(), c.via.clone().unwrap_or_default(),
-                                     c.tls.clone().unwrap_or_default());
-        cur.clusters.len() != p.clusters.len()
-            || p.clusters.iter().any(|c| cur.clusters.get(&c.id).is_none_or(|o| key(o) != key(c)))
-            || p.read_only.is_some_and(|r| r != cur.read_only)
+        // The list as prime() keeps it: by id, the last of a repeated id winning.
+        let incoming: HashMap<&str, &ClusterSpec> = p.clusters.iter().map(|c| (c.id.as_str(), c)).collect();
+        let clusters_differ = incoming.len() != cur.clusters.len()
+            || incoming.iter().any(|(id, c)| cur.clusters.get(*id).is_none_or(|o| Self::spec_shape(o) != Self::spec_shape(c)));
+        // As prime() sets it: config.txt's UI_READ_ONLY, else read-only unless the page says no.
+        let read_only = crate::settings::get().flag("UI_READ_ONLY").unwrap_or(p.read_only != Some(false));
+        // A credential withdrawn: "" for the shared one while one is held; "" (or blank) for a
+        // cluster whose held header is not already that.
+        let held_shared = cur.shared_auth.as_deref().filter(|h| !h.is_empty());
+        let shared_dropped = p.shared_auth_header.as_deref()
+            .is_some_and(|s| s.trim().is_empty() && held_shared.is_some_and(|h| h != s));
+        let own_dropped = incoming.iter().any(|(id, c)| c.auth_header.as_deref().is_some_and(|s| s.trim().is_empty()
+            && cur.clusters.get(*id).and_then(|o| o.auth_header.as_deref()) != Some(s)));
+        clusters_differ || read_only != cur.read_only || shared_dropped || own_dropped
     }
 
     async fn prime(self: &Arc<Self>, msg: Value) -> Value {
@@ -4147,10 +4191,7 @@ impl Core {
         } else {
             // Every PRIME states the switch; one that does not mention it means off, so a
             // page that never sends it cannot leave an earlier "on" standing.
-            let on = match crate::settings::get().text("UI_TLS") {
-                Some(tls) => tls == "insecure",
-                None => p.accept_all_certificates == Some(true),
-            };
+            let on = Self::trust_switch_wanted(p.accept_all_certificates);
             if self.pins.set_accept_all(on) {
                 tracing::warn!(target: "audit", on, "defaults.tls: insecure is {}", if on { "on" } else { "off" });
             }
@@ -7255,5 +7296,118 @@ mod prime_change_tests {
         ] {
             assert!(Core::prime_differs(&held, &msg(differs.clone())), "{differs}");
         }
+    }
+
+    /// Every field prime() keeps counts, not only the address: who may see a cluster, which
+    /// fields its log delay reads, its name, its collection switches. Only the URL's scheme and
+    /// host ignore case; a path is the server's to read.
+    #[test]
+    fn any_field_prime_keeps_is_a_change_but_the_credential_and_the_hosts_case() {
+        let msg = |v: Value| serde_json::from_value::<PrimeMsg>(v).unwrap();
+        let base = json!({ "id": "a", "name": "A", "url": "https://es.example:9200/prefix", "zabbixGroups": ["ops"],
+                           "timeField": "@timestamp", "logIndexPattern": "logstash-*", "logTimeZone": "UTC" });
+        let mut held_spec: ClusterSpec = serde_json::from_value(base.clone()).unwrap();
+        held_spec.auth_header = Some("Basic aGVsZA==".into());
+        let held = Primed { clusters: [("a".to_string(), held_spec)].into(), read_only: true, shared_auth: None };
+        let with = |k: &str, v: Value| { let mut c = base.clone(); c[k] = v; msg(json!({ "clusters": [c] })) };
+
+        assert!(!Core::prime_differs(&held, &msg(json!({ "clusters": [base.clone()] }))), "the same cluster, its credential not sent");
+        assert!(!Core::prime_differs(&held, &with("url", json!("HTTPS://ES.Example:9200/prefix/"))), "scheme and host have no case");
+        assert!(!Core::prime_differs(&held, &msg(json!({ "clusters": [{ "id": "a", "url": "https://old:9200" }, base.clone()] }))),
+                "a repeated id: the last one is what prime() keeps");
+        for (field, value) in [
+            ("zabbixGroups", json!(["ops", "everyone"])),
+            ("zabbixGroups", json!([])),
+            ("name", json!("Renamed")),
+            ("timeField", json!("event.created")),
+            ("delayFields", json!({ "device": "host.name" })),
+            ("logIndexPattern", json!("*")),
+            ("logTimeZone", json!("Asia/Kolkata")),
+            ("collection", json!({ "logDelay": false })),
+            ("url", json!("https://es.example:9200/PREFIX")),
+            ("url", json!("https://es.example:9200/prefix?x=1")),
+        ] {
+            let changed = with(field, value.clone());
+            // A value the parser does not take (collection is checked on read) would be no test.
+            assert_ne!(Core::spec_shape(&changed.clusters[0]), Core::spec_shape(&msg(json!({ "clusters": [base.clone()] })).clusters[0]),
+                       "{field} = {value} must reach the comparison");
+            assert!(Core::prime_differs(&held, &changed), "{field} = {value}");
+        }
+    }
+
+    /// A credential taken away is a change; one already taken away, repeated, is not.
+    #[test]
+    fn withdrawing_a_credential_is_a_change_and_repeating_an_anonymous_decision_is_not() {
+        let msg = |v: Value| serde_json::from_value::<PrimeMsg>(v).unwrap();
+        let spec = |id: &str, auth: Option<&str>| ClusterSpec { id: id.into(), url: format!("https://{id}:9200"),
+                                                               auth_header: auth.map(String::from), ..Default::default() };
+        let held = |shared: Option<&str>| Primed {
+            clusters: [("a".to_string(), spec("a", Some("Basic aGVsZA=="))), ("n".to_string(), spec("n", Some("")))].into(),
+            read_only: true, shared_auth: shared.map(String::from),
+        };
+        let both = |a: Value, n: Value| json!([{ "id": "a", "url": "https://a:9200", "authHeader": a }, { "id": "n", "url": "https://n:9200", "authHeader": n }]);
+        let plain = json!([{ "id": "a", "url": "https://a:9200" }, { "id": "n", "url": "https://n:9200" }]);
+
+        // The shared credential.
+        assert!(Core::prime_differs(&held(Some("Basic c2hhcmVk")), &msg(json!({ "clusters": plain, "sharedAuthHeader": "" }))), "held, then \"\"");
+        assert!(!Core::prime_differs(&held(None), &msg(json!({ "clusters": plain, "sharedAuthHeader": "" }))), "none held: \"\" changes nothing");
+        assert!(!Core::prime_differs(&held(Some("")), &msg(json!({ "clusters": plain, "sharedAuthHeader": "" }))), "an empty one is none");
+        assert!(!Core::prime_differs(&held(Some("Basic c2hhcmVk")), &msg(json!({ "clusters": plain }))), "absent keeps it");
+        // A cluster's own.
+        assert!(Core::prime_differs(&held(None), &msg(json!({ "clusters": both(json!(""), Value::Null) }))), "a's header taken away");
+        assert!(Core::prime_differs(&held(None), &msg(json!({ "clusters": both(json!("  "), Value::Null) }))), "blank is taken away too");
+        assert!(!Core::prime_differs(&held(None), &msg(json!({ "clusters": both(Value::Null, json!("")) }))),
+                "n is already anonymous: the page repeating that is a read");
+        let mut fresh = held(None);
+        fresh.clusters.get_mut("n").unwrap().auth_header = None;
+        assert!(Core::prime_differs(&fresh, &msg(json!({ "clusters": both(Value::Null, json!("")) }))), "n held nothing: \"\" is a decision made now");
+    }
+
+    /// What prime() itself keeps, sent again, is no change: a false "change" here would refuse
+    /// every page load while the log cannot be written. Every field, an own credential, an
+    /// anonymous decision, the shared one taken away, writes allowed and the switch on.
+    #[tokio::test]
+    async fn a_page_load_repeating_what_prime_kept_changes_nothing() {
+        let dir = std::env::temp_dir().join(format!("ep-prime-repeat-{}-{}", std::process::id(), crate::auth::random_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let msg = json!({ "type": "PRIME", "readOnly": false, "acceptAllCertificates": true, "sharedAuthHeader": "", "clusters": [
+            { "id": "full", "name": "Full", "url": "HTTPS://Full.Example:9200/Prefix/", "authHeader": "Basic ZTpw", "tls": "insecure",
+              "zabbixGroups": ["ops", "dc1"], "timeField": "@timestamp", "delayFields": { "device": "host.name", "eventTime": ["event.created"] },
+              "logIndexPattern": "logstash-*", "logTimeZone": "Asia/Kolkata", "collection": { "logDelay": false, "heavyHours": { "from": 1, "to": 5 } } },
+            { "id": "anon", "url": "https://anon:9200", "authHeader": "" },
+            { "id": "bare", "url": "https://bare:9200" },
+        ] });
+        for (edition, data) in [(Edition::Portable, None), (Edition::Hosted, Some(dir.clone()))] {
+            let c = Core::new_with_server_zbx(data, edition, 1, crate::zbx_link::ServerZbx::default());
+            assert!(c.prime_changes_state(&msg).await, "{edition:?}: the first PRIME changes what is held");
+            let r = c.prime(msg.clone()).await;
+            assert_eq!(r["ok"], json!(true), "{edition:?}: {r}");
+            assert!(!c.prime_changes_state(&msg).await, "{edition:?}: the same PRIME again changes nothing");
+            let mut without = msg.clone();
+            without["clusters"][0].as_object_mut().unwrap().remove("authHeader");
+            assert!(!c.prime_changes_state(&without).await, "{edition:?}: nor one that leaves the held credential out");
+            let mut regrouped = msg.clone();
+            regrouped["clusters"][0]["zabbixGroups"] = json!(["ops"]);
+            assert!(c.prime_changes_state(&regrouped).await, "{edition:?}: Zabbix groups changed");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Only a core with no config file of its own takes the certificate switch from a PRIME;
+    /// there, moving it either way is a change, and absent means off.
+    #[tokio::test]
+    async fn moving_the_certificate_switch_is_a_change() {
+        let c = Core::new_with_rounds(None, Edition::Portable, 1);
+        assert!(c.config_hint.is_none(), "the test binary is started without --config");
+        assert!(!c.pins.accept_all());
+        let prime = |accept: Option<bool>| { let mut m = json!({ "clusters": [], "readOnly": true });
+                                             if let Some(a) = accept { m["acceptAllCertificates"] = json!(a); } m };
+        assert!(!c.prime_changes_state(&prime(None)).await, "off, and absent means off");
+        assert!(!c.prime_changes_state(&prime(Some(false))).await);
+        assert!(c.prime_changes_state(&prime(Some(true))).await, "turning it on");
+        c.pins.set_accept_all(true);
+        assert!(!c.prime_changes_state(&prime(Some(true))).await, "on, and the page says on");
+        assert!(c.prime_changes_state(&prime(Some(false))).await, "turning it off");
+        assert!(c.prime_changes_state(&prime(None)).await, "absent turns it off");
     }
 }
