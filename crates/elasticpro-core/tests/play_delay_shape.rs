@@ -28,7 +28,7 @@ async fn a_cluster_with_no_delay_fields_is_measured_with_the_clusters_file_defau
     let c = Core::new_with_server_zbx(Some(dir.0.clone()), Edition::Hosted, 1, server);
     let login = c.handle(json!({ "type": "LOGIN", "name": "Admin", "password": elasticpro_core::auth::DEFAULT_PASSWORD })).await;
     let s = login["session"].as_str().unwrap().to_string();
-    let ch = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": s, "name": "Admin", "password": "correct-horse-battery" })).await;
+    let ch = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": s, "name": "Admin", "current": elasticpro_core::auth::DEFAULT_PASSWORD, "password": "correct-horse-battery" })).await;
     assert_eq!(ch["ok"], json!(true), "{ch}");
     // A cluster primed as the core holds a Zabbix host: no pattern, no time field, no delay fields.
     let r = c.handle(json!({ "type": "PRIME", "session": s, "readOnly": true, "clusters": [{ "id": "z1", "url": es.url() }] })).await;

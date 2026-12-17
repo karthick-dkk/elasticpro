@@ -22,7 +22,7 @@ async fn a_switched_off_config_cluster_is_listed_and_not_called_missing() {
     let c = Core::new_with_rounds(Some(dir.0.clone()), Edition::Hosted, 1);
     let login = c.handle(json!({ "type": "LOGIN", "name": "Admin", "password": elasticpro_core::auth::DEFAULT_PASSWORD })).await;
     let s = login["session"].as_str().unwrap().to_string();
-    let ch = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": &s, "name": "Admin", "password": "correct-horse-battery" })).await;
+    let ch = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": &s, "name": "Admin", "current": elasticpro_core::auth::DEFAULT_PASSWORD, "password": "correct-horse-battery" })).await;
     assert_eq!(ch["ok"], json!(true), "{ch}");
     // As the browser primes it: only the cluster switched on (state.js reprime).
     let p = c.handle(json!({ "type": "PRIME", "session": &s, "readOnly": true, "clusters": [{ "id": "prod", "name": "Prod", "url": srv.url() }] })).await;

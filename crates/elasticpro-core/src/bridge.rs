@@ -2593,12 +2593,12 @@ impl Core {
                     return json!({ "ok": false, "kind": "bad_request",
                                    "message": "set your own password first" });
                 }
-                // That was what a caller may ask for. Whether they may: below admin, only by
-                // proving the current password, every time — a session can be fenced after it
-                // began (an expired password, the public default fenced at start), so being
-                // fenced proves nothing about who holds the session. An admin may set anyone's
-                // password and so is not asked for their own.
-                if caller.is_some_and(|c| c.role != Role::Admin) {
+                // That was what a caller may ask for. Whether they may: one's OWN password only
+                // by proving the current one, every time and whatever the role — a session can
+                // be fenced after it began (an expired password, the public default fenced at
+                // start), and a stolen one, an admin's included, must not be able to take the
+                // account over. An admin resetting somebody else's account is not asked.
+                if caller.is_some() && name.eq_ignore_ascii_case(&me) {
                     let current = msg.get("current").and_then(|v| v.as_str()).unwrap_or("");
                     if current.is_empty() || self.users.verify(&me, current).is_err() {
                         tracing::warn!(target: "audit", user = %me, "own password change refused: current password not proven");

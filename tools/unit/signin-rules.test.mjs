@@ -64,3 +64,10 @@ test('a token row shows its end date, and one without carries the notice', () =>
     assert.match(text, want);
   }
 });
+
+test("changing one's own password sends the current one; resetting someone else's does not", () => {
+  assert.deepEqual(A.passwordMessage({ name: 'Admin' }, 'a-new-long-passphrase', 'the-old-one', true),
+    { type: 'USER_SET_PASSWORD', name: 'Admin', password: 'a-new-long-passphrase', current: 'the-old-one' });
+  assert.deepEqual(A.passwordMessage({ name: 'bob' }, 'a-new-long-passphrase', undefined, false),
+    { type: 'USER_SET_PASSWORD', name: 'bob', password: 'a-new-long-passphrase' });
+});

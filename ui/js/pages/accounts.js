@@ -897,10 +897,18 @@ export function editUser(existing) {
   );
 }
 
+/** The USER_SET_PASSWORD message: one's own password carries the current one (the core asks
+ * for it on every change of one's own, an admin's included); someone else's does not. */
+export function passwordMessage(u, password, current, self) {
+  return self ? { type: 'USER_SET_PASSWORD', name: u.name, password, current } : { type: 'USER_SET_PASSWORD', name: u.name, password };
+}
+
 function setPassword(u) {
+  const self = isSelf(u);
   modal(`New password for ${u.name}`,
-    isSelf(u) ? 'You stay signed in.' : 'They are signed out of any session they have open.',
-    [field('Password', text('acct-newpw', '', { type: 'password' }), `At least ${minPassword()} characters, not a common one${ui.rules && ui.rules.history ? `, not one of the last ${ui.rules.history}` : ''}.`)],
+    self ? 'You stay signed in here; your other sessions end.' : 'They are signed out of any session they have open.',
+    [self ? field('Current password', text('acct-curpw', '', { type: 'password' }), 'Your password now: changing your own needs it.') : null,
+      field('Password', text('acct-newpw', '', { type: 'password' }), `At least ${minPassword()} characters, not a common one${ui.rules && ui.rules.history ? `, not one of the last ${ui.rules.history}` : ''}.`)].filter(Boolean),
     (ctx) => [
       h('button.btn', { onclick: () => ctx.done(false) }, 'Cancel'),
       h('button.btn.primary', {
@@ -908,10 +916,11 @@ function setPassword(u) {
           if (val('acct-newpw').length < minPassword()) {
             throw new Error(`The password needs at least ${minPassword()} characters.`);
           }
-          const res = await bridge({ type: 'USER_SET_PASSWORD', name: u.name, password: val('acct-newpw') });
+          if (self && !val('acct-curpw')) throw new Error('Enter your current password.');
+          const res = await bridge(passwordMessage(u, val('acct-newpw'), self ? val('acct-curpw') : undefined, self));
           if (!res || !res.ok) throw new Error((res && res.message) || 'The server refused it.');
           toast(`Password set for ${u.name}`, 'ok', 5000,
-            { detail: [isSelf(u) ? 'you stay signed in' : 'their open sessions end now'] });
+            { detail: [self ? 'you stay signed in here; your other sessions end' : 'their open sessions end now'] });
           ctx.done(true);
           await load();
         }),

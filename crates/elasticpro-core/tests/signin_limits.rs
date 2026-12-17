@@ -3,7 +3,7 @@
 
 mod support;
 
-use elasticpro_core::auth::{Edition, SessionLimits, DEFAULT_PASSWORD, LOGIN_PER_MIN, TOKEN_DEFAULT_DAYS};
+use elasticpro_core::auth::{Edition, FirstSeed, SessionLimits, DEFAULT_PASSWORD, LOGIN_PER_MIN, TOKEN_DEFAULT_DAYS};
 use elasticpro_core::fleet::events::Reauth;
 use elasticpro_core::Core;
 use serde_json::{json, Value};
@@ -21,7 +21,7 @@ async fn admin_session(c: &Arc<Core>) -> String {
     let r = c.handle(json!({ "type": "LOGIN", "name": "Admin", "password": DEFAULT_PASSWORD })).await;
     assert_eq!(r["ok"], json!(true), "{r}");
     let s = r["session"].as_str().unwrap().to_string();
-    let ch = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": s, "name": "Admin", "password": PASSWORD })).await;
+    let ch = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": s, "name": "Admin", "current": DEFAULT_PASSWORD, "password": PASSWORD })).await;
     assert_eq!(ch["ok"], json!(true), "{ch}");
     s
 }
@@ -162,4 +162,31 @@ async fn a_new_password_must_meet_the_rules_and_a_user_may_set_only_their_own_fe
     assert!(c.caller_for_session(&bob_before).is_none(), "and so does the one from before");
     let r = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": bob_s, "name": "bob", "password": "and-yet-another-passphrase", "current": "another-long-passphrase" })).await;
     assert_eq!(r["ok"], json!(false), "once only: the fence is gone now: {r}");
+}
+
+#[tokio::test]
+async fn an_admin_proves_their_own_current_password_but_resets_another_account_without_one() {
+    let dir = TempDir::new("signin-admin-own");
+    // A fenced administrator: the public default under the insecure opt-in.
+    let c = Core::new_with_first_seed(Some(dir.0.clone()), Edition::Hosted, 1, FirstSeed::DefaultMustChange);
+    let r = c.handle(json!({ "type": "LOGIN", "name": "Admin", "password": DEFAULT_PASSWORD })).await;
+    assert_eq!(r["caller"]["mustChange"], json!(true), "{r}");
+    let s = r["session"].as_str().unwrap().to_string();
+    for current in [None, Some(""), Some("not-the-password")] {
+        let mut m = json!({ "type": "USER_SET_PASSWORD", "session": s, "name": "Admin", "password": PASSWORD });
+        if let Some(cur) = current {
+            m["current"] = json!(cur);
+        }
+        let r = c.handle(m).await;
+        assert_eq!(r["kind"], json!("bad_credentials"), "{current:?}: {r}");
+    }
+    let r = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": s, "name": "Admin", "current": DEFAULT_PASSWORD, "password": PASSWORD })).await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    // Somebody else's: an administrator's reset, no current password asked for.
+    let r = c.handle(json!({ "type": "USER_ADD", "session": s, "name": "bob", "password": "bobs-first-passphrase", "role": "user" })).await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    let r = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": s, "name": "bob", "password": "bobs-reset-passphrase" })).await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    let r = c.handle(json!({ "type": "LOGIN", "name": "bob", "password": "bobs-reset-passphrase" })).await;
+    assert_eq!(r["ok"], json!(true), "{r}");
 }

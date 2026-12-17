@@ -21,7 +21,7 @@ async fn reads_and_refused_writes_are_listed_for_an_admin_only() {
     let dir = TempDir::new("activity");
     let c = Core::new_with_rounds(Some(dir.0.clone()), Edition::Hosted, 1);
     let first = signed_in(&c, "Admin", elasticpro_core::auth::DEFAULT_PASSWORD).await;
-    c.handle(json!({ "type": "USER_SET_PASSWORD", "session": first, "name": "Admin", "password": PASSWORD })).await;
+    c.handle(json!({ "type": "USER_SET_PASSWORD", "session": first, "name": "Admin", "current": elasticpro_core::auth::DEFAULT_PASSWORD, "password": PASSWORD })).await;
     let admin = signed_in(&c, "Admin", PASSWORD).await;
     let add = c.handle(json!({ "type": "USER_ADD", "session": admin, "name": "reader", "password": PASSWORD, "role": "user" })).await;
     assert_eq!(add["ok"], json!(true), "{add}");
