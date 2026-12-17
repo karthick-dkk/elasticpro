@@ -20,6 +20,19 @@ ZABBIX_METRICS, SILENCE_LIST, CLUSTER_DATASET, PINS, BADGE, ACTIVITY_LIST). Sinc
 Sign-ins carry `elasticpro.auth_method`: `password`, `proxy` (nginx in front signed the person
 in), `zabbix-sso` or `token`.
 
+Single sign-on through the authenticating proxy (docs/OIDC.md) has no sign-in message of its
+own, so the server records it (`elasticpro.via` and `auth_method` `proxy`, `source.ip`, the
+account name the proxy sent — never another header's contents, a group name or a token):
+
+| `event.action` | When |
+|---|---|
+| `login` (success) | the proxy vouches for a name it had not vouched for within the vouch window (`ELASTICPRO_PROXY_AUTH_REVALIDATE_MINUTES`, 15 by default): once per visit, not per request |
+| `proxy_account_created` | the account made at a person's first identity-provider sign-in, with its role and `elasticpro.detail.groups` = how many groups mapped it |
+| `proxy_signin_refused` (failure) | a name with no usable account, groups that map to no access, a local account's name, an identity header sent twice (`duplicate_identity_header`, `detail` = how many of each), or a sign-in message while single sign-on is on and the proxy vouched for nobody (`detail.msgType`). The same name and reason at most once per vouch window, except the last, which is every time |
+
+`proxy_signin_refused` counts in the failed sign-ins the security push sends to Zabbix
+(`failedLogins`), and `proxy_account_created` in the role changes.
+
 Also recorded, by the server itself (`user.name` `system`): `activity_log_anchor` (below),
 `compliance_notice` / `compliance_enforced` once per start when a setting that turns a check off is
 in force, `secret_key_migrated` when the start re-seals secrets under a configured key, and

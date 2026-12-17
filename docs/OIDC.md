@@ -45,9 +45,13 @@ Full ranges and defaults: docs/SETTINGS.md.
   count on nginx having stopped anyone: a request with no single, non-empty `X-Auth-User` from
   the proxy cannot sign in (`LOGIN`, the Zabbix frame's sign-in, a Play link exchange, the
   first-administrator form — refused, audit line "sign-in refused: single sign-on is on") and
-  any session it carries is not looked at. Only an API token stands on its own. A Bearer
-  `Authorization` header is read in any case (`bearer x` is a token too); one that holds no
-  valid token is refused, never read as "no token".
+  any session it carries is not looked at. Only an API token stands on its own. nginx passes a
+  Bearer `Authorization` header only as exactly `Bearer elasticpro_<64 lower-case hex>`; any
+  other value naming the scheme (`bearer x`, other spacing, a malformed token) is answered 401
+  at the edge. The core, behind it, refuses a Bearer that holds no valid token, never reading
+  it as "no token". Every refusal here, every account made at a first sign-in and every
+  sign-in through the proxy (once per vouch window) is an activity-log event (`proxy_signin_refused`,
+  `proxy_account_created`, `login` with `via: proxy`); the refusals count as failed sign-ins.
 * **The name.** `X-Auth-User` carries the person's e-mail address, and that is the account
   name, compared without regard to case.
 * **An account per person.** The first request from a new name makes an account for it

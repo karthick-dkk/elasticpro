@@ -436,6 +436,8 @@ async fn bridge(
     // X-Auth-Groups (auth::PROXY_GROUPS_HEADER, docs/OIDC.md). The name is the person's
     // account name: the e-mail address the `oidc` profile puts there, matched without case.
     let from_proxy = app.proxy_auth && app.core.zabbix_link().peer_is_trusted_proxy_now(Some(peer.ip())).await;
+    // Who asked, for every record below (the activity log's `source.ip`).
+    let source = source_of(&app, &headers, peer).await;
     // Each header once: a second copy of either means a client's own got past the proxy, and
     // the proxy's identity is refused outright (auth::one_header_value). A groups header that
     // is absent or empty is "no groups" — the default role, or none — never the role before.
@@ -448,8 +450,13 @@ async fn bridge(
         match (elasticpro_core::auth::one_header_value(&user_values), elasticpro_core::auth::one_header_value(&group_values)) {
             (Ok(u), Ok(g)) => (u.map(str::trim).filter(|u| !u.is_empty()), g.map(String::from)),
             (u, g) => {
+                let reason = u.err().or(g.err()).unwrap_or("");
                 tracing::warn!(target: "audit", user_headers = user_values.len(), group_headers = group_values.len(),
-                               reason = u.err().or(g.err()).unwrap_or(""), "proxy identity refused");
+                               reason = reason, "proxy identity refused");
+                // In the activity log too: how many of each header arrived, never what they said
+                // (which of two names is the real one is exactly what cannot be known).
+                app.core.record_proxy_refusal(None, "duplicate_identity_header", &format!("proxy identity refused: {reason}"), source,
+                    Some(serde_json::json!({ "userHeaders": user_values.len(), "groupHeaders": group_values.len() })), true);
                 (None, None)
             }
         }
@@ -478,7 +485,7 @@ async fn bridge(
             "message": "that API token is not valid, has expired, or has been revoked",
         });
         elasticpro_core::errors::stamp(&mut reply);
-        app.core.record_activity(&msg, None, "token", source_of(&app, &headers, peer).await, &reply);
+        app.core.record_activity(&msg, None, "token", source, &reply);
         return Json(reply).into_response()
     }
 
@@ -500,7 +507,11 @@ async fn bridge(
                 });
                 elasticpro_core::errors::stamp(&mut reply);
                 tracing::warn!(target: "audit", msg_type = %t, "sign-in refused: single sign-on is on and the proxy vouched for nobody");
-                app.core.record_activity(&msg, None, "proxy", source_of(&app, &headers, peer).await, &reply);
+                // Every one recorded (a sign-in attempt, not a poll): the name typed, if any —
+                // never the password or token the message carried.
+                let typed = msg.get("name").and_then(|v| v.as_str()).filter(|_| t == "LOGIN" || t == "BOOTSTRAP_ADMIN");
+                app.core.record_proxy_refusal(typed, "unauthenticated", reply["message"].as_str().unwrap_or("single sign-on is on"),
+                    source, Some(serde_json::json!({ "msgType": t.chars().take(64).collect::<String>() })), false);
                 return Json(reply).into_response()
             }
         }
@@ -534,7 +545,7 @@ async fn bridge(
             let session = msg.get("session").and_then(|v| v.as_str());
             match session.and_then(|s| app.core.caller_for_session(s)) {
                 Some(c) => (Some(c), Reauth::Session(session.unwrap_or_default().to_string())),
-                None => match user.and_then(|u| app.core.caller_for_proxy_request(u, groups.as_deref())) {
+                None => match user.and_then(|u| app.core.caller_for_proxy_request_from(u, groups.as_deref(), source)) {
                     Some(c) => (Some(c), Reauth::Proxy(user.unwrap_or_default().to_string())),
                     None => (None, Reauth::None),
                 },
@@ -543,7 +554,6 @@ async fn bridge(
     };
 
     let t = msg.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let source = source_of(&app, &headers, peer).await;
     // A reply holding cached fleet bodies is written with them as the text they are held
     // as (fleet::reply); everything else is the plain Value it always was.
     let mut reply = app.core.handle_reply_as_from_at(msg, caller, reauth, source).await;
