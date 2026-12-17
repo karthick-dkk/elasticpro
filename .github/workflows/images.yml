@@ -1,9 +1,10 @@
 name: images
 
-# The core image of a release, built while CI tests it: a release used to wait for CI and
-# then about ten minutes more for the same code to be compiled again. docker.yml takes
-# what is built here when the tag's source is exactly the source built (the git tree, so a
-# squash merge keeps it), and compiles as before when it is not.
+# The core image of a release pull request, built and scanned while CI tests it, so a broken
+# build or a HIGH/CRITICAL finding fails the pull request instead of the tag. Since 0.3.113
+# docker.yml no longer REUSES this image for the release: it is found by a mutable tag and
+# built by a pull-request workflow the pull request itself can edit, so it cannot be signed
+# as a release. docker.yml builds the core on the tag.
 #
 # Only for a pull request whose version has no tag yet, and only from this repository: a
 # fork's token cannot write packages. Pushed to GitHub's own registry, never to Docker Hub:

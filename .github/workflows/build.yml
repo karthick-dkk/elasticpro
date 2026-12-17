@@ -151,7 +151,10 @@ jobs:
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           name: ElasticPro ${{ github.ref_name }}
-          draft: false
+          # A draft until the release-checksums job has attached the signed SHA256SUMS.txt and
+          # published it: nobody (and no `deploy.sh --upgrade`, which asks for the latest
+          # release) sees a release whose checksums are not signed yet.
+          draft: true
           prerelease: ${{ contains(github.ref_name, '-') }}
           body: |
             Multi-cluster Elasticsearch dashboard — direct or through an SSH jump host.
@@ -168,7 +171,7 @@ jobs:
             - An SPDX SBOM per image: `sbom-elasticpro-{core,nginx,redis}-<version>.spdx.json`.
             - `SHA256SUMS.txt` covering every file attached here, signed keylessly with
               Sigstore cosign: `SHA256SUMS.txt.sig`, `SHA256SUMS.txt.pem` and the offline
-              bundle `SHA256SUMS.txt.cosign.bundle` (plus `SHA256SUMS.txt.minisig` when the
+              bundle `SHA256SUMS.txt.bundle` (plus `SHA256SUMS.txt.minisig` when the
               release owner has configured a minisign key). Verify before running anything:
               see [docs/RELEASE-SIGNING.md](https://github.com/karthick-dkk/elasticpro/blob/main/docs/RELEASE-SIGNING.md).
             - The images are signed (cosign) and carry SLSA provenance and an SBOM.
@@ -208,8 +211,20 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      # Checkout for tools/ci only; the assets come from the release itself.
+      # Checkout for tools/ci only.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # The TRUSTED copies: the files the zabbix-modules job of this run built and uploaded as
+      # a workflow artifact. SHA256SUMS.txt is computed from these (plus the SBOMs made below),
+      # never from whatever the release happens to hold; the release is then compared with them.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: zabbix-modules
+          path: trusted
+
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
+        with:
+          cosign-release: v2.5.2
 
       - name: the release exists
         env:
@@ -225,21 +240,32 @@ jobs:
           }
           [ -n "$VERSION" ] || { echo "::error::no version from the version job"; exit 1; }
 
-      # docker.yml publishes the images; SBOMs are taken from the images as published, by
-      # digest, so each file describes exactly what `docker pull <image>:<version>` gets.
-      - name: wait for the three images
+      # docker.yml publishes and signs the images. A digest is taken for an SBOM only once
+      # `cosign verify` proves it was signed by docker.yml at THIS tag in this repository:
+      # the tag name alone is not trusted (anyone with push rights to Docker Hub could move
+      # it). The SBOM is then made from that exact digest.
+      - name: wait for the three images, signed by docker.yml at this tag
         id: images
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          identity="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/.github/workflows/docker.yml@refs/tags/${TAG}"
           deadline=$((SECONDS + 100*60))
           for repo in elasticpro-core elasticpro-nginx elasticpro-redis; do
             ref="karthickdk02/${repo}:${VERSION}"
-            until digest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' 2>/dev/null | jq -r .digest) \
-                  && [ "${digest#sha256:}" != "$digest" ]; do
-              [ $SECONDS -lt $deadline ] || { echo "::error::$ref was not published within 100 minutes — see the docker workflow for this tag"; exit 1; }
-              echo "waiting for $ref ..."; sleep 60
+            while :; do
+              digest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' 2>/dev/null | jq -r .digest || true)
+              if [ "${digest#sha256:}" != "${digest:-x}" ] && \
+                 cosign verify "karthickdk02/${repo}@${digest}" \
+                   --certificate-identity "$identity" \
+                   --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null 2>&1; then
+                break
+              fi
+              [ $SECONDS -lt $deadline ] || { echo "::error::$ref was not published and signed by $identity within 100 minutes — see the docker workflow for this tag"; exit 1; }
+              echo "waiting for $ref (published and signed) ..."; sleep 60
             done
-            echo "$ref -> $digest"
+            echo "$ref -> $digest (signature verified)"
             echo "${repo#elasticpro-}=karthickdk02/${repo}@${digest}" >> "$GITHUB_OUTPUT"
           done
 
@@ -248,7 +274,7 @@ jobs:
         with:
           image: ${{ steps.images.outputs.core }}
           format: spdx-json
-          output-file: sbom/sbom-elasticpro-core-${{ env.VERSION }}.spdx.json
+          output-file: trusted/sbom-elasticpro-core-${{ env.VERSION }}.spdx.json
           upload-artifact: false
           upload-release-assets: false
       - name: SBOM elasticpro-nginx
@@ -256,7 +282,7 @@ jobs:
         with:
           image: ${{ steps.images.outputs.nginx }}
           format: spdx-json
-          output-file: sbom/sbom-elasticpro-nginx-${{ env.VERSION }}.spdx.json
+          output-file: trusted/sbom-elasticpro-nginx-${{ env.VERSION }}.spdx.json
           upload-artifact: false
           upload-release-assets: false
       - name: SBOM elasticpro-redis
@@ -264,22 +290,18 @@ jobs:
         with:
           image: ${{ steps.images.outputs.redis }}
           format: spdx-json
-          output-file: sbom/sbom-elasticpro-redis-${{ env.VERSION }}.spdx.json
+          output-file: trusted/sbom-elasticpro-redis-${{ env.VERSION }}.spdx.json
           upload-artifact: false
           upload-release-assets: false
       - name: attach the SBOMs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
-        run: gh release upload "$TAG" sbom/*.spdx.json --repo "$GITHUB_REPOSITORY" --clobber
-
-      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
-        with:
-          cosign-release: v2.5.2
+        run: gh release upload "$TAG" trusted/sbom-*.spdx.json --repo "$GITHUB_REPOSITORY" --clobber
 
       - name: check the release is complete, then publish its signed checksums
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
-        run: tools/ci/release-sums.sh "$TAG" "$VERSION"
+        run: tools/ci/release-sums.sh "$TAG" "$VERSION" trusted

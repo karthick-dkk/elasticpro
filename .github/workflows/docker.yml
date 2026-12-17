@@ -23,7 +23,6 @@ on:
 
 env:
   IMAGE: karthickdk02/elasticpro-core
-  PREBUILT: ghcr.io/${{ github.repository }}-build
 
 # Least privilege by default; the jobs that sign (support-images, manifest) add id-token and
 # attestations for themselves.
@@ -35,42 +34,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Is the core already built? images.yml builds a release's pull request while CI tests it.
-  # Its image is taken only when the tag's source is exactly the source it was built from (the
-  # git tree) and it is from today or yesterday (its `apk upgrade`); anything else is built here.
-  plan:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      packages: read
-    outputs:
-      prebuilt: ${{ steps.find.outputs.prebuilt }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - id: find
-        run: |
-          set -euo pipefail
-          tree=$(git rev-parse 'HEAD^{tree}')
-          # Resolved to a digest once, here: what is tagged below is what was looked at, whatever
-          # the name points to by then.
-          digest() { docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' 2> /dev/null | jq -r .digest || true; }
-          found=
-          for day in $(date -u +%Y%m%d) $(date -u -d yesterday +%Y%m%d); do
-            amd=$(digest "${PREBUILT}:${tree}-${day}-amd64")
-            arm=$(digest "${PREBUILT}:${tree}-${day}-arm64")
-            case "$amd $arm" in
-              sha256:*' 'sha256:*) found="${PREBUILT}@${amd} ${PREBUILT}@${arm}"; break ;;
-            esac
-          done
-          echo "prebuilt=$found" >> "$GITHUB_OUTPUT"
-          echo "prebuilt: ${found:-none, building here}"
+  # The core is always built here, on the tag. images.yml still builds and scans a release pull
+  # request's core (its checks keep their names), but that image is never reused: it is found by
+  # a mutable tag name and built by a pull-request workflow whose file the pull request itself
+  # controls, so signing it would launder an unverifiable image into a signed release. The
+  # price is the core build time on every tag (up to an hour, two native runners in parallel).
 
   # One native runner per architecture. Not QEMU: an emulated arm64 build of this profile
   # (lto = true, codegen-units = 1, with ring and russh) runs 60-120 minutes and is a
@@ -82,10 +50,14 @@ jobs:
   # twenty-minute build on a 4 GB box that is already running something else.
   image:
     name: ${{ matrix.arch }}
-    needs: plan
-    if: needs.plan.outputs.prebuilt == ''
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
+    # id-token + attestations: the provenance attestation is made here, in the job that
+    # really builds the image, for the digest it pushed.
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -136,6 +108,15 @@ jobs:
           sbom: true
           # No gha cache: a tag's cache can be read by no other tag, so it only cost its export.
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+
+      # SLSA build provenance for this architecture's image, signed by this job's identity and
+      # pushed beside it. The manifest job attests the joined index again (same run).
+      - name: attest provenance (this architecture)
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
+        with:
+          subject-name: index.docker.io/${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
 
       - name: export the digest
         run: |
@@ -230,82 +211,82 @@ jobs:
           echo "TAGS=$tags" >> "$GITHUB_ENV"
           echo "REPO=$repo" >> "$GITHUB_ENV"
 
-      # Scanned before anything is pushed: the amd64 image is built into the local daemon
-      # first (seconds: one `apk upgrade`), and a HIGH or CRITICAL finding stops the job, so
-      # no tag ever moves onto an image that fails the gate. tools/ci/trivy.sh is the same
-      # scanner, pinned by digest, that security.yml runs on every pull request.
-      - name: build amd64 locally for the scan
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
-        with:
-          context: ./deploy/images
-          file: ./deploy/images/${{ matrix.dockerfile }}
-          platforms: linux/amd64
-          load: true
-          push: false
-          tags: ep-scan/${{ matrix.name }}:release
-          provenance: false
-      - name: trivy gate (HIGH/CRITICAL fails, nothing pushed yet)
-        env:
-          LOCAL: ep-scan/${{ matrix.name }}:release
-        run: tools/ci/trivy.sh image "$LOCAL"
-
-      - name: build and push
+      # Pushed by digest, untagged, then scanned BY THAT DIGEST: a HIGH or CRITICAL finding
+      # stops the job before any tag moves, and what was scanned is byte for byte what gets
+      # tagged and signed (no second build). tools/ci/trivy.sh is the same scanner, pinned by
+      # digest, that security.yml runs on every pull request.
+      - name: build and push by digest
         id: push
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: ./deploy/images
           file: ./deploy/images/${{ matrix.dockerfile }}
           platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ env.TAGS }}
           # SLSA provenance (mode=max) and an SPDX SBOM as attestation manifests.
           provenance: mode=max
           sbom: true
+          outputs: type=image,name=${{ env.REPO }},push-by-digest=true,name-canonical=true,push=true
+      - name: trivy gate (HIGH/CRITICAL fails, no tag moved yet)
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          TRIVY_PLATFORM: linux/amd64
+        run: |
+          set -euo pipefail
+          [ -n "$DIGEST" ] || { echo "::error::build-push-action returned no digest"; exit 1; }
+          tools/ci/trivy.sh image "${REPO}@${DIGEST}"
 
-      # Keyless signature over the manifest-list digest: the certificate names this workflow
-      # at this tag (Fulcio, GitHub OIDC) and the signature is logged in Rekor. Consumers verify
-      # with the command in docs/RELEASE-SIGNING.md; no key exists to leak or rotate.
+      - name: tag the scanned image
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          args=()
+          IFS=, read -ra list <<<"$TAGS"
+          for t in "${list[@]}"; do args+=(-t "$t"); done
+          docker buildx imagetools create "${args[@]}" "${REPO}@${DIGEST}"
+
+      # The digest to sign is taken from the bytes of the tagged index, after checking that its
+      # amd64 and arm64 images are the ones built and scanned above (tools/ci/verify-index.sh):
+      # never "whatever the tag points to now".
+      - name: the digest to sign
+        id: verified
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          d=$(tools/ci/verify-index.sh "${REPO}:${VERSION}" "${REPO}@${DIGEST}")
+          echo "digest=$d" >> "$GITHUB_OUTPUT"
+          echo "✓ ${REPO}:${VERSION} = $d, carrying linux/amd64 and linux/arm64 as built and scanned"
+
+      # Keyless signature over that digest: the certificate names this workflow at this tag
+      # (Fulcio, GitHub OIDC) and the signature is logged in Rekor. Consumers verify with the
+      # command in docs/RELEASE-SIGNING.md; no key exists to leak or rotate.
       - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
         with:
           cosign-release: v2.5.2
       - name: sign the image (cosign keyless)
         env:
-          DIGEST: ${{ steps.push.outputs.digest }}
+          DIGEST: ${{ steps.verified.outputs.digest }}
         run: |
           set -euo pipefail
-          [ -n "$DIGEST" ] || { echo "::error::build-push-action returned no digest"; exit 1; }
           cosign sign --yes "${REPO}@${DIGEST}"
           echo "signed ${REPO}@${DIGEST}"
-      # GitHub artifact attestation (SLSA build provenance, Sigstore-signed), pushed to the
-      # registry beside the image and listed on the repository's Attestations page:
-      # `gh attestation verify oci://<image> --repo <owner>/<repo>`.
+      # GitHub artifact attestation (SLSA build provenance, Sigstore-signed), made in the job
+      # that built the image, pushed to the registry beside it and listed on the repository's
+      # Attestations page: `gh attestation verify oci://<image> --repo <owner>/<repo>`.
       - name: attest provenance
         uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
         with:
           subject-name: index.docker.io/${{ env.REPO }}
-          subject-digest: ${{ steps.push.outputs.digest }}
+          subject-digest: ${{ steps.verified.outputs.digest }}
           push-to-registry: true
 
-      - name: prove both architectures are in it
-        run: |
-          set -euo pipefail
-          raw=$(docker buildx imagetools inspect "${REPO}:${VERSION}" --raw)
-          for arch in amd64 arm64; do
-            echo "$raw" | jq -e --arg a "$arch" \
-              '.manifests[]?.platform | select(.os == "linux" and .architecture == $a)' >/dev/null \
-              || { echo "::error::${REPO}:${VERSION} has no linux/$arch"; exit 1; }
-          done
-          echo "✓ ${REPO}:${VERSION} carries linux/amd64 and linux/arm64"
-
   manifest:
-    needs: [plan, image]
-    # A prebuilt image skips the image job; a failed one must not publish.
-    if: ${{ !cancelled() && needs.plan.result == 'success' && (needs.image.result == 'success' || (needs.image.result == 'skipped' && needs.plan.outputs.prebuilt != '')) }}
+    needs: [image]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: read
-      packages: read
       # cosign keyless signature and the provenance attestation (see support-images).
       id-token: write
       attestations: write
@@ -342,7 +323,6 @@ jobs:
           echo "VERSION=${version#v}" >> "$GITHUB_ENV"
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        if: needs.plan.outputs.prebuilt == ''
         with:
           path: /tmp/digests
           pattern: digest-*
@@ -350,7 +330,6 @@ jobs:
       # The amd64 digest on its own as well, for the scan below (the merged directory does not
       # say which digest is which architecture).
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        if: needs.plan.outputs.prebuilt == ''
         with:
           name: digest-amd64
           path: /tmp/digest-amd64
@@ -361,53 +340,34 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
-        if: needs.plan.outputs.prebuilt != ''
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
       # The core is scanned before the tag moves: the digests above are pushed but untagged,
       # so a HIGH or CRITICAL finding here leaves :VERSION and :latest where they were.
       # amd64 only (same Dockerfile and Alpine packages on both legs).
       - name: trivy gate on the core (HIGH/CRITICAL fails, no tag moved yet)
         env:
-          FOUND: ${{ needs.plan.outputs.prebuilt }}
           TRIVY_PLATFORM: linux/amd64
         run: |
           set -euo pipefail
-          if [ -n "$FOUND" ]; then
-            ref=${FOUND%% *}          # images.yml lists amd64 first
-          else
-            ref="${IMAGE}@sha256:$(ls /tmp/digest-amd64)"
-          fi
+          ref="${IMAGE}@sha256:$(ls /tmp/digest-amd64)"
           echo "scanning $ref"
           tools/ci/trivy.sh image "$ref"
 
       - name: tag the manifest list
-        env:
-          FOUND: ${{ needs.plan.outputs.prebuilt }}
         run: |
           set -euo pipefail
           version="$VERSION"
 
-          tags="-t ${IMAGE}:${version}"
+          tags=(-t "${IMAGE}:${version}")
           # A hyphen in the tag means a pre-release — the same rule build.yml uses to
           # decide GitHub's prerelease flag. :latest must not follow a beta.
           case "$version" in
             *-*) echo "pre-release $version — not moving :latest" ;;
-            *)   tags="$tags -t ${IMAGE}:latest" ;;
+            *)   tags+=(-t "${IMAGE}:latest") ;;
           esac
 
-          if [ -n "$FOUND" ]; then
-            # shellcheck disable=SC2086
-            docker buildx imagetools create $tags $FOUND
-            exit 0
-          fi
-          cd /tmp/digests
-          # shellcheck disable=SC2046
-          docker buildx imagetools create $tags $(printf "${IMAGE}@sha256:%s " *)
+          srcs=()
+          for d in /tmp/digests/*; do srcs+=("${IMAGE}@sha256:$(basename "$d")"); done
+          docker buildx imagetools create "${tags[@]}" "${srcs[@]}"
 
       - name: prove both architectures are in it
         run: |
@@ -429,16 +389,18 @@ jobs:
           done
           echo "✓ ${IMAGE}:${version} carries linux/amd64 and linux/arm64"
 
-      # Signed and attested by digest, once the tag points at it (see support-images for what
-      # each of the two is). The digest is read back from the registry, so what is signed is
-      # exactly what `docker pull ${IMAGE}:${VERSION}` resolves to.
-      - name: the published digest
+      # Signed and attested by digest. The digest comes from the bytes of the tagged index,
+      # after checking its amd64 and arm64 images are the two this run built (image job) and
+      # scanned (above): tools/ci/verify-index.sh. Never "whatever the tag points to now".
+      - name: the digest to sign
         id: published
         run: |
           set -euo pipefail
-          digest=$(docker buildx imagetools inspect "${IMAGE}:${VERSION}" --format '{{json .Manifest}}' | jq -r .digest)
-          case "$digest" in sha256:*) ;; *) echo "::error::no digest for ${IMAGE}:${VERSION}"; exit 1 ;; esac
+          srcs=()
+          for d in /tmp/digests/*; do srcs+=("${IMAGE}@sha256:$(basename "$d")"); done
+          digest=$(tools/ci/verify-index.sh "${IMAGE}:${VERSION}" "${srcs[@]}")
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "✓ ${IMAGE}:${VERSION} = $digest"
       - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
         with:
           cosign-release: v2.5.2
