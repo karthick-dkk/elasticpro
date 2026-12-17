@@ -4,13 +4,26 @@ ElasticPro records what people do, reads included, as JSON lines in ECS field na
 SIEM can ingest the file as it is. Administrators see the latest of it on the Accounts
 page under "User activity".
 
-This is separate from the `audit` log lines on stdout (writes only, kept short on purpose).
+Since 0.3.113 it is **on by default** on the hosted build and it is the one record: the short
+`audit` line on stdout for a change (writes only, kept short on purpose) is derived from the same
+event, so the two cannot disagree. Every event is also mirrored to stdout
+(`ACTIVITY_LOG_STDOUT`, on), so the container log — and a log forwarder reading it — carries a
+copy off the host. Keeping **12 months off the host** is an operator requirement (SOC 2 CC7.2,
+CIS 8.10): forward stdout or the file (see Forwarding) to a store that keeps a year.
 
 ## What is recorded
 
 Every message a person sends to the server except background polling (PING, WHOAMI,
-FLEET_STATE, EVENTS_TICKET, REQUEST_STATS, NOTIFY_LIST/PUT, POLICY_GET, TUNNELS,
-ZABBIX_METRICS, SILENCE_LIST, CLUSTER_DATASET, PINS, ABORT_REQUESTS, BADGE, ACTIVITY_LIST).
+FLEET_STATE, EVENTS_TICKET, REQUEST_STATS, NOTIFY_LIST, POLICY_GET, TUNNELS,
+ZABBIX_METRICS, SILENCE_LIST, CLUSTER_DATASET, PINS, BADGE, ACTIVITY_LIST). Since 0.3.113
+`NOTIFY_PUT`, `PLAY_SHARE_PUT` and `ABORT_REQUESTS` are recorded: they change something.
+Sign-ins carry `elasticpro.auth_method`: `password`, `proxy` (nginx in front signed the person
+in), `zabbix-sso` or `token`.
+
+Also recorded, by the server itself (`user.name` `system`): `activity_log_anchor` (below),
+`compliance_notice` / `compliance_enforced` once per start when a setting that turns a check off is
+in force, `secret_key_migrated` when the start re-seals secrets under a configured key, and
+`cluster_data_purged` when a removed cluster's cached data is deleted.
 That includes every Elasticsearch request, GET and search included, sign-ins and sign-outs
 (password, API token, Zabbix sign-in), account and token changes, configuration changes,
 and requests the server refused (wrong role, locked guard, unknown cluster).
@@ -47,16 +60,81 @@ Absent fields are left out, not null. Example (one line in the file):
 
 ## File, rotation, settings
 
-The file is `activity.jsonl` in the data directory (mode 0600). At the size limit it is
-renamed to `activity.jsonl.1`, older ones shift up (`.2` ... `.5`), and the oldest is
-deleted. A write error is warned about once and never fails the request.
+Where the file is: the path `ACTIVITY_LOG` names; else, on the hosted build, `/app/activity/activity.jsonl`
+when the audit volume is mounted at `/app/activity` (0.3.113 compose: a volume of its own, group
+of the log shipper, setgid `2750`), so the log shares no disk, copy or permission with the files
+that hold secrets; else `activity.jsonl` in the data directory, as before. Its directory is made
+when missing. **Mode:** `0640` in `/app/activity` (the shipper reads it by group; the directory's
+setgid gives every new file that group), `0600` anywhere else, `ACTIVITY_LOG_MODE`
+(`ELASTICPRO_ACTIVITY_LOG_MODE`, octal, at most `0640`) to choose. The mode is set on every open,
+after creation, so neither the process umask nor an init step's `chmod` can leave a rotated
+file unreadable to the shipper. At the size limit it is renamed to `activity.jsonl.1`, older ones shift up (`.2` …
+`.40`), and the oldest is deleted. A write error is warned about once and, unless
+`ACTIVITY_LOG_FAIL=closed`, never fails the request.
 
-| Variable | Default | |
+| config.txt | Variable | Default | |
+|---|---|---|---|
+| `ACTIVITY_LOG` | `ELASTICPRO_ACTIVITY_LOG` | `<data>/activity.jsonl` | a file path, or `off`. The portable build has it off unless a path is set |
+| `ACTIVITY_LOG_MAX_MB` | `ELASTICPRO_ACTIVITY_LOG_MAX_MB` | `50` | size at which the file rotates |
+| `ACTIVITY_LOG_KEEP` | `ELASTICPRO_ACTIVITY_LOG_KEEP` | `40` (0.3.113; was 5) | rotated files kept: 40 × 50 MB = 2 GB at most, a year at up to ~12 000 events a day |
+| `ACTIVITY_LOG_KEEP_DAYS` | `ELASTICPRO_ACTIVITY_LOG_KEEP_DAYS` | `365` (0.3.113) | housekeeping deletes rotated files older than this; a rotation that must drop a younger one says so (`retentionShort` in the health payload) |
+| `ACTIVITY_LOG_STDOUT` | `ELASTICPRO_ACTIVITY_STDOUT` | **on** (0.3.113; was off) | each event also on stdout, target `activity`; `false` turns it off |
+| `ACTIVITY_LOG_FAIL` | `ELASTICPRO_ACTIVITY_LOG_FAIL` | `open` | `closed`: while the file cannot be written, refuse every change (an Elasticsearch write, a configuration, account, role or token change) with `audit_unavailable` (EP-316); reads and sign-ins carry on |
+
+## Tamper evidence: the hash chain
+
+Every line the server writes carries two more fields at its end: `prev_hash`, the previous
+line's `hash`, and `hash`, the SHA-256 (hex) of the line's own bytes up to and including
+`"prev_hash":"…"` closed with `}`. The first line of a new log has `prev_hash` of 64 zeros. An
+edited, removed or inserted line breaks the chain at that line.
+
+**Anchor lines** (`event.action: activity_log_anchor`, `elasticpro.detail.reason`) are written by
+the server so that what it did itself never looks like tampering:
+
+| reason | when | what it says |
 |---|---|---|
-| `ELASTICPRO_ACTIVITY_LOG` | `$ELASTICPRO_DATA_DIR/activity.jsonl` | a file path, or `off`. The portable build has it off unless a path is set |
-| `ELASTICPRO_ACTIVITY_LOG_MAX_MB` | `50` | size at which the file rotates |
-| `ELASTICPRO_ACTIVITY_LOG_KEEP` | `5` | rotated files kept |
-| `ELASTICPRO_ACTIVITY_STDOUT` | unset | `1` also emits each event on stdout as a tracing event with target `activity` (for Docker log drivers) |
+| `start` | every start | continues the chain from the last complete line of the file (or of `.1`) |
+| `rotation` | first line of a new file after a rotation | its `prev_hash` is the rotated file's last `hash` |
+| `dropped` | after the queue was full | `lost`: how many events are missing from the file (the Accounts page and stdout still have them) |
+| `write_error` | after a write failed (disk full) | `lost`: how many; a torn half line before it is reported as torn, not as an edit |
+
+What a chain does not catch: lines cut off the **end** of the file. That is what the off-host copy
+is for — compare its last event with the file's.
+
+**Checking it.** An administrator sends `ACTIVITY_VERIFY` (no arguments). The answer
+`{ok, verify: {ok, lines, chained, anchors, lost, torn, firstBroken?: {line, reason}, lastHash,
+checkedAt}, log}` names the first line that breaks the chain. The core also checks once an hour
+when it pushes its security figures to Zabbix (item `elasticpro.security[audit_chain_ok]`). From
+the host, with an API token of an administrator:
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"type":"ACTIVITY_VERIFY"}' https://<elasticpro>/bridge | jq .verify
+```
+
+Offline, on a copy (`docker compose cp core:/app/data/activity.jsonl .`, or a file the forwarder
+kept), with nothing but Python:
+
+```python
+import hashlib, json, re, sys
+prev = None
+for n, line in enumerate(open(sys.argv[1], encoding="utf-8"), 1):
+    m = re.search(r',"hash":"([0-9a-f]{64})"}\s*$', line)
+    if not m:
+        print(n, "not chained"); continue
+    covered = line[:m.start()] + "}"
+    if hashlib.sha256(covered.encode()).hexdigest() != m.group(1):
+        print(n, "edited"); break
+    p = json.loads(line)["prev_hash"]
+    if prev is not None and p != prev:
+        print(n, "a line before it was removed or inserted"); break
+    prev = m.group(1)
+else:
+    print("chain intact, last hash", prev)
+```
+
+Lines written before 0.3.113 carry no hash and are reported as not chained; the chain starts at
+the first `start` anchor.
 
 Writing is done by a background thread fed through a queue of 10,000 lines, so a slow disk
 never slows a request. If the queue ever fills, further lines are dropped from the file
@@ -78,8 +156,13 @@ empty list is "none since then", never "none".
 
 ## Forwarding
 
-In `deploy/docker-compose.yml` the data directory is the `core-data` volume at
-`/app/data`, so the file is `/app/data/activity.jsonl` in the core container. Give the
+The simplest is stdout: every event is on the core container's log (`ACTIVITY_LOG_STDOUT`,
+on), so a Docker log driver or a forwarder reading container logs ships it with no mount. Keep
+it 12 months.
+
+To ship the file instead: in `deploy/docker-compose.yml` the data directory is the `core-data`
+volume at `/app/data`, so the file is `/app/data/activity.jsonl` in the core container (or the
+path `ACTIVITY_LOG` names). Give the
 forwarder read-only access to that volume, for example by adding
 `core-data:/var/log/elasticpro:ro` to a Filebeat or Fluent Bit service in the same
 compose project (declare `core-data` as the existing volume). Alternatively set
