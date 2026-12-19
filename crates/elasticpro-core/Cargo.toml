@@ -28,7 +28,7 @@ x509-parser = "0.16"
 sha2 = "0.10"
 aes-gcm = "0.10"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
-hmac = "0.12"
+hmac = "0.13"
 # russh 0.66 put its algorithms behind features; with default-features off and only "ring" it
 # would speak Ed25519 + Curve25519 + ChaCha20 alone. The list below keeps exactly what 0.65
 # spoke to jump hosts: AES ciphers, DH/ECDH/ML-KEM key exchange, RSA and ECDSA keys,
