@@ -94,7 +94,10 @@ measures this in Chromium and WebKit).
 
 The top region, one block that scrolls inside itself. First row: the cluster — name, type and tags,
 `v 8.15.3`, its address, the open-alerts badge in the corner (a click opens Alerts for this cluster)
-and its health — then the Nodes and Indices facts. Second row: **Shard allocation** (assigned /
+and its health — then the Nodes and Indices facts. Right under it, so the nodes are in view on
+opening, one panel with three tabs — **Nodes** (busiest first, every column, data nodes tinted; the
+heap is amber from 75 % and red above 85 %, the High alert's own line — `USAGE_THRESHOLDS.heap`),
+**Indices** (unhealthy first, then by size) and **Tasks**. Then the cards, in the same scroll: **Shard allocation** (assigned /
 moving / unassigned — the one split, `core/cluster-detail.js shardAllocation`; moving is relocating
 plus initialising), **Query pressure** (time per search, rejected, breaker trips, search and write
 queues between two readings of `_nodes/stats` — `core/node-rates.js`; "measuring · next poll" until
@@ -113,9 +116,7 @@ its created date, node and the "i" with *Prepare … in REST*; *no dangling indi
 read* with the reason when `GET /_dangling` failed. The settings are read with `disk-balance.js
 CLUSTER_SETTINGS_PATH`, nested, the one path the core's cache asks too). Third row: four small cards
 of one pattern (title and pill | link, the figure, one line): Search (with the searches running over
-a minute), Log delay devices, SLM and ILM. Then one panel with three tabs — **Nodes** (busiest first,
-every column, data nodes tinted; the heap is amber from 75 % and red above 85 %, the High alert's
-own line — `USAGE_THRESHOLDS.heap`), **Indices** (unhealthy first, then by size) and **Tasks**.
+a minute), Log delay devices, SLM and ILM.
 
 The region below: **Shards**, always shown, with its count (and the unassigned count, red), the
 search box and the Node and State filters, *Show hidden (.) indices*, *Retry failed allocations*,

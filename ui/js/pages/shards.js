@@ -9,12 +9,12 @@
  *   TOP — the nodes' status, one block that scrolls inside itself:
  *   1  the cluster (name, type · tags, version; its address; the open-alerts badge and health) ·
  *      the Nodes fact · the Indices fact
+ *   ·  one panel with tabs — Nodes (busiest first) · Indices (unhealthy first) · Tasks
  *   2  Shard allocation (with the allocation switch) · Query pressure · Disk watermark (low,
  *      high and flood stage, numbers only) · Disk & dangling indices (the ring; the dangling
  *      indices as a count that opens their dialog)
  *   3  four small cards, one pattern (title + pill | link, figure, detail): Search, Log delay
  *      devices, SLM, ILM
- *   4  one panel with tabs — Nodes (busiest first) · Indices (unhealthy first) · Tasks
  *   BELOW — the shards: the search box and filters, then every shard (Move…, Retry, explain),
  *      the table scrolling inside the region under its search
  *
@@ -720,6 +720,9 @@ function block(c) {
       built.get(`head:${c.id}`, `${rev}|${objId(c)}|${healthState(d)}|${alerts.count}|${alerts.worst}|${alerts.titles.join('|')}`, () => headCard(c, d, alerts)),
       built.get(`fnodes:${c.id}`, `${rev}|${objId(d.nodes)}`, () => nodesFact(d)),
       built.get(`fidx:${c.id}`, `${objId(idx)}`, () => indicesFact(idx))]),
+    // The nodes' status right under the cluster line (0.3.114, the owner: "only show nodes status"
+    // on top), so the node table is in view on opening; the cards follow it in the same scroll.
+    panel(c, d, idx),
     // Shard allocation, Query pressure, Disk watermark, Disk & dangling indices: kept, so an open
     // "i" in one card outlives a redraw of another.
     keptBox(`r2:${c.id}`, 'div.ns-r2', {}, [allocationCard(c, all, d), pressureCard(c),
@@ -728,8 +731,7 @@ function block(c) {
       built.get(`search:${c.id}`, `${rateSig(rates, 'searchPerSec', 'indexPerSec', 'sinceMs', 'why')}|${objId(tasks)}|${(ratesIo.get(c.id) || {}).error || ''}|${readingCount(c.id)}|${gapMs()}`, () => searchCard(c, rates, tasks)),
       built.get(`ld:${c.id}`, `${objId(ldRead.get(c.id))}|${Math.floor(Date.now() / 60000)}`, () => devicesCard(c, ldRead.get(c.id) || null)),
       built.get(`slm:${c.id}`, `${rev}|${objId(d.slm)}|${objId(d.slmStatus)}|${snapSig}|${objId(c)}|${objId(state.defaults)}|${objId(idx)}`, () => slmCardEl(c, d)),
-      built.get(`ilm:${c.id}`, `${rev}|${objId(c)}|${objId(idx)}|${objId(state.defaults)}|${Math.floor(Date.now() / 3600000)}`, () => ilmCardEl(c, d, idx))]),
-    panel(c, d, idx)]),
+      built.get(`ilm:${c.id}`, `${rev}|${objId(c)}|${objId(idx)}|${objId(state.defaults)}|${Math.floor(Date.now() / 3600000)}`, () => ilmCardEl(c, d, idx))])]),
     shardsRegion(c, d, all, raw)]);
 }
 
@@ -843,7 +845,7 @@ function searchCard(c, r, tasks) {
   const list = Array.isArray(tasks) ? longRunningSearches(tasks) : undefined;
   const pillEl = list === undefined ? null : list.length ? pagePill('yellow', `${num(list.length)} long-running`,
     list.slice(0, 5).map((t) => `${t.description || '(no description)'} · ${t.node || '?'} · ${dur(t.ms)}`).join('\n')) : null;
-  const link = h('a.ns-link', { href: '#/shards', title: 'The Tasks tab below', onclick: (e) => { e.preventDefault(); setTab('tasks'); reveal = '[data-focus="panel"]'; draw(); } }, 'Tasks');
+  const link = h('a.ns-link', { href: '#/shards', title: 'The Tasks tab above', onclick: (e) => { e.preventDefault(); setTab('tasks'); reveal = '[data-focus="panel"]'; draw(); } }, 'Tasks');
   const err = (ratesIo.get(c.id) || {}).error;
   if (!r.measured) {
     return smallCard('search', 'Search', pillEl, link, '–',

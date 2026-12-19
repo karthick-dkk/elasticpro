@@ -3648,7 +3648,7 @@ html.ov-fit .main { min-height: 0; }
 html.ov-fit .page.ns-page { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; padding: 6px 16px 10px; }
 .ns-board { display: grid; grid-template-rows: minmax(0, 45fr) minmax(0, 55fr); grid-template-columns: minmax(0, 1fr); gap: 8px; min-height: 0; flex: 1 1 auto; }
 .ns-board .card { margin: 0; min-width: 0; }
-/* The top region: rows 1–3 and the Nodes · Indices · Tasks panel, one block that scrolls inside itself. */
+/* The top region: the cluster line, the Nodes · Indices · Tasks panel, then the cards — one block that scrolls inside itself. */
 .ns-top { min-height: 0; min-width: 0; overflow: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 8px; }
 .ns-top > * { flex: none; }
 .ns-top:focus { outline: none; }
@@ -3693,7 +3693,7 @@ html.ov-fit .page.ns-page { flex: 1 1 auto; min-height: 0; display: flex; flex-d
 .ns-small-f { font-size: 16px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
 .ns-small-d { font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ns-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; vertical-align: baseline; }
-/* Row 4: the tabbed panel (Nodes · Indices · Tasks), at the end of the top region. */
+/* The tabbed panel (Nodes · Indices · Tasks), right under the cluster line in the top region. */
 .ns-panel { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
 .ns-tabs { display: flex; gap: 2px; flex: none; padding: 0 8px; border-bottom: 1px solid var(--border); }
 .ns-tab { height: 32px; padding: 0 12px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--text-secondary);
@@ -3725,8 +3725,8 @@ html.ov-fit .page.ns-page { flex: 1 1 auto; min-height: 0; display: flex; flex-d
   .ns-r1, .ns-r3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .ns-r1 > .ns-head { grid-column: 1 / -1; }
   .ns-panel-body { max-height: 70vh; }
-  /* The shards keep their own scroll under their search; the page scrolls to them. */
-  .ns-sbox { height: 85vh; height: 85dvh; min-height: 320px; }
+  /* The shards keep their own scroll under their search, at most 85 % of the window; the page scrolls to them. */
+  .ns-sbox { max-height: 85vh; max-height: 85dvh; }
 }
 @media (max-width: 640px) {
   .ns-r1, .ns-r3 { grid-template-columns: minmax(0, 1fr); }

@@ -131,14 +131,22 @@ async function run(browserName, [vw, vh]) {
     check('no page errors', !errors.length, errors.join(' | '));
     if (SHOTS) {
       const file = path.join(SHOTS, `summary-${browserName}-${vw}x${vh}.png`);
-      await p.screenshot({ path: file, fullPage: vw < 600 });
+      try { await p.screenshot({ path: file, fullPage: vw < 600, timeout: WAIT }); }
+      catch (e) { results.push({ col, name: 'screenshot', status: 'INFO', detail: `not taken: ${e.message.split('\n')[0]}` }); }
     }
+  } catch (e) {
+    check('the page could be measured', false, e.message.split('\n')[0]);
   } finally { await browser.close(); }
 }
 
-for (const b of BROWSERS) for (const sz of SIZES) await run(b, sz);
-
-for (const r of results) console.log(`${r.status.padEnd(4)}  ${r.col.padEnd(13)}  ${r.name}${r.detail ? `  — ${r.detail}` : ''}`);
+const only = arg('--sizes', '');
+for (const b of BROWSERS) {
+  for (const sz of SIZES.filter(([w, h]) => !only || only.split(',').includes(`${w}x${h}`))) {
+    const from = results.length;
+    await run(b, sz);
+    for (const r of results.slice(from)) console.log(`${r.status.padEnd(4)}  ${r.col.padEnd(13)}  ${r.name}${r.detail ? `  — ${r.detail}` : ''}`);
+  }
+}
 const failed = results.filter((r) => r.status === 'FAIL');
 console.log(`\nsplit-check: ${results.filter((r) => r.status === 'PASS').length} passed, ${failed.length} failed`);
 process.exit(failed.length ? 1 : 0);
