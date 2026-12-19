@@ -410,7 +410,8 @@ function fullestOf(d) {
 
 /** What a disk tone looks like (core/alert-tuning.js DISK_TONE): the bar's fill, and the figure's ink from yellow up. */
 export const DISK_FILL = Object.freeze({ green: STATUS.good, yellow: STATUS.warning, red: STATUS.critical, darkred: 'var(--disk-crit)' });
-export const DISK_INK = Object.freeze({ yellow: 'var(--warning-ink)', red: 'var(--critical-ink)', darkred: 'var(--disk-crit-ink)' });
+// Dark red is not an ink: the figure sits on a dark red chip (ui/css .darkred), so it parts from red in every theme.
+export const DISK_INK = Object.freeze({ yellow: 'var(--warning-ink)', red: 'var(--critical-ink)' });
 
 const LEVEL_WORD = { warning: 'Warning', high: 'High', critical: 'Critical' };
 
@@ -578,12 +579,12 @@ export const HEAP_TITLE = `JVM heap used. Amber from ${USAGE_THRESHOLDS.heap.war
 
 export function usageBar(p, kind, title, { text = null, suffix = null, digits = null } = {}) {
   if (!isFinite(p)) return h('span.muted', '–');
-  let fill, ink;
-  if (kind === 'disk') { const t = diskOf(p).tone; fill = DISK_FILL[t]; ink = DISK_INK[t]; }
+  let fill, ink, chip = false;
+  if (kind === 'disk') { const t = diskOf(p).tone; fill = DISK_FILL[t]; ink = DISK_INK[t]; chip = t === 'darkred'; }
   else { const level = usageLevel(p, kind); fill = LEVEL_FILL[level]; ink = LEVEL_INK[level]; }
   return h('div.use-bar', { title },
     h('div.bar-mini', h('i', { style: { width: `${Math.min(100, Math.max(1.5, p))}%`, background: fill } })),
-    h('span.use-num', { style: ink ? { color: ink, fontWeight: 640 } : null },
+    h(`span.use-num${chip ? '.darkred' : ''}`, { style: ink ? { color: ink, fontWeight: 640 } : null },
       text !== null ? text : `${digits === null ? p : p.toFixed(digits)}%`),
     suffix ? h('span.muted', { style: { fontSize: '11px', whiteSpace: 'nowrap' } }, suffix) : null);
 }

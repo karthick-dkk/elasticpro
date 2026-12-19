@@ -67,8 +67,8 @@
   /* High, the level between warning and critical (core/alert-levels.js): orange. */
   --high-bg: #ffeedd; --high-ink: #a8340d;   /* redder than --warning-ink so the two pills part */
   /* Dark red: a disk at its Critical line (core/alert-tuning.js DISK_TONE; owner 2026-12-19: 80 %
-     yellow, 85 % red, 90 % dark red). Disk only, never another rule. Fill, ink, pill ground. */
-  --disk-crit: #a51d1d; --disk-crit-ink: #7a0e0e; --disk-crit-pill: #8f1d1d;
+     yellow, 85 % red, 90 % dark red). Disk only, never another rule. The bar's fill, and the chip a dark red figure sits on (white ink). */
+  --disk-crit: #a51d1d; --disk-crit-pill: #8f1d1d;
   /* Node roles in an open Clusters row (.cl-role); the console's JSON booleans use the master one. */
   --role-master-ink: #6d28d9; --role-ingest-ink: #0b5e57;
 
@@ -105,7 +105,7 @@
     --state-ok-bg: #122a12; --state-late-bg: #3a2f10; --state-crit-bg: #3a1717; --serious-bg: #3a2418;
     --state-ok-ink: #3fbf3f; --state-late-ink: #f5c451; --serious-ink: var(--serious); --state-crit-ink: #ef6a6a;
     --high-bg: #3a2414; --high-ink: #ff9f5f;
-    --disk-crit: #e53935; --disk-crit-ink: #ff5a4f; --disk-crit-pill: #a32020;
+    --disk-crit: #e53935; --disk-crit-pill: #a32020;
     --role-master-ink: #c4b5fd; --role-ingest-ink: #5eead4;
     --grid: #2b2b29;
     --shadow: 0 1px 2px rgba(0,0,0,.4), 0 8px 24px rgba(0,0,0,.35);
@@ -135,7 +135,7 @@
   --state-ok-bg: #122a12; --state-late-bg: #3a2f10; --state-crit-bg: #3a1717; --serious-bg: #3a2418;
   --state-ok-ink: #3fbf3f; --state-late-ink: #f5c451; --serious-ink: var(--serious); --state-crit-ink: #ef6a6a;
   --high-bg: #3a2414; --high-ink: #ff9f5f;
-  --disk-crit: #e53935; --disk-crit-ink: #ff5a4f; --disk-crit-pill: #a32020;
+  --disk-crit: #e53935; --disk-crit-pill: #a32020;
   --role-master-ink: #c4b5fd; --role-ingest-ink: #5eead4;
   --grid: #2b2b29;
   --shadow: 0 1px 2px rgba(0,0,0,.4), 0 8px 24px rgba(0,0,0,.35);
@@ -176,7 +176,7 @@
   --state-ok-bg: #10281f; --state-late-bg: #322a12; --state-crit-bg: #331a20; --serious-bg: #33241a;
   --state-ok-ink: #52c78a; --state-late-ink: #e8bf5f; --serious-ink: #ef9a72; --state-crit-ink: #f07b83;
   --high-bg: #33231a; --high-ink: #ffa166;
-  --disk-crit: #e53935; --disk-crit-ink: #ff5f57; --disk-crit-pill: #a32020;
+  --disk-crit: #e53935; --disk-crit-pill: #a32020;
   --role-master-ink: #c4b5fd; --role-ingest-ink: #5eead4;
   --grid: #1d2a42;
   --shadow: 0 1px 2px rgba(0,0,0,.45), 0 8px 24px rgba(0,0,0,.4);
@@ -218,7 +218,7 @@
   --state-ok-bg: #14240f; --state-late-bg: #2e2410; --state-crit-bg: #2e1813; --serious-bg: #2e2014;
   --state-ok-ink: #6fbf73; --state-late-ink: #e8c168; --serious-ink: #eda179; --state-crit-ink: #f08a7a;
   --high-bg: #2e1f12; --high-ink: #f6a064;
-  --disk-crit: #e53935; --disk-crit-ink: #ff5a4f; --disk-crit-pill: #a32020;
+  --disk-crit: #e53935; --disk-crit-pill: #a32020;
   --role-master-ink: #c4b5fd; --role-ingest-ink: #5eead4;
   --grid: #2b2318;
   --shadow: 0 1px 2px rgba(0,0,0,.5), 0 8px 24px rgba(0,0,0,.42);
@@ -889,6 +889,7 @@ a.agroup-name:hover { text-decoration: underline; }
 .apill.warn { color: var(--state-late-on); background: var(--state-late-pill); }
 .apill.high { color: var(--high-ink); background: var(--high-bg); }
 .apill.grey { color: var(--text-secondary); background: var(--surface-3); }
+.apill.darkred { color: #fff; background: var(--disk-crit-pill); }   /* a disk alert at Critical (DISK_TONE) */
 .split { display: inline-flex; }
 .split > .btn:first-child { border-top-right-radius: 0; border-bottom-right-radius: 0; }
 .split > .btn:last-child { border-top-left-radius: 0; border-bottom-left-radius: 0; border-left: 0; }
@@ -1738,7 +1739,11 @@ button.pill.cl-pillbtn:focus-visible { outline: 2px solid var(--accent); outline
 .disk-fill.darkred, .rp-df.darkred { background: var(--disk-crit); }
 .cl-size-pct.yellow, .disk-text.yellow, .bk-used.yellow, .aitem-value.yellow { color: var(--warning-ink); font-weight: 600; }
 .cl-size-pct.red, .disk-text.red, .bk-used.red, .aitem-value.red { color: var(--critical-ink); font-weight: 600; }
-.cl-size-pct.darkred, .disk-text.darkred, .bk-used.darkred, .aitem-value.darkred { color: var(--disk-crit-ink); font-weight: 700; }
+/* Dark red figures sit on a dark red chip, white ink: in the dark themes a dark red ink alone
+   reads like the red one beside it (both are lightened to pass 4.5:1 on a dark surface). */
+.cl-size-pct.darkred, .disk-text.darkred, .bk-used.darkred, .aitem-value.darkred, .use-num.darkred {
+  color: #fff; background: var(--disk-crit-pill); font-weight: 700; padding: 0 4px; border-radius: 4px; }
+.disk-text.darkred { justify-self: start; }
 .pill.darkred { color: #fff; background: var(--disk-crit-pill); }
 .cl-tbl .cl-alink { padding-right: 4px; }
 /* An open row reads left to right like a form, whatever the summary table centres: the

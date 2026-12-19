@@ -64,6 +64,11 @@ test('diskState: the hysteresis holds a level two points under its line, and say
 test('a config that saved its own lines keeps them: no Warning line, High 80, Critical 90', () => {
   const old = T.diskLines({ diskWarnPercent: null, diskHighPercent: 80, diskCritPercent: 90 });
   assert.deepEqual([79, 80, 89, 90].map((p) => T.diskState(p, old).tone), ['green', 'red', 'red', 'darkred']);
+  // A config made from the 0.3.96–0.3.113 example (diskHighPercent 80, diskCritPercent 90, no
+  // diskWarnPercent key) over the new DEFAULTS: Warning 80 from the defaults, but High at the same
+  // line is checked first — red from 80, no yellow. Kept as written; the release note says how to change it.
+  const fromExample = T.diskLines({ ...C.DEFAULTS, diskHighPercent: 80, diskCritPercent: 90 });
+  assert.deepEqual([79, 80, 85, 90].map((p) => T.diskState(p, fromExample).tone), ['green', 'red', 'red', 'darkred']);
 });
 
 test('one level-to-tone map: DISK_TONE, read by the backup bar and the reports bar too', () => {
@@ -83,7 +88,8 @@ test('the node tables: a disk bar by diskState, RAM/CPU/load by their own lines,
   assert.equal(ink(79), '', 'green: plain figure');
   assert.equal(ink(80), 'var(--warning-ink)');
   assert.equal(ink(86), 'var(--critical-ink)');
-  assert.equal(ink(90), 'var(--disk-crit-ink)');
+  assert.equal(ink(90), '', 'dark red is a chip, not an ink');
+  assert.ok(CM.usageBar(90, 'disk', 't').querySelector('.use-num').classList.contains('darkred'));
   assert.throws(() => NS.usageLevel(90, 'disk'), /diskState/);
   assert.equal(NS.usageLevel(85, 'load'), 'warn');
   assert.equal(NS.usageLevel(90, 'load'), 'crit');
