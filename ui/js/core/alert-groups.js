@@ -25,7 +25,7 @@
 
 import { ruleById } from './alert-rules.js';
 import { levelRank, worstLevel, countLevels } from './alert-levels.js';
-import { diskLevel, diskLines } from './alert-tuning.js';
+import { diskLevel, diskLines, diskTone } from './alert-tuning.js';
 import { ruleOf } from './zabbix-alerts.js';
 import { compareNames } from '../lib/cluster-order.js';
 import { diskBalance } from './disk-balance.js';
@@ -83,10 +83,11 @@ export function itemsOf(a, ctx = {}) {
       const lines = diskLines(defaults);
       const hot = diskNodes(d).map((n) => ({ ...n, level: diskLevel(n.pct, null, lines) })).filter((n) => n.level);
       if (hot.length) {
-        return hot.map((n) => ({ id: `${a.key}|${n.name}`, label: n.name, value: pctText(n.pct), level: n.level, alertKey: a.key, node: n.name }));
+        // `tone`: the figure is a disk percentage, drawn in the disk's own colours (alert-tuning.js DISK_TONE).
+        return hot.map((n) => ({ id: `${a.key}|${n.name}`, label: n.name, value: pctText(n.pct), level: n.level, tone: diskTone(n.level), alertKey: a.key, node: n.name }));
       }
-      if (a.diskNode) return [one(a, a.diskNode, Number.isFinite(a.diskPercent) ? pctText(a.diskPercent) : '', { id: `${a.key}|${a.diskNode}`, node: a.diskNode })];
-      return [one(a, 'cluster average', Number.isFinite(a.diskPercent) ? `${a.diskPercent.toFixed(1)}%` : '')];
+      if (a.diskNode) return [one(a, a.diskNode, Number.isFinite(a.diskPercent) ? pctText(a.diskPercent) : '', { id: `${a.key}|${a.diskNode}`, node: a.diskNode, tone: diskTone(a.level) })];
+      return [one(a, 'cluster average', Number.isFinite(a.diskPercent) ? `${a.diskPercent.toFixed(1)}%` : '', { tone: diskTone(a.level) })];
     }
     case 'disk-balance': {
       // The nodes the verdict rests on (past the flood stage, past the high watermark), from

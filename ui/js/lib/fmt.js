@@ -138,13 +138,6 @@ export function healthClass(h) {
   return 'grey';
 }
 
-export function diskClass(p, warn = 80, crit = 90) {
-  if (!isFinite(p)) return 'grey';
-  if (p >= crit) return 'red';
-  if (p >= warn) return 'yellow';
-  return 'green';
-}
-
 /** `1 day`, `2 days` — a count with a noun that agrees with it. */
 export function plural(n, noun, plur) {
   return `${n} ${n === 1 ? noun : plur || `${noun}s`}`;

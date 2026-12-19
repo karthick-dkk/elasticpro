@@ -55,9 +55,9 @@ export const ALERT_RULES = [
     // The words the Zabbix template carries (tools/zabbix-alert-template.mjs), unchanged.
     zabbixWhy: 'Elasticsearch stops allocating shards at the high watermark and stops writing at the flood stage.',
     thresholds: [
-      { key: 'diskWarnPercent', label: 'Warn at', unit: '%', min: 50, max: 99, optional: true },
-      { key: 'diskHighPercent', label: 'High at', unit: '%', min: 50, max: 99 },
-      { key: 'diskCritPercent', label: 'Critical at', unit: '%', min: 50, max: 99 },
+      { key: 'diskWarnPercent', label: 'Warn at (yellow)', unit: '%', min: 50, max: 99, optional: true },
+      { key: 'diskHighPercent', label: 'High at (red)', unit: '%', min: 50, max: 99 },
+      { key: 'diskCritPercent', label: 'Critical at (dark red)', unit: '%', min: 50, max: 99 },
     ] },
   { id: 'disk-balance', page: 'shards', label: 'Disk unevenly spread across nodes', level: 'warning',
     why: 'One node filling while others have room is a placement problem, not a capacity one.' },
@@ -212,6 +212,16 @@ export function applySettings(list, settings) {
  * config.txt manages, last, because a managed value wins over every other source
  * (see managed.js). This is the one place that order is decided.
  */
+/**
+ * Every layer that can state the disk lines, in the order they win: the file's defaults, the
+ * disk rule's Alert-triggers thresholds, config.txt. The old-default migration
+ * (config.js resolveDiskDefaults) is decided over these, wherever the lines are resolved or shown.
+ */
+export function diskLayers(raw) {
+  const disk = loadAlertSettings(raw).disk;
+  return [raw && raw.defaults, disk && disk.thresholds, managedDefaults()];
+}
+
 export function effectiveDefaults(defaults, settings) {
   const out = { ...defaults };
   for (const rule of ALERT_RULES) {

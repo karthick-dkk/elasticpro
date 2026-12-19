@@ -66,6 +66,9 @@
   --good-ink: var(--state-ok-ink); --warning-ink: var(--state-late-ink); --serious-ink: #953811; --critical-ink: var(--state-crit-ink);
   /* High, the level between warning and critical (core/alert-levels.js): orange. */
   --high-bg: #ffeedd; --high-ink: #a8340d;   /* redder than --warning-ink so the two pills part */
+  /* Dark red: a disk at its Critical line (core/alert-tuning.js DISK_TONE; owner 2026-12-19: 80 %
+     yellow, 85 % red, 90 % dark red). Disk only, never another rule. The bar's fill, and the chip a dark red figure sits on (white ink). */
+  --disk-crit: #a51d1d; --disk-crit-pill: #8f1d1d;
   /* Node roles in an open Clusters row (.cl-role); the console's JSON booleans use the master one. */
   --role-master-ink: #6d28d9; --role-ingest-ink: #0b5e57;
 
@@ -102,6 +105,7 @@
     --state-ok-bg: #122a12; --state-late-bg: #3a2f10; --state-crit-bg: #3a1717; --serious-bg: #3a2418;
     --state-ok-ink: #3fbf3f; --state-late-ink: #f5c451; --serious-ink: var(--serious); --state-crit-ink: #ef6a6a;
     --high-bg: #3a2414; --high-ink: #ff9f5f;
+    --disk-crit: #e53935; --disk-crit-pill: #a32020;
     --role-master-ink: #c4b5fd; --role-ingest-ink: #5eead4;
     --grid: #2b2b29;
     --shadow: 0 1px 2px rgba(0,0,0,.4), 0 8px 24px rgba(0,0,0,.35);
@@ -131,6 +135,7 @@
   --state-ok-bg: #122a12; --state-late-bg: #3a2f10; --state-crit-bg: #3a1717; --serious-bg: #3a2418;
   --state-ok-ink: #3fbf3f; --state-late-ink: #f5c451; --serious-ink: var(--serious); --state-crit-ink: #ef6a6a;
   --high-bg: #3a2414; --high-ink: #ff9f5f;
+  --disk-crit: #e53935; --disk-crit-pill: #a32020;
   --role-master-ink: #c4b5fd; --role-ingest-ink: #5eead4;
   --grid: #2b2b29;
   --shadow: 0 1px 2px rgba(0,0,0,.4), 0 8px 24px rgba(0,0,0,.35);
@@ -171,6 +176,7 @@
   --state-ok-bg: #10281f; --state-late-bg: #322a12; --state-crit-bg: #331a20; --serious-bg: #33241a;
   --state-ok-ink: #52c78a; --state-late-ink: #e8bf5f; --serious-ink: #ef9a72; --state-crit-ink: #f07b83;
   --high-bg: #33231a; --high-ink: #ffa166;
+  --disk-crit: #e53935; --disk-crit-pill: #a32020;
   --role-master-ink: #c4b5fd; --role-ingest-ink: #5eead4;
   --grid: #1d2a42;
   --shadow: 0 1px 2px rgba(0,0,0,.45), 0 8px 24px rgba(0,0,0,.4);
@@ -212,6 +218,7 @@
   --state-ok-bg: #14240f; --state-late-bg: #2e2410; --state-crit-bg: #2e1813; --serious-bg: #2e2014;
   --state-ok-ink: #6fbf73; --state-late-ink: #e8c168; --serious-ink: #eda179; --state-crit-ink: #f08a7a;
   --high-bg: #2e1f12; --high-ink: #f6a064;
+  --disk-crit: #e53935; --disk-crit-pill: #a32020;
   --role-master-ink: #c4b5fd; --role-ingest-ink: #5eead4;
   --grid: #2b2318;
   --shadow: 0 1px 2px rgba(0,0,0,.5), 0 8px 24px rgba(0,0,0,.42);
@@ -489,7 +496,7 @@ label.field > select { text-overflow: ellipsis; }
    by design, so the fill alone barely parts from the surface (1.1-1.9:1 in every theme) and the
    old edges, a third of the status FILL colour, did no better: a grey "silent" pill on navy was
    a word floating in space. The ink edge clears 3:1 on a card, a hovered row and a chosen row. */
-.pill.green, .pill.yellow, .pill.orange, .pill.high, .pill.red, .pill.grey, .pill.blue,
+.pill.green, .pill.yellow, .pill.orange, .pill.high, .pill.red, .pill.darkred, .pill.grey, .pill.blue,
 .pill.ld-ok, .pill.ld-delay, .pill.ld-crit, .pill.ld-tz, .pill.ld-part {
   border-color: color-mix(in srgb, currentColor 75%, transparent);
 }
@@ -758,13 +765,9 @@ table.cl-tbl > tbody > tr.cl-detail-row > td { white-space: normal; }
 /* The second line of the figure (watermark, data-node count): the cell's own width decides
    where it ends, so it never reaches the next column. */
 .disk-note { display: block; font-size: 10.5px; font-weight: 400; color: var(--text-muted); line-height: 1.25; white-space: normal; overflow-wrap: anywhere; }
-.disk-text.low .disk-note, .disk-text.high .disk-note { color: inherit; opacity: .85; }
-.disk-text.low { color: var(--warning-ink); font-weight: 600; }
-.disk-text.high { color: var(--critical-ink); font-weight: 600; }
+.disk-text.yellow .disk-note, .disk-text.red .disk-note, .disk-text.darkred .disk-note { color: inherit; opacity: .85; }
 .disk-bar { position: relative; height: 6px; border-radius: 3px; background: var(--surface-3); min-width: 60px; }
 .disk-fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 3px; background: var(--text-muted); }
-.disk-fill.low { background: var(--warning-ink); }
-.disk-fill.high { background: var(--critical-ink); }
 .disk-tick { position: absolute; top: -3px; width: 2px; height: 12px; margin-left: -1px; background: var(--text-primary); border-radius: 1px; }
 
 /* The expand chevron at the start of a row (change 9). */
@@ -886,6 +889,7 @@ a.agroup-name:hover { text-decoration: underline; }
 .apill.warn { color: var(--state-late-on); background: var(--state-late-pill); }
 .apill.high { color: var(--high-ink); background: var(--high-bg); }
 .apill.grey { color: var(--text-secondary); background: var(--surface-3); }
+.apill.darkred { color: #fff; background: var(--disk-crit-pill); }   /* a disk alert at Critical (DISK_TONE) */
 .split { display: inline-flex; }
 .split > .btn:first-child { border-top-right-radius: 0; border-bottom-right-radius: 0; }
 .split > .btn:last-child { border-top-left-radius: 0; border-bottom-left-radius: 0; border-left: 0; }
@@ -1726,10 +1730,21 @@ button.pill.cl-pillbtn:focus-visible { outline: 2px solid var(--accent); outline
 .cl-health:not([title]) { cursor: default; }
 .cl-disk-td .disk-cell { margin: 0 auto; max-width: 200px; min-width: 120px !important; overflow: hidden; }
 .cl-disk-td .disk-text { display: block; overflow: hidden; text-overflow: ellipsis; }
-.disk-fill { background: var(--chart-good); }
-.disk-fill.ok { background: var(--chart-good); }
-.disk-fill.low { background: var(--chart-warn); }
-.disk-fill.high { background: var(--chart-bad); }
+/* A disk's tone (core/alert-tuning.js diskState, the one rule): green below the first line,
+   yellow from Warning, red from High, dark red from Critical — the bar's fill, and from yellow up
+   the figure's ink. No tone (not known): no colour. */
+.disk-fill.green, .rp-df.green { background: var(--chart-good); }
+.disk-fill.yellow, .rp-df.yellow { background: var(--chart-warn); }
+.disk-fill.red, .rp-df.red { background: var(--chart-bad); }
+.disk-fill.darkred, .rp-df.darkred { background: var(--disk-crit); }
+.cl-size-pct.yellow, .disk-text.yellow, .bk-used.yellow, .aitem-value.yellow { color: var(--warning-ink); font-weight: 600; }
+.cl-size-pct.red, .disk-text.red, .bk-used.red, .aitem-value.red { color: var(--critical-ink); font-weight: 600; }
+/* Dark red figures sit on a dark red chip, white ink: in the dark themes a dark red ink alone
+   reads like the red one beside it (both are lightened to pass 4.5:1 on a dark surface). */
+.cl-size-pct.darkred, .disk-text.darkred, .bk-used.darkred, .aitem-value.darkred, .use-num.darkred {
+  color: #fff; background: var(--disk-crit-pill); font-weight: 700; padding: 0 4px; border-radius: 4px; }
+.disk-text.darkred { justify-self: start; }
+.pill.darkred { color: #fff; background: var(--disk-crit-pill); }
 .cl-tbl .cl-alink { padding-right: 4px; }
 /* An open row reads left to right like a form, whatever the summary table centres: the
    tiles across the top pack at their own widths (no ragged second row of equal columns),
@@ -2352,8 +2367,6 @@ button.pn-link:hover { text-decoration: underline; }
 .rp-disk { display: flex; align-items: center; gap: 8px; }
 .rp-dt { width: 110px; height: 9px; background: var(--surface-3); border-radius: 3px; overflow: hidden; flex: none; display: block; }
 .rp-df { display: block; height: 100%; background: var(--series-1); }
-.rp-df.warn { background: var(--chart-warn); }
-.rp-df.crit { background: var(--chart-bad); }
 .rp-dp { font-weight: 650; font-size: 12px; min-width: 34px; font-variant-numeric: tabular-nums; }
 .rp-dl { font-size: 12px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
 .rp-dl b { color: var(--text-primary); font-weight: 600; }
@@ -2479,8 +2492,6 @@ button.pn-link:hover { text-decoration: underline; }
 /* Summary: Nodes and Size centred; every figure clips to its cell (nothing overlaps its neighbour). */
 .cl-clip { display: block; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cl-size-pct { font-size: 13.5px; font-weight: 600; color: var(--text-primary); margin-right: 5px; font-variant-numeric: tabular-nums; }
-.cl-size-pct.warn { color: var(--warning-ink); }
-.cl-size-pct.bad { color: var(--critical-ink); }
 .cl-size-idx { font-size: 11px; color: var(--text-muted); font-family: var(--mono); }
 .cl-dcell { display: flex; gap: 6px; align-items: center; min-width: 0; max-width: 200px; margin: 0 auto; }
 .cl-dbar { position: relative; flex: none; display: inline-block; width: 40px; height: 5px; border-radius: 3px; background: var(--surface-3); }
@@ -4028,8 +4039,6 @@ td.la-bad { color: var(--critical-ink); font-weight: 600; }
 .bk-bar { margin-top: 10px; }
 .bk-bar-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 10px; font-size: 12px; margin-bottom: 6px; }
 .bk-used { font-weight: 600; }
-.bk-used.low { color: var(--warning-ink); }
-.bk-used.high { color: var(--critical-ink); }
 .bk-disk { height: 8px; }
 .bk-where { max-width: 220px; }
 .bk-repo-line { overflow-wrap: anywhere; min-width: 0; }

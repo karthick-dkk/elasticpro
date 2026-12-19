@@ -27,6 +27,7 @@ import { playbookFor } from '../core/alert-playbooks.js';
 import { relatedFor, historyFor, WINDOW_MS } from '../core/alert-related.js';
 import { alertHistory } from '../core/alert-history.js';
 import { LEVEL_CLASS, levelOf } from '../core/alert-levels.js';
+import { diskTone } from '../core/alert-tuning.js';
 import { watermarks } from '../core/disk-balance.js';
 import { setFocus, takeFocus } from '../core/focus.js';
 
@@ -326,7 +327,13 @@ function footText(sum, hiddenHandled) {
 
 /* ----------------------------------- groups ----------------------------------- */
 
-const levelPill = (level) => h(`span.apill.${LEVEL_CLASS[levelOf(level)]}`, levelOf(level));
+/**
+ * A level as its pill. A disk alert's pill takes the disk's own colours (core/alert-tuning.js
+ * DISK_TONE: Warning yellow, High red, Critical dark red), as its bars do; every other rule keeps
+ * its level's (alert-levels.js LEVEL_CLASS: High orange).
+ */
+const DISK_PILL = { yellow: 'warn', red: 'crit', darkred: 'darkred' };
+const levelPill = (level, family = '') => h(`span.apill.${family === 'disk' ? DISK_PILL[diskTone(levelOf(level))] : LEVEL_CLASS[levelOf(level)]}`, levelOf(level));
 
 /** The collapse key of the Unreachable group: the same in every grouping, because it is in every one. */
 const DOWN_KEY = 'unreachable';
@@ -564,7 +571,7 @@ function heldList(dn) {
     ...dn.held.map((x) => {
       const acked = x.heldState === 'acked';
       return h(`div.aheld-row${acked ? '.handled' : ''}`, { role: 'listitem', 'data-key': x.key },
-        levelPill(x.level),
+        levelPill(x.level, x.family),
         h('span.aheld-what', h('b', x.title), x.count ? ` ${x.count}` : '',
           x.items.length === 1 && x.items[0].label && !`${x.title} ${x.detail || ''}`.includes(x.items[0].label) ? ` (${x.items[0].label})` : '',
           x.detail ? ` · ${x.detail}` : ''),
@@ -653,7 +660,7 @@ function buildRow(m, all, { expanded, notes, sil, single }) {
 
   return h(`div.arow${handled ? '.handled' : ''}${expanded ? '.open' : ''}${single ? '.single' : ''}`,
     h('div.arow-main',
-      levelPill(m.level),
+      levelPill(m.level, m.family),
       h('div.arow-body',
         h('div.arow-title', { title: m.detail || null },
           clusterName, clusterName ? h('span.muted', ' · ') : null,
@@ -721,7 +728,8 @@ function itemsList(m) {
       const g = gotoFor(m, it);
       return h('div.aitem', { role: 'listitem' },
         h('span.aitem-label', it.label),
-        h('span.aitem-value', { class: LEVEL_CLASS[levelOf(it.level)] }, it.value || ''),
+        // A disk figure in the disk's colours (yellow / red / dark red); any other in its level's.
+        h('span.aitem-value', { class: it.tone || LEVEL_CLASS[levelOf(it.level)] }, it.value || ''),
         it.handled ? h('span.apill.grey', it.silenced ? 'silenced' : 'acknowledged') : null,
         h('span.muted.aitem-since', `since ${ageShort(Date.now() - it.since)}`),
         g.page ? goLink(g, m, unit, { class: 'aitem-link' }) : null);

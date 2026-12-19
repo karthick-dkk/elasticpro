@@ -51,18 +51,20 @@ test('visibleShards keeps hidden indices out by default and counts them', () => 
   assert.equal(asked.hidden, 0);
 });
 
-test('usage levels: heap amber from 75, red above 85 (the High alert\'s line); everything else at the disk watermark shape 80/90', () => {
+test('usage levels: heap amber from 75, red above 85 (the High alert\'s line); RAM, CPU and load 80/90; no disk lines here', () => {
   assert.deepEqual(USAGE_THRESHOLDS.heap, { warn: 75, crit: 85 });
-  assert.deepEqual(USAGE_THRESHOLDS.disk, { warn: 80, crit: 90 });
+  assert.deepEqual(USAGE_THRESHOLDS.load, { warn: 80, crit: 90 });
+  assert.equal(USAGE_THRESHOLDS.disk, undefined, 'a disk is coloured by alert-tuning.js diskState (0.3.114)');
   assert.equal(usageLevel(74.9, 'heap'), 'ok');
   assert.equal(usageLevel(75, 'heap'), 'warn');
   assert.equal(usageLevel(85, 'heap'), 'warn');
   assert.equal(usageLevel(85.1, 'heap'), 'crit');
-  assert.equal(usageLevel(79, 'disk'), 'ok');
-  assert.equal(usageLevel(80, 'disk'), 'warn');
-  assert.equal(usageLevel(90, 'disk'), 'crit');
-  assert.equal(usageLevel(80), 'warn', 'disk is the default kind');
-  assert.equal(usageLevel(80, 'no-such-kind'), 'warn', 'an unknown kind reads as disk');
+  assert.equal(usageLevel(79, 'load'), 'ok');
+  assert.equal(usageLevel(80, 'load'), 'warn');
+  assert.equal(usageLevel(90, 'load'), 'crit');
+  assert.equal(usageLevel(80), 'warn', 'load is the default kind');
+  assert.equal(usageLevel(80, 'no-such-kind'), 'warn', 'an unknown kind reads as load');
+  assert.throws(() => usageLevel(90, 'disk'), /diskState/, 'a disk asked here would get a second set of lines');
 });
 
 test('usage level of an unknown figure is null, not ok and not zero', () => {

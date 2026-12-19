@@ -6,7 +6,8 @@ import { EsClient, primeWorker, setBadge, requestStats, workerStatus,
          fleetState, clusterDataset, refreshFleet, withFreshReads } from './es.js';
 // lib/fmt is a leaf: no cycle, and two alert sentences need to read like the rest of the UI.
 import { bytes as bytesish, ago, dur, dtz, hmz } from '../lib/fmt.js';
-import { diskLevel, diskLines, DISK_HYSTERESIS, heapStep, tuneAlerts, alertCounts } from './alert-tuning.js';
+import { diskState, diskLines, DISK_HYSTERESIS, heapStep, tuneAlerts, alertCounts } from './alert-tuning.js';
+import { clusterDiskPercent } from './nodes-shards.js';
 import { isAcked, ackFor, acksRev } from './acks.js';
 import { mergeAlerts, isOpen, holdUnreachable } from './alert-groups.js';
 import { HELD_DATASETS, HELD_MAX_AGE_MS, stampHeld, evaluatedAt } from './alert-held.js';
@@ -15,14 +16,14 @@ import { alertHistory } from './alert-history.js';
 // only touch the other inside functions, never while the modules are evaluating.
 import { fieldVolumeSpikes, clearFieldVolume } from './field-volume.js';
 import { diskBalance, balanceHeadline, primaryAction, CLUSTER_SETTINGS_PATH } from './disk-balance.js';
-import { DEFAULTS, authHeaderFor, loadZabbixClusters, mergeZabbixClusters, zabbixDrift, zabbixListProblem } from './config.js';
+import { DEFAULTS, resolveDiskDefaults, statedDiskLines, authHeaderFor, loadZabbixClusters, mergeZabbixClusters, zabbixDrift, zabbixListProblem } from './config.js';
 import { isOff } from './collection.js';
 import { loadClusterMeta, slmExempt } from './cluster-kind.js';
 import { ZABBIX_ITEMS, fromZabbix } from './zabbix-metrics.js';
 import { shardAllocation } from './cluster-detail.js';
 import { bridge, subscribe } from './transport.js';
 import { automationAlerts } from './automation.js';
-import { loadAlertSettings, applySettings, effectiveDefaults, isEnabled, HEAP_HIGH_PERCENT } from './alert-rules.js';
+import { loadAlertSettings, applySettings, effectiveDefaults, diskLayers, isEnabled, HEAP_HIGH_PERCENT } from './alert-rules.js';
 // Bounded fan-out for the fleet refresh loop — see runBounded's own doc comment for why:
 // a page asking every cluster something at once is a simultaneous aggregation against
 // each one, and the clusters this app watches are the ones already under load.
@@ -314,8 +315,13 @@ export async function setConfig(config, handle) {
   // Shipped defaults, then the file's, then whatever an admin retuned on the Config page.
   // Applied here so every reader of state.defaults — alerts, pages, charts — sees one
   // answer, rather than each of them remembering to consult the settings.
-  state.defaults = effectiveDefaults({ ...DEFAULTS, ...config.defaults },
-    loadAlertSettings(config.raw));
+  // The disk lines once more over every layer that states them (file, Alert triggers, config.txt):
+  // the old shipped High 80 / Critical 90 with no Warning reads as today's 80 / 85 / 90 (config.js resolveDiskDefaults).
+  // config.defaults has the file's layers resolved already; the disk lines start again from what the
+  // file and config.txt STATE, so an Alert-triggers value (say Warning 75) lands on them as stated.
+  const alertSettings = loadAlertSettings(config.raw);
+  const layers = diskLayers(config.raw);
+  state.defaults = resolveDiskDefaults(effectiveDefaults({ ...DEFAULTS, ...config.defaults, ...statedDiskLines([layers[0], layers[2]]) }, alertSettings), layers);
   applySessionCredential();
   state.clients.clear();
   for (const c of config.clusters) {
@@ -2158,15 +2164,17 @@ function clusterAlerts(c, d, add, { now = Date.now(), live = true } = {}) {
   else if (d.health && d.health.status === 'yellow') add({ key: `${c.id}:health`, level: 'warning', cluster: c, title: `${c.name} health is YELLOW`, detail: unassignedText });
   const bal = diskBalance(d, d.clusterSettings);
   // The fullest data node decides (Elasticsearch acts on a node, not on the average); the
-  // cluster's own figure only when it lists no node.
-  const fullest = [...bal.nodes].sort((a, b) => b.pct - a.pct)[0] || null;
+  // cluster's own figure only when it lists no node: core/nodes-shards.js clusterDiskPercent, the
+  // same figure the Clusters list shows, colours and sorts by.
+  const cd = clusterDiskPercent(d.disk);
+  const fullest = cd.of === 'node' ? { name: cd.node, pct: cd.pct } : null;
   const diskAverage = d.disk && isFinite(d.disk.percent) ? d.disk.percent : NaN;
-  const diskPct = fullest ? fullest.pct : diskAverage;
+  const diskPct = cd.pct === null ? NaN : cd.pct;
   if (isFinite(diskPct)) {
-    // With hysteresis (alert-tuning.js diskLevel): raised at the line, cleared two points
-    // below it, so a disk at 84.9–85.0% does not open and close on every refresh.
+    // With hysteresis (alert-tuning.js diskState / diskLevel): raised at the line, cleared two
+    // points below it, so a disk at 84.9–85.0% does not open and close on every refresh.
     const lines = diskLines(state.defaults);
-    const lvl = diskLevel(diskPct, diskHeld.get(c.id) || null, lines);
+    const lvl = diskState(diskPct, lines, diskHeld.get(c.id) || null).level;
     // Only a live reading moves the hysteresis: a held evaluation reads it, never writes it.
     if (live) { if (lvl) diskHeld.set(c.id, lvl); else diskHeld.delete(c.id); }
     if (lvl) add({ key: `${c.id}:disk`, level: lvl, cluster: c, diskPercent: diskPct, diskNode: fullest ? fullest.name : null, diskAverage,
@@ -2435,6 +2443,11 @@ const EXEMPT_REPO = /:repo:.*:(none|stale)$/;
 
 /** The disk rule's last level per cluster, for its hysteresis. */
 const diskHeld = new Map();
+/**
+ * The level the disk rule holds a cluster at (its hysteresis), or null: read-only, for the
+ * Clusters list, so a row coloured from the same figure shows the level its open alert has.
+ */
+export const diskHeldLevel = (id) => diskHeld.get(id) || null;
 
 /**
  * Open alerts — neither acknowledged nor silenced — and their counts by level. The one

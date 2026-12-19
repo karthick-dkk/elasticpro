@@ -10,7 +10,7 @@
  *     measured incremental bytes for the last 7 days;
  *   - the listing the page holds (`data`, core/state.js), for which snapshots are in those days;
  *   - `capacity`, core/volume.js parseSize(cluster.backupCapacity), or null when it is not set;
- *   - `lines`, the node disk levels (core/alert-tuning.js diskLines: High 80 / Critical 90).
+ *   - `lines`, the node disk levels (core/alert-tuning.js diskLines: Warning 80 / High 85 / Critical 90).
  *
  * Unknown is not zero: a size that is only "at least" is never the size; then the free space is
  * "at most" and "lasts" too, and there is no used % and no bar; with the capacity unknown there is
@@ -21,7 +21,7 @@
 import { repoSizeOf, repoMeasuredText, parseSize, keptSnapshots, sameLocation } from './volume.js';
 import { sizesFrom } from './repo-size.js';
 import { repoListing } from './snapshot-restorable.js';
-import { diskLevel } from './alert-tuning.js';
+import { diskLevel, diskTone } from './alert-tuning.js';
 
 const GIB = 1024 ** 3;
 const DAY_MS = 86400000;
@@ -185,8 +185,11 @@ export function backupDisk({ data, store = null, capacity = null, lines = {}, no
   return { m, size, atLeast: m.atLeast, capacity, free, usedPct, level, added, lasts, freeAtMost, lastsAtRate, state, objectOnly, repos: repos.length };
 }
 
-/** The bar's colour class (the node disk's, ui/css .disk-fill): critical red, high (and warning) amber. */
-export const levelClass = (level) => (level === 'critical' ? 'high' : level === 'high' || level === 'warning' ? 'low' : 'ok');
+/**
+ * The bar's colour class (ui/css .disk-fill): the tone the node disk's level takes (core/alert-tuning.js
+ * DISK_TONE through diskState): critical dark red, high red, warning yellow, below them green.
+ */
+export const levelClass = diskTone;
 
 /** "measured 3 days ago by ann · measuring now": when the figure is from, by whom, and whether a Measure is going. */
 export function whenText(store, now = Date.now()) {

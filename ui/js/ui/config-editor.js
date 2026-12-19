@@ -19,6 +19,7 @@ import { bus } from '../core/state.js';
 import { modal, confirmDialog, field, text, select, val, checked } from './modal.js';
 import { parseRetention, parseSize } from '../core/volume.js';
 import { managedDefaults, MANAGED_NOTE } from '../core/managed.js';
+import { diskLayers } from '../core/alert-rules.js';
 import { roleMayWrite } from '../core/writes.js';
 import { credentialsKeptOnServer, keptCredentials, keptFor, keepCredential, forgetCredential, rebindCredential, keptLine,
          credentialFields, DEFAULT_CREDENTIAL, promoteCredential, promotableLabel, defaultChoiceLabel,
@@ -1130,10 +1131,19 @@ async function editDefaultCredential(r) {
  * written: the file would keep a value nobody can see take effect. Drawn in place on
  * Config-Management › System › Defaults, and in the Defaults dialog (editDefaults).
  */
+/**
+ * The defaults the form shows: the disk lines as they are in force, so an old shipped High 80 /
+ * Critical 90 with no Warning shows as 80 / 85 / 90 (config.js resolveDiskDefaults, decided over
+ * every layer: alert-rules.js diskLayers).
+ */
+function shownDefaults(r, managed) {
+  return cfg.resolveDiskDefaults({ ...cfg.DEFAULTS, ...r.defaults, ...managed }, diskLayers(r));
+}
+
 export function defaultsFields() {
   const r = raw() || {};
   const managed = managedDefaults();
-  const d = { ...cfg.DEFAULTS, ...r.defaults, ...managed };
+  const d = shownDefaults(r, managed);
   const f = (label, key, input, hint) => {
     if (!(key in managed)) return field(label, input, hint);
     input.disabled = true;
@@ -1147,9 +1157,9 @@ export function defaultsFields() {
       f('Auto-refresh', 'autoRefresh', select('ce-ar', d.autoRefresh ? 'yes' : 'no', [['no', 'off'], ['yes', 'on']])),
       f('Refresh every (s)', 'refreshIntervalSec', text('ce-ri', d.refreshIntervalSec, { mono: true }))),
     grid(
-      f('Disk warn % (empty: none)', 'diskWarnPercent', text('ce-dw', d.diskWarnPercent ?? '', { mono: true })),
-      f('Disk high %', 'diskHighPercent', text('ce-dh', d.diskHighPercent, { mono: true })),
-      f('Disk critical %', 'diskCritPercent', text('ce-dc', d.diskCritPercent, { mono: true }))),
+      f('Disk warn %, yellow (empty: none)', 'diskWarnPercent', text('ce-dw', d.diskWarnPercent ?? '', { mono: true })),
+      f('Disk high %, red', 'diskHighPercent', text('ce-dh', d.diskHighPercent, { mono: true })),
+      f('Disk critical %, dark red', 'diskCritPercent', text('ce-dc', d.diskCritPercent, { mono: true }))),
     grid(
       f('Snapshot stale (h)', 'snapshotStaleHours', text('ce-ss', d.snapshotStaleHours, { mono: true })),
       f('Log index pattern', 'logIndexPattern', text('ce-lp', d.logIndexPattern, { mono: true })),
@@ -1190,6 +1200,15 @@ export async function saveDefaultsForm() {
     logIndexPattern: val('ce-lp').trim() || 'logstash-*', timeField: val('ce-tf').trim() || '@timestamp', tls: val('ce-dtls'),
     liveRedraw: val('ce-lr'), defaultScope: val('ce-ds') };
   for (const k of Object.keys(managed)) delete next[k];
+  // The old shipped disk lines are read as 80 / 85 / 90 and shown that way. Saved untouched, they
+  // stay as stored, so the reading goes on; writing the shown Warning 80 beside a config.txt
+  // High 80 / Critical 90 would turn it into "red from 80". A line changed is written as typed.
+  if (cfg.oldDiskDefaultIn(diskLayers(r))) {
+    const shown = shownDefaults(r, managed);
+    const same = (a, b) => (a == null || a === '' ? b == null || b === '' : Number(a) === Number(b));
+    // `next` is merged over the stored defaults, so leaving a key out keeps what is stored.
+    if (cfg.DISK_LINE_KEYS.every((k) => k in managed || same(next[k], shown[k]))) for (const k of cfg.DISK_LINE_KEYS) delete next[k];
+  }
   const before = r.defaults;
   r.defaults = { ...r.defaults, ...next };
   try { await saveRaw(); } catch (e) { r.defaults = before; return { ok: false, message: `Save failed: ${e.message}` }; }

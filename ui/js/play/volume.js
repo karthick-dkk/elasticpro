@@ -12,6 +12,7 @@
 import { h, svg } from '../lib/dom.js';
 import { bytes } from '../lib/fmt.js';
 import { diskLevel, firstDiskLine } from '../core/alert-tuning.js';
+import { LEVEL_TONE } from '../core/alert-levels.js';
 import { cardValue, dayBasis, basisOf, shortDay, utcDay, finishedDays, BASIS_LABEL, NEEDS_VERSION } from '../core/volume-daily.js';
 import { unknown } from './parts.js';
 
@@ -150,7 +151,8 @@ function diskPanel(ctx) {
   const nodeOf = (c, d) => { const s = ctx.st && ctx.st.get(c.id); return s && s.fullest ? s.fullest.pct : d.percent; };
   return h('div.pl-panel', h('div.pl-ph', 'Top clusters by disk used', h('small', disk.read ? `${disk.read < ctx.clusters.length ? `${disk.read} of ${ctx.clusters.length} read` : 'all'}: ${Math.round((disk.used / disk.total) * 100)} %, ${bytes(disk.used)} of ${bytes(disk.total)}` : '')),
     disk.read ? h('div.pl-vlist', ...disk.list.map(({ c, d }) => {
-      const t = ({ critical: 'red', high: 'orange', warning: 'yellow' })[diskLevel(nodeOf(c, d), null, ctx.lines)];
+      // The level in the wall's palette (fleet.js diskTone says why).
+      const t = LEVEL_TONE[diskLevel(nodeOf(c, d), null, ctx.lines)];
       return h('div.pl-vdr', h('b', c.name), h('span.pl-trk', h(`i.${t || 'green'}`, { style: { width: `${Math.min(100, d.percent)}%` } }), Number.isFinite(line) ? h('u', { style: { left: `${line}%` } }) : null),
         h(`b.num${t ? `.${t}` : ''}`, `${Math.floor(d.percent)} %`), h('span', `${bytes(d.used)} of ${bytes(d.total)}`));
     })) : unknown('no disk read yet'),

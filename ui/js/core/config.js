@@ -39,10 +39,11 @@ export const DEFAULTS = {
   // optional: a plain daily index (logstash-2026.09.23) is dated too.
   indexNameRegex: '^(?<prefix>[a-z0-9_.-]*?logstash)(?:-(?<source>.+))?-(?<date>\\d{4}[.\\-]\\d{2}[.\\-]\\d{2})$',
   timeField: '@timestamp',
-  // Disk levels of the fullest data node (alert-tuning.js diskLines): High 80, Critical 90, no
-  // Warning line (owner, 2026-11-26). A Warning line can be set; null or empty means none.
-  diskWarnPercent: null,
-  diskHighPercent: 80,
+  // Disk levels of the fullest data node (alert-tuning.js diskLines / diskState): Warning 80
+  // (yellow), High 85 (red), Critical 90 (dark red) — the owner's trigger, 2026-12-19. A config
+  // that sets them keeps its own; an empty Warning means no Warning line.
+  diskWarnPercent: 80,
+  diskHighPercent: 85,
   diskCritPercent: 90,
   // Capacity planning defaults, overridable per cluster. Empty means "not stated" —
   // the volume report then says so rather than assuming a number.
@@ -141,13 +142,55 @@ function requireYaml() {
   return y;
 }
 
+const DISK_KEYS = ['diskWarnPercent', 'diskHighPercent', 'diskCritPercent'];
+const unset = (v) => v === undefined || v === null || (typeof v === 'string' && !v.trim());
+
+/**
+ * Whether the disk lines a config STATES are the shipped defaults of 0.3.96–0.3.113 — High 80,
+ * Critical 90 and no Warning line (absent, null or empty: the example file left it out, and the
+ * Config › Defaults form saved it empty) — rather than levels somebody chose. `explicit` is
+ * every layer the config states, merged (file, Alert triggers, config.txt), never DEFAULTS.
+ */
+export function isOldDiskDefault(explicit) {
+  const e = explicit || {};
+  return unset(e.diskWarnPercent) && Number(e.diskHighPercent) === 80 && Number(e.diskCritPercent) === 90;
+}
+
+export const DISK_LINE_KEYS = Object.freeze([...DISK_KEYS]);
+
+/** The disk lines the layers state, later over earlier, key by key: `{}` when none does. */
+export function statedDiskLines(layers = []) {
+  const explicit = {};
+  for (const l of layers) for (const k of DISK_KEYS) if (l && typeof l === 'object' && k in l) explicit[k] = l[k];
+  return explicit;
+}
+
+/** Whether these layers (file, Alert triggers, config.txt; each may be null) together state the old shipped default. */
+export const oldDiskDefaultIn = (layers) => isOldDiskDefault(statedDiskLines(layers));
+
+/**
+ * The disk lines in force (0.3.114, the owner's rule: Warning 80 yellow, High 85 red, Critical 90
+ * dark red). `resolved` is the defaults after every layer; `layers` the explicit ones in the same
+ * order (each may be null). When what they state together is the old shipped default
+ * (isOldDiskDefault), the three lines are today's DEFAULTS; anything else stated stays as
+ * stated: High 81 is kept, and a Warning of 80 beside High 80 keeps the old picture. It is read
+ * wherever the defaults are resolved or shown (normalize; state.js over every layer, alert-rules.js
+ * diskLayers; the Defaults and Alert-triggers forms, whose untouched save keeps the stored lines),
+ * so every reader sees one answer. The stored config is not rewritten.
+ */
+export function resolveDiskDefaults(resolved, layers = []) {
+  if (!oldDiskDefaultIn(layers)) return resolved;
+  return { ...resolved, diskWarnPercent: DEFAULTS.diskWarnPercent, diskHighPercent: DEFAULTS.diskHighPercent, diskCritPercent: DEFAULTS.diskCritPercent };
+}
+
 /** Turn the raw YAML object into the shape the app uses. */
 export function normalize(raw, sourceName = 'clusters.yaml') {
   if (!raw || typeof raw !== 'object') throw new ConfigError('Config file is empty or not a YAML mapping.');
 
   // config.txt last: a cluster that states nothing of its own gets the managed default, and
   // `tls: insecure` below is the managed one when it is.
-  const defaults = { ...DEFAULTS, ...(raw.defaults || {}), ...managedDefaults() };
+  // The 0.3.96–0.3.113 shipped disk lines, stated by an old example or a saved form, read as today's (resolveDiskDefaults).
+  const defaults = resolveDiskDefaults({ ...DEFAULTS, ...(raw.defaults || {}), ...managedDefaults() }, [raw.defaults, managedDefaults()]);
   // `volume` is nested: file (or the converted legacy list), then config.txt per sub-key.
   defaults.volume = effectiveVolume(raw.defaults, managedDefaults());
   // Config → Defaults → Certificates = insecure: accept any certificate on every cluster.

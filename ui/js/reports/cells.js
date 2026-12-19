@@ -2,6 +2,7 @@
 
 import { h } from '../lib/dom.js';
 import { bytes, gbFigure } from '../lib/fmt.js';
+import { diskState, diskTone } from '../core/alert-tuning.js';
 
 /** Unknown is not zero: amber words, with what would fix it on hover. */
 export const amber = (text, title = null) => h('span.rp-na', { title }, text);
@@ -28,14 +29,15 @@ export const runwayLevel = (d) => (d === null || !Number.isFinite(d) ? 'na' : d 
 
 /**
  * A used / total bar with the bold percentage beside it and "4.75 TB of 5.20 TB, 0.45 TB
- * avail" after it (docs/REPORTS.md, Live disk): red over 90 %, amber over 80 %, blue below.
+ * avail" after it (docs/REPORTS.md, Live disk), coloured as every disk is (core/alert-tuning.js
+ * diskState): green, yellow from Warning, red from High, dark red from Critical.
  */
-export function diskBar(used, total, { what = 'disk', level: given } = {}) {
+export function diskBar(used, total, { what = 'disk', level: given, lines = null } = {}) {
   const pct = total > 0 ? (used / total) * 100 : 0;
   // `level` given (a word of core/alert-tuning.js diskLevel: the caller's one definition, e.g.
-  // core/backup-disk.js backupLevel): its colour; else the bar's own 80 / 90.
-  const level = given !== undefined ? (given === 'critical' ? 'crit' : given === 'high' || given === 'warning' ? 'warn' : 'ok')
-    : pct > 90 ? 'crit' : pct > 80 ? 'warn' : 'ok';
+  // core/backup-disk.js backupLevel): its tone; else this percentage against `lines` (diskLines);
+  // with neither, no colour (a bar with no line to read it against says nothing about levels).
+  const level = given !== undefined ? diskTone(given) : lines ? diskState(pct, lines).tone || 'none' : 'none';
   const free = Math.max(0, total - used);
   const label = `${bytes(used)} of ${bytes(total)}, ${bytes(free)} avail`;
   return h('div.rp-disk', { role: 'img', 'aria-label': `${what}: ${pct.toFixed(0)} percent used, ${label}` },

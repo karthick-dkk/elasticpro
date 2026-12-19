@@ -2,8 +2,9 @@
  * What the expanded Clusters row (overview.js `detail`) is drawn from, as plain data — pure,
  * so the page and tools/unit/cluster-boxes.test.mjs read ONE definition of each figure:
  *
- * - (disk levels are NOT defined here: the Size cell, the Disk usage cell and the nodes table all
- *   ask core/disk-balance.js diskAgainstWatermarks, the cluster's own watermarks);
+ * - (disk levels are NOT defined here: the Size cell, the Disk usage cell, the Cluster disk pill and
+ *   the nodes table all take theirs from core/alert-tuning.js diskState, the disk alert's lines;
+ *   the cluster's own watermarks, core/disk-balance.js diskAgainstWatermarks, are said in words);
  * - a node's free size and whether it is a data node;
  * - which indices the Cluster health button lists (red cluster: red ones; yellow: yellow),
  *   their unassigned shards and the reason ElasticPro can honestly give for each;

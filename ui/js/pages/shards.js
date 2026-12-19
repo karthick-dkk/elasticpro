@@ -1115,8 +1115,8 @@ function nodesBody(c, d) {
         n['node.role'] || '–')),
       h('td.num', usageBar(heap, 'heap', isFinite(heapCur) && isFinite(heapMax)
         ? `heap ${heap}% — ${bytes(heapCur)} of ${bytes(heapMax)}` : `heap ${heap}%`)),
-      h('td.num', usageBar(pctOf(n['ram.percent']), 'disk', `RAM ${n['ram.percent']}% in use on the host`)),
-      h('td.num', usageBar(pctOf(n.cpu), 'disk', `CPU ${n.cpu}% (the process, over the last sample)`)),
+      h('td.num', usageBar(pctOf(n['ram.percent']), 'load', `RAM ${n['ram.percent']}% in use on the host`)),
+      h('td.num', usageBar(pctOf(n.cpu), 'load', `CPU ${n.cpu}% (the process, over the last sample)`)),
       h('td.num', loadCell(n, coreMap ? coreMap.get(n.name) : undefined)),
       h('td', diskBar(used, total, p)),
       ...diskSizes(used, total, free).map((v) => h('td.num', v)),
@@ -1154,7 +1154,7 @@ function loadCell(n, coreCount) {
   if (p === null) {
     return h('span.muted.use-num', { title: `load 1 m / 5 m${n.load_1m ? ' — the node did not report its processor count, so there is no scale to draw it on' : ''}` }, text);
   }
-  return usageBar(p, 'disk', `load 1 m over ${num(coreCount)} cores: ${p.toFixed(0)} % · 5 m ${n.load_5m || '–'}`, { text });
+  return usageBar(p, 'load', `load 1 m over ${num(coreCount)} cores: ${p.toFixed(0)} % · 5 m ${n.load_5m || '–'}`, { text });
 }
 
 /** Disk as the same bar and its share; the sizes are the Used, Free and Total columns (diskSizes). */

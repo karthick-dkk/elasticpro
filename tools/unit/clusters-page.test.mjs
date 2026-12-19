@@ -187,7 +187,8 @@ test('the disk cell keeps the watermark note and the node count on a second line
   const text = hot.querySelector('.disk-text');
   assert.equal(text.firstChild.textContent, '91 % · 339 of 373 GB', 'the figure alone on the first line');
   assert.equal(text.querySelector('.disk-note').textContent, 'above high watermark · 3 data nodes', 'the rest on its own line');
-  assert.ok(text.classList.contains('high'));
+  // Coloured by the disk lines (alert-tuning.js diskState: 91 % is Critical, dark red), not the watermarks.
+  assert.ok(text.classList.contains('darkred'));
   const fine = C.diskCell({ percent: 56, used: 156 * GB, total: 279 * GB, nodes }, settings, { dataNodes: true });
   assert.equal(fine.querySelector('.disk-note').textContent, '3 data nodes', 'below the low watermark only the count is left');
   const bare = C.diskCell({ percent: 56, used: 156 * GB, total: 279 * GB }, settings);

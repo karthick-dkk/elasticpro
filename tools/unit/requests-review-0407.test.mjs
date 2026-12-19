@@ -264,7 +264,7 @@ test('heap at exactly 85 % is amber, as the High alert does not count it; over 8
   for (const p of [74.9, 75, 80, 84.9, 85, 85.01, 90]) {
     assert.equal(NSC.usageLevel(p, 'heap') === 'crit', AR.heapOverHigh(p), `${p} %`);
   }
-  assert.equal(NSC.usageLevel(90, 'disk'), 'crit', 'disk keeps its own line');
+  assert.throws(() => NSC.usageLevel(90, 'disk'), /diskState/, 'disk keeps its own lines, in alert-tuning.js diskState');
   assert.match(COMMON.HEAP_TITLE, /red above 85 %/);
   assert.ok(!/red from 85/.test(COMMON.HEAP_TITLE), COMMON.HEAP_TITLE);
 });

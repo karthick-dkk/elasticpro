@@ -34,7 +34,7 @@ import { editCluster, editZabbixCluster, editJumpHost, editCredentials, defaults
 import { roleMayManageClusters } from '../core/writes.js';
 import { card, pill, table, empty, configErrorBanner } from './common.js';
 import { navigateTo, intent } from '../core/intent.js';
-import { ALERT_RULES, loadAlertSettings, isEnabled, groupRules, nextRuleSettings } from '../core/alert-rules.js';
+import { ALERT_RULES, loadAlertSettings, isEnabled, groupRules, nextRuleSettings, diskLayers } from '../core/alert-rules.js';
 import { isManagedDefault, isManagedZabbixOption, managedZabbixOptions, managedDefaults, MANAGED_NOTE } from '../core/managed.js';
 import { toast } from '../ui/menu.js';
 import { bridge } from '../core/transport.js';
@@ -799,9 +799,11 @@ function alertRulesCard() {
   const admin = !!raw;
   const off = ALERT_RULES.filter((r) => !isEnabled(settings, r.id)).length;
 
+  // The old shipped disk lines read as 80 / 85 / 90 (config.js resolveDiskDefaults): shown as in force.
+  const diskOld = cfg.oldDiskDefaultIn(diskLayers(raw));
   const row = (r) => {
     const on = isEnabled(settings, r.id);
-    const s = settings[r.id] || {};
+    const s = (r.id === 'disk' && diskOld ? {} : settings[r.id]) || {};
     return h('tr', { dataset: { rule: r.id }, class: on ? '' : 'cm-off' },
       h('td', h('input.sw', { id: `al-on-${r.id}`, type: 'checkbox', role: 'switch', checked: on, disabled: !admin,
         'data-label': r.label, 'aria-label': r.label,
@@ -888,6 +890,11 @@ async function saveAlertRules() {
         return false;
       }
       typed[t.key] = v;
+    }
+    // Old shipped disk lines saved untouched stay as stored, so they go on reading as 80 / 85 / 90.
+    if (r.id === 'disk' && cfg.oldDiskDefaultIn(diskLayers(raw))
+      && Object.entries(typed).every(([k, v]) => (v == null ? state.defaults[k] == null : Number(v) === Number(state.defaults[k])))) {
+      for (const k of Object.keys(typed)) delete typed[k];
     }
     // Only what differs is written: a threshold left at the shared default stays unset.
     const entry = nextRuleSettings(next[r.id], r, { on: !!box.checked, typed }, state.defaults);
