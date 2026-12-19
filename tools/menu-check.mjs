@@ -1,10 +1,14 @@
 #!/usr/bin/env node
 /**
  * Does the page menu ever move? In Chromium and WebKit: the menu (#nav) and the page beside it
- * (.main, its left edge: its height is the page's) are measured every frame and every 20 ms from the first frame the menu exists, and again at
- * DOMContentLoaded, at load and 1 s after load, on three pages loaded fresh, across a move
- * between pages from the menu itself, and through an idle wait. Every measurement must be the
- * first one: no fold, no peek, no late switch between the side and the top, no shift.
+ * (.main, its left edge: its height is the page's) are measured every frame and every 20 ms, and
+ * at DOMContentLoaded, at load, 1 s after load and 1 s after the menu is drawn, on three pages
+ * loaded fresh, across a move between pages from the menu itself, and through an idle wait.
+ * app.js builds the shell (menu and page together) after its modules load, so at
+ * DOMContentLoaded and load there is usually no menu yet: those moments are recorded as "not built
+ * yet", html[data-menu] must already be "left" in them, and from the first frame the menu exists
+ * every measurement must be that first one: no fold, no peek, no late switch between the side and
+ * the top, no shift, and it never goes away again.
  *
  *   node tools/mock-es.mjs 9299 &
  *   ELASTICPRO_DATA_DIR=$(mktemp -d) cargo run -p elasticpro-core --features bridge \
