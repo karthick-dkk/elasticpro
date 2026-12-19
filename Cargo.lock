@@ -813,7 +813,7 @@ version = "0.3.114"
 dependencies = [
  "aes-gcm 0.10.3",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "chrono-tz",
  "dirs",
