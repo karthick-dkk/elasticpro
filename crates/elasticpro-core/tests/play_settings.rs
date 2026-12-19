@@ -22,7 +22,7 @@ async fn config_txt_locks_play_fields_and_can_switch_links_off() {
     let c = Core::new_with_rounds(Some(dir.0.clone()), Edition::Hosted, 1);
     let res = c.handle(json!({ "type": "LOGIN", "name": "Admin", "password": elasticpro_core::auth::DEFAULT_PASSWORD })).await;
     let s = res["session"].as_str().unwrap().to_string();
-    c.handle(json!({ "type": "USER_SET_PASSWORD", "session": s, "name": "Admin", "password": PASSWORD })).await;
+    c.handle(json!({ "type": "USER_SET_PASSWORD", "session": s, "name": "Admin", "current": elasticpro_core::auth::DEFAULT_PASSWORD, "password": PASSWORD })).await;
     let call = |m: Value| {
         let (c, s) = (c.clone(), s.clone());
         async move {

@@ -8,7 +8,7 @@
 
 mod support;
 
-use elasticpro_core::auth::{Edition, Role};
+use elasticpro_core::auth::{Edition, Role, SessionLimits};
 use elasticpro_core::housekeeping::{Config, RunRequest, Trigger, FIRST_RUN_DELAY_MS};
 use elasticpro_core::Core;
 use serde_json::{json, Value};
@@ -31,7 +31,7 @@ fn now_ms() -> u64 {
 async fn admin_session(c: &Arc<Core>) -> String {
     let res = c.handle(json!({ "type": "LOGIN", "name": "Admin", "password": elasticpro_core::auth::DEFAULT_PASSWORD })).await;
     let s = res["session"].as_str().expect("a session").to_string();
-    let ch = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": s, "name": "Admin", "password": PASSWORD })).await;
+    let ch = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": s, "name": "Admin", "current": elasticpro_core::auth::DEFAULT_PASSWORD, "password": PASSWORD })).await;
     assert_eq!(ch["ok"], json!(true), "{ch}");
     s
 }
@@ -224,6 +224,9 @@ async fn the_dry_run_switch_cannot_be_overridden_by_a_run_now() {
 async fn orphaned_zabbix_frame_sessions_expire_and_active_and_ordinary_ones_do_not() {
     let dir = TempDir::new("hk-sessions");
     let c = core(&dir, Edition::Hosted);
+    // The idle and lifetime limits switched off, so the frame rule is seen alone.
+    let off = SessionLimits { idle_secs: None, max_secs: 20 * 365 * 86_400 };
+    c.set_session_limits(off);
     let admin = admin_session(&c).await;
     let alice = add_and_login(&c, &admin, "alice", "user").await;
 
@@ -240,7 +243,7 @@ async fn orphaned_zabbix_frame_sessions_expire_and_active_and_ordinary_ones_do_n
     let mine = c.handle(json!({ "type": "SSO_EXCHANGE", "code": code })).await["session"].as_str().unwrap().to_string();
 
     // A day on: nobody has used the frames since. A run at that time keeps the ordinary
-    // sessions (no SESSION_IDLE_DAYS) and the admin's own, and drops the orphans.
+    // sessions (no idle limit here) and the admin's own, and drops the orphans.
     let later = now_ms() + 25 * 3600 * 1000;
     let report = c.housekeeping_run(RunRequest { trigger: Trigger::Manual, dry_run: true, by: None, protect_session: Some(mine.clone()), now: later }).await.unwrap();
     let j = report.jobs.iter().find(|j| j.id == "sessions").unwrap();
@@ -252,24 +255,38 @@ async fn orphaned_zabbix_frame_sessions_expire_and_active_and_ordinary_ones_do_n
         assert!(c.caller_for_session(f).is_none(), "an orphaned frame session is gone");
     }
     assert!(c.caller_for_session(&mine).is_some(), "the session of whoever pressed the button is never touched");
-    assert!(c.caller_for_session(&alice).is_some() && c.caller_for_session(&admin).is_some(), "ordinary sessions never expire by default");
+    assert!(c.caller_for_session(&alice).is_some() && c.caller_for_session(&admin).is_some(), "ordinary sessions are not frame sessions");
     let who = c.handle(json!({ "type": "WHOAMI", "session": alice })).await;
     assert_eq!(who["caller"]["name"], json!("alice"), "{who}");
 
-    // With SESSION_IDLE_DAYS set, ordinary sessions idle that long go as well — except the
+    // With an idle limit, ordinary sessions idle that long go as well — except the
     // protected one.
-    c.set_housekeeping_config(Config { session_idle_days: 30, ..Config::default() });
+    c.set_session_limits(SessionLimits { idle_secs: Some(30 * 86_400), ..off });
     let much_later = now_ms() + 31 * DAY;
     let report = c.housekeeping_run(RunRequest { trigger: Trigger::Manual, dry_run: false, by: None, protect_session: Some(admin.clone()), now: much_later }).await.unwrap();
     assert!(report.jobs.iter().find(|j| j.id == "sessions").unwrap().items >= 2);
     assert!(c.caller_for_session(&alice).is_none());
     assert!(c.caller_for_session(&admin).is_some(), "protected");
+
+    // The shipped limits (8 h idle, 24 h in all): past its lifetime even the protected
+    // session goes, and the status names both limits.
+    c.set_session_limits(SessionLimits::default());
+    let fresh = c.handle(json!({ "type": "LOGIN", "name": "Admin", "password": PASSWORD })).await["session"]
+        .as_str().expect("a session").to_string();
+    let st = c.handle(json!({ "type": "HOUSEKEEPING_GET", "session": fresh })).await;
+    assert_eq!((st["sessionIdleHours"].clone(), st["sessionMaxHours"].clone()), (json!(8), json!(24)), "{st}");
+    let next_day = now_ms() + 25 * 3600 * 1000;
+    let report = c.housekeeping_run(RunRequest { trigger: Trigger::Manual, dry_run: false, by: None, protect_session: Some(fresh.clone()), now: next_day }).await.unwrap();
+    assert!(report.jobs.iter().find(|j| j.id == "sessions").unwrap().items >= 2, "both admin sessions are past a day by then");
+    assert!(c.caller_for_session(&fresh).is_none(), "the lifetime outranks being the one who pressed the button");
 }
 
 #[tokio::test]
 async fn expired_api_tokens_are_deleted_after_thirty_days_and_others_are_kept() {
     let dir = TempDir::new("hk-tokens");
     let c = core(&dir, Edition::Hosted);
+    // The session limits off: the run below is 40 days on, and the admin's session is needed after it.
+    c.set_session_limits(SessionLimits { idle_secs: None, max_secs: 20 * 365 * 86_400 });
     let admin = admin_session(&c).await;
     let mut secrets = std::collections::HashMap::new();
     for (name, days) in [("short", Some(1u64)), ("medium", Some(20)), ("forever", None)] {
@@ -294,7 +311,7 @@ async fn expired_api_tokens_are_deleted_after_thirty_days_and_others_are_kept() 
     assert_eq!(names(&c, &admin).await, vec!["short", "medium", "forever"]);
     c.housekeeping_run(RunRequest { trigger: Trigger::Manual, dry_run: false, by: None, protect_session: None, now: at }).await.unwrap();
     assert_eq!(names(&c, &admin).await, vec!["medium", "forever"]);
-    assert!(c.caller_for_token(&secrets["forever"]).is_some(), "a token with no expiry is never touched");
+    assert!(c.caller_for_token(&secrets["forever"]).is_some(), "a token made without a date has the 90-day default, not yet reached");
     assert!(c.caller_for_token(&secrets["short"]).is_none());
 }
 
@@ -308,7 +325,12 @@ async fn rotated_activity_logs_older_than_the_keep_days_go_when_asked() {
     put(&dir.join("activity.jsonl.1"), 10, 5 * D);
     put(&dir.join("activity.jsonl.2"), 10, 60 * D);
     put(&dir.join("activity.jsonl.bak"), 10, 600 * D);
-    // Off by default: size rotation alone, as it always was.
+    // On by default since 0.3.113: a year. Nothing rotated here is that old.
+    let r = c.handle(json!({ "type": "HOUSEKEEPING_RUN", "session": admin })).await;
+    assert_eq!(job(&r["run"], "activity-log")["items"], json!(0), "{r}");
+    assert!(dir.join("activity.jsonl.2").exists());
+    // 0: size rotation alone, as before 0.3.113.
+    c.set_housekeeping_config(Config { activity_keep_days: 0, ..Config::default() });
     let r = c.handle(json!({ "type": "HOUSEKEEPING_RUN", "session": admin })).await;
     assert!(job(&r["run"], "activity-log")["skipped"].as_str().unwrap().contains("by size only"));
     assert!(dir.join("activity.jsonl.2").exists());

@@ -7,6 +7,7 @@
 # if a file is already there it is left exactly as it is, so running this on a machine
 # that holds real credentials cannot destroy them.
 set -euo pipefail
+umask 027    # nothing made here is readable by others (0.3.113)
 cd "$(dirname "$0")"
 
 TRIAL_USER=${TRIAL_USER:-alice}
@@ -15,9 +16,21 @@ made=0
 
 [ -f .env ] || { cp .env.example .env; echo "  made .env"; made=1; }
 
+# The group the containers are given (group_add: ELASTICPRO_GID in .env, else 1000): with umask
+# 027 it is their only way into what is made here, so .env names it — this user's group, or as
+# root the folder's. Root's own group is never handed to a container: then the compose file's
+# default, 1000, written out so the files and the containers agree.
+if [ "$(id -u)" = 0 ]; then gid=$(stat -c %g . 2>/dev/null || stat -f %g . 2>/dev/null || echo 0); else gid=$(id -g); fi
+[ "$gid" != 0 ] || gid=1000
+if ! grep -q '^ELASTICPRO_GID=' .env; then
+  printf 'ELASTICPRO_GID=%s\n' "$gid" >> .env
+  echo "  ELASTICPRO_GID=$gid in .env (the group the containers read these files with)"
+fi
+gid=$(sed -n 's/^ELASTICPRO_GID=//p' .env | tail -1)
+
 if [ ! -s tls/fullchain.pem ] || [ ! -s tls/privkey.pem ]; then
   ./trial-cert.sh tls
-  echo "  made tls/ (self-signed, 825 days, valid for this host's names and addresses — NOT for a real deployment)"; made=1
+  echo "  made tls/ (self-signed, 365 days, valid for this host's names and addresses — NOT for a real deployment)"; made=1
 fi
 
 if [ ! -s nginx/htpasswd ]; then
@@ -72,5 +85,8 @@ if [ ! -f config.txt ]; then
   if [ -n "$port" ]; then sed -i.tmp "s|^LISTEN_PORT=.*|LISTEN_PORT=$port|" config.txt && rm -f config.txt.tmp; fi
   echo "  made config.txt (from config.txt.example — the one settings file; deploy.sh --apply-config puts it in force)"; made=1
 fi
+
+# In that group (made by root, or by a user whose own group is not the one .env names).
+[ -z "$gid" ] || chgrp -R "$gid" tls nginx/htpasswd config config.txt 2>/dev/null || true
 
 [ $made -eq 1 ] || echo "  nothing to do — every file the trial needs is already here"

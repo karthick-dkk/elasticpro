@@ -1,0 +1,15 @@
+# Reviewed gitleaks findings that are not secrets (fingerprint = commit:file:rule:line).
+# Read by security.yml (gitleaks --gitleaks-ignore-path). Add a line only after reading the
+# finding; a real secret is rotated first and then removed from history, never listed here.
+# Reviewed 2026-12-17 (full history of main at 2e375387, gitleaks v8.30.1):
+#
+# A test that parses a pasted `curl -u user:pass` command line (fixture credentials).
+4f0dd635202d5555deb217acc4e362d06b1bf419:tools/unit/console-paste.test.mjs:curl-auth-user:43
+# tools/hosted-check.sh builds throwaway per-run values ("hc-pw-$RANDOM...") for the black-box contract test.
+b7d2284c69efc74b9b980c405582fce7ef9b722d:tools/hosted-check.sh:generic-api-key:286
+b7d2284c69efc74b9b980c405582fce7ef9b722d:tools/hosted-check.sh:generic-api-key:288
+# A Rust integration test: apiKey "a2V5OnNlY3JldA==" is base64 "key:secret", a fixture.
+18a73d0797329f428b777aff1ce06ab123323fdf:crates/elasticpro-core/tests/cluster_save.rs:generic-api-key:344
+# vault_files.rs: line 93 is error text naming the key header; line 291 is a test fixture whose body is base64 "some". No key material.
+22573a55f21fc4de2ed997b84fd921f64184e52b:crates/elasticpro-core/src/vault_files.rs:private-key:93
+22573a55f21fc4de2ed997b84fd921f64184e52b:crates/elasticpro-core/src/vault_files.rs:private-key:291

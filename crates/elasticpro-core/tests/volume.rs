@@ -574,7 +574,7 @@ async fn on_hosted_every_message_needs_a_caller_with_the_right_role() {
     }
     let r = c.handle(json!({ "type": "LOGIN", "name": "Admin", "password": elasticpro_core::auth::DEFAULT_PASSWORD })).await;
     let s = r["session"].as_str().unwrap().to_string();
-    let ch = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": s, "name": "Admin", "password": PASSWORD })).await;
+    let ch = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": s, "name": "Admin", "current": elasticpro_core::auth::DEFAULT_PASSWORD, "password": PASSWORD })).await;
     assert_eq!(ch["ok"], true, "{ch}");
     let p = c.handle(json!({ "type": "PRIME", "session": s, "readOnly": true, "clusters": [{ "id": "prod", "url": srv.url() }] })).await;
     assert_eq!(p["ok"], true, "{p}");

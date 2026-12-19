@@ -124,7 +124,10 @@ async fn the_core_forwards_actions_and_reads_what_the_worker_wrote() {
     assert_ne!(r["kind"], json!("worker_unavailable"), "{r}");
 
     // The worker refuses a wrong token and another version.
-    let token = std::fs::read_to_string(dir.join("worker").join("token")).unwrap();
+    // The token as the core holds it: since 0.3.113 the file is sealed at rest with the server key.
+    let ring = elasticpro_core::cluster_secrets::ClusterSecrets::open_with(Some(&dir.0), None).sealer().expect("a server key");
+    let token = elasticpro_core::worker::token_with(&dir.0, Some(&ring)).unwrap();
+    assert!(!std::fs::read_to_string(dir.join("worker").join("token")).unwrap().contains(token.trim()), "not on disk in the clear");
     let body = json!({ "type": "REPORT_CLEAR", "msg": {}, "caller": { "name": "admin", "role": "admin" } }).to_string();
     let (code, _) = worker.worker_http("/queue", Some("wrong"), Some(elasticpro_core::VERSION), body.as_bytes()).await;
     assert_eq!(code, 401);

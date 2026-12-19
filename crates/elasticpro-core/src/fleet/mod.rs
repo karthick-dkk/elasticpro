@@ -347,6 +347,14 @@ impl Core {
         };
         if !gone.is_empty() {
             tracing::info!(clusters = ?gone, "fleet cache: dropping clusters that are no longer configured");
+            // The purge is a record (docs/DATA-INVENTORY.md): one activity event per cluster
+            // whose cached data (memory, disk, Redis) is removed with it.
+            for c in &gone {
+                let mut ev = crate::activity::ActivityEvent::system("cluster_data_purged", self.edition(), Some(c), None, None,
+                    "the cluster is no longer configured: its cached data is removed from memory, the disk cache and Redis".into());
+                ev.detail = Some(serde_json::json!({ "stores": ["memory", "disk", "redis"] }));
+                self.record_system_event(ev);
+            }
             let disk = self.fleet.disk.clone();
             let keep2 = keep.clone();
             tokio::task::spawn_blocking(move || disk.prune(&keep2));
@@ -1161,7 +1169,9 @@ impl Core {
         let c = match &owner.reauth {
             Reauth::Session(t) => self.sessions.peek(t).and_then(|s| self.caller_from_session(s)),
             Reauth::Token(secret) => self.caller_for_token(secret),
-            Reauth::Proxy(name) => self.caller_for_proxy_user(name),
+            // The stream has no headers to read again: it lasts as long as the proxy keeps
+            // vouching for the name on ordinary requests, then the page must reconnect.
+            Reauth::Proxy(name) => self.caller_for_proxy_user(name).filter(|_| self.proxy_vouch_fresh(name, crate::auth::now())),
             Reauth::None => None,
         }?;
         if c.must_change {

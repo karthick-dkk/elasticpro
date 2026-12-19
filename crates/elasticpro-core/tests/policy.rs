@@ -313,7 +313,7 @@ fn hosted(dir: &TempDir) -> Arc<Core> {
 async fn sessions(c: &Arc<Core>, accounts: &[(&str, &str)]) -> (String, Vec<String>) {
     let r = c.handle(json!({ "type": "LOGIN", "name": "Admin", "password": elasticpro_core::auth::DEFAULT_PASSWORD })).await;
     let admin = r["session"].as_str().expect("a session").to_string();
-    let ch = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": admin, "name": "Admin", "password": PASSWORD })).await;
+    let ch = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": admin, "name": "Admin", "current": elasticpro_core::auth::DEFAULT_PASSWORD, "password": PASSWORD })).await;
     assert_eq!(ch["ok"], json!(true), "{ch}");
     let mut out = vec![];
     for (name, role) in accounts {

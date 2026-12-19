@@ -189,7 +189,16 @@ impl PinStore {
         self.accept_all.load(Ordering::Relaxed)
     }
     /// Turns the switch on or off. Off forgets what it let through. Returns whether it changed.
+    ///
+    /// `COMPLIANCE_MODE=strict` keeps it off whatever is asked: certificates and SSH host keys
+    /// are then always checked (compliance.rs).
     pub fn set_accept_all(&self, on: bool) -> bool {
+        let on = if on && crate::compliance::strict() {
+            tracing::warn!(target: "audit", "defaults.tls: insecure refused: COMPLIANCE_MODE=strict");
+            false
+        } else {
+            on
+        };
         let was = self.accept_all.swap(on, Ordering::Relaxed);
         if was && !on {
             self.accepted.lock().clear();
@@ -318,8 +327,19 @@ pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     P.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider())).clone()
 }
 
+/// `tls: insecure` under `COMPLIANCE_MODE=strict` checks as `auto` does (system store, then a
+/// pin the operator made).
+fn strict_mode(mode: TlsMode, key: &str) -> TlsMode {
+    if mode == TlsMode::Insecure && crate::compliance::strict() {
+        tracing::warn!(target: "audit", key, "tls: insecure refused: COMPLIANCE_MODE=strict, the certificate is checked");
+        return TlsMode::Auto;
+    }
+    mode
+}
+
 impl PinningVerifier {
     pub fn new(pins: Arc<PinStore>, mode: TlsMode, key: String) -> Arc<PinningVerifier> {
+        let mode = strict_mode(mode, &key);
         let inner = WebPkiServerVerifier::builder_with_provider(roots(), provider())
             .build()
             .expect("webpki verifier");
@@ -328,6 +348,7 @@ impl PinningVerifier {
 
     /// As `new`, deciding by `mode` alone: `defaults.tls: insecure` does not reach it.
     pub fn own_mode(pins: Arc<PinStore>, mode: TlsMode, key: String) -> Arc<PinningVerifier> {
+        let mode = strict_mode(mode, &key);
         let inner = WebPkiServerVerifier::builder_with_provider(roots(), provider())
             .build()
             .expect("webpki verifier");

@@ -333,6 +333,74 @@ async fn read_body(res: &mut reqwest::Response, limit: &BodyLimit<'_>, deadline:
     Ok(buf)
 }
 
+/// In a connect error that came from [`GuardedResolver`] or [`guarded_redirects`]: the address
+/// rules refused it, so the answer says `address_refused`, not a network failure.
+pub const MARK_ADDRESS_REFUSED: &str = "ElasticPro refused the address";
+
+/// The resolver of a client that reaches a cluster directly: it resolves the name as the
+/// default one would, then keeps only the addresses [`crate::compliance::judge_ip`] passes —
+/// never link-local, and inside `ALLOWED_CLUSTER_CIDRS` when it is set. The check is on the
+/// address the socket connects to, so a name whose answer changes after it was saved (or a
+/// short-TTL name that answers differently the second time) cannot reach what was refused.
+pub struct GuardedResolver {
+    pub allowed: &'static [String],
+}
+
+/// Keep the addresses that pass; an error naming them when none does.
+pub fn guard_addrs(host: &str, addrs: Vec<std::net::SocketAddr>, allowed: &[String]) -> Result<Vec<std::net::SocketAddr>, String> {
+    let mut why = None;
+    let good: Vec<_> = addrs.into_iter().filter(|a| match crate::compliance::judge_ip(a.ip(), allowed) {
+        Ok(()) => true,
+        Err(e) => { why.get_or_insert(e); false }
+    }).collect();
+    if good.is_empty() {
+        return Err(format!("{MARK_ADDRESS_REFUSED}: {host} resolves to {}", why.unwrap_or_else(|| "no address".into())));
+    }
+    Ok(good)
+}
+
+impl reqwest::dns::Resolve for GuardedResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let allowed = self.allowed;
+        let host = name.as_str().to_string();
+        type BoxError = Box<dyn std::error::Error + Send + Sync>;
+        Box::pin(async move {
+            let h = host.clone();
+            let looked_up = tokio::task::spawn_blocking(move || {
+                use std::net::ToSocketAddrs as _;
+                (h.as_str(), 0).to_socket_addrs().map(|i| i.collect::<Vec<_>>())
+            }).await;
+            let addrs = match looked_up {
+                Ok(Ok(a)) => a,
+                Ok(Err(e)) => return Err::<reqwest::dns::Addrs, BoxError>(Box::new(e)),
+                Err(e) => return Err(Box::new(e)),
+            };
+            match guard_addrs(&host, addrs, allowed) {
+                Ok(good) => Ok(Box::new(good.into_iter()) as reqwest::dns::Addrs),
+                Err(why) => Err(Box::new(std::io::Error::new(std::io::ErrorKind::PermissionDenied, why)) as BoxError),
+            }
+        })
+    }
+}
+
+/// A redirect is followed (at most `max` hops) only to an address that passes the same rules:
+/// a literal address in the new URL is judged here; a name is judged by the resolver when the
+/// client connects to it (directly), or on the jump host's side (routed). `max` 0: none.
+pub fn guarded_redirects(max: usize, allowed: &'static [String]) -> reqwest::redirect::Policy {
+    if max == 0 {
+        return reqwest::redirect::Policy::none();
+    }
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() > max {
+            return attempt.error(format!("too many redirects (more than {max})"));
+        }
+        match crate::compliance::check_request_address(attempt.url().as_str(), allowed) {
+            Ok(()) => attempt.follow(),
+            Err(why) => attempt.error(format!("{MARK_ADDRESS_REFUSED}: a redirect to {why}")),
+        }
+    })
+}
+
 pub fn host_key(url: &str) -> String {
     match reqwest::Url::parse(url) {
         Ok(u) => format!(
@@ -377,15 +445,20 @@ impl Transport {
         // a redirect would resend its credential and body to wherever the answer points.
         let store = cluster == crate::history_store::STORE_ID;
         let verifier = if store { PinningVerifier::own_mode(self.pins.clone(), route.tls, hk) } else { PinningVerifier::new(self.pins.clone(), route.tls, hk) };
+        let allowed = crate::compliance::allowed_cached();
         let mut b = reqwest::Client::builder()
             .use_preconfigured_tls(verifier.client_config())
             .connect_timeout(Duration::from_secs(10))
             .pool_idle_timeout(Duration::from_secs(60))
-            .redirect(if store { reqwest::redirect::Policy::none() } else { reqwest::redirect::Policy::limited(3) })
+            .redirect(guarded_redirects(if store { 0 } else { 3 }, allowed))
             .no_proxy()
             .user_agent(format!("ElasticPro-Desktop/{}", crate::VERSION));
-        if let Some((_, port)) = route.tunnel {
-            b = b.proxy(reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}")).map_err(|e| e.to_string())?);
+        match route.tunnel {
+            // socks5h: the jump host resolves the name, on its side; only literal addresses
+            // (the URL and each redirect) are judged here.
+            Some((_, port)) => b = b.proxy(reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}")).map_err(|e| e.to_string())?),
+            // Direct: the address the socket connects to is judged (compliance.rs).
+            None => b = b.dns_resolver(Arc::new(GuardedResolver { allowed })),
         }
         let client = b.build().map_err(|e| e.to_string())?;
         let cc = Arc::new(CachedClient { client, verifier, signature });
@@ -410,6 +483,18 @@ impl Transport {
 
         if let Some(refused) = refuse_early(req, base_url, writes) {
             return refused;
+        }
+        // COMPLIANCE_MODE=strict: no credential crosses the network in plain text (compliance.rs).
+        if crate::compliance::strict() && crate::compliance::plain_credential(base, auth.is_some_and(|a| !a.is_empty())) {
+            return json!({ "ok": false, "status": 0, "kind": "compliance_refused", "url": full, "tookMs": 0,
+                           "message": "COMPLIANCE_MODE=strict refuses sending a credential over http:// — use https:// for this cluster" });
+        }
+        // A link-local address (cloud metadata) is never a cluster, and ALLOWED_CLUSTER_CIDRS
+        // holds even when the config was edited by hand: an address written in the URL is
+        // judged here, a name where the client resolves it (direct) — see client_for.
+        if let Err(why) = crate::compliance::check_request_address(base, crate::compliance::allowed_cached()) {
+            return json!({ "ok": false, "status": 0, "kind": "address_refused", "url": full, "tookMs": 0,
+                           "message": format!("this address is refused: {why}") });
         }
         if let Some((t, _)) = route.tunnel {
             // fail fast with the tunnel's own words if it is known to be down and backing off
@@ -585,7 +670,10 @@ fn classify(e: &reqwest::Error, url: &str, cc: &CachedClient, tunnel: Option<&Ar
     let cert = cc.verifier_pins().last_seen(&hk);
     let lower = chain.to_lowercase();
 
-    let (kind, message, help): (&str, String, &str) = if e.is_timeout() {
+    let (kind, message, help): (&str, String, &str) = if chain.contains(MARK_ADDRESS_REFUSED) {
+        ("address_refused", short(&chain),
+         "A link-local address (cloud metadata) is never a cluster; ALLOWED_CLUSTER_CIDRS (config.txt) lists the ranges a cluster may be in.")
+    } else if e.is_timeout() {
         ("timeout", "Request timed out".into(), "No answer in time. The cluster may be slow, or a firewall drops packets silently.")
     } else if dbg.contains(MARK_UNTRUSTED) || lower.contains(MARK_UNTRUSTED.to_lowercase().as_str()) {
         ("tls_untrusted",
@@ -672,5 +760,93 @@ mod search_timeout_tests {
         assert_eq!(none.body.as_deref(), Some("{}"));
         let text = EsRequest { body: Some("not json".into()), timeout_ms: Some(30_000), ..Default::default() }.with_search_timeout();
         assert_eq!(text.body.as_deref(), Some("not json"));
+    }
+}
+
+#[cfg(test)]
+mod address_guard_tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+
+    fn leak(list: &[&str]) -> &'static [String] {
+        Box::leak(list.iter().map(|s| s.to_string()).collect::<Vec<_>>().into_boxed_slice())
+    }
+
+    /// One-shot HTTP server on 127.0.0.1 answering every request with `answer`; counts requests.
+    fn serve(answer: &'static str) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h = hits.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming().take(4) {
+                let Ok(mut s) = s else { continue };
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = s.write_all(answer.as_bytes());
+            }
+        });
+        (port, hits)
+    }
+
+    #[test]
+    fn only_addresses_that_pass_are_kept_and_none_is_an_error_that_says_why() {
+        let a = |s: &str| -> std::net::SocketAddr { s.parse().unwrap() };
+        let kept = guard_addrs("x", vec![a("169.254.169.254:0"), a("10.0.0.1:0"), a("[::ffff:169.254.1.1]:0")], &[]).unwrap();
+        assert_eq!(kept, vec![a("10.0.0.1:0")]);
+        let e = guard_addrs("meta", vec![a("169.254.169.254:0")], &[]).unwrap_err();
+        assert!(e.starts_with(MARK_ADDRESS_REFUSED) && e.contains("meta") && e.contains("link-local"), "{e}");
+        let list = leak(&["10.0.0.0/8"]);
+        assert!(guard_addrs("lo", vec![a("127.0.0.1:0")], list).unwrap_err().contains("outside ALLOWED_CLUSTER_CIDRS"));
+        assert!(guard_addrs("in", vec![a("10.9.9.9:0")], list).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_name_that_resolves_outside_the_list_is_refused_where_the_client_connects() {
+        let (port, hits) = serve("HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{}");
+        // localhost resolves to loopback: outside 10.0.0.0/8, so no socket is opened to it.
+        let c = reqwest::Client::builder().no_proxy()
+            .dns_resolver(Arc::new(GuardedResolver { allowed: leak(&["10.0.0.0/8"]) })).build().unwrap();
+        let e = c.get(format!("http://localhost:{port}/")).send().await.unwrap_err();
+        let chain = format!("{e:?}");
+        assert!(chain.contains(MARK_ADDRESS_REFUSED), "{chain}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing reached the server");
+        // Inside the list: reached.
+        let c = reqwest::Client::builder().no_proxy()
+            .dns_resolver(Arc::new(GuardedResolver { allowed: leak(&["127.0.0.0/8", "::1/128"]) })).build().unwrap();
+        assert_eq!(c.get(format!("http://localhost:{port}/")).send().await.unwrap().status(), 200);
+    }
+
+    #[tokio::test]
+    async fn the_transport_answers_address_refused_for_a_redirect_and_a_disguised_address() {
+        let (port, hits) = serve("HTTP/1.1 302 Found\r\nconnection: close\r\nlocation: http://169.254.169.254/latest/meta-data/\r\ncontent-length: 0\r\n\r\n");
+        let t = Transport::new(PinStore::open(None));
+        let req = EsRequest { cluster_id: "c1".into(), method: "GET".into(), path: "/".into(), ..Default::default() };
+        let direct = || Route { tunnel: None, tls: TlsMode::Auto };
+        let out = t.request(&req, &format!("http://127.0.0.1:{port}"), None, Writes::Blocked, direct(), &BodyLimit::unlimited()).await;
+        assert_eq!(out["kind"], "address_refused", "{out}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "the first answer only; the redirect was not followed");
+        // Refused before any socket: link-local written in hex.
+        let out = t.request(&req, "http://0xa9fea9fe:9200", None, Writes::Blocked, direct(), &BodyLimit::unlimited()).await;
+        assert_eq!((out["kind"].as_str(), out["tookMs"].as_u64()), (Some("address_refused"), Some(0)), "{out}");
+        // A URL that cannot be read is refused, not sent.
+        let out = t.request(&req, "http://exa mple:9200", None, Writes::Blocked, direct(), &BodyLimit::unlimited()).await;
+        assert_eq!(out["kind"], "address_refused", "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_a_refused_address_is_not_followed() {
+        let (port, _) = serve("HTTP/1.1 302 Found\r\nconnection: close\r\nlocation: http://0xa9fea9fe/latest/meta-data/\r\ncontent-length: 0\r\n\r\n");
+        let c = reqwest::Client::builder().no_proxy().redirect(guarded_redirects(3, leak(&[]))).build().unwrap();
+        let e = c.get(format!("http://127.0.0.1:{port}/")).send().await.unwrap_err();
+        let chain = format!("{e:?}");
+        assert!(e.is_redirect() && chain.contains(MARK_ADDRESS_REFUSED) && chain.contains("169.254.169.254"), "{chain}");
+        // A redirect to a passing address is followed (here: back to the same server, which
+        // redirects again, until the hop limit).
+        let (port2, hits2) = serve("HTTP/1.1 302 Found\r\nconnection: close\r\nlocation: /again\r\ncontent-length: 0\r\n\r\n");
+        let e = c.get(format!("http://127.0.0.1:{port2}/")).send().await.unwrap_err();
+        assert!(format!("{e:?}").contains("too many redirects"), "{e:?}");
+        assert_eq!(hits2.load(std::sync::atomic::Ordering::SeqCst), 4, "the first request and three redirects");
     }
 }

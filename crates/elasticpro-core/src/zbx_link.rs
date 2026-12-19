@@ -552,14 +552,52 @@ pub struct ZbxLink {
     /// Held for the length of one lookup: a request arriving meanwhile waits for its answer
     /// rather than being judged on the list the lookup is about to replace.
     proxy_lookup: tokio::sync::Mutex<()>,
+    /// The key ring the API token and the pairing secret are sealed under on disk (hosted,
+    /// 0.3.113). `None`: kept as before, in the 0600 file.
+    ring: Option<std::sync::Arc<crate::cluster_secrets::KeyRing>>,
+}
+
+/// The associated data the link's two secrets are sealed with.
+const AAD_TOKEN: &str = "zabbix-link.json:apiToken";
+const AAD_SECRET: &str = "zabbix-link.json:ssoSecret";
+
+/// The file as read: sealed fields opened. Returns whether a field was found in plain text
+/// (written by a version before 0.3.113), so the caller seals it at once.
+fn unseal_file(mut f: LinkFile, ring: Option<&crate::cluster_secrets::KeyRing>) -> (LinkFile, bool) {
+    let mut plain = false;
+    for (field, aad) in [(&mut f.api_token, AAD_TOKEN), (&mut f.sso_secret, AAD_SECRET)] {
+        let Some(v) = field.clone() else { continue };
+        if crate::crypto::is_sealed(&v) {
+            // Under a key this process does not hold yet (the core rotated, and the link file
+            // was re-read before the key file): read the key file again, then open.
+            *field = ring.and_then(|r| r.open(aad, &v).or_else(|| { r.reload(); r.open(aad, &v) }));
+            if field.is_none() {
+                tracing::warn!("{LINK_FILE}: a sealed {aad} does not open with the key held; pair again or set it again");
+            }
+        } else {
+            plain = true;
+        }
+    }
+    (f, plain && ring.is_some())
+}
+
+fn read_link_file(path: Option<&PathBuf>, ring: Option<&crate::cluster_secrets::KeyRing>) -> (LinkFile, bool) {
+    let file = path.and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice::<LinkFile>(&b).map_err(|e| tracing::warn!("ignoring {LINK_FILE}: {e}")).ok())
+        .unwrap_or_default();
+    unseal_file(file, ring)
 }
 
 impl ZbxLink {
     pub fn open(path: Option<PathBuf>, server: ServerZbx) -> ZbxLink {
-        let file = path.as_ref().and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice::<LinkFile>(&b).map_err(|e| tracing::warn!("ignoring {LINK_FILE}: {e}")).ok())
-            .unwrap_or_default();
-        ZbxLink {
+        ZbxLink::open_sealed(path, server, None)
+    }
+
+    /// `open`, with the API token and pairing secret sealed under `ring` on disk. A file an
+    /// older version wrote (both in plain text, 0600) is sealed at once and the plain copy goes.
+    pub fn open_sealed(path: Option<PathBuf>, server: ServerZbx, ring: Option<std::sync::Arc<crate::cluster_secrets::KeyRing>>) -> ZbxLink {
+        let (file, migrate) = read_link_file(path.as_ref(), ring.as_deref());
+        let link = ZbxLink {
             path,
             server,
             file: RwLock::new(file),
@@ -571,15 +609,33 @@ impl ZbxLink {
             proxy_looked_up: Mutex::new(None),
             proxy_confirmed: Mutex::new(None),
             proxy_lookup: tokio::sync::Mutex::new(()),
+            ring,
+        };
+        if migrate {
+            match link.save() {
+                Ok(()) => tracing::info!(target: "audit", "{LINK_FILE}: the Zabbix API token and pairing secret are now sealed on disk"),
+                Err(e) => tracing::warn!("{LINK_FILE}: could not seal the token and secret: {e}"),
+            }
         }
+        link
+    }
+
+    /// Write the file again, its secrets sealed under the ring's current key (a key rotation).
+    pub fn reseal(&self) -> Result<bool, String> {
+        if self.ring.is_none() || self.path.is_none() {
+            return Ok(false);
+        }
+        let any = { let f = self.file.read(); f.api_token.is_some() || f.sso_secret.is_some() };
+        if any {
+            self.save()?;
+        }
+        Ok(any)
     }
 
     /// Read the link file again (the report worker, after the core paired or changed the link).
     pub fn reload(&self) {
         let Some(p) = &self.path else { return };
-        let file = std::fs::read(p).ok()
-            .and_then(|b| serde_json::from_slice::<LinkFile>(&b).map_err(|e| tracing::warn!("ignoring {LINK_FILE}: {e}")).ok())
-            .unwrap_or_default();
+        let (file, _) = read_link_file(Some(p), self.ring.as_deref());
         *self.file.write() = file;
     }
 
@@ -600,8 +656,19 @@ impl ZbxLink {
     /// and renaming: the temporary file is created 0600.
     fn save(&self) -> Result<(), String> {
         let Some(path) = &self.path else { return Ok(()) };
+        // Before the file lock: a key rotation (which writes this file too) waits for this
+        // write, never the other way round (cluster_secrets.rs, KeyRing::sealing).
+        let _sealing = self.ring.as_ref().and_then(|r| r.sealing());
         let _w = self.writing.lock();
-        let body = serde_json::to_vec_pretty(&*self.file.read()).map_err(|e| e.to_string())?;
+        let mut on_disk = self.file.read().clone();
+        if let Some(r) = &self.ring {
+            for (field, aad) in [(&mut on_disk.api_token, AAD_TOKEN), (&mut on_disk.sso_secret, AAD_SECRET)] {
+                if let Some(v) = field.as_deref() {
+                    *field = Some(r.seal(aad, v)?);
+                }
+            }
+        }
+        let body = serde_json::to_vec_pretty(&on_disk).map_err(|e| e.to_string())?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
@@ -670,14 +737,23 @@ impl ZbxLink {
         true
     }
 
-    /// The TCP peer is one of `ELASTICPRO_TRUSTED_PROXIES`. False when none is named: an
-    /// unset list trusts no peer to vouch for a user. Only the operator's list: the shipped nginx
-    /// blanks `X-Auth-User`, so it is never a reason to believe one.
+    /// The TCP peer may vouch for a user (`X-Auth-User`): one of `ELASTICPRO_TRUSTED_PROXIES`, or
+    /// the default proxy by name (the compose service `nginx`), the same trust as for the
+    /// client's address — so single sign-on needs no subnet setting. Whether a user header is
+    /// believed at all is `ELASTICPRO_PROXY_AUTH`'s (the hosted binary): with it off, the shipped
+    /// nginx blanks the header and nothing here is asked.
     pub fn peer_is_trusted_proxy(&self, peer: Option<IpAddr>) -> bool {
-        match &self.server.trusted_proxies {
-            Some(list) => peer.is_some_and(|p| source_allowed(list, canon(p))),
-            None => false,
+        peer.is_some_and(|p| self.proxy_vouches(p))
+    }
+
+    /// [`Self::peer_is_trusted_proxy`], after looking the default proxy up again when the peer
+    /// is not (yet) trusted — nginx recreated by compose has a new address. Rate-limited like
+    /// [`Self::source_for`].
+    pub async fn peer_is_trusted_proxy_now(&self, peer: Option<IpAddr>) -> bool {
+        if self.server.default_proxy.is_some() && peer.is_some_and(|p| !self.proxy_vouches(p)) {
+            self.refresh_proxies(false).await;
         }
+        self.peer_is_trusted_proxy(peer)
     }
 
     /// The peer may vouch for the client's address: it is in `ELASTICPRO_TRUSTED_PROXIES`, or
@@ -1125,6 +1201,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_default_proxy_by_name_may_vouch_for_a_user_and_nobody_else_does() {
+        let l = ZbxLink::open(None, ServerZbx { default_proxy: Some("nginx".into()), ..Default::default() });
+        let (ip, other): (IpAddr, IpAddr) = ("172.18.0.5".parse().unwrap(), "172.18.0.9".parse().unwrap());
+        assert!(!l.peer_is_trusted_proxy(Some(ip)), "not looked up yet");
+        l.apply_proxy_lookup("nginx", ProxyLookup::Found(vec![ip]));
+        assert!(l.peer_is_trusted_proxy(Some(ip)));
+        assert!(!l.peer_is_trusted_proxy(Some(other)) && !l.peer_is_trusted_proxy(None));
+        let none = ZbxLink::open(None, ServerZbx::default());
+        assert!(!none.peer_is_trusted_proxy(Some(ip)), "no list, no default proxy: nobody");
+    }
+
+    #[test]
     fn a_failed_proxy_lookup_keeps_the_list_only_while_fresh_and_no_such_name_clears_it() {
         let l = ZbxLink::open(None, ServerZbx { default_proxy: Some("nginx".into()), ..Default::default() });
         let ip: IpAddr = "172.18.0.5".parse().unwrap();
@@ -1239,4 +1327,26 @@ mod tests {
         assert_eq!(resolve(&fa, &file).frame_ancestors, "https://a https://b");
         assert_eq!(resolve(&ServerZbx::default(), &LinkFile::default()).frame_ancestors, "'none'");
     }
+
+    #[test]
+    fn the_token_and_secret_are_sealed_on_disk_and_an_old_plain_file_is_sealed_at_once() {
+        let d = std::env::temp_dir().join(format!("ep-link-{}-{}", std::process::id(), rand::random::<u32>()));
+        std::fs::create_dir_all(&d).unwrap();
+        let secrets = crate::cluster_secrets::ClusterSecrets::open_with(Some(&d), Some(&"k".repeat(40)));
+        let p = d.join(LINK_FILE);
+        // What 0.3.112 wrote: both in plain text.
+        std::fs::write(&p, r#"{"zabbixUrl":"https://z","apiToken":"plain-token-0123456789abcdef0123456789","ssoSecret":"plain-secret"}"#).unwrap();
+        let link = ZbxLink::open_sealed(Some(p.clone()), ServerZbx::default(), secrets.sealer());
+        let raw = std::fs::read_to_string(&p).unwrap();
+        assert!(!raw.contains("plain-token") && !raw.contains("plain-secret"), "{raw}");
+        assert!(raw.contains("enc:v1:kid:"));
+        assert_eq!(link.resolved().api_token.as_deref(), Some("plain-token-0123456789abcdef0123456789"));
+        let again = ZbxLink::open_sealed(Some(p.clone()), ServerZbx::default(), secrets.sealer());
+        assert_eq!(again.resolved().sso_secret.as_deref(), Some("plain-secret"));
+        // Without a ring (no key kept) the file is read as before.
+        let plain = ZbxLink::open(Some(p.clone()), ServerZbx::default());
+        assert_eq!(plain.resolved().api_token, None, "a sealed value is not handed out unopened");
+        std::fs::remove_dir_all(&d).ok();
+    }
 }
+

@@ -72,6 +72,10 @@ A code keeps its meaning once it is given out. A new kind of failure gets a new 
 | EP-313 | `newer_format` | The backup was made by a newer ElasticPro whose format this server does not read. Upgrade first; a restore never guesses at a format it does not know. |
 | EP-314 | `corrupt`, `tampered` | The file's digest does not match its contents (damaged or edited), or its credentials belong to another backup. Nothing was restored. |
 | EP-315 | `too_large` | The backup file is over 16 MB. |
+| EP-316 | `audit_unavailable` | `ACTIVITY_LOG_FAIL=closed` and the activity log cannot be written (disk full, volume read-only, log off): changes are refused until it can. Reads and sign-ins carry on. Free the disk, or set `ACTIVITY_LOG_FAIL=open` (docs/ACTIVITY-LOG.md). |
+| EP-317 | `compliance_refused` | `COMPLIANCE_MODE=strict` refuses this setting: certificate or host-key checks turned off, an `http://` cluster with credentials, an unencrypted mail server, or the Zabbix API's `ZABBIX_API_INSECURE` override (docs/HANDBOOK.md, "Compliance mode"). |
+| EP-318 | `key_rotation_failed` | The cluster-secrets key could not be rotated; nothing was changed, the old key still opens everything. The message says which step failed (the key file not writable, a secret that does not open). |
+| EP-319 | `address_refused` | The cluster address is not allowed: a link-local address (169.254.0.0/16, fe80::/10 — cloud metadata lives there) or outside `ALLOWED_CLUSTER_CIDRS`. |
 
 ## Reaching a cluster (4xx)
 

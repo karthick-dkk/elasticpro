@@ -5,7 +5,7 @@
 
 mod support;
 
-use elasticpro_core::auth::{Edition, DEFAULT_PASSWORD, INITIAL_PASSWORD_ENV};
+use elasticpro_core::auth::{Edition, FirstSeed, DEFAULT_PASSWORD, INITIAL_PASSWORD_ENV};
 use elasticpro_core::Core;
 use serde_json::json;
 use support::TempDir;
@@ -54,4 +54,33 @@ async fn an_override_file_is_honoured_and_an_unusable_one_stops_the_start() {
     assert_eq!(r["ok"], json!(true), "{r}");
 
     std::env::remove_var(INITIAL_PASSWORD_ENV);
+
+    // No file at all, the hosted binary's seed: no account, and a refusal that says what to do.
+    let dir = TempDir::new("initpw-none");
+    let c = Core::new_with_first_seed(Some(dir.0.clone()), Edition::Hosted, 1, FirstSeed::Refuse);
+    let why = c.startup_refusal().expect("a hosted core with no first password must refuse to start");
+    assert!(why.contains(INITIAL_PASSWORD_ENV) && why.contains("initial-admin.sh"), "{why}");
+    let r = c.handle(json!({ "type": "LOGIN", "name": "Admin", "password": DEFAULT_PASSWORD })).await;
+    assert_eq!(r["ok"], json!(false), "{r}");
+    assert!(!dir.0.join("users.json").exists());
+
+    // The insecure opt-in: the old default, fenced to a change at first sign-in.
+    let dir = TempDir::new("initpw-insecure");
+    let c = Core::new_with_first_seed(Some(dir.0.clone()), Edition::Hosted, 1, FirstSeed::DefaultMustChange);
+    assert!(c.startup_refusal().is_none());
+    let r = c.handle(json!({ "type": "LOGIN", "name": "Admin", "password": DEFAULT_PASSWORD })).await;
+    assert_eq!((r["ok"].clone(), r["caller"]["mustChange"].clone()), (json!(true), json!(true)), "{r}");
+
+    // An older install still on the public default (made unfenced): fenced at the next start.
+    let dir = TempDir::new("initpw-upgrade");
+    let c = Core::new_with_first_seed(Some(dir.0.clone()), Edition::Hosted, 1, FirstSeed::DefaultForTests);
+    let r = c.handle(json!({ "type": "LOGIN", "name": "Admin", "password": DEFAULT_PASSWORD })).await;
+    assert_eq!(r["caller"]["mustChange"], json!(false), "{r}");
+    let before = r["session"].as_str().unwrap().to_string();
+    drop(c);
+    let c = Core::new_with_first_seed(Some(dir.0.clone()), Edition::Hosted, 1, FirstSeed::Refuse);
+    assert!(c.startup_refusal().is_none(), "an install with accounts starts as before");
+    assert!(c.caller_for_session(&before).is_none(), "a session the public default opened before the fence is ended");
+    let r = c.handle(json!({ "type": "LOGIN", "name": "Admin", "password": DEFAULT_PASSWORD })).await;
+    assert_eq!((r["ok"].clone(), r["caller"]["mustChange"].clone()), (json!(true), json!(true)), "{r}");
 }

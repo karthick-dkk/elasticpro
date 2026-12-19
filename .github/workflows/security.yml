@@ -1,0 +1,184 @@
+name: security
+
+# Supply-chain and vulnerability scanning (SOC 2 CC7.1 / CC8.1, CIS Docker 4.4).
+#
+# Separate from ci.yml on purpose: the eight existing checks keep their names and their
+# runtime (branch protection names them), and every job here runs in parallel with them, so
+# none of it sits on the critical path of a pull request. Add any of these job names to the
+# branch protection rule to make it blocking (docs/ORG-EVIDENCE.md says which).
+#
+#   cargo-deny     RustSec advisories, licences, banned crates, sources; NOTICE is current;
+#                  .cargo/audit.toml and deny.toml accept the same vulnerabilities.
+#   gitleaks       secrets in the commits of a pull request (full history weekly).
+#   trivy fs       known-vulnerable dependencies in Cargo.lock / package-lock.json.
+#   trivy images   the nginx and Redis images built from deploy/images on every PR; weekly,
+#                  the images as published on Docker Hub (core included) plus the third-party
+#                  node image the optional scraper uses (report only, RISK-REGISTER R-03).
+#   codeql         static analysis of the Rust core, the browser UI and these workflows.
+#
+# Results land in GitHub code scanning (Security tab) as SARIF; HIGH/CRITICAL fails the job.
+# The weekly run re-scans an unchanged tree against new advisories.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 3 * * 1'   # Mondays 03:17 UTC
+  workflow_dispatch:
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # A fork's pull request gets a read-only token: SARIF upload is skipped there, the gate is not.
+  CAN_UPLOAD: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+
+jobs:
+  cargo-deny:
+    name: cargo-deny — advisories, licences, bans, sources
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-deny@0.22.3,cargo-about@0.9.3
+      - name: cargo deny check
+        run: cargo deny --locked check
+      - name: cargo audit and cargo deny accept the same vulnerabilities
+        run: tools/ci/check-advisory-ignores.sh
+      - name: NOTICE matches Cargo.lock
+        run: tools/ci/notice.sh --check
+
+  gitleaks:
+    name: gitleaks — secrets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      # The container, pinned by digest, rather than gitleaks-action: same binary as a local
+      # run (docs/RELEASE-SIGNING.md), and no licence key needed.
+      - name: scan
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            range="$BASE..$HEAD"      # only what this pull request adds
+          else
+            range="HEAD"              # the whole history reachable from main
+          fi
+          echo "scanning $range"
+          docker run --rm -v "$PWD":/repo:ro -w /repo \
+            zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+            git --no-banner --redact --exit-code 1 \
+            --gitleaks-ignore-path .github/gitleaks/gitleaksignore \
+            --log-opts="$range" /repo
+
+  trivy-fs:
+    name: trivy — dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: scan (SARIF at every severity, then fail on HIGH/CRITICAL)
+        run: tools/ci/trivy.sh fs . "$PWD/trivy-fs.sarif"
+      - name: upload to code scanning
+        if: ${{ always() && env.CAN_UPLOAD == 'true' && hashFiles('trivy-fs.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          sarif_file: trivy-fs.sarif
+          category: trivy-fs
+
+  trivy-images:
+    name: trivy — image ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Pull requests and main: nginx and Redis as this tree builds them (seconds each).
+          # The core takes a release runner most of an hour to build, so it is scanned where
+          # it is built: images.yml on a release pull request, docker.yml before the tag moves.
+          # Weekly and by hand: what operators pull from Docker Hub today, core included.
+          - { name: nginx, dockerfile: nginx.Dockerfile, published: karthickdk02/elasticpro-nginx:latest, gate: true }
+          - { name: redis, dockerfile: redis.Dockerfile, published: karthickdk02/elasticpro-redis:latest, gate: true }
+          - { name: core,  dockerfile: '',               published: karthickdk02/elasticpro-core:latest,  gate: true }
+          # The optional scraper/plan overlays run the upstream node image; ElasticPro does not
+          # build it. Reported, never gated: RISK-REGISTER R-03 says why.
+          - { name: scraper-base, dockerfile: '', published: 'node:22-alpine', gate: false }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: what to scan
+        env:
+          DOCKERFILE: ${{ matrix.dockerfile }}
+          PUBLISHED: ${{ matrix.published }}
+          NAME: ${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          case "$GITHUB_EVENT_NAME" in
+            schedule|workflow_dispatch) target="$PUBLISHED" ;;
+            *)
+              if [ -n "$DOCKERFILE" ]; then
+                docker build -q -t "ep-scan/$NAME:pr" -f "deploy/images/$DOCKERFILE" deploy/images
+                target="ep-scan/$NAME:pr"
+              else
+                target=""
+                echo "::notice::$NAME is not built on pull requests; scanned weekly and at release"
+              fi ;;
+          esac
+          echo "TARGET=$target" >> "$GITHUB_ENV"
+      - name: scan (SARIF at every severity, then fail on HIGH/CRITICAL)
+        if: env.TARGET != ''
+        env:
+          TRIVY_PLATFORM: linux/amd64
+          MODE: ${{ matrix.gate && 'image' || 'report-image' }}
+        run: tools/ci/trivy.sh "$MODE" "$TARGET" "$PWD/trivy-image.sarif"
+      - name: upload to code scanning
+        if: ${{ always() && env.TARGET != '' && env.CAN_UPLOAD == 'true' && hashFiles('trivy-image.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-image-${{ matrix.name }}
+
+  codeql:
+    name: codeql — ${{ matrix.language }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # build-mode none for all three: no compile step, so the Rust leg does not rebuild the
+        # workspace the core job already builds.
+        language: [rust, javascript-typescript, actions]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          queries: security-extended
+      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          category: codeql-${{ matrix.language }}
+          # A fork's token cannot upload; the analysis still runs and fails on errors.
+          upload: ${{ env.CAN_UPLOAD == 'true' && 'always' || 'never' }}

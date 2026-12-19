@@ -230,6 +230,13 @@ pub struct Core {
     startup_refusal: Option<String>,
     /// `--config <path>` or ELASTICPRO_CONFIG: a config file to offer when none is remembered.
     config_hint: Option<String>,
+    /// When the authenticating proxy last vouched for each name (lower case, unix seconds):
+    /// an event stream opened on the proxy's word closes once this is older than
+    /// `IdentityConfig::proxy_stream_secs` (`proxy_vouch_fresh`).
+    proxy_vouched: parking_lot::Mutex<HashMap<String, u64>>,
+    /// When a proxy sign-in was last refused, per name and reason (`record_proxy_refusal`): a
+    /// page that keeps asking as a refused person is one activity event per vouch window.
+    proxy_refused: parking_lot::Mutex<HashMap<String, u64>>,
     /// The operator's write unlock. Session-only on purpose: never written to disk and
     /// never surviving a restart, so the app always starts read-only.
     writes_unlocked: std::sync::atomic::AtomicBool,
@@ -827,8 +834,15 @@ impl Core {
     /// the bridge binary is hosted by definition. There is deliberately no default — a
     /// forgotten edition should be a compile error, not a build that quietly has no
     /// accounts.
+    ///
+    /// The hosted binary's constructor: a hosted core with no accounts and no
+    /// `ELASTICPRO_INITIAL_ADMIN_PASSWORD_FILE` makes none and refuses to start
+    /// (`auth::FirstSeed::Refuse`, `startup_refusal`) unless it was told it is a throwaway
+    /// instance (`ELASTICPRO_INSECURE_DEFAULT_ADMIN`).
     pub fn new(data_dir: Option<PathBuf>, edition: Edition) -> Arc<Core> {
-        Core::new_with_rounds(data_dir, edition, auth::ROUNDS)
+        let server = if edition == Edition::Hosted { crate::zbx_link::ServerZbx::from_env() } else { Default::default() };
+        let seed = if edition == Edition::Hosted { auth::FirstSeed::for_hosted_from_env() } else { auth::FirstSeed::DefaultForTests };
+        Core::new_full(data_dir, edition, auth::ROUNDS, server, crate::worker::Role::from_env(), seed)
     }
 
     /// A core whose password hashing is deliberately cheap.
@@ -849,7 +863,7 @@ impl Core {
     #[doc(hidden)]
     pub fn new_with_server_zbx(data_dir: Option<PathBuf>, edition: Edition, rounds: u32,
                                server: crate::zbx_link::ServerZbx) -> Arc<Core> {
-        Core::new_full(data_dir, edition, rounds, server, crate::worker::Role::from_env())
+        Core::new_full(data_dir, edition, rounds, server, crate::worker::Role::from_env(), auth::FirstSeed::DefaultForTests)
     }
 
     /// A core in a given role (docs/WORKER.md) rather than `ELASTICPRO_ROLE`'s. Tests only: the
@@ -857,11 +871,18 @@ impl Core {
     #[doc(hidden)]
     pub fn new_for_role(data_dir: Option<PathBuf>, edition: Edition, rounds: u32, role: crate::worker::Role) -> Arc<Core> {
         let server = if edition == Edition::Hosted { crate::zbx_link::ServerZbx::from_env() } else { Default::default() };
-        Core::new_full(data_dir, edition, rounds, server, role)
+        Core::new_full(data_dir, edition, rounds, server, role, auth::FirstSeed::DefaultForTests)
+    }
+
+    /// A hosted core that seeds its first account the way the hosted binary does
+    /// (`auth::FirstSeed`), for the tests of that rule.
+    #[doc(hidden)]
+    pub fn new_with_first_seed(data_dir: Option<PathBuf>, edition: Edition, rounds: u32, seed: auth::FirstSeed) -> Arc<Core> {
+        Core::new_full(data_dir, edition, rounds, Default::default(), crate::worker::Role::All, seed)
     }
 
     fn new_full(data_dir: Option<PathBuf>, edition: Edition, rounds: u32,
-                server: crate::zbx_link::ServerZbx, role: crate::worker::Role) -> Arc<Core> {
+                server: crate::zbx_link::ServerZbx, role: crate::worker::Role, seed: auth::FirstSeed) -> Arc<Core> {
         // The report worker serves nobody: it keeps no accounts, sessions or tokens, records no
         // activity and never makes the first account (the core does, once).
         let batch_only = role == crate::worker::Role::Worker;
@@ -871,20 +892,38 @@ impl Core {
             data_dir.as_ref().filter(|_| edition.uses_accounts() && !batch_only).map(|d| d.join(name))
         };
         let users = UserStore::open_with_rounds(auth_path("users.json"), rounds);
-        // A fresh install gets the first account rather than an empty state and a
-        // bootstrap screen. It opens with the shipped password until the administrator
-        // changes it, and every start it still does says so — unless the operator gave a
-        // password file, and then only with that file: one that cannot be used stops the start.
+        // The password rule for new and changed passwords (docs/SETTINGS.md "Passwords").
+        users.set_policy(auth::PasswordPolicy::from_env());
+        // Who signs in how: the IdP proxy's group header and role map, and LOCAL_LOGIN
+        // (docs/OIDC.md).
+        users.set_identity(auth::IdentityConfig::from_env());
+        if edition.uses_accounts() && !batch_only && users.identity().local_login == auth::LocalLogin::BreakGlassOnly
+            && users.break_glass_admins() == 0 && !users.is_empty() {
+            tracing::error!(target: "audit", "ELASTICPRO_LOCAL_LOGIN=break-glass-only but no active administrator is flagged break-glass: \
+                             nobody can sign in with a password, so an identity-provider outage locks everyone out — flag one on the Accounts page");
+        }
+        // A fresh install gets the first account rather than an empty state and a bootstrap
+        // screen, with the password from the operator's file (deploy.sh makes a random one).
+        // With no file a hosted core makes nothing and refuses to start; a file that cannot be
+        // used stops the start too. See `auth::FirstSeed`.
         let mut startup_refusal = None;
+        // The public default fenced at this start: its sessions from before end (below).
+        let mut fenced_default = false;
         if edition.uses_accounts() && !batch_only {
             let override_file = std::env::var_os(auth::INITIAL_PASSWORD_ENV)
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from);
-            if let Some(seeded) = auth::seed_first_account(&users, override_file.as_deref()) {
+            if let Some(seeded) = auth::seed_first_account(&users, override_file.as_deref(), seed) {
                 startup_refusal = Core::log_seeded(&seeded, override_file.as_deref());
             } else if users.default_unchanged() {
-                // Nothing here rewrites an existing accounts file; it is said out loud
-                // on every start instead, until someone changes it.
+                // An install from before 0.3.113 whose first account still opens with the
+                // public default: fenced, so that password signs in to a change-password screen
+                // and nothing else. Said out loud on every start until it is changed.
+                if seed.fences_default() && users.fence_default() {
+                    fenced_default = true;
+                    tracing::warn!(target: "audit", user = auth::DEFAULT_USER,
+                                   "the first account still had the public default password: it must now be changed at its next sign-in");
+                }
                 tracing::warn!(
                     user = auth::DEFAULT_USER,
                     "the first account still has the shipped password; anyone who reaches the \
@@ -893,11 +932,30 @@ impl Core {
             }
         }
         let tokens = TokenStore::open(auth_path("tokens.json"));
+        tokens.set_max_days(auth::token_max_days_from_lookup(|k| std::env::var(k).ok()));
         let hosted = edition == Edition::Hosted;
+        // The key ring first: the Zabbix link, uploaded jump-host keys and the worker token are
+        // sealed under it at rest (0.3.113), and plain copies an older version wrote are sealed now.
+        let cluster_secrets = if hosted { crate::cluster_secrets::ClusterSecrets::open(data_dir.as_deref()) }
+                              else { crate::cluster_secrets::ClusterSecrets::in_memory() };
+        // A key that was configured (ELASTICPRO_CLUSTER_SECRET_KEY or _KEY_FILE) and cannot be
+        // used stops the start: running on would keep Zabbix-handed passwords nowhere and leave
+        // every sealed secret unreadable, silently. (Unset is the documented fall-back beside the
+        // data, with its warning.)
+        if startup_refusal.is_none() {
+            let ring = cluster_secrets.ring();
+            if matches!(ring.source(), crate::cluster_secrets::KeySource::File(_) | crate::cluster_secrets::KeySource::Env) {
+                if let Some(why) = ring.problem() {
+                    startup_refusal = Some(format!("the cluster secret key is configured but cannot be used: {why}"));
+                }
+            }
+        }
+        let sealer = cluster_secrets.sealer();
         // The UI-managed link lives next to the accounts, and like them only on hosted.
-        let zbx_link = crate::zbx_link::ZbxLink::open(
+        let zbx_link = crate::zbx_link::ZbxLink::open_sealed(
             data_dir.as_ref().filter(|_| hosted).map(|d| d.join(crate::zbx_link::LINK_FILE)),
             if hosted { server } else { Default::default() },
+            sealer.clone(),
         );
         let resolved = zbx_link.resolved();
         let zbx = ZabbixSso::default();
@@ -920,7 +978,6 @@ impl Core {
             tracing::info!("Zabbix sign-in is on: /sso/zabbix accepts signed requests");
         }
         let data_dir_for_sink = data_dir.clone();
-        let data_dir_for_secrets = data_dir.clone();
         let data_dir_for_fleet = data_dir.clone();
         let data_dir_for_notify = data_dir.clone();
         let data_dir_for_volume = data_dir.clone();
@@ -943,9 +1000,20 @@ impl Core {
             activity,
             startup_refusal,
             users,
-            sessions: Sessions::open(auth_path("sessions.json")),
+            sessions: {
+                let s = Sessions::open(auth_path("sessions.json"));
+                s.set_limits(auth::SessionLimits::from_env());
+                if fenced_default {
+                    // Sessions the public default opened before it was fenced: anyone holding
+                    // one got in with a password the whole world knows.
+                    s.end_all_for(auth::DEFAULT_USER);
+                }
+                s
+            },
+            proxy_vouched: parking_lot::Mutex::new(HashMap::new()),
+            proxy_refused: parking_lot::Mutex::new(HashMap::new()),
             tokens,
-            keys: crate::vault_files::KeyStore::new(data_dir.as_deref()),
+            keys: crate::vault_files::KeyStore::with_ring(data_dir.as_deref(), sealer.clone()),
             history: crate::vault_files::ConfigHistory::new(data_dir.as_deref()),
             transport: Transport::new(pins.clone()),
             pins,
@@ -974,8 +1042,7 @@ impl Core {
             }),
             backup: crate::backup::core::BackupState::open(data_dir_for_sink.as_deref(), edition),
             zbx,
-            cluster_secrets: if hosted { crate::cluster_secrets::ClusterSecrets::open(data_dir_for_secrets.as_deref()) }
-                             else { crate::cluster_secrets::ClusterSecrets::in_memory() },
+            cluster_secrets,
             zbx_api: RwLock::new(zbx_api),
             zbx_link,
             vault,
@@ -1013,7 +1080,7 @@ impl Core {
             history_store: crate::history_store::HistoryStore::open(data_dir_for_history.as_deref(), hosted),
             health: crate::health::Health::with_role(data_dir_for_health.as_deref(), crate::health::Sampler::default(), role.as_str()),
             role,
-            worker: worker_api::WorkerSide::new(data_dir_for_worker.as_deref(), role),
+            worker: worker_api::WorkerSide::new(data_dir_for_worker.as_deref(), role, sealer),
             jobs: crate::jobs::Jobs::open(data_dir_for_jobs.as_deref(), role, crate::fleet::now_ms()),
             load: crate::jobs::load::LoadView::default(),
             governor: Arc::new(crate::jobs::governor::Governor::default()),
@@ -1184,11 +1251,23 @@ impl Core {
             let refusal = format!(
                 "{} is set to {} but that file cannot be used ({why}); no account was created and \
                  the core will not start with the shipped password instead — put a password of at \
-                 least {} characters on the file's first line (readable by the core), or unset {}",
+                 least {} characters, not a common one, on the file's first line (readable by the core), \
+                 or run deploy/initial-admin.sh ensure to make one",
                 auth::INITIAL_PASSWORD_ENV,
                 override_file.map(|p| p.display().to_string()).unwrap_or_default(),
                 auth::MIN_PASSWORD,
-                auth::INITIAL_PASSWORD_ENV,
+            );
+            tracing::error!("{refusal}");
+            return Some(refusal);
+        }
+        if s.refused {
+            let refusal = format!(
+                "no accounts exist and {} is not set, so the first administrator has no password of its \
+                 own; this core will not open with the public default — make one with \
+                 deploy/initial-admin.sh ensure (deploy.sh does this on a fresh install), or point {} at a \
+                 file holding a password of at least {} characters, then start again. (A throwaway test \
+                 instance may set {}=1 instead: it seeds the public default, fenced to a password change.)",
+                auth::INITIAL_PASSWORD_ENV, auth::INITIAL_PASSWORD_ENV, auth::MIN_PASSWORD, auth::INSECURE_DEFAULT_ADMIN_ENV,
             );
             tracing::error!("{refusal}");
             return Some(refusal);
@@ -1207,6 +1286,7 @@ impl Core {
             tracing::warn!(
                 user = auth::DEFAULT_USER,
                 password = auth::DEFAULT_PASSWORD,
+                fenced = s.fenced,
                 "no accounts existed: created the first one, with the shipped password. Anyone \
                  who reaches the sign-in page can use it until it is changed — sign in and set \
                  your own on the Accounts page"
@@ -1246,16 +1326,159 @@ impl Core {
     /// which the gate turns into a refusal. Being past the proxy is not by itself an
     /// identity here: a name with no account gets no role, including before the first
     /// account exists, when the only thing available is the bootstrap.
+    ///
+    /// With an IdP group header configured (`auth::IdentityConfig::groups_header`) only an
+    /// account the proxy made (`source: "proxy"`) answers to the name — never a local or Zabbix
+    /// account of the same name — and its role is as last mapped (this is the event stream's
+    /// re-check, which has no headers; `caller_for_proxy_request` maps the groups).
     pub fn caller_for_proxy_user(&self, name: &str) -> Option<Caller> {
         let name = name.trim();
         if name.is_empty() {
             return None;
         }
+        let idp = self.users.identity().groups_header.is_some();
         self.users
             .list()
             .into_iter()
-            .find(|a| a.name.eq_ignore_ascii_case(name) && !a.disabled && !a.no_access)
+            .find(|a| a.name.eq_ignore_ascii_case(name) && !a.disabled && !a.no_access && !a.locked
+                && (!idp || a.source.as_deref() == Some(auth::PROXY_SOURCE)))
             .map(|a| Caller { name: a.name, role: a.role, must_change: a.must_change, scope: a.scope, play: None })
+    }
+
+    /// The request header the authenticating proxy puts the IdP groups in, when one is
+    /// configured (lower case). The hosted binary reads it only from the trusted proxy.
+    pub fn proxy_groups_header(&self) -> Option<String> {
+        self.users.identity().groups_header
+    }
+
+    /// The caller for a request an authenticating proxy vouched for: `name` from
+    /// `X-Auth-User`, `groups` the configured group header's value (absent: no groups). In IdP
+    /// mode the account is made at first sight with the role its groups map to (least
+    /// privilege when none is mapped: `ELASTICPRO_PROXY_AUTH_DEFAULT_ROLE`, `user` by default)
+    /// and follows the groups at every request unless an admin pinned it. Without a group
+    /// header, the older rule: `caller_for_proxy_user`. Every refusal and every account made
+    /// is in the sign-in log, via `proxy`.
+    pub fn caller_for_proxy_request(&self, name: &str, groups: Option<&str>) -> Option<Caller> {
+        self.caller_for_proxy_request_from(name, groups, None)
+    }
+
+    /// [`Core::caller_for_proxy_request`], with the address the request came from for the
+    /// activity log. In the hash-chained activity log (never only on stdout): the account made
+    /// at the first identity-provider sign-in (`proxy_account_created`), every refusal
+    /// (`proxy_signin_refused`, counted with the failed sign-ins), and a sign-in (`login`, via
+    /// `proxy`) whenever the proxy vouches for a name it had not vouched for within the vouch
+    /// window (`IdentityConfig::proxy_stream_secs`) — the start of a session's worth of requests,
+    /// not every request.
+    pub fn caller_for_proxy_request_from(&self, name: &str, groups: Option<&str>, source: Option<std::net::IpAddr>) -> Option<Caller> {
+        let c = self.caller_for_proxy_request_inner(name, groups, source);
+        if let Some(c) = &c {
+            let now = auth::now();
+            let window = self.users.identity().proxy_stream_secs;
+            let fresh = self.proxy_vouched.lock().insert(c.name.to_ascii_lowercase(), now).is_none_or(|t| now.saturating_sub(t) >= window);
+            if fresh {
+                self.users.record_login(&c.name, "proxy", Ok(()));
+                self.activity.record(crate::activity::ActivityEvent::proxy("login", true, Some(&c.name), Some(c.role.as_str()), source, self.edition));
+            }
+        }
+        c
+    }
+
+    /// A sign-in through the authenticating proxy, refused: a hash-chained activity event
+    /// (`proxy_signin_refused`, counted with the failed sign-ins the security push sends) with
+    /// the name the proxy sent, if any, and why — never a header's value beyond that name, never
+    /// a token. `once_per_window`: the same name and reason at most once per vouch window, for
+    /// refusals that a polling page repeats on every request. Returns whether it was recorded.
+    pub fn record_proxy_refusal(&self, name: Option<&str>, kind: &str, reason: &str, source: Option<std::net::IpAddr>,
+                                detail: Option<Value>, once_per_window: bool) -> bool {
+        if once_per_window {
+            let now = auth::now();
+            let window = self.users.identity().proxy_stream_secs;
+            let key = format!("{}|{kind}", name.unwrap_or("").trim().to_ascii_lowercase());
+            let mut seen = self.proxy_refused.lock();
+            if seen.get(&key).is_some_and(|t| now.saturating_sub(*t) < window) {
+                return false;
+            }
+            if seen.len() >= 10_000 {
+                seen.retain(|_, t| now.saturating_sub(*t) < window);
+            }
+            seen.insert(key, now);
+        }
+        let mut ev = crate::activity::ActivityEvent::proxy("proxy_signin_refused", false, name, None, source, self.edition);
+        ev.kind = Some(kind.to_string());
+        ev.error_code = Some(crate::errors::code_for(kind).to_string()).filter(|c| c != crate::errors::UNKNOWN);
+        ev.reason = Some(reason.chars().take(300).collect());
+        ev.detail = detail;
+        self.activity.record(ev);
+        true
+    }
+
+    /// Whether the proxy vouched for this name recently enough for a stream opened on its word
+    /// to stay open (`IdentityConfig::proxy_stream_secs`, 15 minutes by default).
+    pub fn proxy_vouch_fresh(&self, name: &str, at: u64) -> bool {
+        let limit = self.users.identity().proxy_stream_secs;
+        self.proxy_vouched.lock().get(&name.trim().to_ascii_lowercase()).is_some_and(|t| at.saturating_sub(*t) < limit)
+    }
+
+    fn caller_for_proxy_request_inner(&self, name: &str, groups: Option<&str>, source: Option<std::net::IpAddr>) -> Option<Caller> {
+        let id = self.users.identity();
+        if id.groups_header.is_none() {
+            let c = self.caller_for_proxy_user(name);
+            if c.is_none() && self.record_proxy_refusal(Some(name), "unauthenticated",
+                "the proxy vouched for a name with no usable account here", source, None, true) {
+                self.users.record_login(name, "proxy", Err(&auth::AuthError::BadCredentials));
+            }
+            return c;
+        }
+        let groups = groups.map(auth::IdentityConfig::parse_groups).unwrap_or_default();
+        let role = id.role_for_groups(&groups);
+        match self.users.proxy_account(name, role) {
+            Ok((a, made)) => {
+                if made {
+                    tracing::info!(target: "audit", user = %a.name, role = a.role.as_str(), groups = %groups.join(","),
+                                   "account made at first sign-in through the identity provider");
+                    let mut ev = crate::activity::ActivityEvent::proxy("proxy_account_created", true, Some(&a.name), Some(a.role.as_str()), source, self.edition);
+                    ev.target_user = ev.user.clone();
+                    ev.reason = Some("account made at the first sign-in through the identity provider".into());
+                    // How many groups mapped it, never which: the names stay with the IdP.
+                    ev.detail = Some(json!({ "groups": groups.len() }));
+                    self.activity.record(ev);
+                }
+                Some(Caller { name: a.name, role: a.role, must_change: false, scope: a.scope, play: None })
+            }
+            Err(e) => {
+                tracing::warn!(target: "audit", user = %name.trim(), reason = e.kind(), groups = %groups.join(","),
+                               "identity-provider sign-in refused");
+                if self.record_proxy_refusal(Some(name), e.kind(), &format!("identity-provider sign-in refused: {e}"), source,
+                                             Some(json!({ "groups": groups.len() })), true) {
+                    self.users.record_login(name, "proxy", Err(&e));
+                }
+                None
+            }
+        }
+    }
+
+    /// How the session behind this token was authenticated: `"password"`, `"zabbix"`,
+    /// `"proxy"` (an IdP through the authenticating proxy) or `"display"`; `None` for a
+    /// session from before this was recorded, or no live session. Not a use of the session.
+    pub fn session_via(&self, token: &str) -> Option<String> {
+        self.sessions.peek(token).and_then(|s| s.via)
+    }
+
+    /// The session limits in force (one definition: `auth::SessionLimits`).
+    pub fn session_limits(&self) -> auth::SessionLimits {
+        self.sessions.limits()
+    }
+
+    /// Set them. Tests only (the environment is one per process).
+    #[doc(hidden)]
+    pub fn set_session_limits(&self, l: auth::SessionLimits) {
+        self.sessions.set_limits(l);
+    }
+
+    /// How long the browser should keep a person's session cookie: the absolute lifetime, so
+    /// the cookie and the session end together.
+    pub fn session_cookie_max_age(&self) -> u64 {
+        self.sessions.limits().max_secs
     }
 
     /// The caller an API token names. Hosted only — see `Edition::uses_api_tokens`.
@@ -1456,6 +1679,18 @@ impl Core {
     pub async fn handle_reply_as_from_at(
         self: &Arc<Self>, msg: Value, caller: Option<Caller>, reauth: Reauth, source: Option<std::net::IpAddr>,
     ) -> crate::fleet::reply::Reply {
+        self.handle_reply_vouched(msg, caller, reauth, source, None).await
+    }
+
+    /// [`Core::handle_reply_as_from_at`], with the name a trusted authenticating proxy vouched
+    /// for (`X-Auth-User`). It changes nothing about who may do what — a name with no usable
+    /// account is still no caller — but when no account answered to it, the exchange's record
+    /// (the activity event, and the `audit` line on stdout derived from it) names it, as the
+    /// hosted bridge's own audit line did before 0.3.113: a refused write is attributed to the
+    /// person the proxy said sent it, not to "-".
+    pub async fn handle_reply_vouched(
+        self: &Arc<Self>, msg: Value, caller: Option<Caller>, reauth: Reauth, source: Option<std::net::IpAddr>, vouched: Option<&str>,
+    ) -> crate::fleet::reply::Reply {
         let via = match &reauth {
             Reauth::Session(_) => "session",
             Reauth::Token(_) => "token",
@@ -1471,6 +1706,14 @@ impl Core {
             self.play_exchange(&msg, source).into()
         } else if let Some(refused) = self.display_source_refusal(caller.as_ref(), source) {
             refused.into()
+        } else if self.activity.refuse_with(&msg, t == "PRIME" && self.activity.refusing_changes() && self.prime_changes_state(&msg).await) {
+            // ACTIVITY_LOG_FAIL=closed: no change goes through unrecorded (docs/ACTIVITY-LOG.md).
+            json!({ "ok": false, "kind": "audit_unavailable",
+                    "message": "the activity log cannot be written, and ACTIVITY_LOG_FAIL=closed refuses changes until it can — reads still work" }).into()
+        } else if t == "LOGIN" && !self.login_budget_ok(&msg, source) {
+            // Before any password is hashed, known name or not (auth::LOGIN_PER_MIN).
+            json!({ "ok": false, "kind": "rate_limited",
+                    "message": "too many sign-in attempts from this address — wait a minute" }).into()
         } else {
             self.dispatch_reply(msg, caller.clone(), reauth).await
         };
@@ -1478,7 +1721,7 @@ impl Core {
         // Handling time per message type, once, here (docs/HEALTH.md "Response time").
         self.health.record(sent.get("type").and_then(Value::as_str).unwrap_or(""), began.elapsed().as_millis() as u64,
                            out.value.get("ok") != Some(&Value::Bool(false)));
-        self.record_activity(&sent, caller.as_ref(), via, source, &out.value);
+        self.record_activity_vouched(&sent, caller.as_ref(), via, source, &out.value, vouched);
         out
     }
 
@@ -1503,9 +1746,64 @@ impl Core {
 
     /// Write one exchange to the activity log (background polls are skipped inside).
     pub fn record_activity(&self, msg: &Value, caller: Option<&Caller>, via: &str, source: Option<std::net::IpAddr>, reply: &Value) {
-        if let Some(ev) = crate::activity::ActivityEvent::from_exchange(msg, caller, via, source, reply, self.edition) {
+        self.record_activity_vouched(msg, caller, via, source, reply, None);
+    }
+
+    /// [`Core::record_activity`]; `vouched`, the name a trusted proxy sent, names the event
+    /// when nothing else does (no account answered to it) — see `handle_reply_vouched`.
+    pub fn record_activity_vouched(&self, msg: &Value, caller: Option<&Caller>, via: &str, source: Option<std::net::IpAddr>,
+                                   reply: &Value, vouched: Option<&str>) {
+        if let Some(mut ev) = crate::activity::ActivityEvent::from_exchange(msg, caller, via, source, reply, self.edition) {
+            if let Some(name) = vouched.map(str::trim).filter(|n| !n.is_empty()).filter(|_| ev.user.is_none()) {
+                ev.user = Some(name.chars().filter(|c| !c.is_control()).take(64).collect());
+                ev.via = "proxy".into();
+                ev.auth_method = Some("proxy".into());
+            }
+            // The short `audit` line on stdout is derived from this same event, so the two
+            // records of a change cannot disagree (activity.rs, CHANGES).
+            if ev.audited() {
+                ev.emit_audit_line();
+            }
             self.activity.record(ev);
         }
+    }
+
+    /// Record something the core did by itself (a start notice, a key rotation step).
+    pub fn record_system_event(&self, ev: crate::activity::ActivityEvent) {
+        self.activity.record(ev);
+    }
+
+    /// The activity log's security counts (activity.rs `security_figures`).
+    pub fn activity_security_figures(&self) -> Value {
+        self.activity.security_figures()
+    }
+
+    /// The activity log's state (file, lines lost, writable, last chain check).
+    pub fn activity_status(&self) -> Value {
+        self.activity.status()
+    }
+
+    /// Check the live activity log's chain now (blocking: reads the file).
+    pub fn activity_verify_now(&self) -> Option<crate::activity::Verified> {
+        self.activity.verify_now()
+    }
+
+    /// The primed clusters as compliance reads them: (id, url, tls, holds a credential).
+    pub(crate) fn primed_clusters_brief(&self) -> Vec<(String, String, Option<String>, bool)> {
+        let default = self.cluster_secrets.status(crate::cluster_secrets::DEFAULT).is_some();
+        let mut v: Vec<_> = self.primed.read().clusters.values().map(|c| {
+            let own = self.cluster_secrets.status(&crate::cluster_secrets::config_key(&c.id)).is_some();
+            (c.id.clone(), c.url.clone(), c.tls.clone(), c.auth_header.is_some() || own || default)
+        }).collect();
+        v.sort();
+        v
+    }
+
+    /// The mail server's security as in force (mail.json under config.txt), when one is configured.
+    pub(crate) fn mail_security_in_force(&self) -> Option<crate::report::mail::Security> {
+        let file: crate::report::mail::MailFile = self.reports.read_json(crate::report::mail::FILE);
+        let e = crate::report::mail::effective(&file, crate::settings::get());
+        e.configured().then_some(e.security)
     }
 
     /// Wait for the activity log's writer thread to catch up with what has been recorded.
@@ -1539,8 +1837,19 @@ impl Core {
                 let user = msg.get("user").and_then(Value::as_str);
                 let failed = msg.get("failedOnly").and_then(Value::as_bool).unwrap_or(false);
                 json!({ "ok": true, "events": self.activity.list(limit, user, failed), "file": self.activity.path(),
-                        "covers": self.activity.coverage() })
+                        "covers": self.activity.coverage(), "log": self.activity.status() })
             }
+            // Re-check the live activity log's hash chain now (docs/ACTIVITY-LOG.md "Tamper evidence").
+            "ACTIVITY_VERIFY" => {
+                let me = self.clone();
+                let checked = tokio::task::spawn_blocking(move || me.activity_verify_now()).await.ok().flatten();
+                match checked {
+                    Some(v) => json!({ "ok": true, "verify": v.to_json(), "log": self.activity.status() }),
+                    None => json!({ "ok": false, "kind": "not_configured", "message": "there is no activity log file to check (ACTIVITY_LOG is off)" }),
+                }
+            }
+            // The cluster-secrets key: its id and source, and rotation (key_rotation.rs).
+            "SECRET_KEY_ROTATE" | "SECRET_KEY_STATUS" => self.secret_key_msg(&t, caller.as_ref()).await,
             "LOGIN" => self.login(&msg),
             "SSO_EXCHANGE" => self.sso_exchange(&msg),
             "CONFIG_VIEW" => self.config_view(caller.as_ref()).await,
@@ -1562,7 +1871,7 @@ impl Core {
                 json!({ "ok": true })
             }
             "BOOTSTRAP_ADMIN" => self.bootstrap_admin(&msg),
-            "USER_LIST" | "USER_ADD" | "USER_REMOVE" | "USER_SET_ROLE" | "USER_UNPIN_ROLE" | "USER_SET_PASSWORD" | "USER_SET_LOCKED" | "USER_SET_BLOCKED" | "USER_LOGINS" => {
+            "USER_LIST" | "USER_ADD" | "USER_REMOVE" | "USER_SET_ROLE" | "USER_UNPIN_ROLE" | "USER_SET_PASSWORD" | "USER_SET_LOCKED" | "USER_SET_BLOCKED" | "USER_LOGINS" | "USER_SET_BREAK_GLASS" => {
                 self.users_msg(&t, &msg, caller.as_ref())
             }
             "TOKEN_LIST" | "TOKEN_CREATE" | "TOKEN_REVOKE" => self.tokens_msg(&t, &msg),
@@ -2224,13 +2533,35 @@ impl Core {
 
     /* ------------------------------ accounts and tokens ----------------------------- */
 
+    /// One more password sign-in from this address, within `auth::LOGIN_PER_MIN` a minute?
+    /// Counted per client address before anything is hashed, whatever name was typed. A call
+    /// with no address (the in-process tests) is not counted: the hosted bridge always has one.
+    fn login_budget_ok(&self, msg: &Value, source: Option<std::net::IpAddr>) -> bool {
+        if source.is_none() || self.zbx_link.rate_ok("login", source, auth::LOGIN_PER_MIN) {
+            return true;
+        }
+        let name = msg.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        tracing::warn!(target: "audit", user = %name.trim(), source = source.map(tracing::field::display), "login refused: rate limited");
+        self.users.record_login(name, "password", Err(&auth::AuthError::Throttled(60)));
+        false
+    }
+
     fn login(self: &Arc<Self>, msg: &Value) -> Value {
         let name = msg.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let password = msg.get("password").and_then(|v| v.as_str()).unwrap_or("");
-        match self.users.verify(name, password) {
+        let verified = self.users.verify(name, password).and_then(|acct| {
+            // LOCAL_LOGIN=break-glass-only: people sign in through the identity provider; a
+            // password opens only the flagged emergency accounts. Said only after the right
+            // password, like every other state of an account.
+            if self.users.identity().local_login == auth::LocalLogin::BreakGlassOnly && !acct.break_glass {
+                Err(auth::AuthError::Weak("password sign-in is kept for the break-glass account — sign in through your identity provider".into()))
+            } else {
+                Ok(acct)
+            }
+        });
+        match verified {
             Ok(acct) => {
                 let token = self.sessions.begin(&acct);
-                tracing::info!(target: "audit", user = %acct.name, role = acct.role.as_str(), "login");
                 self.users.record_login(&acct.name, "password", Ok(()));
                 // One shape for "who is this", built from the account rather than
                 // assembled by hand here and differently somewhere else.
@@ -2238,10 +2569,9 @@ impl Core {
                 json!({ "ok": true, "session": token, "caller": who.public() })
             }
             Err(e) => {
-                // The name is logged. Locked and blocked are told only to someone who typed
-                // the right password (UserStore::verify); otherwise it is "do not match",
-                // so a failed login never confirms which half was wrong.
-                tracing::warn!(target: "audit", user = %name, reason = e.kind(), "login refused");
+                // The name is logged. Locked, blocked and break-glass-only are told only to
+                // someone who typed the right password (UserStore::verify); otherwise it is
+                // "do not match", so a failed login never confirms which half was wrong.
                 self.users.record_login(name, "password", Err(&e));
                 json!({ "ok": false, "kind": e.kind(), "message": e.to_string() })
             }
@@ -2308,7 +2638,25 @@ impl Core {
                 "ok": true,
                 "users": self.users.list().iter().map(|a| a.public()).collect::<Vec<_>>(),
                 "sessions": self.sessions.count(),
+                // The rules in force, so the page shows what is enforced rather than a copy.
+                "sessionLimits": self.sessions.limits().to_json(),
+                "passwordPolicy": self.users.policy().to_json(),
+                "identity": self.users.identity().to_json(),
+                "breakGlassAdmins": self.users.break_glass_admins(),
+                "tokenMaxDays": self.tokens.max_days(),
+                "tokenDefaultDays": auth::TOKEN_DEFAULT_DAYS.min(self.tokens.max_days()),
+                "expiryWarnDays": auth::EXPIRY_WARN_DAYS,
             }),
+            "USER_SET_BREAK_GLASS" => {
+                let Some(on) = flag("breakGlass") else {
+                    return json!({ "ok": false, "kind": "bad_request", "message": "say breakGlass: true or false" });
+                };
+                let out = done(self.users.set_break_glass(&name, on));
+                if out["ok"] == json!(true) {
+                    tracing::info!(target: "audit", user = %me, subject = %name, break_glass = on, "break-glass flag changed");
+                }
+                out
+            }
             "USER_ADD" => {
                 let role = match role_arg() {
                     Ok(r) => r,
@@ -2393,20 +2741,46 @@ impl Core {
                 "lockMinutes": crate::auth::LOCK_SECS / 60,
             }),
             "USER_SET_PASSWORD" => {
+                // Below admin, only one's own password, and only while it must be changed
+                // (the role table lets anybody signed in send this for exactly that).
+                if caller.is_some_and(|c| c.role != Role::Admin && (!c.must_change || !name.eq_ignore_ascii_case(&me))) {
+                    return json!({ "ok": false, "kind": "forbidden",
+                                   "message": "only an administrator sets passwords — you may set your own when it must be changed" });
+                }
                 // Otherwise the forced change could be satisfied by changing somebody
                 // else's password and leaving the shipped one in place.
                 if caller.is_some_and(|c| c.must_change) && !name.eq_ignore_ascii_case(&me) {
                     return json!({ "ok": false, "kind": "bad_request",
                                    "message": "set your own password first" });
                 }
+                // That was what a caller may ask for. Whether they may: one's OWN password only
+                // by proving the current one, every time and whatever the role — a session can
+                // be fenced after it began (an expired password, the public default fenced at
+                // start), and a stolen one, an admin's included, must not be able to take the
+                // account over. An admin resetting somebody else's account is not asked.
+                if caller.is_some() && name.eq_ignore_ascii_case(&me) {
+                    let current = msg.get("current").and_then(|v| v.as_str()).unwrap_or("");
+                    if current.is_empty() || self.users.verify(&me, current).is_err() {
+                        tracing::warn!(target: "audit", user = %me, "own password change refused: current password not proven");
+                        return json!({ "ok": false, "kind": "bad_credentials",
+                                       "message": "enter your current password to set a new one (after 5 wrong tries the account locks for 15 minutes)" });
+                    }
+                }
                 let password = msg.get("password").and_then(|v| v.as_str()).unwrap_or("");
                 let out = done(self.users.set_password(&name, password));
                 if out["ok"] == json!(true) {
-                    // The session in front of us is holding the old answer.
-                    self.sessions.clear_must_change(&name);
-                    // Everyone but the person doing it: changing your own password should
-                    // not sign you out of the screen you are standing at.
-                    if !name.eq_ignore_ascii_case(&me) {
+                    if name.eq_ignore_ascii_case(&me) {
+                        // Their own: the session they changed it from stays (and is no longer
+                        // fenced); every other session of theirs ends — whoever else holds one
+                        // was let in by the old password, and a fenced one must not be
+                        // un-fenced by a change it did not make.
+                        let mine = msg.get("session").and_then(|v| v.as_str());
+                        self.sessions.end_all_for_except(&name, mine);
+                        if let Some(tok) = mine {
+                            self.sessions.clear_must_change_of(tok);
+                        }
+                    } else {
+                        // Somebody else's: every session of theirs ends.
                         self.sessions.end_all_for(&name);
                     }
                     tracing::info!(target: "audit", user = %me, subject = %name, "password changed");
@@ -2435,10 +2809,13 @@ impl Core {
                         "message": "an API token cannot be an administrator — a token that can delete                                     indices unattended is the thing this product exists to avoid",
                     });
                 }
-                let ttl = msg.get("expiresDays").and_then(|v| v.as_u64()).map(|d| d as u32);
-                match self.tokens.create(name, role, ttl) {
+                // Never without an expiry: 90 days unless asked otherwise, at most TOKEN_MAX_DAYS.
+                let ttl = match self.tokens.ttl_for(msg.get("expiresDays")) {
+                    Ok(d) => d,
+                    Err(e) => return json!({ "ok": false, "kind": "bad_request", "message": e.to_string() }),
+                };
+                match self.tokens.create(name, role, Some(ttl)) {
                     Ok(secret) => {
-                        tracing::info!(target: "audit", token = %name, role = role.as_str(), "api token created");
                         json!({
                             "ok": true, "secret": secret,
                             "note": "This is the only time the token is shown. Store it now.",
@@ -2452,7 +2829,6 @@ impl Core {
                 let id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("");
                 match self.tokens.revoke(id) {
                     Ok(()) => {
-                        tracing::info!(target: "audit", token_id = %id, "api token revoked");
                         json!({ "ok": true, "tokens": self.tokens.list().iter().map(|x| x.public()).collect::<Vec<_>>() })
                     }
                     Err(e) => json!({ "ok": false, "kind": "bad_request", "message": e.to_string() }),
@@ -4020,7 +4396,12 @@ impl Core {
         v
     }
 
-    async fn make_route(self: &Arc<Self>, spec: JumpSpec) -> Result<Route1, String> {
+    async fn make_route(self: &Arc<Self>, mut spec: JumpSpec) -> Result<Route1, String> {
+        // An uploaded key is sealed at rest (vault_files::KeyStore): the tunnel gets its text,
+        // opened here, rather than a path to a file it could not parse.
+        if let Some(path) = spec.key_file.as_deref().filter(|p| !p.is_empty()) {
+            spec.key_pem = self.keys.open_if_sealed(std::path::Path::new(path)).map(crate::ssh::SecretText);
+        }
         let tunnel = Tunnel::new(spec, self.pins.clone());
         let socks = socks::start(tunnel.clone()).await.map_err(|e| format!("socks listener: {e}"))?;
         Ok(Route1 { tunnel, socks })
@@ -4031,6 +4412,79 @@ impl Core {
         for (_, r) in ts.drain() {
             r.tunnel.close().await;
         }
+    }
+
+    /// Whether a `PRIME` would change what the core holds — any field of any cluster, the
+    /// read-only switch, the certificate switch, the jump hosts, or a credential withdrawn —
+    /// beyond the credentials `activity::prime_carries_credentials` already judges. Judged by
+    /// the state it would leave, not by what it carries: a page load that repeats what is held
+    /// (an anonymous decision included) is a read; `ACTIVITY_LOG_FAIL=closed` refuses the rest
+    /// while the log cannot be written.
+    async fn prime_changes_state(&self, msg: &Value) -> bool {
+        // One that does not parse changes nothing: prime() refuses it.
+        let Ok(p) = serde_json::from_value::<PrimeMsg>(msg.clone()) else { return false };
+        let held_differs = { let cur = self.primed.read(); Self::prime_differs(&cur, &p) };
+        if held_differs || self.prime_moves_trust_switch(&p) {
+            return true;
+        }
+        // A jump host as prime() compares it to keep its tunnel; a blank passphrase or password
+        // where another is held takes that one away.
+        let dropped = |sent: &Option<String>, held: &Option<String>| sent.as_deref().is_some_and(|s| s.trim().is_empty() && held.as_deref() != Some(s));
+        let ts = self.tunnels.read().await;
+        ts.len() != p.jump_hosts.len() || p.jump_hosts.iter().any(|j| ts.get(&j.id).is_none_or(|r| {
+            let o = &r.tunnel.spec;
+            o.host != j.host || o.port != j.port || o.user != j.user || o.key_file != j.key_file
+                || dropped(&j.passphrase, &o.passphrase) || dropped(&j.password, &o.password)
+        }))
+    }
+
+    /// `defaults.tls: insecure` as a `PRIME` sets it (prime()): `UI_TLS` when config.txt says,
+    /// else what the page sent, absent meaning off. Before `COMPLIANCE_MODE=strict`, which
+    /// keeps it off whatever this says (`PinStore::set_accept_all`).
+    fn trust_switch_wanted(sent: Option<bool>) -> bool {
+        match crate::settings::get().text("UI_TLS") {
+            Some(tls) => tls == "insecure",
+            None => sent == Some(true),
+        }
+    }
+
+    /// Whether this `PRIME` would turn the certificate switch on or off. Only a core with no
+    /// config file of its own takes the switch from a `PRIME`.
+    fn prime_moves_trust_switch(&self, p: &PrimeMsg) -> bool {
+        self.config_hint.is_none()
+            && (Self::trust_switch_wanted(p.accept_all_certificates) && !crate::compliance::strict()) != self.pins.accept_all()
+    }
+
+    /// Everything prime() keeps of a cluster but its credential (judged on its own, below), so a
+    /// field added later counts by default. The URL is compared as sent, only a trailing `/`
+    /// aside — the finest of the comparisons prime() makes with it (the anonymous carry-over
+    /// compares it so; `destination_of`, which a kept credential is bound to, also trims and
+    /// lowers it). Two URLs equal here are equal there, so no PRIME that passes as a read moves
+    /// a credential or an anonymous decision; host case or an explicit default port is a change.
+    fn spec_shape(c: &ClusterSpec) -> Value {
+        let url = c.url.trim_end_matches('/').to_string();
+        serde_json::to_value(ClusterSpec { auth_header: None, url, ..c.clone() }).unwrap_or(Value::Null)
+    }
+
+    fn prime_differs(cur: &Primed, p: &PrimeMsg) -> bool {
+        // The list as prime() keeps it: by id, the last of a repeated id winning.
+        let incoming: HashMap<&str, &ClusterSpec> = p.clusters.iter().map(|c| (c.id.as_str(), c)).collect();
+        let clusters_differ = incoming.len() != cur.clusters.len()
+            || incoming.iter().any(|(id, c)| cur.clusters.get(*id).is_none_or(|o| Self::spec_shape(o) != Self::spec_shape(c)
+                // The destination a kept credential is bound to, as prime() compares it: nearly
+                // implied by the line above (not for whitespace around a trailing `/`), and
+                // checked so the gate and the action can never drift apart.
+                || spec_destination(o) != spec_destination(c)));
+        // As prime() sets it: config.txt's UI_READ_ONLY, else read-only unless the page says no.
+        let read_only = crate::settings::get().flag("UI_READ_ONLY").unwrap_or(p.read_only != Some(false));
+        // A credential withdrawn: "" for the shared one while one is held; "" (or blank) for a
+        // cluster whose held header is not already that.
+        let held_shared = cur.shared_auth.as_deref().filter(|h| !h.is_empty());
+        let shared_dropped = p.shared_auth_header.as_deref()
+            .is_some_and(|s| s.trim().is_empty() && held_shared.is_some_and(|h| h != s));
+        let own_dropped = incoming.iter().any(|(id, c)| c.auth_header.as_deref().is_some_and(|s| s.trim().is_empty()
+            && cur.clusters.get(*id).and_then(|o| o.auth_header.as_deref()) != Some(s)));
+        clusters_differ || read_only != cur.read_only || shared_dropped || own_dropped
     }
 
     async fn prime(self: &Arc<Self>, msg: Value) -> Value {
@@ -4046,10 +4500,7 @@ impl Core {
         } else {
             // Every PRIME states the switch; one that does not mention it means off, so a
             // page that never sends it cannot leave an earlier "on" standing.
-            let on = match crate::settings::get().text("UI_TLS") {
-                Some(tls) => tls == "insecure",
-                None => p.accept_all_certificates == Some(true),
-            };
+            let on = Self::trust_switch_wanted(p.accept_all_certificates);
             if self.pins.set_accept_all(on) {
                 tracing::warn!(target: "audit", on, "defaults.tls: insecure is {}", if on { "on" } else { "off" });
             }
@@ -7129,5 +7580,188 @@ pub(crate) fn secret_macro_credential(c: &crate::zabbix_api::ZbxCluster, held: O
             "password not set: the default Elasticsearch credential is a Secret macro, which Zabbix never returns, and \
              ElasticPro has not been given it — set it on Cluster Management → Settings → Default Elasticsearch credential".to_string()
         })),
+    }
+}
+
+#[cfg(test)]
+mod prime_change_tests {
+    use super::*;
+
+    #[test]
+    fn a_prime_that_repeats_the_held_list_changes_nothing_and_any_difference_does() {
+        let spec = |id: &str, url: &str| ClusterSpec { id: id.into(), url: url.into(), ..Default::default() };
+        let held = Primed { clusters: [("a".to_string(), spec("a", "https://a:9200")), ("b".to_string(), spec("b", "https://b:9200"))].into(),
+                            read_only: true, shared_auth: None };
+        let msg = |v: Value| serde_json::from_value::<PrimeMsg>(v).unwrap();
+        let same = msg(json!({ "clusters": [{ "id": "b", "url": "https://b:9200/" }, { "id": "a", "url": "https://a:9200" }], "readOnly": true }));
+        assert!(!Core::prime_differs(&held, &same), "order and a trailing slash are the same list");
+        for differs in [
+            json!({ "clusters": [{ "id": "a", "url": "https://a:9200" }] }),
+            json!({ "clusters": [{ "id": "a", "url": "https://a:9200" }, { "id": "b", "url": "https://elsewhere:9200" }] }),
+            json!({ "clusters": [{ "id": "a", "url": "https://a:9200" }, { "id": "b", "url": "https://b:9200", "via": "j1" }] }),
+            json!({ "clusters": [{ "id": "a", "url": "https://a:9200" }, { "id": "b", "url": "https://b:9200", "tls": "insecure" }] }),
+            json!({ "clusters": [{ "id": "a", "url": "https://a:9200" }, { "id": "c", "url": "https://b:9200" }] }),
+            json!({ "clusters": [{ "id": "a", "url": "https://a:9200" }, { "id": "b", "url": "https://b:9200" }], "readOnly": false }),
+        ] {
+            assert!(Core::prime_differs(&held, &msg(differs.clone())), "{differs}");
+        }
+    }
+
+    /// Every field prime() keeps counts, not only the address: who may see a cluster, which
+    /// fields its log delay reads, its name, its collection switches. Only the URL's scheme and
+    /// host ignore case; a path is the server's to read.
+    #[test]
+    fn any_field_prime_keeps_is_a_change_but_the_credential_and_the_hosts_case() {
+        let msg = |v: Value| serde_json::from_value::<PrimeMsg>(v).unwrap();
+        let base = json!({ "id": "a", "name": "A", "url": "https://es.example:9200/prefix", "zabbixGroups": ["ops"],
+                           "timeField": "@timestamp", "logIndexPattern": "logstash-*", "logTimeZone": "UTC" });
+        let mut held_spec: ClusterSpec = serde_json::from_value(base.clone()).unwrap();
+        held_spec.auth_header = Some("Basic aGVsZA==".into());
+        let held = Primed { clusters: [("a".to_string(), held_spec)].into(), read_only: true, shared_auth: None };
+        let with = |k: &str, v: Value| { let mut c = base.clone(); c[k] = v; msg(json!({ "clusters": [c] })) };
+
+        assert!(!Core::prime_differs(&held, &msg(json!({ "clusters": [base.clone()] }))), "the same cluster, its credential not sent");
+        assert!(!Core::prime_differs(&held, &with("url", json!("https://es.example:9200/prefix/"))), "a trailing slash");
+        assert!(!Core::prime_differs(&held, &msg(json!({ "clusters": [{ "id": "a", "url": "https://old:9200" }, base.clone()] }))),
+                "a repeated id: the last one is what prime() keeps");
+        for (field, value) in [
+            ("zabbixGroups", json!(["ops", "everyone"])),
+            ("zabbixGroups", json!([])),
+            ("name", json!("Renamed")),
+            ("timeField", json!("event.created")),
+            ("delayFields", json!({ "device": "host.name" })),
+            ("logIndexPattern", json!("*")),
+            ("logTimeZone", json!("Asia/Kolkata")),
+            ("collection", json!({ "logDelay": false })),
+            ("url", json!("https://es.example:9200/PREFIX")),
+            ("url", json!("https://es.example:9200/prefix?x=1")),
+        ] {
+            let changed = with(field, value.clone());
+            // A value the parser does not take (collection is checked on read) would be no test.
+            assert_ne!(Core::spec_shape(&changed.clusters[0]), Core::spec_shape(&msg(json!({ "clusters": [base.clone()] })).clusters[0]),
+                       "{field} = {value} must reach the comparison");
+            assert!(Core::prime_differs(&held, &changed), "{field} = {value}");
+        }
+    }
+
+    /// 0.3.113 review: the gate compares a URL at least as finely as prime() does when it decides
+    /// whether a kept credential or an anonymous decision carries on (`destination_of` lowers the
+    /// URL but keeps an explicit port; the anonymous carry-over compares the text). Host case and
+    /// an explicit default port are both changes, for a cluster with its own credential and for
+    /// one connected without one alike; where prime() does move a header, that is checked too.
+    #[tokio::test]
+    async fn a_url_prime_would_treat_as_another_destination_is_a_change() {
+        let dir = std::env::temp_dir().join(format!("ep-prime-url-{}-{}", std::process::id(), crate::auth::random_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let c = Core::new_with_server_zbx(Some(dir.clone()), Edition::Hosted, 1, crate::zbx_link::ServerZbx::default());
+        let prime = |own: &str, anon: &str| json!({ "type": "PRIME", "readOnly": true, "clusters": [
+            { "id": "own", "url": own, "authHeader": "Basic ZTpw" }, { "id": "anon", "url": anon, "authHeader": "" } ] });
+        let (own0, anon0) = ("https://own.example", "https://anon.example");
+        let first = prime(own0, anon0);
+        assert_eq!(c.prime(first.clone()).await["ok"], json!(true));
+        // A later page load: the page holds no credential of its own.
+        let later = |own: &str, anon: &str| { let mut m = prime(own, anon);
+            for k in 0..2 { m["clusters"][k].as_object_mut().unwrap().remove("authHeader"); } m };
+        let headers = |c: &Arc<Core>| { let p = c.primed.read(); (p.clusters["own"].auth_header.clone(), p.clusters["anon"].auth_header.clone()) };
+        let held = headers(&c);
+        assert_eq!(held, (Some("Basic ZTpw".into()), Some(String::new())));
+        let same = later("https://own.example/", "https://anon.example/");
+        assert!(!c.prime_changes_state(&same).await, "only a trailing slash");
+        c.prime(same).await;
+        assert_eq!(headers(&c), held, "and prime() keeps both as they were");
+
+        // (what, own URL, anon URL, whether prime() then holds other headers)
+        for (what, own, anon, moves) in [
+            ("own: host case", "https://OWN.example", anon0, false),
+            ("own: explicit default port", "https://own.example:443", anon0, true),
+            // the text differs, the destination (lowered) does not: carried over by the latter
+            ("anon: host case", own0, "https://ANON.example", false),
+            ("anon: explicit default port", own0, "https://anon.example:443", true),
+        ] {
+            assert_eq!(c.prime(first.clone()).await["ok"], json!(true));
+            let m = later(own, anon);
+            assert!(c.prime_changes_state(&m).await, "{what} is a change");
+            c.prime(m).await;
+            // Where prime() treats it as another destination, the held credential or the
+            // anonymous decision does not carry over: passing that as a read would hide it.
+            assert_eq!(headers(&c) != held, moves, "{what}: {:?}", headers(&c));
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A credential taken away is a change; one already taken away, repeated, is not.
+    #[test]
+    fn withdrawing_a_credential_is_a_change_and_repeating_an_anonymous_decision_is_not() {
+        let msg = |v: Value| serde_json::from_value::<PrimeMsg>(v).unwrap();
+        let spec = |id: &str, auth: Option<&str>| ClusterSpec { id: id.into(), url: format!("https://{id}:9200"),
+                                                               auth_header: auth.map(String::from), ..Default::default() };
+        let held = |shared: Option<&str>| Primed {
+            clusters: [("a".to_string(), spec("a", Some("Basic aGVsZA=="))), ("n".to_string(), spec("n", Some("")))].into(),
+            read_only: true, shared_auth: shared.map(String::from),
+        };
+        let both = |a: Value, n: Value| json!([{ "id": "a", "url": "https://a:9200", "authHeader": a }, { "id": "n", "url": "https://n:9200", "authHeader": n }]);
+        let plain = json!([{ "id": "a", "url": "https://a:9200" }, { "id": "n", "url": "https://n:9200" }]);
+
+        // The shared credential.
+        assert!(Core::prime_differs(&held(Some("Basic c2hhcmVk")), &msg(json!({ "clusters": plain, "sharedAuthHeader": "" }))), "held, then \"\"");
+        assert!(!Core::prime_differs(&held(None), &msg(json!({ "clusters": plain, "sharedAuthHeader": "" }))), "none held: \"\" changes nothing");
+        assert!(!Core::prime_differs(&held(Some("")), &msg(json!({ "clusters": plain, "sharedAuthHeader": "" }))), "an empty one is none");
+        assert!(!Core::prime_differs(&held(Some("Basic c2hhcmVk")), &msg(json!({ "clusters": plain }))), "absent keeps it");
+        // A cluster's own.
+        assert!(Core::prime_differs(&held(None), &msg(json!({ "clusters": both(json!(""), Value::Null) }))), "a's header taken away");
+        assert!(Core::prime_differs(&held(None), &msg(json!({ "clusters": both(json!("  "), Value::Null) }))), "blank is taken away too");
+        assert!(!Core::prime_differs(&held(None), &msg(json!({ "clusters": both(Value::Null, json!("")) }))),
+                "n is already anonymous: the page repeating that is a read");
+        let mut fresh = held(None);
+        fresh.clusters.get_mut("n").unwrap().auth_header = None;
+        assert!(Core::prime_differs(&fresh, &msg(json!({ "clusters": both(Value::Null, json!("")) }))), "n held nothing: \"\" is a decision made now");
+    }
+
+    /// What prime() itself keeps, sent again, is no change: a false "change" here would refuse
+    /// every page load while the log cannot be written. Every field, an own credential, an
+    /// anonymous decision, the shared one taken away, writes allowed and the switch on.
+    #[tokio::test]
+    async fn a_page_load_repeating_what_prime_kept_changes_nothing() {
+        let dir = std::env::temp_dir().join(format!("ep-prime-repeat-{}-{}", std::process::id(), crate::auth::random_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let msg = json!({ "type": "PRIME", "readOnly": false, "acceptAllCertificates": true, "sharedAuthHeader": "", "clusters": [
+            { "id": "full", "name": "Full", "url": "HTTPS://Full.Example:9200/Prefix/", "authHeader": "Basic ZTpw", "tls": "insecure",
+              "zabbixGroups": ["ops", "dc1"], "timeField": "@timestamp", "delayFields": { "device": "host.name", "eventTime": ["event.created"] },
+              "logIndexPattern": "logstash-*", "logTimeZone": "Asia/Kolkata", "collection": { "logDelay": false, "heavyHours": { "from": 1, "to": 5 } } },
+            { "id": "anon", "url": "https://anon:9200", "authHeader": "" },
+            { "id": "bare", "url": "https://bare:9200" },
+        ] });
+        for (edition, data) in [(Edition::Portable, None), (Edition::Hosted, Some(dir.clone()))] {
+            let c = Core::new_with_server_zbx(data, edition, 1, crate::zbx_link::ServerZbx::default());
+            assert!(c.prime_changes_state(&msg).await, "{edition:?}: the first PRIME changes what is held");
+            let r = c.prime(msg.clone()).await;
+            assert_eq!(r["ok"], json!(true), "{edition:?}: {r}");
+            assert!(!c.prime_changes_state(&msg).await, "{edition:?}: the same PRIME again changes nothing");
+            let mut without = msg.clone();
+            without["clusters"][0].as_object_mut().unwrap().remove("authHeader");
+            assert!(!c.prime_changes_state(&without).await, "{edition:?}: nor one that leaves the held credential out");
+            let mut regrouped = msg.clone();
+            regrouped["clusters"][0]["zabbixGroups"] = json!(["ops"]);
+            assert!(c.prime_changes_state(&regrouped).await, "{edition:?}: Zabbix groups changed");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Only a core with no config file of its own takes the certificate switch from a PRIME;
+    /// there, moving it either way is a change, and absent means off.
+    #[tokio::test]
+    async fn moving_the_certificate_switch_is_a_change() {
+        let c = Core::new_with_rounds(None, Edition::Portable, 1);
+        assert!(c.config_hint.is_none(), "the test binary is started without --config");
+        assert!(!c.pins.accept_all());
+        let prime = |accept: Option<bool>| { let mut m = json!({ "clusters": [], "readOnly": true });
+                                             if let Some(a) = accept { m["acceptAllCertificates"] = json!(a); } m };
+        assert!(!c.prime_changes_state(&prime(None)).await, "off, and absent means off");
+        assert!(!c.prime_changes_state(&prime(Some(false))).await);
+        assert!(c.prime_changes_state(&prime(Some(true))).await, "turning it on");
+        c.pins.set_accept_all(true);
+        assert!(!c.prime_changes_state(&prime(Some(true))).await, "on, and the page says on");
+        assert!(c.prime_changes_state(&prime(Some(false))).await, "turning it off");
+        assert!(c.prime_changes_state(&prime(None)).await, "absent turns it off");
     }
 }

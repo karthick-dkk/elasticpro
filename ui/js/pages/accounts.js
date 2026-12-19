@@ -15,15 +15,20 @@ import { bridge } from '../core/transport.js';
 import { card, pill, statTile, empty, table } from './common.js';
 import { refreshButton } from '../lib/freshness.js';
 import { tableSort } from '../lib/table-sort.js';
-import { modal, field, text, select, val, confirmDialog } from '../ui/modal.js';
+import { modal, field, text, select, val, confirmDialog, checkbox, checked } from '../ui/modal.js';
 import { clusters, activeClusters, state } from '../core/state.js';
 import { fetchClusterUsers, fetchClusterRoles, createDialog, removeClusterUser, editDialog } from '../ui/cluster-users.js';
 import { ICON, toast } from '../ui/menu.js';
+import { expiryState, expiryCounts, EXPIRY_WARN_DAYS } from '../core/expiry.js';
 
-const MIN_PASSWORD = 10;   // must match auth::MIN_PASSWORD
+/** Until USER_LIST answers: auth::MIN_PASSWORD. The page then shows the core's own rule. */
+const MIN_PASSWORD = 14;
 
 let host = null;
 const ui = { users: [], tokens: [], caller: null, apiTokens: false, err: '', freshSecret: null,
+  // The rules the core enforces, from USER_LIST (auth::SessionLimits, PasswordPolicy,
+  // IdentityConfig, the token limits): shown as they are in force, never a copy kept here.
+  rules: null,
   logins: [], lockAfter: 5, lockMinutes: 15, failedOnly: false,
   activity: [], activityFile: null, activityUser: '', activityFailed: false, activityErr: '',
   // The Zabbix role map (hosted only): what the core holds, the shipped defaults, the role
@@ -70,7 +75,7 @@ async function load() {
   ui.apiTokens = !!(who && who.apiTokens);
 
   const res = await bridge({ type: 'USER_LIST' });
-  if (res && res.ok) { ui.users = res.users || []; ui.err = ''; }
+  if (res && res.ok) { ui.users = res.users || []; ui.err = ''; ui.rules = signInRules(res); }
   else ui.err = (res && res.message) || 'Could not read the account list.';
 
   const lg = await bridge({ type: 'USER_LOGINS' });
@@ -92,6 +97,67 @@ const ROLE_HELP = {
   user: 'Read-only: clusters and the REST console (GET and searches). No Automation or Config.',
   guest: 'The dashboard only — no index names.',
 };
+
+/* ------------------------------- the rules in force ------------------------------- */
+
+/**
+ * The sign-in rules the core enforces, read from USER_LIST, with the core's defaults for any
+ * field an older core does not send (`null` where nothing can be said).
+ */
+export function signInRules(res) {
+  const r = res || {};
+  const s = r.sessionLimits || {};
+  const p = r.passwordPolicy || {};
+  const i = r.identity || {};
+  return {
+    idleHours: 'idleHours' in s ? s.idleHours : null,
+    maxHours: s.maxHours == null ? null : s.maxHours,
+    minLength: p.minLength || MIN_PASSWORD,
+    history: p.history || 0,
+    maxAgeDays: p.maxAgeDays || 0,
+    denyList: p.denyList || 0,
+    localLogin: i.localLogin || 'on',
+    groupsHeader: i.groupsHeader || null,
+    roleMap: Array.isArray(i.roleMap) ? i.roleMap : [],
+    defaultRole: i.defaultRole || 'user',
+    breakGlassAdmins: Number(r.breakGlassAdmins) || 0,
+    tokenDefaultDays: r.tokenDefaultDays || 90,
+    tokenMaxDays: r.tokenMaxDays || 365,
+    warnDays: r.expiryWarnDays || EXPIRY_WARN_DAYS,
+  };
+}
+
+/** The rules as lines of text, for the card and for tests. */
+export function rulesLines(r) {
+  if (!r) return [];
+  const hrs = (n) => `${n} hour${n === 1 ? '' : 's'}`;
+  return [
+    ['Sessions', `${r.idleHours == null ? 'never end for being unused' : `end after ${hrs(r.idleHours)} unused`}; `
+      + `${r.maxHours == null ? 'no absolute limit reported' : `every session ends ${hrs(r.maxHours)} after sign-in`} (SESSION_IDLE_HOURS, SESSION_MAX_HOURS)`],
+    ['Passwords', `at least ${r.minLength} characters, not one of ${r.denyList || 'the'} common passwords; `
+      + `${r.history ? `not one of the last ${r.history}` : 'reuse allowed'}; `
+      + `${r.maxAgeDays ? `replaced every ${r.maxAgeDays} days` : 'no maximum age'} (PASSWORD_MIN_LENGTH, PASSWORD_HISTORY, PASSWORD_MAX_DAYS)`],
+    ['Password sign-in', r.localLogin === 'break-glass-only'
+      ? `break-glass accounts only (LOCAL_LOGIN) — ${r.breakGlassAdmins} administrator${r.breakGlassAdmins === 1 ? '' : 's'} flagged`
+      : 'every local account (LOCAL_LOGIN=on)'],
+    ['Identity provider', r.groupsHeader
+      ? `groups from ${r.groupsHeader}; ${r.roleMap.length ? r.roleMap.map((m) => `${m.group} → ${m.role}`).join(', ') : 'no group mapped'}; anyone else → ${r.defaultRole}`
+      : 'no group header set (PROXY_AUTH_GROUPS_HEADER): see docs/OIDC.md'],
+    ['API tokens', `${r.tokenDefaultDays} days unless chosen, at most ${r.tokenMaxDays} (TOKEN_MAX_DAYS); flagged ${r.warnDays} days before they expire`],
+  ];
+}
+
+function rulesCard() {
+  const r = ui.rules;
+  if (!r) return null;
+  const lockout = r.localLogin === 'break-glass-only' && r.breakGlassAdmins === 0;
+  return card('Sign-in rules', 'in force on this server — set in config.txt',
+    h('div', { style: { display: 'grid', gap: '4px', fontSize: '12px' } },
+      lockout ? h('div.banner.err', { role: 'alert', style: { margin: 0 } }, h('div',
+        h('div.ttl', 'No break-glass administrator'),
+        h('div', 'Password sign-in is kept for break-glass accounts and none is flagged: if the identity provider is down, nobody can sign in. Flag one administrator (Edit).'))) : null,
+      ...rulesLines(r).map(([k, v]) => h('div.acct-rule', h('b', { style: { display: 'inline-block', minWidth: '130px' } }, k), h('span', v)))));
+}
 
 /* ------------------------------- the Zabbix role map ------------------------------- */
 
@@ -283,7 +349,14 @@ export function zabbixRoleNote(u) {
  * which is the difference between an admin editing it and wondering why the edit did not stick.
  */
 export function originCell(u) {
-  if (u.source !== 'zabbix') return h('span.muted', { style: { fontSize: '11.5px' } }, 'local');
+  if (u.source === 'proxy') {
+    return h('span', { title: 'Signed in through the identity provider (the authenticating proxy). Its role follows the IdP groups at each request unless pinned here.' },
+      pill('identity provider', ''), u.rolePinned ? h('span.role-pinned', { style: { marginLeft: '4px' } }, pill('pinned', 'grey')) : null);
+  }
+  if (u.source !== 'zabbix') {
+    return h('span.muted', { style: { fontSize: '11.5px' } }, 'local',
+      u.breakGlass ? h('span', { style: { marginLeft: '6px' }, title: 'May sign in with a password while LOCAL_LOGIN=break-glass-only' }, pill('break-glass', 'yellow')) : null);
+  }
   const scope = Array.isArray(u.scope)
     ? (u.scope.length ? `clusters for: ${u.scope.join(', ')}` : 'in no mapped Zabbix group — sees no clusters')
     : 'every cluster';
@@ -543,7 +616,7 @@ function draw() {
               onclick: () => setFlag(u, 'blocked', !u.disabled) }, u.disabled ? 'Unblock' : 'Block'),
             // A Zabbix account has no password here; offering to set one would be offering
             // a second way in that the core refuses anyway.
-            u.source === 'zabbix' ? null
+            u.source ? null
               : h('button.btn.sm.ghost', { style: { marginLeft: '6px' }, onclick: () => setPassword(u) }, 'Password'),
             h('button.btn.sm.ghost', {
               style: { marginLeft: '6px' },
@@ -553,6 +626,7 @@ function draw() {
             }, '×')))),
           { emptyText: 'No accounts yet.', sort: SORTS.users }))),
 
+    h('div', { style: { marginTop: '10px' } }, rulesCard()),
     h('div', { style: { marginTop: '10px' } }, loginsCard()),
     h('div', { style: { marginTop: '10px' } }, activityCard()),
 
@@ -705,21 +779,43 @@ function tokensCard() {
               h('button.btn.sm', { onclick: () => { ui.freshSecret = null; draw(); } }, 'I have copied it'))))
       : null,
     card('API tokens', 'for Zabbix and scripts — not people',
-      table([{ label: 'Name', sort: 'name' }, { label: 'Role', sort: 'role' }, { label: 'Created', sort: 'created' }, { label: 'Last used', sort: 'lastUsed' }, ''],
+      h('div',
+      tokenWarning(),
+      table([{ label: 'Name', sort: 'name' }, { label: 'Role', sort: 'role' }, { label: 'Created', sort: 'created' }, { label: 'Last used', sort: 'lastUsed' }, { label: 'Expires', sort: 'expires' }, ''],
         SORTS.tokens.apply(ui.tokens, {
           name: { type: 'text', value: (t) => t.name },
           role: roleSort(),
           created: { type: 'number', value: (t) => t.createdAt || null },
           lastUsed: { type: 'number', value: (t) => t.lastUsed || null },
+          expires: { type: 'number', value: (t) => t.expiresAt || Number.MAX_SAFE_INTEGER },
         }).map((t) => h('tr',
         h('td', h('b', t.name)),
         h('td', roleCell(t.role)),
         h('td.muted', { style: { fontSize: '11.5px' } }, t.createdAt ? new Date(t.createdAt * 1000).toISOString().slice(0, 10) : ''),
         h('td.muted', { style: { fontSize: '11.5px' } }, t.lastUsed ? new Date(t.lastUsed * 1000).toISOString().slice(0, 16).replace('T', ' ') : 'never'),
+        h('td.tok-expires', expiryCell(t.expiresAt)),
         h('td', { style: { textAlign: 'right' } },
           h('button.btn.sm.ghost', { onclick: () => revokeToken(t) }, 'Revoke')))),
-        { emptyText: 'No tokens yet.', sort: SORTS.tokens }),
+        { emptyText: 'No tokens yet.', sort: SORTS.tokens })),
       h('button.btn.sm.primary', { onclick: newToken }, '+ New token')));
+}
+
+const minPassword = () => (ui.rules && ui.rules.minLength) || MIN_PASSWORD;
+
+/** A token's or link's expiry as a pill (core/expiry.js). */
+export function expiryCell(expiresAt, now = Date.now(), warnDays = (ui.rules && ui.rules.warnDays) || EXPIRY_WARN_DAYS) {
+  const e = expiryState(expiresAt, now, warnDays);
+  return h('span', { title: e.title }, e.state === 'ok' ? h('span.muted', { style: { fontSize: '11.5px' } }, e.text) : pill(e.text, e.tone));
+}
+
+/** One line over the token table when any expires soon or never. */
+function tokenWarning() {
+  const c = expiryCounts(ui.tokens, Date.now(), (ui.rules && ui.rules.warnDays) || EXPIRY_WARN_DAYS);
+  if (!c.soon && !c.never) return null;
+  const parts = [];
+  if (c.soon) parts.push(`${c.soon} token${c.soon === 1 ? '' : 's'} expire${c.soon === 1 ? 's' : ''} within ${(ui.rules && ui.rules.warnDays) || EXPIRY_WARN_DAYS} days — make a replacement and update what uses it`);
+  if (c.never) parts.push(`${c.never} never expire${c.never === 1 ? 's' : ''} (made before 0.3.113) — replace with one that does`);
+  return h('div.banner.warn#tok-expiry-warn', { style: { margin: '0 0 8px', fontSize: '12px' } }, parts.join('; ') + '.');
 }
 
 /* ---------------------------------- actions ---------------------------------- */
@@ -757,7 +853,7 @@ export function editUser(existing) {
     [
       isNew ? field('User name', text('acct-name', '')) : null,
       isNew
-        ? field('Password', text('acct-pw', '', { type: 'password' }), `At least ${MIN_PASSWORD} characters.`)
+        ? field('Password', text('acct-pw', '', { type: 'password' }), `At least ${minPassword()} characters, not a common one.`)
         : null,
       field('Access', select('acct-role', existing ? existing.role : 'user', [
         ['user', 'View (user) — read-only clusters and REST console; no Automation or Config'],
@@ -765,6 +861,10 @@ export function editUser(existing) {
         ['admin', 'Manage (admin) — everything: cluster changes, accounts, secrets, config'],
         ['guest', 'Dashboard (guest) — the dashboard only, no index names'],
       ]), roleHint),
+      !isNew && !existing.source
+        ? checkbox('acct-bg', 'Break-glass account', existing.breakGlass,
+          'May sign in with a password while LOCAL_LOGIN=break-glass-only — the way in when the identity provider is down.')
+        : null,
     ].filter(Boolean),
     (ctx) => { dlg = ctx; return [
       h('button.btn', { onclick: () => ctx.done(false) }, 'Cancel'),
@@ -775,13 +875,17 @@ export function editUser(existing) {
           const name = isNew ? val('acct-name') : existing.name;
           const role = val('acct-role');
           if (isNew && !name.trim()) throw new Error('Give the account a name.');
-          if (isNew && val('acct-pw').length < MIN_PASSWORD) {
-            throw new Error(`The password needs at least ${MIN_PASSWORD} characters.`);
+          if (isNew && val('acct-pw').length < minPassword()) {
+            throw new Error(`The password needs at least ${minPassword()} characters.`);
           }
           const res = isNew
             ? await bridge({ type: 'USER_ADD', name, password: val('acct-pw'), role })
             : await bridge({ type: 'USER_SET_ROLE', name, role });
           if (!res || !res.ok) throw new Error((res && res.message) || 'The server refused it.');
+          if (!isNew && !existing.source && checked('acct-bg') !== !!existing.breakGlass) {
+            const bg = await bridge({ type: 'USER_SET_BREAK_GLASS', name, breakGlass: checked('acct-bg') });
+            if (!bg || !bg.ok) throw new Error((bg && bg.message) || 'The break-glass flag was not changed.');
+          }
           toast(isNew ? `Account ${name} created` : `${name} is now ${role}`, 'ok', 5000,
             { detail: [isNew ? `access: ${role}` : 'their open sessions have it now',
               ...(res.pinned ? ['pinned: Zabbix sign-ins no longer change it'] : [])] });
@@ -793,21 +897,30 @@ export function editUser(existing) {
   );
 }
 
+/** The USER_SET_PASSWORD message: one's own password carries the current one (the core asks
+ * for it on every change of one's own, an admin's included); someone else's does not. */
+export function passwordMessage(u, password, current, self) {
+  return self ? { type: 'USER_SET_PASSWORD', name: u.name, password, current } : { type: 'USER_SET_PASSWORD', name: u.name, password };
+}
+
 function setPassword(u) {
+  const self = isSelf(u);
   modal(`New password for ${u.name}`,
-    isSelf(u) ? 'You stay signed in.' : 'They are signed out of any session they have open.',
-    [field('Password', text('acct-newpw', '', { type: 'password' }), `At least ${MIN_PASSWORD} characters.`)],
+    self ? 'You stay signed in here; your other sessions end.' : 'They are signed out of any session they have open.',
+    [self ? field('Current password', text('acct-curpw', '', { type: 'password' }), 'Your password now: changing your own needs it.') : null,
+      field('Password', text('acct-newpw', '', { type: 'password' }), `At least ${minPassword()} characters, not a common one${ui.rules && ui.rules.history ? `, not one of the last ${ui.rules.history}` : ''}.`)].filter(Boolean),
     (ctx) => [
       h('button.btn', { onclick: () => ctx.done(false) }, 'Cancel'),
       h('button.btn.primary', {
         onclick: (e) => ctx.run(e.target, async () => {
-          if (val('acct-newpw').length < MIN_PASSWORD) {
-            throw new Error(`The password needs at least ${MIN_PASSWORD} characters.`);
+          if (val('acct-newpw').length < minPassword()) {
+            throw new Error(`The password needs at least ${minPassword()} characters.`);
           }
-          const res = await bridge({ type: 'USER_SET_PASSWORD', name: u.name, password: val('acct-newpw') });
+          if (self && !val('acct-curpw')) throw new Error('Enter your current password.');
+          const res = await bridge(passwordMessage(u, val('acct-newpw'), self ? val('acct-curpw') : undefined, self));
           if (!res || !res.ok) throw new Error((res && res.message) || 'The server refused it.');
           toast(`Password set for ${u.name}`, 'ok', 5000,
-            { detail: [isSelf(u) ? 'you stay signed in' : 'their open sessions end now'] });
+            { detail: [self ? 'you stay signed in here; your other sessions end' : 'their open sessions end now'] });
           ctx.done(true);
           await load();
         }),
@@ -833,7 +946,8 @@ function newToken() {
         ['guest', 'guest — cluster health only'],
         ['user', 'user — read-only across every page'],
       ]), 'The automation scrape needs "user"; a health-only dashboard needs "guest".'),
-      field('Expires after (days)', text('tok-ttl', '', { type: 'number' }), 'Leave blank for no expiry.'),
+      field('Expires after (days)', text('tok-ttl', String((ui.rules && ui.rules.tokenDefaultDays) || 90), { type: 'number' }),
+        `1 to ${(ui.rules && ui.rules.tokenMaxDays) || 365} days. Every token expires; make a new one before it does.`),
     ],
     (ctx) => [
       h('button.btn', { onclick: () => ctx.done(false) }, 'Cancel'),
@@ -841,11 +955,13 @@ function newToken() {
         onclick: (e) => ctx.run(e.target, async () => {
           const ttl = Number(val('tok-ttl'));
           if (!val('tok-name').trim()) throw new Error('Give the token a name.');
+          const max = (ui.rules && ui.rules.tokenMaxDays) || 365;
+          if (!(ttl >= 1 && ttl <= max)) throw new Error(`Expiry: a number of days from 1 to ${max}.`);
           const res = await bridge({
             type: 'TOKEN_CREATE',
             name: val('tok-name'),
             role: val('tok-role'),
-            ...(ttl > 0 ? { expiresDays: ttl } : {}),
+            expiresDays: Math.round(ttl),
           });
           if (!res || !res.ok) throw new Error((res && res.message) || 'The server refused it.');
           ui.freshSecret = { name: val('tok-name'), secret: res.secret };

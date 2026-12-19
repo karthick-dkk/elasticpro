@@ -431,6 +431,10 @@ impl Core {
                 "poller": poller,
                 "disk": held.disk,
                 "lastPrune": housekeeping.get("lastRun").cloned().unwrap_or(Value::Null),
+                // The activity log: lines lost (queue full, write failed), whether it can be
+                // written now, the last chain check (docs/ACTIVITY-LOG.md).
+                "audit": self.activity.status(),
+                "security": self.security_state(),
             },
             "worker": worker,
             "reports": {

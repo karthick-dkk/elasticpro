@@ -29,7 +29,7 @@ async fn admin_session(c: &std::sync::Arc<Core>) -> String {
     assert_eq!(res["ok"], json!(true), "the shipped account should sign in: {res}");
     let s = res["session"].as_str().expect("a session").to_string();
     let ch = c
-        .handle(json!({ "type": "USER_SET_PASSWORD", "session": s, "name": "Admin", "password": PASSWORD }))
+        .handle(json!({ "type": "USER_SET_PASSWORD", "session": s, "name": "Admin", "current": elasticpro_core::auth::DEFAULT_PASSWORD, "password": PASSWORD }))
         .await;
     assert_eq!(ch["ok"], json!(true), "the forced change should succeed: {ch}");
     s
@@ -199,10 +199,10 @@ async fn a_fresh_install_opens_with_the_shipped_account_at_once() {
     }
     // The shipped password can be replaced but never chosen: it is below the minimum.
     let again = c
-        .handle(json!({ "type": "USER_SET_PASSWORD", "session": s, "name": ADMIN, "password": elasticpro_core::auth::DEFAULT_PASSWORD }))
+        .handle(json!({ "type": "USER_SET_PASSWORD", "session": s, "name": ADMIN, "current": elasticpro_core::auth::DEFAULT_PASSWORD, "password": elasticpro_core::auth::DEFAULT_PASSWORD }))
         .await;
     assert_eq!(again["ok"], json!(false), "{again}");
-    let ok = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": s, "name": ADMIN, "password": PASSWORD })).await;
+    let ok = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": s, "name": ADMIN, "current": elasticpro_core::auth::DEFAULT_PASSWORD, "password": PASSWORD })).await;
     assert_eq!(ok["ok"], json!(true), "{ok}");
 }
 
@@ -231,16 +231,16 @@ async fn an_account_that_must_change_its_password_can_do_nothing_else() {
 
     // Nor can it dodge the change by setting somebody else's password.
     let dodge = c
-        .handle(json!({ "type": "USER_SET_PASSWORD", "session": s, "name": ADMIN, "password": "a-long-enough-one" }))
+        .handle(json!({ "type": "USER_SET_PASSWORD", "session": s, "name": ADMIN, "current": elasticpro_core::auth::DEFAULT_PASSWORD, "password": "a-long-enough-one" }))
         .await;
     assert_eq!(dodge["ok"], json!(false), "{dodge}");
 
     // A change that is too short leaves it fenced; a real one lifts the fence on the
     // live session, without a new sign-in.
-    let short = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": s, "name": "probe", "password": "abc" })).await;
+    let short = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": s, "name": "probe", "current": "a-first-password", "password": "abc" })).await;
     assert_eq!(short["ok"], json!(false), "{short}");
     assert_eq!(c.handle(json!({ "type": "PINS", "session": s })).await["kind"], json!("must_change_password"));
-    let ok = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": s, "name": "probe", "password": PASSWORD })).await;
+    let ok = c.handle(json!({ "type": "USER_SET_PASSWORD", "session": s, "name": "probe", "current": "a-first-password", "password": PASSWORD })).await;
     assert_eq!(ok["ok"], json!(true), "{ok}");
     assert_eq!(
         c.handle(json!({ "type": "PINS", "session": s })).await["ok"],

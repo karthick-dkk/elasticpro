@@ -89,11 +89,80 @@ pub fn seal_with_key(plain: &str, key: &[u8; 32], aad: &str) -> Result<String, S
     Ok(format!("{KEY_PREFIX}{}:{}", B64.encode(nonce), B64.encode(ct)))
 }
 
-/// The inverse of `seal_with_key`. `WrongMaster` means the key or the `aad` is not the one it
-/// was sealed with.
+/// Prefix of a value sealed under a raw key and naming that key (`seal_with_kid`, 0.3.113):
+/// `enc:v1:kid:<key id>:<nonce>:<ciphertext>`. Still `enc:v1:`, so everything that recognises a
+/// sealed value (`is_sealed`, the config redaction) recognises this one.
+pub const KID_PREFIX: &str = "enc:v1:kid:";
+
+/// A key's id: the first 8 hex characters of SHA-256 over a fixed label and the key. Names the
+/// key a value was sealed with, so a key ring opens it with that key and a rotation knows what
+/// still needs sealing again. Not secret, and says nothing usable about the key.
+pub fn key_id(key: &[u8; 32]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"elasticpro-cluster-secret-key-id\0");
+    h.update(key);
+    hex::encode(h.finalize())[..8].to_string()
+}
+
+/// `seal_with_key`, the key's id written in front (`KID_PREFIX`).
+pub fn seal_with_kid(plain: &str, key: &[u8; 32], aad: &str) -> Result<String, String> {
+    let legacy = seal_with_key(plain, key, aad)?;
+    let rest = legacy.strip_prefix(KEY_PREFIX).ok_or("sealing failed")?;
+    Ok(format!("{KID_PREFIX}{}:{rest}", key_id(key)))
+}
+
+/// The key id a sealed value names; `None` for one sealed before key ids (`KEY_PREFIX`).
+pub fn sealed_key_id(value: &str) -> Option<&str> {
+    value.strip_prefix(KID_PREFIX)?.split(':').next()
+}
+
+/// Every value in `text` with the shape `seal_with_kid` or `seal_with_key` writes — the prefix,
+/// for `KID_PREFIX` an 8-hex key id and `:`, a base64 nonce of 12 bytes, `:`, and base64
+/// ciphertext of at least the 16-byte tag — as the key id it names (`None`: sealed before key
+/// ids). Text that only begins like one (`enc:v1:key:` typed as a name) is not one.
+pub fn sealed_values_in(text: &[u8]) -> Vec<Option<String>> {
+    let b64 = |c: &u8| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/');
+    let run = |from: usize| from + text[from.min(text.len())..].iter().take_while(|c| b64(c)).count();
+    let mut out = vec![];
+    let mut i = 0;
+    while let Some(off) = text[i..].windows(6).position(|w| w == b"enc:v1") {
+        let at = i + off;
+        i = at + 1;
+        let rest = &text[at..];
+        let (kid, body) = if rest.starts_with(KID_PREFIX.as_bytes()) {
+            let s = at + KID_PREFIX.len();
+            let id = &text[s..(s + 8).min(text.len())];
+            if id.len() != 8 || !id.iter().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) || text.get(s + 8) != Some(&b':') {
+                continue;
+            }
+            (Some(String::from_utf8_lossy(id).into_owned()), s + 9)
+        } else if rest.starts_with(KEY_PREFIX.as_bytes()) {
+            (None, at + KEY_PREFIX.len())
+        } else {
+            continue;
+        };
+        let n_end = run(body);
+        if text.get(n_end) != Some(&b':') || B64.decode(&text[body..n_end]).ok().map(|n| n.len()) != Some(12) {
+            continue;
+        }
+        let c_end = run(n_end + 1);
+        if B64.decode(&text[n_end + 1..c_end]).is_ok_and(|c| c.len() >= 16) {
+            out.push(kid);
+            i = c_end;
+        }
+    }
+    out
+}
+
+/// The inverse of `seal_with_key` and `seal_with_kid`. `WrongMaster` means the key or the `aad`
+/// is not the one it was sealed with.
 pub fn open_with_key(value: &str, key: &[u8; 32], aad: &str) -> Result<String, OpenError> {
     use aes_gcm::aead::Payload;
-    let rest = value.strip_prefix(KEY_PREFIX).ok_or(OpenError::NotSealed)?;
+    let rest = match value.strip_prefix(KID_PREFIX) {
+        Some(r) => r.split_once(':').ok_or(OpenError::Malformed)?.1,
+        None => value.strip_prefix(KEY_PREFIX).ok_or(OpenError::NotSealed)?,
+    };
     let (n, c) = rest.split_once(':').ok_or(OpenError::Malformed)?;
     let nonce = B64.decode(n).map_err(|_| OpenError::Malformed)?;
     let ct = B64.decode(c).map_err(|_| OpenError::Malformed)?;
@@ -141,5 +210,20 @@ mod tests {
         assert_eq!(open_with_key(&s, &[8u8; 32], "prod-es"), Err(OpenError::WrongMaster));
         assert_eq!(open_with_key(&s, &k, "other-es"), Err(OpenError::WrongMaster), "moved under another name, it does not open");
         assert_ne!(s, seal_with_key("hunter2", &k, "prod-es").unwrap());
+    }
+
+    #[test]
+    fn a_kid_seal_names_its_key_and_opens_like_the_old_form() {
+        let (k1, k2) = ([1u8; 32], [2u8; 32]);
+        assert_ne!(key_id(&k1), key_id(&k2));
+        assert_eq!(key_id(&k1).len(), 8);
+        let s = seal_with_kid("pw", &k1, "a").unwrap();
+        assert!(s.starts_with(KID_PREFIX) && is_sealed(&s));
+        assert_eq!(sealed_key_id(&s), Some(key_id(&k1).as_str()));
+        assert_eq!(open_with_key(&s, &k1, "a").unwrap(), "pw");
+        assert_eq!(open_with_key(&s, &k2, "a"), Err(OpenError::WrongMaster));
+        let old = seal_with_key("pw", &k1, "a").unwrap();
+        assert_eq!(sealed_key_id(&old), None, "a value sealed before key ids names none");
+        assert_eq!(open_with_key(&old, &k1, "a").unwrap(), "pw");
     }
 }

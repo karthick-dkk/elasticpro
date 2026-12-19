@@ -25,7 +25,7 @@ import { h, mount } from '../lib/dom.js';
 import { bridge, setSession, setSignedIn } from '../core/transport.js';
 import { errorText } from '../core/error-codes.js';
 
-const MIN_PASSWORD = 10;   // must match auth::MIN_PASSWORD
+const MIN_PASSWORD = 14;   // auth::MIN_PASSWORD, the default; a longer configured minimum is the core's to refuse
 
 /**
  * What the core says about accounts on this build.
@@ -76,6 +76,10 @@ export function loginScreen(root, { bootstrap = false, mode: startMode = null, h
     // The name as last typed. draw() rebuilds the whole panel on every refusal, and a
     // fresh input is empty: the person then re-typed their name for a password mistake.
     let typed = '';
+    // The password just typed to sign in, when this screen follows a sign-in: the core asks for
+    // the current password with every change of one's own (a session fenced later proves
+    // nothing), and asking the person to type it twice in a row would be noise.
+    let knownCurrent = '';
 
     const submit = async () => {
       if (busy) return;
@@ -90,8 +94,10 @@ export function loginScreen(root, { bootstrap = false, mode: startMode = null, h
           return draw();
         }
         if (password !== confirm) { error = 'The two passwords do not match.'; return draw(); }
+        const current = knownCurrent || (document.getElementById('login-cur') || {}).value || '';
+        if (!current) { error = 'Enter your current password.'; return draw(); }
         busy = true; error = ''; draw();
-        const res = await bridge({ type: 'USER_SET_PASSWORD', name: hint.name, password });
+        const res = await bridge({ type: 'USER_SET_PASSWORD', name: hint.name, password, current });
         busy = false;
         if (res && res.ok) {
           try { document.body.classList.remove('auth-bg'); } catch { /* not a browser */ }
@@ -127,7 +133,7 @@ export function loginScreen(root, { bootstrap = false, mode: startMode = null, h
         // refuses everything else until it changes, so sending them on to a dashboard
         // that cannot load would only look broken.
         if (who.mustChange) {
-          hint = who; mode = 'change'; error = '';
+          hint = who; mode = 'change'; error = ''; knownCurrent = password;
           return draw();
         }
         try { document.body.classList.remove('auth-bg'); } catch { /* not a browser */ }
@@ -166,6 +172,9 @@ export function loginScreen(root, { bootstrap = false, mode: startMode = null, h
           h('div', error))) : null,
 
         h('div.card', h('div.body',
+          changing && !knownCurrent ? h('label.field',
+            h('span', 'Current password'),
+            h('input#login-cur', { type: 'password', autocomplete: 'current-password', onkeydown: onKey })) : null,
           changing ? null : h('label.field',
             h('span', 'User name'),
             h('input#login-name', {
@@ -198,7 +207,7 @@ export function loginScreen(root, { bootstrap = false, mode: startMode = null, h
       mount(root, h('div.auth-split',
         h('div.auth-brand', { role: 'presentation' }),
         h('div.auth-form', panel)));
-      const el = document.getElementById(changing ? 'login-pw' : 'login-name');
+      const el = document.getElementById(changing ? (knownCurrent ? 'login-pw' : 'login-cur') : 'login-name');
       if (el && !busy) el.focus();
     }
 

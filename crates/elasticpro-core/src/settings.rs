@@ -68,6 +68,19 @@ const SPECS: &[Spec] = &[
     // network & access (the rest of that block belongs to deploy.sh)
     spec("TRUSTED_PROXIES", Kind::Text, To::Env("ELASTICPRO_TRUSTED_PROXIES")),
     spec("PROXY_AUTH_HEADER", Kind::Bool, To::Flag("ELASTICPRO_PROXY_AUTH")),
+    // identity (auth.rs, docs/OIDC.md): the IdP proxy's groups, the role map, password sign-in
+    spec("PROXY_AUTH_GROUPS_HEADER", Kind::Text, To::Env("ELASTICPRO_PROXY_AUTH_GROUPS_HEADER")),
+    spec("PROXY_AUTH_ROLE_MAP", Kind::Text, To::Env("ELASTICPRO_PROXY_AUTH_ROLE_MAP")),
+    spec("PROXY_AUTH_DEFAULT_ROLE", Kind::Enum(&["user", "guest", "none"]), To::Env("ELASTICPRO_PROXY_AUTH_DEFAULT_ROLE")),
+    spec("LOCAL_LOGIN", Kind::Enum(&["on", "break-glass-only"]), To::Env("ELASTICPRO_LOCAL_LOGIN")),
+    spec("PROXY_AUTH_REVALIDATE_MINUTES", Kind::Int(1, 1440), To::Env("ELASTICPRO_PROXY_AUTH_REVALIDATE_MINUTES")),
+    // sessions, passwords, API tokens (auth.rs, docs/SETTINGS.md "Sign-in rules")
+    spec("SESSION_IDLE_HOURS", Kind::Int(0, 87_600), To::Env("ELASTICPRO_SESSION_IDLE_HOURS")),
+    spec("SESSION_MAX_HOURS", Kind::Int(1, 8760), To::Env("ELASTICPRO_SESSION_MAX_HOURS")),
+    spec("PASSWORD_MIN_LENGTH", Kind::Int(14, 128), To::Env("ELASTICPRO_PASSWORD_MIN_LENGTH")),
+    spec("PASSWORD_HISTORY", Kind::Int(0, 24), To::Env("ELASTICPRO_PASSWORD_HISTORY")),
+    spec("PASSWORD_MAX_DAYS", Kind::Int(0, 3650), To::Env("ELASTICPRO_PASSWORD_MAX_DAYS")),
+    spec("TOKEN_MAX_DAYS", Kind::Int(1, 3650), To::Env("ELASTICPRO_TOKEN_MAX_DAYS")),
     spec("PUBLIC_URL", Kind::Text, To::Env("ELASTICPRO_PUBLIC_URL")),
     spec("FRAME_ANCESTORS", Kind::Text, To::Env("ELASTICPRO_FRAME_ANCESTORS")),
     // zabbix
@@ -89,6 +102,12 @@ const SPECS: &[Spec] = &[
     spec("ACTIVITY_LOG_MAX_MB", Kind::Int(1, 100_000), To::Env("ELASTICPRO_ACTIVITY_LOG_MAX_MB")),
     spec("ACTIVITY_LOG_KEEP", Kind::Int(0, 1000), To::Env("ELASTICPRO_ACTIVITY_LOG_KEEP")),
     spec("ACTIVITY_LOG_STDOUT", Kind::Bool, To::Flag("ELASTICPRO_ACTIVITY_STDOUT")),
+    // 0.3.113 (docs/ACTIVITY-LOG.md): `closed` refuses changes while the log cannot be written.
+    spec("ACTIVITY_LOG_FAIL", Kind::Enum(&["open", "closed"]), To::Env("ELASTICPRO_ACTIVITY_LOG_FAIL")),
+    // security (compliance.rs, docs/HANDBOOK.md "Compliance mode")
+    spec("COMPLIANCE_MODE", Kind::Enum(&["off", "strict"]), To::Env("ELASTICPRO_COMPLIANCE_MODE")),
+    spec("ALLOWED_CLUSTER_CIDRS", Kind::Text, To::Env("ELASTICPRO_ALLOWED_CLUSTER_CIDRS")),
+    spec("BACKUP_EXPORT_DIR", Kind::Text, To::Env("ELASTICPRO_BACKUP_EXPORT_DIR")),
     spec("NOTIFY_DAYS", Kind::Int(1, 3650), To::Env("ELASTICPRO_NOTIFY_DAYS")),
     spec("LOG_LEVEL", Kind::Enum(LEVELS), To::Direct),
     // performance
@@ -276,7 +295,7 @@ pub const ZABBIX_LINK_FIELDS: &[(&str, &str)] = &[
 ];
 
 /// Keys `deploy.sh` reads from the same file. Known, so not "unknown"; the core ignores them.
-const DEPLOY_KEYS: &[&str] = &["LISTEN_PORT", "ALLOWED_DOMAINS", "ALLOWED_UI_IPS", "RATE_EXEMPT_IPS", "CORE_MEM_LIMIT"];
+const DEPLOY_KEYS: &[&str] = &["LISTEN_PORT", "ALLOWED_DOMAINS", "ALLOWED_UI_IPS", "RATE_EXEMPT_IPS", "CORE_MEM_LIMIT", "LISTEN_ADDR", "SNI_STRICT", "LOGSHIP_TARGET", "LOGSHIP_TLS_VERIFY", "OIDC_ISSUER_URL", "OIDC_CLIENT_ID", "OIDC_REDIRECT_URL", "OIDC_EMAIL_DOMAINS", "OIDC_GROUPS_CLAIM"];
 
 /// Keys earlier releases had (deploy.sh RETIRED_CONFIG_KEYS is the same list). A copied
 /// config.txt still names them: blank they are passed over, set they are said to do nothing.

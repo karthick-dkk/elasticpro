@@ -77,16 +77,15 @@ pub struct Config {
     pub cache_days: u64,
     /// Report what would go and delete nothing.
     pub dry_run: bool,
-    /// Days a session may sit unused before it ends; 0 = never (Zabbix-frame sessions are
-    /// the exception: they end after a day regardless).
-    pub session_idle_days: u64,
-    /// Days a rotated activity log is kept; 0 = by size rotation only.
+    /// Days a rotated activity log is kept; 0 = by size rotation only. Default 365 since
+    /// 0.3.113 (`activity::DEFAULT_KEEP_DAYS`, the one definition): a year on the host, the
+    /// size cap (`activity::DEFAULT_KEEP` files) permitting.
     pub activity_keep_days: u64,
 }
 
 impl Default for Config {
     fn default() -> Config {
-        Config { minutes: DEFAULT_MINUTES, cache_days: DEFAULT_CACHE_DAYS, dry_run: false, session_idle_days: 0, activity_keep_days: 0 }
+        Config { minutes: DEFAULT_MINUTES, cache_days: DEFAULT_CACHE_DAYS, dry_run: false, activity_keep_days: crate::activity::DEFAULT_KEEP_DAYS }
     }
 }
 
@@ -107,7 +106,6 @@ impl Config {
             cache_days: num("ELASTICPRO_HOUSEKEEPING_CACHE_DAYS", d.cache_days, 1, 3650),
             dry_run: get("ELASTICPRO_HOUSEKEEPING_DRY_RUN")
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")),
-            session_idle_days: num("ELASTICPRO_SESSION_IDLE_DAYS", d.session_idle_days, 0, 3650),
             activity_keep_days: num("ELASTICPRO_ACTIVITY_LOG_KEEP_DAYS", d.activity_keep_days, 0, 3650),
         }
     }
@@ -312,7 +310,6 @@ impl Housekeeping {
             "dryRun": cfg.dry_run,
             "cacheDays": cfg.cache_days,
             "backgroundCacheDays": BACKGROUND_CACHE_DAYS,
-            "sessionIdleDays": cfg.session_idle_days,
             "activityKeepDays": cfg.activity_keep_days,
             "running": self.running.load(Ordering::SeqCst),
             "nextRunAt": if cfg.minutes > 0 { st.next_run_at } else { None },
@@ -600,7 +597,7 @@ impl Core {
             }
         });
         tracing::info!(target: "audit", every_minutes = cfg.minutes, cache_days = cfg.cache_days, dry_run = cfg.dry_run,
-                       session_idle_days = cfg.session_idle_days, activity_keep_days = cfg.activity_keep_days,
+                       activity_keep_days = cfg.activity_keep_days,
                        "housekeeping: timer started; first run in 5 minutes");
     }
 
@@ -812,11 +809,8 @@ impl Core {
             if !self.edition().uses_accounts() {
                 return JobReport::skip(ID, LABEL, "this edition has no accounts and so no sessions");
             }
-            let p = SessionPolicy {
-                frame_idle_secs: FRAME_IDLE_SECS,
-                idle_secs: (cfg.session_idle_days > 0).then(|| cfg.session_idle_days * 86_400),
-                active_secs: SESSION_ACTIVE_SECS,
-            };
+            let limits = self.sessions.limits();
+            let p = SessionPolicy { frame_idle_secs: FRAME_IDLE_SECS, limits, active_secs: SESSION_ACTIVE_SECS };
             let reaped = self.sessions.reap(now_secs, &p, req.protect_session.as_deref(), dry);
             self.sessions.flush();
             let mut r = JobReport::new(ID, LABEL);
@@ -827,8 +821,9 @@ impl Core {
             let st = self.sessions.stats();
             r.notes.push(format!("{} session(s) {}, {} of them from the Zabbix frame",
                 st.total, if dry { "now" } else { "remain" }, st.frame));
-            if cfg.session_idle_days == 0 {
-                r.notes.push("ordinary sessions never expire on their own (SESSION_IDLE_DAYS=0)".into());
+            match limits.idle_secs {
+                None => r.notes.push(format!("sessions never go idle (SESSION_IDLE_HOURS=0); each still ends {} h after it began", limits.max_secs / 3600)),
+                Some(i) => r.notes.push(format!("sessions end after {} h unused or {} h after they began", i / 3600, limits.max_secs / 3600)),
             }
             r
         }));
@@ -924,6 +919,16 @@ impl Core {
         jobs
     }
 
+    /// The status, with the session limits the sessions job applies (`auth::SessionLimits`, the
+    /// one definition — the same the request path enforces).
+    fn housekeeping_status(&self, now: u64) -> Value {
+        let mut out = self.housekeeping.status(now);
+        let l = self.sessions.limits();
+        out["sessionIdleHours"] = json!(l.idle_secs.map(|s| s / 3600));
+        out["sessionMaxHours"] = json!(l.max_secs / 3600);
+        out
+    }
+
     /// `HOUSEKEEPING_GET` and `HOUSEKEEPING_RUN {dryRun}`. Admin only: the gate says so for
     /// every edition that has roles, and this checks again, because a path to a delete that
     /// relies on one check is one refactor from none.
@@ -933,7 +938,7 @@ impl Core {
         }
         let now = crate::fleet::now_ms();
         if t == "HOUSEKEEPING_GET" {
-            return self.housekeeping.status(now);
+            return self.housekeeping_status(now);
         }
         let req = RunRequest {
             trigger: Trigger::Manual,
@@ -944,7 +949,7 @@ impl Core {
         };
         match self.housekeeping_run(req).await {
             Some(report) => {
-                let mut out = self.housekeeping.status(crate::fleet::now_ms());
+                let mut out = self.housekeeping_status(crate::fleet::now_ms());
                 out["run"] = serde_json::to_value(&report).unwrap_or(Value::Null);
                 out["message"] = json!(format!("{} {} item(s), {}{}", if report.dry_run { "would remove" } else { "removed" },
                     report.items, kb(report.bytes), if report.errors > 0 { format!("; {} job(s) failed", report.errors) } else { String::new() }));
@@ -985,17 +990,16 @@ mod tests {
     fn config_reads_the_five_settings_and_falls_back_on_nonsense() {
         let c = Config::from_lookup(|_| None);
         assert_eq!(c, Config::default());
-        assert_eq!((c.minutes, c.cache_days, c.dry_run, c.session_idle_days, c.activity_keep_days), (60, 2, false, 0, 0));
+        assert_eq!((c.minutes, c.cache_days, c.dry_run, c.activity_keep_days), (60, 2, false, 365));
         let env = |k: &str| match k {
             "ELASTICPRO_HOUSEKEEPING_MINUTES" => Some(" 15 ".to_string()),
             "ELASTICPRO_HOUSEKEEPING_CACHE_DAYS" => Some("5".into()),
             "ELASTICPRO_HOUSEKEEPING_DRY_RUN" => Some("TRUE".into()),
-            "ELASTICPRO_SESSION_IDLE_DAYS" => Some("30".into()),
             "ELASTICPRO_ACTIVITY_LOG_KEEP_DAYS" => Some("90".into()),
             _ => None,
         };
         let c = Config::from_lookup(env);
-        assert_eq!((c.minutes, c.cache_days, c.dry_run, c.session_idle_days, c.activity_keep_days), (15, 5, true, 30, 90));
+        assert_eq!((c.minutes, c.cache_days, c.dry_run, c.activity_keep_days), (15, 5, true, 90));
         // 0 minutes turns the timer off; 0 cache days or words are not a setting.
         let off = Config::from_lookup(|k| (k == "ELASTICPRO_HOUSEKEEPING_MINUTES").then(|| "0".to_string()));
         assert_eq!(off.minutes, 0);

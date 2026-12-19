@@ -16,6 +16,8 @@ pub mod cluster_meta;
 pub mod cluster_save;
 pub mod cluster_secrets;
 pub mod collection;
+pub mod compliance;
+pub mod key_rotation;
 pub mod config_diff;
 pub mod crypto;
 pub mod data_routing;

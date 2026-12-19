@@ -11,9 +11,9 @@ name: docker
 #   DOCKERHUB_TOKEN      an access token with Read/Write — not the account password
 on:
   push:
-    # Both shapes. Tags here are v-prefixed by convention, but a tag cut without the v
-    # once matched nothing and built nothing — and a release that looks created while
-    # producing no assets is a worse failure than a rejected tag.
+    # Both shapes are WATCHED, only v<version> is published: a tag cut without the v once
+    # matched nothing and built nothing, silently. Now it starts this workflow and the version
+    # job fails it, saying why — deploy.sh and install.sh fetch only /download/v<version>/.
     tags: ['v*', '[0-9]*']
   workflow_dispatch:
     inputs:
@@ -23,49 +23,81 @@ on:
 
 env:
   IMAGE: karthickdk02/elasticpro-core
-  PREBUILT: ghcr.io/${{ github.repository }}-build
+
+# Least privilege by default; the jobs that sign (support-images, manifest) add id-token and
+# attestations for themselves.
+permissions:
+  contents: read
 
 concurrency:
   group: docker-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  # Is the core already built? images.yml builds a release's pull request while CI tests it.
-  # Its image is taken only when the tag's source is exactly the source it was built from (the
-  # git tree) and it is from today or yesterday (its `apk upgrade`); anything else is built here.
-  plan:
+  # The one definition of the version every job below publishes, and the guard on a manual run.
+  #
+  # A workflow_dispatch can be started from any branch, and the image and manifest jobs would
+  # then push :<version> and :latest from whatever that branch builds — replacing an image that
+  # was already released and signed for that version. So a dispatch may publish only a version
+  # that has no release tag yet (v<version>, or a bare <version> from before tags needed the v),
+  # or a pre-release (a hyphen, the rule build.yml uses for GitHub's prerelease flag; it never
+  # moves :latest). A release whose publish failed is re-run from ITS OWN run (Re-run jobs on
+  # the tag push), which builds the tag's commit, not dispatched again.
+  version:
+    name: version
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
-      packages: read
     outputs:
-      prebuilt: ${{ steps.find.outputs.prebuilt }}
+      version: ${{ steps.pick.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - id: find
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - id: pick
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          tree=$(git rev-parse 'HEAD^{tree}')
-          # Resolved to a digest once, here: what is tagged below is what was looked at, whatever
-          # the name points to by then.
-          digest() { docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' 2> /dev/null | jq -r .digest || true; }
-          found=
-          for day in $(date -u +%Y%m%d) $(date -u -d yesterday +%Y%m%d); do
-            amd=$(digest "${PREBUILT}:${tree}-${day}-amd64")
-            arm=$(digest "${PREBUILT}:${tree}-${day}-arm64")
-            case "$amd $arm" in
-              sha256:*' 'sha256:*) found="${PREBUILT}@${amd} ${PREBUILT}@${arm}"; break ;;
+          version="$INPUT_TAG"
+          # On a tag push the ref name is the version. On a dispatch from a branch it is
+          # the branch name, and falling back to that published "elasticpro-core:main"
+          # and moved :latest onto it — which the hosted install then pulled as if it
+          # were a release. A dispatch has to say what it is publishing.
+          if [ -z "$version" ]; then
+            if [ "$GITHUB_REF_TYPE" != tag ]; then
+              echo "::error::dispatched from $GITHUB_REF_NAME, which is not a tag, and no 'tag' input was given — there is no version to publish"
+              exit 1
+            fi
+            version="$GITHUB_REF_NAME"
+            case "$version" in
+              v[0-9]*) ;;
+              *) echo "::error::tag $version has no leading v — releases are tagged v<version> (deploy.sh and install.sh fetch /releases/download/v<version>/). Delete it and push v$version"
+                 exit 1 ;;
             esac
-          done
-          echo "prebuilt=$found" >> "$GITHUB_OUTPUT"
-          echo "prebuilt: ${found:-none, building here}"
+          fi
+          # tools/version.sh owns the comparison; build.yml and the pull-request check call the
+          # same script. It prints the version without the v (a Docker tag never carries it).
+          want=$(tools/version.sh --tag "$version") || exit 1
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            case "$want" in
+              *-*) echo "pre-release $want: a manual run may publish it (it never moves :latest)" ;;
+              *)
+                # Fails closed: a repository that cannot be asked is not "not released".
+                found=$(git ls-remote --tags origin "refs/tags/v$want" "refs/tags/$want") \
+                  || { echo "::error::could not ask the repository whether $want is released — refusing to publish it by hand"; exit 1; }
+                if [ -n "$found" ]; then
+                  echo "::error::$want is released (tag $(printf '%s' "$found" | awk '{print $2}' | sed 's|refs/tags/||' | head -1)): a manual run cannot replace its images. Re-run the tag's own docker workflow run instead"
+                  exit 1
+                fi ;;
+            esac
+          fi
+          echo "version=$want" >> "$GITHUB_OUTPUT"
+
+  # The core is always built here, on the tag. images.yml still builds and scans a release pull
+  # request's core (its checks keep their names), but that image is never reused: it is found by
+  # a mutable tag name and built by a pull-request workflow whose file the pull request itself
+  # controls, so signing it would launder an unverifiable image into a signed release. The
+  # price is the core build time on every tag (up to an hour, two native runners in parallel).
 
   # One native runner per architecture. Not QEMU: an emulated arm64 build of this profile
   # (lto = true, codegen-units = 1, with ring and russh) runs 60-120 minutes and is a
@@ -77,10 +109,16 @@ jobs:
   # twenty-minute build on a 4 GB box that is already running something else.
   image:
     name: ${{ matrix.arch }}
-    needs: plan
-    if: needs.plan.outputs.prebuilt == ''
+    # Nothing is built or pushed, even by digest, before the version job has said yes.
+    needs: [version]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
+    # id-token + attestations: the provenance attestation is made here, in the job that
+    # really builds the image, for the digest it pushed.
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -88,7 +126,7 @@ jobs:
           - { arch: amd64, runner: ubuntu-24.04,     platform: linux/amd64 }
           - { arch: arm64, runner: ubuntu-24.04-arm, platform: linux/arm64 }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # Fail here, with a sentence, rather than forty lines later inside docker login.
       # Through env, not interpolation: a value substituted straight into a run block is
@@ -105,9 +143,9 @@ jobs:
             exit 1
           fi
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -117,16 +155,29 @@ jobs:
       # the tag was never moved.
       - name: build and push by digest
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: deploy/Dockerfile
           platforms: ${{ matrix.platform }}
           # The Dockerfile caps jobs at 2 for small servers; a runner can use its cores.
           build-args: CARGO_BUILD_JOBS=4
-          provenance: false
+          # SLSA provenance of the build (mode=max: every step, its inputs and the source
+          # commit) and an SPDX SBOM, both as attestation manifests beside the image. The
+          # manifest job keeps them when it joins the two architectures.
+          provenance: mode=max
+          sbom: true
           # No gha cache: a tag's cache can be read by no other tag, so it only cost its export.
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+
+      # SLSA build provenance for this architecture's image, signed by this job's identity and
+      # pushed beside it. The manifest job attests the joined index again (same run).
+      - name: attest provenance (this architecture)
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
+        with:
+          subject-name: index.docker.io/${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
 
       - name: export the digest
         run: |
@@ -134,7 +185,7 @@ jobs:
           digest="${{ steps.build.outputs.digest }}"
           touch "/tmp/digests/${digest#sha256:}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: digest-${{ matrix.arch }}
           path: /tmp/digests/*
@@ -157,8 +208,16 @@ jobs:
   # of the hour it would cost the core.
   support-images:
     name: ${{ matrix.name }}
+    needs: [version]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    # id-token: the OIDC identity cosign and the provenance attestation are bound to.
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -166,7 +225,7 @@ jobs:
           - { name: nginx,    dockerfile: nginx.Dockerfile,    repo: elasticpro-nginx }
           - { name: redis,    dockerfile: redis.Dockerfile,    repo: elasticpro-redis }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: check the credentials exist
         env:
@@ -178,27 +237,9 @@ jobs:
             exit 1
           fi
 
-      - name: work out the version being published
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          set -euo pipefail
-          version="$INPUT_TAG"
-          if [ -z "$version" ]; then
-            if [ "$GITHUB_REF_TYPE" != tag ]; then
-              echo "::error::dispatched from $GITHUB_REF_NAME, which is not a tag, and no 'tag' input was given"
-              exit 1
-            fi
-            version="$GITHUB_REF_NAME"
-          fi
-          # tools/version.sh owns the comparison; build.yml and the pull-request check
-          # call the same script, so they cannot disagree about what matching means.
-          tools/version.sh --tag "$version" > /dev/null || exit 1
-          echo "VERSION=${version#v}" >> "$GITHUB_ENV"
-
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -216,110 +257,139 @@ jobs:
           echo "TAGS=$tags" >> "$GITHUB_ENV"
           echo "REPO=$repo" >> "$GITHUB_ENV"
 
-      - uses: docker/build-push-action@v6
+      # Pushed by digest, untagged, then scanned BY THAT DIGEST: a HIGH or CRITICAL finding
+      # stops the job before any tag moves, and what was scanned is byte for byte what gets
+      # tagged and signed (no second build). tools/ci/trivy.sh is the same scanner, pinned by
+      # digest, that security.yml runs on every pull request.
+      - name: build and push by digest
+        id: push
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: ./deploy/images
           file: ./deploy/images/${{ matrix.dockerfile }}
           platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ env.TAGS }}
-          provenance: false
-
-      - name: prove both architectures are in it
+          # SLSA provenance (mode=max) and an SPDX SBOM as attestation manifests.
+          provenance: mode=max
+          sbom: true
+          outputs: type=image,name=${{ env.REPO }},push-by-digest=true,name-canonical=true,push=true
+      - name: trivy gate (HIGH/CRITICAL fails, no tag moved yet)
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          TRIVY_PLATFORM: linux/amd64
         run: |
           set -euo pipefail
-          raw=$(docker buildx imagetools inspect "${REPO}:${VERSION}" --raw)
-          for arch in amd64 arm64; do
-            echo "$raw" | jq -e --arg a "$arch" \
-              '.manifests[]?.platform | select(.os == "linux" and .architecture == $a)' >/dev/null \
-              || { echo "::error::${REPO}:${VERSION} has no linux/$arch"; exit 1; }
-          done
-          echo "✓ ${REPO}:${VERSION} carries linux/amd64 and linux/arm64"
+          [ -n "$DIGEST" ] || { echo "::error::build-push-action returned no digest"; exit 1; }
+          tools/ci/trivy.sh image "${REPO}@${DIGEST}"
+
+      - name: tag the scanned image
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          args=()
+          IFS=, read -ra list <<<"$TAGS"
+          for t in "${list[@]}"; do args+=(-t "$t"); done
+          docker buildx imagetools create "${args[@]}" "${REPO}@${DIGEST}"
+
+      # The digest to sign is taken from the bytes of the tagged index, after checking that its
+      # amd64 and arm64 images are the ones built and scanned above (tools/ci/verify-index.sh):
+      # never "whatever the tag points to now".
+      - name: the digest to sign
+        id: verified
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          d=$(tools/ci/verify-index.sh "${REPO}:${VERSION}" "${REPO}@${DIGEST}")
+          echo "digest=$d" >> "$GITHUB_OUTPUT"
+          echo "✓ ${REPO}:${VERSION} = $d, carrying linux/amd64 and linux/arm64 as built and scanned"
+
+      # Keyless signature over that digest: the certificate names this workflow at this tag
+      # (Fulcio, GitHub OIDC) and the signature is logged in Rekor. Consumers verify with the
+      # command in docs/RELEASE-SIGNING.md; no key exists to leak or rotate.
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
+        with:
+          cosign-release: v2.5.2
+      - name: sign the image (cosign keyless)
+        env:
+          DIGEST: ${{ steps.verified.outputs.digest }}
+        run: |
+          set -euo pipefail
+          # Annotations bind the signature to this repository and version: the same workflow
+          # signs three images, so a consumer checks image= and version= as well as the identity.
+          cosign sign --yes -a "image=${REPO}" -a "version=${VERSION}" "${REPO}@${DIGEST}"
+          echo "signed ${REPO}@${DIGEST}"
+      # GitHub artifact attestation (SLSA build provenance, Sigstore-signed), made in the job
+      # that built the image, pushed to the registry beside it and listed on the repository's
+      # Attestations page: `gh attestation verify oci://<image> --repo <owner>/<repo>`.
+      - name: attest provenance
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
+        with:
+          subject-name: index.docker.io/${{ env.REPO }}
+          subject-digest: ${{ steps.verified.outputs.digest }}
+          push-to-registry: true
 
   manifest:
-    needs: [plan, image]
-    # A prebuilt image skips the image job; a failed one must not publish.
-    if: ${{ !cancelled() && needs.plan.result == 'success' && (needs.image.result == 'success' || (needs.image.result == 'skipped' && needs.plan.outputs.prebuilt != '')) }}
+    needs: [version, image]
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     permissions:
       contents: read
-      packages: read
+      # cosign keyless signature and the provenance attestation (see support-images).
+      id-token: write
+      attestations: write
     steps:
-      # The version check below reads Cargo.toml; this job had no checkout.
-      - uses: actions/checkout@v4
-      # Worked out once and put in the environment. It used to be re-derived in each of
-      # the three steps below, which is two more places for the rule to drift. First step
-      # in the job, so a dispatch with nothing to publish fails before the registry is
-      # touched at all — same reason the image job checks its credentials up front.
-      - name: work out the version being published
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          set -euo pipefail
-          version="$INPUT_TAG"
-          # On a tag push the ref name is the version. On a dispatch from a branch it is
-          # the branch name, and falling back to that published "elasticpro-core:main"
-          # and moved :latest onto it — which the hosted install then pulled as if it
-          # were a release. A dispatch has to say what it is publishing.
-          if [ -z "$version" ]; then
-            if [ "$GITHUB_REF_TYPE" != tag ]; then
-              echo "::error::dispatched from $GITHUB_REF_NAME, which is not a tag, and no 'tag' input was given — there is no version to publish"
-              exit 1
-            fi
-            version="$GITHUB_REF_NAME"
-          fi
-          # A Docker tag never carries the leading v, whichever of the two it came from.
-          # This job applies the version tag to the core image, so the check belongs
-          # here: the image job above pushes by digest and names no version at all.
-          # It needs the checkout this job now has — without one there is no
-          # Cargo.toml to read, which broke the v0.3.3 manifest with exit 2.
-          tools/version.sh --tag "$version" > /dev/null || exit 1
-          echo "VERSION=${version#v}" >> "$GITHUB_ENV"
+      # tools/ci/verify-index.sh below. The version is the version job's (job env).
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: actions/download-artifact@v4
-        if: needs.plan.outputs.prebuilt == ''
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: /tmp/digests
           pattern: digest-*
           merge-multiple: true
+      # The amd64 digest on its own as well, for the scan below (the merged directory does not
+      # say which digest is which architecture).
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: digest-amd64
+          path: /tmp/digest-amd64
 
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - uses: docker/login-action@v3
-        if: needs.plan.outputs.prebuilt != ''
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+      # The core is scanned before the tag moves: the digests above are pushed but untagged,
+      # so a HIGH or CRITICAL finding here leaves :VERSION and :latest where they were.
+      # amd64 only (same Dockerfile and Alpine packages on both legs).
+      - name: trivy gate on the core (HIGH/CRITICAL fails, no tag moved yet)
+        env:
+          TRIVY_PLATFORM: linux/amd64
+        run: |
+          set -euo pipefail
+          ref="${IMAGE}@sha256:$(ls /tmp/digest-amd64)"
+          echo "scanning $ref"
+          tools/ci/trivy.sh image "$ref"
 
       - name: tag the manifest list
-        env:
-          FOUND: ${{ needs.plan.outputs.prebuilt }}
         run: |
           set -euo pipefail
           version="$VERSION"
 
-          tags="-t ${IMAGE}:${version}"
+          tags=(-t "${IMAGE}:${version}")
           # A hyphen in the tag means a pre-release — the same rule build.yml uses to
           # decide GitHub's prerelease flag. :latest must not follow a beta.
           case "$version" in
             *-*) echo "pre-release $version — not moving :latest" ;;
-            *)   tags="$tags -t ${IMAGE}:latest" ;;
+            *)   tags+=(-t "${IMAGE}:latest") ;;
           esac
 
-          if [ -n "$FOUND" ]; then
-            # shellcheck disable=SC2086
-            docker buildx imagetools create $tags $FOUND
-            exit 0
-          fi
-          cd /tmp/digests
-          # shellcheck disable=SC2046
-          docker buildx imagetools create $tags $(printf "${IMAGE}@sha256:%s " *)
+          srcs=()
+          for d in /tmp/digests/*; do srcs+=("${IMAGE}@sha256:$(basename "$d")"); done
+          docker buildx imagetools create "${tags[@]}" "${srcs[@]}"
 
       - name: prove both architectures are in it
         run: |
@@ -340,6 +410,36 @@ jobs:
               || { echo "::error::${IMAGE}:${version} has no linux/$arch"; exit 1; }
           done
           echo "✓ ${IMAGE}:${version} carries linux/amd64 and linux/arm64"
+
+      # Signed and attested by digest. The digest comes from the bytes of the tagged index,
+      # after checking its amd64 and arm64 images are the two this run built (image job) and
+      # scanned (above): tools/ci/verify-index.sh. Never "whatever the tag points to now".
+      - name: the digest to sign
+        id: published
+        run: |
+          set -euo pipefail
+          srcs=()
+          for d in /tmp/digests/*; do srcs+=("${IMAGE}@sha256:$(basename "$d")"); done
+          digest=$(tools/ci/verify-index.sh "${IMAGE}:${VERSION}" "${srcs[@]}")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "✓ ${IMAGE}:${VERSION} = $digest"
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
+        with:
+          cosign-release: v2.5.2
+      - name: sign the image (cosign keyless)
+        env:
+          DIGEST: ${{ steps.published.outputs.digest }}
+        run: |
+          set -euo pipefail
+          # Annotations bind the signature to this repository and version (see support-images).
+          cosign sign --yes -a "image=${IMAGE}" -a "version=${VERSION}" "${IMAGE}@${DIGEST}"
+          echo "signed ${IMAGE}@${DIGEST}"
+      - name: attest provenance
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
+        with:
+          subject-name: index.docker.io/${{ env.IMAGE }}
+          subject-digest: ${{ steps.published.outputs.digest }}
+          push-to-registry: true
 
       - name: summary
         run: |

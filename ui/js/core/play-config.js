@@ -70,7 +70,9 @@ export function readFleetOrder(raw) {
 
 export const DWELL = [20, 10, 30, 60];
 export const ZOOMS = [[null, '100 % · the TV keeps what was last set on it'], [0.8, '80 %'], [0.9, '90 %'], [1.1, '110 %'], [1.25, '125 %'], [1.5, '150 %']];
-export const EXPIRES = [['permanent', 'Permanent (until revoked)'], ['90', 'After 90 days'], ['30', 'After 30 days'], ['365', 'After 1 year']];
+/** A link expires after 90 days unless chosen otherwise (the core's links::DEFAULT_DAYS). Permanent is an explicit choice, flagged for as long as it stands. */
+export const EXPIRES = [['90', 'After 90 days'], ['30', 'After 30 days'], ['365', 'After 1 year'], ['permanent', 'Permanent (until revoked) — flagged on this page']];
+export const EXPIRES_DEFAULT = '90';
 
 export const WATCH_DEFAULTS = { delayYellowFromMin: 30, delayRedAboveMin: 60, nodeExpected: 'seen24h', nodeCheckSec: 60 };
 
@@ -107,7 +109,7 @@ export function parseCidrs(textIn) {
  * The PLAY_LINK_CREATE fields for the dialog's form, or `{problem}`.
  * `scope`: 'all' | 'group' | 'chosen'.
  */
-export function linkPayload({ name, scope = 'all', group = '', chosen = [], allowFrom = '', expires = 'permanent' }) {
+export function linkPayload({ name, scope = 'all', group = '', chosen = [], allowFrom = '', expires = EXPIRES_DEFAULT }) {
   const n = String(name || '').trim();
   if (!n) return { problem: 'Give the display a name' };
   let clusters = 'all';

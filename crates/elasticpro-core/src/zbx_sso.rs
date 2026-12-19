@@ -1159,7 +1159,7 @@ mod tests {
     fn the_admins_a_map_leaves_able_to_sign_in_are_counted_from_what_is_known() {
         use crate::auth::{UserStore, ZabbixFacts};
         let s = UserStore::open_with_rounds(None, 1);
-        s.add("root", "correct-horse", Role::Admin).unwrap();
+        s.add("root", "correct-horse-staple", Role::Admin).unwrap();
         let facts = |ty: i64, groups: &[&str]| Some(ZabbixFacts { user_type: ty, role: None, groups: groups.iter().map(|g_| g(g_)).collect(), at: 1 });
         s.upsert_external_with("zed@zabbix", "zabbix", Role::Admin, None, facts(3, &["Zabbix administrators"])).unwrap();
         s.upsert_external_with("olga@zabbix", "zabbix", Role::Operator, None, facts(2, &["NOC leads"])).unwrap();

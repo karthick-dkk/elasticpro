@@ -26,7 +26,7 @@ async fn login(c: &Arc<Core>, name: &str, pw: &str) -> String {
 
 async fn admin_session(c: &Arc<Core>) -> String {
     let s = login(c, "Admin", elasticpro_core::auth::DEFAULT_PASSWORD).await;
-    c.handle(json!({ "type": "USER_SET_PASSWORD", "session": s, "name": "Admin", "password": PASSWORD })).await;
+    c.handle(json!({ "type": "USER_SET_PASSWORD", "session": s, "name": "Admin", "current": elasticpro_core::auth::DEFAULT_PASSWORD, "password": PASSWORD })).await;
     s
 }
 

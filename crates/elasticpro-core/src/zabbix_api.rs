@@ -329,7 +329,11 @@ impl Zabbix {
     /// OS store and — with `pins` — the same trust-on-first-use pins the clusters use, so a
     /// self-signed Zabbix is trusted by the operator pressing *Trust* on the certificate
     /// Config → Zabbix shows them, exactly as for a cluster. No second trust store.
+    ///
+    /// `COMPLIANCE_MODE=strict` checks the certificate whatever `verify_tls` and
+    /// `ELASTICPRO_ZABBIX_API_INSECURE` say (compliance.rs).
     pub fn build(url: Option<String>, token: String, template: String, verify_tls: bool, pins: Option<Arc<PinStore>>) -> Zabbix {
+        let verify_tls = verify_tls || (url.is_some() && crate::compliance::strict());
         let mut b = reqwest::Client::builder().timeout(Duration::from_secs(15)).connect_timeout(Duration::from_secs(8))
             .no_proxy()
             .user_agent(format!("ElasticPro/{}", crate::VERSION));
