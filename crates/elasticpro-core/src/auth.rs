@@ -823,7 +823,7 @@ pub fn required_role(msg_type: &str) -> Option<Role> {
         // The caller's own notification history. Not a write to any cluster, so no write
         // unlock; anybody signed in, and the handler only ever uses the caller's own name.
         "NOTIFY_PUT" | "NOTIFY_LIST" | "NOTIFY_CLEAR" => Some(Role::Guest),
-        // "Your settings" (user_prefs.rs): menu position, theme, what opens first — the
+        // "Your settings" (user_prefs.rs): theme, what opens first — the
         // caller's own, by the same rule; the handler never takes a user from the message.
         "PREFS_GET" | "PREFS_SET" => Some(Role::Guest),
         // Which snapshots are running now, from the `snapshot_status` dataset the poller

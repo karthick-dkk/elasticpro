@@ -101,7 +101,7 @@ export const PLAYBOOKS = {
       { text: 'Check that Elasticsearch is allowed to rebalance. Left off after maintenance, a cluster stays skewed however uneven it gets.',
         request: read('/_cluster/settings?include_defaults=true&filter_path=*.cluster.routing.allocation.*', 'Prepare the allocation settings in the REST console') },
       { text: `Move a large shard from the fullest node to the emptiest. The Nodes page does it with a confirmation; you choose which.`,
-        links: [{ label: 'Nodes & shards', page: 'shards', focus: { section: 'nodes' } }] },
+        links: [{ label: 'Summary', page: 'shards', focus: { section: 'nodes' } }] },
       { text: ctx.watermarks && !ctx.watermarks.assumed
         ? `Elasticsearch moves shards by itself once a node passes the high watermark (${pctOr(ctx.watermarks.high)}).`
         : 'Elasticsearch moves shards by itself once a node passes the cluster\'s high watermark.' },

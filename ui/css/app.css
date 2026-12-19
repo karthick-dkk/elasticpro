@@ -66,6 +66,9 @@
   --good-ink: var(--state-ok-ink); --warning-ink: var(--state-late-ink); --serious-ink: #953811; --critical-ink: var(--state-crit-ink);
   /* High, the level between warning and critical (core/alert-levels.js): orange. */
   --high-bg: #ffeedd; --high-ink: #a8340d;   /* redder than --warning-ink so the two pills part */
+  /* Dark red: a disk at its Critical line (core/alert-tuning.js DISK_TONE; owner 2026-12-19: 80 %
+     yellow, 85 % red, 90 % dark red). Disk only, never another rule. The bar's fill, and the chip a dark red figure sits on (white ink). */
+  --disk-crit: #a51d1d; --disk-crit-pill: #8f1d1d;
   /* Node roles in an open Clusters row (.cl-role); the console's JSON booleans use the master one. */
   --role-master-ink: #6d28d9; --role-ingest-ink: #0b5e57;
 
@@ -102,6 +105,7 @@
     --state-ok-bg: #122a12; --state-late-bg: #3a2f10; --state-crit-bg: #3a1717; --serious-bg: #3a2418;
     --state-ok-ink: #3fbf3f; --state-late-ink: #f5c451; --serious-ink: var(--serious); --state-crit-ink: #ef6a6a;
     --high-bg: #3a2414; --high-ink: #ff9f5f;
+    --disk-crit: #e53935; --disk-crit-pill: #a32020;
     --role-master-ink: #c4b5fd; --role-ingest-ink: #5eead4;
     --grid: #2b2b29;
     --shadow: 0 1px 2px rgba(0,0,0,.4), 0 8px 24px rgba(0,0,0,.35);
@@ -131,6 +135,7 @@
   --state-ok-bg: #122a12; --state-late-bg: #3a2f10; --state-crit-bg: #3a1717; --serious-bg: #3a2418;
   --state-ok-ink: #3fbf3f; --state-late-ink: #f5c451; --serious-ink: var(--serious); --state-crit-ink: #ef6a6a;
   --high-bg: #3a2414; --high-ink: #ff9f5f;
+  --disk-crit: #e53935; --disk-crit-pill: #a32020;
   --role-master-ink: #c4b5fd; --role-ingest-ink: #5eead4;
   --grid: #2b2b29;
   --shadow: 0 1px 2px rgba(0,0,0,.4), 0 8px 24px rgba(0,0,0,.35);
@@ -171,6 +176,7 @@
   --state-ok-bg: #10281f; --state-late-bg: #322a12; --state-crit-bg: #331a20; --serious-bg: #33241a;
   --state-ok-ink: #52c78a; --state-late-ink: #e8bf5f; --serious-ink: #ef9a72; --state-crit-ink: #f07b83;
   --high-bg: #33231a; --high-ink: #ffa166;
+  --disk-crit: #e53935; --disk-crit-pill: #a32020;
   --role-master-ink: #c4b5fd; --role-ingest-ink: #5eead4;
   --grid: #1d2a42;
   --shadow: 0 1px 2px rgba(0,0,0,.45), 0 8px 24px rgba(0,0,0,.4);
@@ -212,6 +218,7 @@
   --state-ok-bg: #14240f; --state-late-bg: #2e2410; --state-crit-bg: #2e1813; --serious-bg: #2e2014;
   --state-ok-ink: #6fbf73; --state-late-ink: #e8c168; --serious-ink: #eda179; --state-crit-ink: #f08a7a;
   --high-bg: #2e1f12; --high-ink: #f6a064;
+  --disk-crit: #e53935; --disk-crit-pill: #a32020;
   --role-master-ink: #c4b5fd; --role-ingest-ink: #5eead4;
   --grid: #2b2318;
   --shadow: 0 1px 2px rgba(0,0,0,.5), 0 8px 24px rgba(0,0,0,.42);
@@ -489,7 +496,7 @@ label.field > select { text-overflow: ellipsis; }
    by design, so the fill alone barely parts from the surface (1.1-1.9:1 in every theme) and the
    old edges, a third of the status FILL colour, did no better: a grey "silent" pill on navy was
    a word floating in space. The ink edge clears 3:1 on a card, a hovered row and a chosen row. */
-.pill.green, .pill.yellow, .pill.orange, .pill.high, .pill.red, .pill.grey, .pill.blue,
+.pill.green, .pill.yellow, .pill.orange, .pill.high, .pill.red, .pill.darkred, .pill.grey, .pill.blue,
 .pill.ld-ok, .pill.ld-delay, .pill.ld-crit, .pill.ld-tz, .pill.ld-part {
   border-color: color-mix(in srgb, currentColor 75%, transparent);
 }
@@ -699,7 +706,7 @@ table.cl-tbl > tbody > tr.cl-detail-row > td { white-space: normal; }
 .cl-detail-loc { overflow-wrap: anywhere; min-width: 120px; }
 .cl-end { padding: 10px 14px; border-top: 1px solid var(--grid); color: var(--text-muted); text-align: center; font-size: 12px; }
 
-/* A cluster's name opens its hover view (0.3.112; it was a menu): reads as a name, behaves as a button. */
+/* A cluster's name opens its expanded row (0.3.114; a menu until 0.3.112): reads as a name, behaves as a button. */
 .cl-name-td { max-width: 300px; }
 .cl-name {
   display: inline-flex; align-items: center; gap: 5px; max-width: 100%;
@@ -711,10 +718,6 @@ table.cl-tbl > tbody > tr.cl-detail-row > td { white-space: normal; }
 /* Never squeezed below its own length by the other columns (a wide table scrolls instead);
    only a name longer than this is cut, and the tooltip has it whole. */
 .cl-name-t { flex: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 230px; } /* name and type badge within .cl-name-td's 300 px */
-/* The hover view's switch beside the Find box (0.3.112): lit when on. */
-.cl-hvt { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 8px; white-space: nowrap; color: var(--text-secondary); }
-.cl-hvt.on { color: var(--accent); background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 35%, var(--border)); }
-.cl-hvt > svg { flex: none; }
 /* CI / DI / On-Prem beside the name (core/cluster-kind.js). A label, not a state: neutral. */
 .cl-type { display: inline-block; margin-left: 4px; padding: 0 5px; border: 1px solid var(--border); border-radius: var(--radius-sm);
   font-size: 10px; font-weight: 650; line-height: 15px; color: var(--text-secondary); background: var(--surface-2); vertical-align: middle; white-space: nowrap; }
@@ -726,10 +729,6 @@ table.cl-tbl > tbody > tr.cl-detail-row > td { white-space: normal; }
 /* Unreachable clusters are rows in the table. One line above it points at the Alerts page,
    where the reasons, Retry and Diagnose are. Tints are mixed from the theme's own status
    colours, so they follow every theme. */
-/* A pinned hover view that had to close says so in the list (0.3.106 review), until ✕. */
-.cl-hv-closed { display: flex; align-items: center; gap: 8px; margin: 0 0 6px; padding: 4px 10px; font-size: 12px;
-  color: var(--text-secondary); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius); }
-.cl-hv-closed > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .cl-down-note {
   display: flex; align-items: center; gap: 9px; flex-wrap: wrap; min-width: 0;
   padding: 8px 12px; margin-bottom: 12px; font-size: 13px; color: var(--text-primary);
@@ -758,13 +757,9 @@ table.cl-tbl > tbody > tr.cl-detail-row > td { white-space: normal; }
 /* The second line of the figure (watermark, data-node count): the cell's own width decides
    where it ends, so it never reaches the next column. */
 .disk-note { display: block; font-size: 10.5px; font-weight: 400; color: var(--text-muted); line-height: 1.25; white-space: normal; overflow-wrap: anywhere; }
-.disk-text.low .disk-note, .disk-text.high .disk-note { color: inherit; opacity: .85; }
-.disk-text.low { color: var(--warning-ink); font-weight: 600; }
-.disk-text.high { color: var(--critical-ink); font-weight: 600; }
+.disk-text.yellow .disk-note, .disk-text.red .disk-note, .disk-text.darkred .disk-note { color: inherit; opacity: .85; }
 .disk-bar { position: relative; height: 6px; border-radius: 3px; background: var(--surface-3); min-width: 60px; }
 .disk-fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 3px; background: var(--text-muted); }
-.disk-fill.low { background: var(--warning-ink); }
-.disk-fill.high { background: var(--critical-ink); }
 .disk-tick { position: absolute; top: -3px; width: 2px; height: 12px; margin-left: -1px; background: var(--text-primary); border-radius: 1px; }
 
 /* The expand chevron at the start of a row (change 9). */
@@ -855,7 +850,7 @@ table.cl-tbl > tbody > tr.cl-detail-row > td { white-space: normal; }
 /* Tokens only (light and dark come from :root); nothing here is a fixed colour. */
 .alerts-bar { align-items: flex-end; }
 .alerts-bar .field { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--text-muted); }
-/* A tick box in a filters row (Alerts, Nodes & shards): on one line with its words, as tall as the fields beside it. */
+/* A tick box in a filters row (Alerts, Summary): on one line with its words, as tall as the fields beside it. */
 .toolbar label.field.check, .alerts-bar .field.check { flex-direction: row; align-items: center; gap: 6px; height: 30px; color: var(--text-secondary); font-size: 12.5px; white-space: nowrap; }
 .toolbar label.field.check > input[type="checkbox"] { width: 16px; height: 16px; flex: none; margin: 0; }
 .alerts-bar-end { margin-left: auto; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
@@ -886,6 +881,7 @@ a.agroup-name:hover { text-decoration: underline; }
 .apill.warn { color: var(--state-late-on); background: var(--state-late-pill); }
 .apill.high { color: var(--high-ink); background: var(--high-bg); }
 .apill.grey { color: var(--text-secondary); background: var(--surface-3); }
+.apill.darkred { color: #fff; background: var(--disk-crit-pill); }   /* a disk alert at Critical (DISK_TONE) */
 .split { display: inline-flex; }
 .split > .btn:first-child { border-top-right-radius: 0; border-bottom-right-radius: 0; }
 .split > .btn:last-child { border-top-left-radius: 0; border-bottom-left-radius: 0; border-left: 0; }
@@ -1000,14 +996,14 @@ a.arow-cluster:hover { text-decoration: underline; }
 .bar-mini { height: 6px; border-radius: 3px; background: var(--surface-3); overflow: hidden; min-width: 60px; }
 .bar-mini > i { display: block; height: 100%; border-radius: 3px; }
 
-/* A usage figure as a bar with its number beside it (Nodes & shards: heap, RAM, CPU, load). The
+/* A usage figure as a bar with its number beside it (Summary: heap, RAM, CPU, load). The
    number keeps a fixed slot so the bars of a column line up, and the cell stays one 32 px row. */
 .use-bar { display: inline-flex; align-items: center; gap: 6px; width: 100%; min-width: 92px; }
 .use-bar > .bar-mini { flex: 1 1 56px; min-width: 40px; }
 .use-num { font-variant-numeric: tabular-nums; font-size: 11.5px; min-width: 34px; text-align: right; white-space: nowrap; flex: none; }
 
 
-/* Nodes & shards: Shard allocation, Query pressure and Disk & dangling indices in one row of three
+/* Summary (was Nodes & shards): Shard allocation, Query pressure and Disk & dangling indices in one row of three
    (the owner, 0.3.101; it was two over one), and the tiles they are built from (pages/common.js
    edgeTile): one 22 px number over a small upper-case label, a 3 px colour edge. Narrower windows:
    two and the disk under them (below 1100 px), then one column (below 760 px). In a third of the width the allocation counts
@@ -1018,14 +1014,6 @@ a.arow-cluster:hover { text-decoration: underline; }
 .ns-r2 .ns-compact .ns-alloc-tiles { grid-template-columns: minmax(0, 1fr); gap: 4px; flex: 1 1 110px; }
 .ns-r2 .ns-compact .ns-pressure { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .ns-r2 .ns-disk-dangling { flex-basis: 100%; }
-.ns-r2 .ns-disk-dangling .ns-nodes { overflow-x: auto; }
-/* The UUID is in the index name's tooltip (no column), so the "i" with the fix stays in view; the card
-   lists DANGLING_CAP of them in rows a little shorter than the node table's, and Show all opens the rest
-   in a dialog (pages/shards.js danglingDialog, 0.3.112): the row never grows to fit a long list. */
-.ns-r2 .ns-disk-dangling .ns-nodes .ns-name { max-width: 120px; }
-.ns-r2 .ns-disk-dangling .ns-nodes table.tbl td { height: 24px; }
-.ns-r2 .ns-disk-dangling .ns-nodes table.ns-dangling-few td:first-child { width: 100%; max-width: 0; }
-.ns-r2 .ns-disk-dangling .ns-nodes table.ns-dangling-few .ns-name { max-width: 100%; display: block; }
 /* The ring and its legend side by side in a quarter of the row: label and figure, the share in the row's tooltip. */
 .ns-r2 .ns-disk { gap: 6px 12px; flex-wrap: wrap; }
 .ns-r2 .ns-disk-legend { flex: 1 1 130px; min-width: 0; gap: 2px; }
@@ -1034,7 +1022,12 @@ a.arow-cluster:hover { text-decoration: underline; }
 .ns-r2 .ns-disk-dangling .ns-dangling { min-height: 22px; }
 /* Its head: the "i" stays on the title's line and the figures go under them, so a narrow quarter does not spend a line on the "i" alone. */
 .ns-r2 > .card[data-focus="dangling"] > header > .sub { order: 2; flex-basis: 100%; }
-.ns-disk-dangling .ns-dangling-all-btn { margin-left: auto; height: 22px; padding: 0 8px; font-size: 11.5px; }
+/* The dangling indices are one line (0.3.114, the owner: no names on the card): the count is a link
+   that opens the dialog listing them (pages/shards.js danglingBody). A button that reads as a link. */
+.ns-dangling-link { border: 0; padding: 0; background: none; font: inherit; font-weight: 600; color: var(--accent); text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+.ns-dangling-link:hover { color: var(--text-primary); }
+.ns-dangling-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+.ns-dangling-warn { color: var(--warning-ink); font-weight: 600; }
 /* The dialog: fixed columns, so a long name is cut with … (its tooltip has it whole, with the UUID)
    and the dialog never scrolls sideways, a phone included; the node ids wrap. */
 .ns-dangling-all table.tbl { table-layout: fixed; width: 100%; }
@@ -1507,7 +1500,7 @@ html:has(.modal-overlay) { overflow: hidden; scrollbar-gutter: stable; }
 
 /* ------------------------------ inside Zabbix ------------------------------ */
 /* Zabbix shows who is signed in and its menu opens the main pages, so the logo and the page
-   title would say something twice. The tab row stays: Alerts, Nodes & shards, Live logs,
+   title would say something twice. The tab row stays: Alerts, Summary, Live logs,
    Volume report, Automation and Accounts are reached from it, as when the app runs alone. */
 .embedded .topbar > h1 { display: none; }
 
@@ -1699,7 +1692,7 @@ tr.pol-iv-idle > td:first-child { color: var(--text-secondary); }
 table.cl-tbl > tbody > tr > td { text-align: center; padding-top: 5px; padding-bottom: 5px; }
 table.cl-tbl > tbody > tr > td.cl-name-td { text-align: left; }
 table.cl-tbl > tbody > tr > td.num { text-align: center; }
-table.cl-tbl > tbody > tr.cl-row { cursor: pointer; }
+table.cl-tbl > tbody > tr.cl-row, table.cl-tbl > tbody > tr.cl-row-down { cursor: pointer; }
 /* An open cluster and its details read as one block that is not another cluster row
    (0.3.44): the row tinted with the accent, an accent edge running from it down the whole
    details, the details on the recessed ground with their summary tiles in a box of their own.
@@ -1726,10 +1719,21 @@ button.pill.cl-pillbtn:focus-visible { outline: 2px solid var(--accent); outline
 .cl-health:not([title]) { cursor: default; }
 .cl-disk-td .disk-cell { margin: 0 auto; max-width: 200px; min-width: 120px !important; overflow: hidden; }
 .cl-disk-td .disk-text { display: block; overflow: hidden; text-overflow: ellipsis; }
-.disk-fill { background: var(--chart-good); }
-.disk-fill.ok { background: var(--chart-good); }
-.disk-fill.low { background: var(--chart-warn); }
-.disk-fill.high { background: var(--chart-bad); }
+/* A disk's tone (core/alert-tuning.js diskState, the one rule): green below the first line,
+   yellow from Warning, red from High, dark red from Critical — the bar's fill, and from yellow up
+   the figure's ink. No tone (not known): no colour. */
+.disk-fill.green, .rp-df.green { background: var(--chart-good); }
+.disk-fill.yellow, .rp-df.yellow { background: var(--chart-warn); }
+.disk-fill.red, .rp-df.red { background: var(--chart-bad); }
+.disk-fill.darkred, .rp-df.darkred { background: var(--disk-crit); }
+.cl-size-pct.yellow, .disk-text.yellow, .bk-used.yellow, .aitem-value.yellow { color: var(--warning-ink); font-weight: 600; }
+.cl-size-pct.red, .disk-text.red, .bk-used.red, .aitem-value.red { color: var(--critical-ink); font-weight: 600; }
+/* Dark red figures sit on a dark red chip, white ink: in the dark themes a dark red ink alone
+   reads like the red one beside it (both are lightened to pass 4.5:1 on a dark surface). */
+.cl-size-pct.darkred, .disk-text.darkred, .bk-used.darkred, .aitem-value.darkred, .use-num.darkred {
+  color: #fff; background: var(--disk-crit-pill); font-weight: 700; padding: 0 4px; border-radius: 4px; }
+.disk-text.darkred { justify-self: start; }
+.pill.darkred { color: #fff; background: var(--disk-crit-pill); }
 .cl-tbl .cl-alink { padding-right: 4px; }
 /* An open row reads left to right like a form, whatever the summary table centres: the
    tiles across the top pack at their own widths (no ragged second row of equal columns),
@@ -2352,8 +2356,6 @@ button.pn-link:hover { text-decoration: underline; }
 .rp-disk { display: flex; align-items: center; gap: 8px; }
 .rp-dt { width: 110px; height: 9px; background: var(--surface-3); border-radius: 3px; overflow: hidden; flex: none; display: block; }
 .rp-df { display: block; height: 100%; background: var(--series-1); }
-.rp-df.warn { background: var(--chart-warn); }
-.rp-df.crit { background: var(--chart-bad); }
 .rp-dp { font-weight: 650; font-size: 12px; min-width: 34px; font-variant-numeric: tabular-nums; }
 .rp-dl { font-size: 12px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
 .rp-dl b { color: var(--text-primary); font-weight: 600; }
@@ -2479,8 +2481,6 @@ button.pn-link:hover { text-decoration: underline; }
 /* Summary: Nodes and Size centred; every figure clips to its cell (nothing overlaps its neighbour). */
 .cl-clip { display: block; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cl-size-pct { font-size: 13.5px; font-weight: 600; color: var(--text-primary); margin-right: 5px; font-variant-numeric: tabular-nums; }
-.cl-size-pct.warn { color: var(--warning-ink); }
-.cl-size-pct.bad { color: var(--critical-ink); }
 .cl-size-idx { font-size: 11px; color: var(--text-muted); font-family: var(--mono); }
 .cl-dcell { display: flex; gap: 6px; align-items: center; min-width: 0; max-width: 200px; margin: 0 auto; }
 .cl-dbar { position: relative; flex: none; display: inline-block; width: 40px; height: 5px; border-radius: 3px; background: var(--surface-3); }
@@ -2558,7 +2558,7 @@ table.cl-tbl > tbody > tr.cl-detail-row:hover > td {
 .cl-warnink { font-size: 12px; color: var(--warning-ink); font-weight: 600; }
 .cl-dwrap { display: flex; align-items: center; gap: 10px; }
 .cl-donut { flex: none; transform: rotate(-90deg); }
-.cl-card .ring-gauge .ring-centre { font-size: 13px; } /* the hover view's 64 px disk ring (0.3.108) */
+.cl-card .ring-gauge .ring-centre { font-size: 13px; } /* the expanded row's 64 px disk ring (0.3.108) */
 .cl-dleg { flex: 1; min-width: 0; min-height: 64px; display: flex; flex-direction: column; justify-content: center; gap: 1px; font-size: 12px; line-height: 14px; }
 /* 0.3.109: a figure never breaks inside ("156 / GB"); the words after it wrap under it instead. */
 .cl-dhead { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 5px; line-height: 16px; }
@@ -2820,64 +2820,37 @@ details.pol-fine.card > .pol-fine-body { padding: 0 14px 12px; }
 .nav-me { display: none; }
 .nav-brand { display: flex; }
 
-/* --- the page menu on the left (Your settings › Page menu: Left), wide windows only --- */
+/* --- the page menu on the left (static since 0.3.114; across the top only inside Zabbix,
+       html[data-menu="top"], stamped by js/theme-boot.js), wide windows only --- */
 @media (min-width: 901px) {
-  html[data-menu="left"] .app > .head-fix, html[data-menu="left"] .app > .main { margin-left: 200px; }
-  html[data-menu="left"] .head-fix { margin-left: 200px; border-bottom: 0; }
-  html[data-menu="left"] .head-fix > .topbar { flex: 1 1 auto; min-width: 0; max-width: none; height: 32px; padding: 8px 16px 0; background: transparent; }
-  html[data-menu="left"] .main .page { padding-top: 8px; }
-  html[data-menu="left"] #nav.nav { position: fixed; left: 0; top: 0; bottom: 0; width: 200px; z-index: 30; flex-direction: column;
+  html:not([data-menu="top"]) .app > .head-fix, html:not([data-menu="top"]) .app > .main { margin-left: 200px; }
+  html:not([data-menu="top"]) .head-fix { margin-left: 200px; border-bottom: 0; }
+  html:not([data-menu="top"]) .head-fix > .topbar { flex: 1 1 auto; min-width: 0; max-width: none; height: 32px; padding: 8px 16px 0; background: transparent; }
+  html:not([data-menu="top"]) .main .page { padding-top: 8px; }
+  html:not([data-menu="top"]) #nav.nav { position: fixed; left: 0; top: 0; bottom: 0; width: 200px; z-index: 30; flex-direction: column;
     align-items: stretch; gap: 2px; padding: 14px 10px 44px; overflow-x: hidden; overflow-y: auto; flex-wrap: nowrap;
     background: #1a1a19; color: #e7e6e2; border-right: 1px solid #000; }
-  html[data-menu="left"] #nav.nav button[data-page] { height: 32px; padding: 0 10px; border-bottom: 0; border-radius: var(--radius-sm); color: #d6d5d0; background: transparent; }
-  html[data-menu="left"] #nav.nav button[data-page]:hover { background: #2a2a28; color: #fff; }
-  html[data-menu="left"] #nav.nav button[data-page][aria-current="page"] { background: #3987e5; color: #fff; }
-  html[data-menu="left"] #nav.nav .nav-run-dot { background: #3fcf3f; box-shadow: none; }
-  html[data-menu="left"] #nav.nav button[data-page] .nav-run-dot { margin-left: auto; }
-  html[data-menu="left"] .nav-brand { display: flex; align-items: center; gap: 8px; padding: 0 8px 12px; font-size: 15px; color: #fff; }
-  html[data-menu="left"] .nav-brand img { width: 22px; height: 22px; border-radius: 6px; }
-  html[data-menu="left"] .nav-me { display: block; margin-top: auto; padding-top: 8px; }
-  html[data-menu="left"] .nav-me .me-btn { width: 100%; justify-content: flex-start; height: 40px; max-width: none; background: #2a2a28; color: #e7e6e2; border-color: transparent; }
-  html[data-menu="left"] .topbar .brand { display: none; }
-  /* « / »: folds the menu to an icon rail and back (app.js toggleRail), at its foot above the account button. */
-  html[data-menu="left"] #nav.nav .nav-rail-btn { display: inline-flex; align-items: center; justify-content: center; margin-top: auto; align-self: flex-end;
-    width: 32px; height: 26px; padding: 0; border: 0; border-radius: var(--radius-sm); background: transparent; color: #a9a8a0; font-size: 15px; line-height: 1; }
-  html[data-menu="left"] #nav.nav .nav-rail-btn:hover { background: #2a2a28; color: #fff; }
-  html[data-menu="left"] #nav.nav .nav-rail-btn + .nav-me { margin-top: 0; }
-  /* The rail: icons only, 56 px; the page takes the width it frees. The names stay for screen readers
-     and as each button's tooltip; the alert count is a badge on the Alerts icon; no sub-item. */
-  html[data-menu="left"][data-rail="on"] .app > .head-fix, html[data-menu="left"][data-rail="on"] .app > .main,
-  html[data-menu="left"][data-rail="on"] .head-fix { margin-left: 56px; }
-  html[data-menu="left"][data-rail="on"] #nav.nav { width: 56px; padding: 14px 6px 44px; }
-  html[data-menu="left"][data-rail="on"] #nav.nav button[data-page] { position: relative; justify-content: center; padding: 0; gap: 0; }
-  html[data-menu="left"][data-rail="on"] #nav.nav button[data-page] .ico { font-size: 15px; }
-  html[data-menu="left"][data-rail="on"] #nav.nav .nav-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; }
-  html[data-menu="left"][data-rail="on"] #nav.nav button[data-page] > .pill { position: absolute; top: 1px; right: 1px; font-size: 9px !important; padding: 0 3px !important; line-height: 13px; min-width: 14px; justify-content: center; gap: 0; }
-  html[data-menu="left"][data-rail="on"] #nav.nav button[data-page] .nav-run-dot,
-  html[data-menu="left"][data-rail="on"] #nav.nav button[data-page] .nav-health-dot { position: absolute; top: 5px; right: 5px; margin: 0; }
-  html[data-menu="left"][data-rail="on"] .nav-brand { justify-content: center; padding: 0 0 12px; }
-  html[data-menu="left"][data-rail="on"] .nav-brand b { display: none; }
-  html[data-menu="left"][data-rail="on"] #nav.nav .nav-rail-btn { align-self: center; }
-  html[data-menu="left"][data-rail="on"] .nav-me .me-btn { justify-content: center; padding: 0; }
-  html[data-menu="left"][data-rail="on"] .nav-me .me-name { display: none; }
-  /* The second « beside the brand (0.3.72): at the top of the menu, not pushed to its foot. */
-  html[data-menu="left"] #nav.nav .nav-brand .nav-rail-top { margin: 0 0 0 auto; align-self: center; }
-  html[data-menu="left"][data-rail="on"] .nav-brand { flex-direction: column; gap: 8px; }
-  html[data-menu="left"][data-rail="on"] #nav.nav .nav-brand .nav-rail-top { margin: 0; }
-  /* Folded by itself after three idle minutes: the full menu shows OVER the page while the mouse is
-     on it (app.js wireRailPeek); the page keeps its width. Folded by hand never peeks. */
-  html[data-menu="left"][data-rail="on"][data-peek="on"] #nav.nav { width: 200px; padding: 14px 10px 44px; box-shadow: 6px 0 22px rgba(0, 0, 0, .35); }
-  html[data-menu="left"][data-rail="on"][data-peek="on"] #nav.nav button[data-page] { justify-content: flex-start; padding: 0 10px; gap: 7px; }
-  html[data-menu="left"][data-rail="on"][data-peek="on"] #nav.nav button[data-page] .ico { font-size: inherit; }
-  html[data-menu="left"][data-rail="on"][data-peek="on"] #nav.nav .nav-label { position: static; width: auto; height: auto; overflow: visible; clip: auto; clip-path: none; }
-  html[data-menu="left"][data-rail="on"][data-peek="on"] #nav.nav button[data-page] > .pill { position: static; }
-  html[data-menu="left"][data-rail="on"][data-peek="on"] .nav-brand { flex-direction: row; justify-content: flex-start; padding: 0 8px 12px; }
-  html[data-menu="left"][data-rail="on"][data-peek="on"] .nav-brand b { display: inline; }
-  html[data-menu="left"][data-rail="on"][data-peek="on"] #nav.nav .nav-brand .nav-rail-top { margin: 0 0 0 auto; }
-  html[data-menu="left"][data-rail="on"][data-peek="on"] .nav-me .me-btn { justify-content: flex-start; padding: 0 10px; }
-  html[data-menu="left"][data-rail="on"][data-peek="on"] .nav-me .me-name { display: inline; }
+  html:not([data-menu="top"]) #nav.nav button[data-page] { height: 32px; padding: 0 10px; border-bottom: 0; border-radius: var(--radius-sm); color: #d6d5d0; background: transparent; }
+  html:not([data-menu="top"]) #nav.nav button[data-page]:hover { background: #2a2a28; color: #fff; }
+  html:not([data-menu="top"]) #nav.nav button[data-page][aria-current="page"] { background: #3987e5; color: #fff; }
+  html:not([data-menu="top"]) #nav.nav .nav-run-dot { background: #3fcf3f; box-shadow: none; }
+  html:not([data-menu="top"]) #nav.nav button[data-page] .nav-run-dot { margin-left: auto; }
+  html:not([data-menu="top"]) .nav-brand { display: flex; align-items: center; gap: 8px; padding: 0 8px 12px; font-size: 15px; color: #fff; }
+  html:not([data-menu="top"]) .nav-brand img { width: 22px; height: 22px; border-radius: 6px; }
+  html:not([data-menu="top"]) .nav-me { display: block; margin-top: auto; padding-top: 8px; }
+  html:not([data-menu="top"]) .nav-me .me-btn { width: 100%; justify-content: flex-start; height: 40px; max-width: none; background: #2a2a28; color: #e7e6e2; border-color: transparent; }
+  html:not([data-menu="top"]) .topbar .brand { display: none; }
+  /* Every page's icon and its name, always (0.3.114, the owner: a static menu; the fold to an icon
+     rail, by hand or after three idle minutes, and its peek over the page are gone, so no rule
+     hides a name here). The menu's width never changes, so the page beside it never moves. */
 }
-.nav-rail-btn { display: none; }
+/* A window of 900 px or less (a phone, a narrow tablet) has no room for a 200 px menu beside the
+   page: the same static menu runs across the top, each page's icon and name, scrolling sideways
+   inside itself (.nav), with the person's initials at its end for Your settings and Sign out. */
+@media (max-width: 900px) {
+  html:not([data-menu="top"]) .nav-me { display: flex; align-items: center; flex: none; margin-left: auto; padding: 0 0 0 6px; }
+  html:not([data-menu="top"]) .nav-me .me-name { display: none; }
+}
 /* Log Delay › By cluster: a long worst-device name is cut, the whole name in its title (0.3.77). */
 #ld-by-cluster td.ld-worst { max-width: 210px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #ld-by-cluster td.ld-tz-cell { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -3629,24 +3602,40 @@ tr.jb-focus td { background: var(--accent-soft); }
 .app-foot .theme-btn:focus-visible { outline: 2px solid #fff; outline-offset: 1px; }
 .app-foot .theme-btn svg { display: block; }
 html.play .app-foot { display: none; }
-/* The Nodes & shards board gives the footer its row: the page shrinks, the footer never pushes it to scroll. */
+/* The Summary board gives the footer its row: the page shrinks, the footer never pushes it to scroll. */
 html.ov-fit .app > .app-foot { flex: none; }
 
 /* Config-Management's header: the tab's status pill after the page's line (no page name — it is in the menu). */
 .cm-head-pill { margin-left: 8px; }
 .cm-head-pill .pill { font-size: 11px; }
 
-/* ------------------------------ Nodes & shards: the board ------------------------------ */
+/* ------------------------------ Summary (was Nodes & shards): the board ------------------------------ */
 /* One cluster on one screen (pages/shards.js; board 2A, 0.3.106 — Clusters › Overview merged in;
-   docs/HANDBOOK.md "Nodes & shards"). The window is the board from 1280 px up: html and body stop
-   scrolling, the board is a grid whose last row (the tabbed panel) takes what is left and scrolls
-   inside itself. Below 1280 px the rows stack and the page scrolls as any other. Tokens only. */
+   docs/HANDBOOK.md "Summary"). The window is the board from 1280 px up: html and body stop
+   scrolling. 0.3.114 (the owner): two regions, one over the other — the nodes' status on top in at
+   most 45 % of the page's height, the shards in the rest — each scrolling inside itself. The rows
+   are fixed shares of the board (45fr / 55fr, both with a 0 floor), not sized by what is in them,
+   so the line between the regions is where it is on the first paint and stays there when the
+   readings land: nothing is measured by script. Below 1280 px the regions stack and the page
+   scrolls as any other. Tokens only. */
 html.ov-fit, html.ov-fit body { height: 100%; overflow: hidden; }
 html.ov-fit .app { height: 100vh; height: 100dvh; min-height: 0; }
 html.ov-fit .main { min-height: 0; }
 html.ov-fit .page.ns-page { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; padding: 6px 16px 10px; }
-.ns-board { display: grid; grid-template-rows: auto auto auto minmax(0, 1fr); gap: 8px; min-height: 0; flex: 1 1 auto; }
+.ns-board { display: grid; grid-template-rows: minmax(0, 45fr) minmax(0, 55fr); grid-template-columns: minmax(0, 1fr); gap: 8px; min-height: 0; flex: 1 1 auto; }
 .ns-board .card { margin: 0; min-width: 0; }
+/* The top region: the cluster line, the Nodes · Indices · Tasks panel, then the cards — one block that scrolls inside itself. */
+.ns-top { min-height: 0; min-width: 0; overflow: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 8px; }
+.ns-top > * { flex: none; }
+.ns-top:focus { outline: none; }
+.ns-top:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* The region below: Shards, its search and filters, then the table scrolling under them. */
+.ns-sbox { display: flex; flex-direction: column; min-height: 0; overflow: hidden; padding: 4px 10px 8px; }
+.ns-sbox-h { display: flex; align-items: baseline; gap: 8px; flex: none; min-height: 26px; padding: 2px 0; }
+.ns-sbox-t { margin: 0; font-size: 13px; font-weight: 650; }
+.ns-sbox > .ns-shards, .ns-sbox > .ns-shards-err { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.ns-sbox > .ns-shards > * { flex: none; }
+.ns-sbox > .ns-shards > .tbl-wrap { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; }
 .ns-r1 { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
 .ns-r3 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
 /* Row 1: the cluster, and two facts. */
@@ -3660,10 +3649,13 @@ html.ov-fit .page.ns-page { flex: 1 1 auto; min-height: 0; display: flex; flex-d
 .ns-fact { display: flex; flex-direction: column; justify-content: center; gap: 2px; padding: 7px 12px; }
 .ns-fact-t { font-size: 16px; font-weight: 680; }
 .ns-fact-s { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-/* Row 2: Disk watermark — the cluster's own setting, as read. */
-.ns-wm { display: flex; flex-direction: column; gap: 1px; padding: 7px 12px; }
-.ns-wm-v { font-size: 22px; font-weight: 680; line-height: 1.2; font-variant-numeric: tabular-nums; }
-.ns-wm-s { font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Row 2: Disk watermark — low, high and flood stage as the cluster has them, a number and its label
+   each (0.3.114, the owner: numbers only; the setting and its scope are each number's tooltip). */
+.ns-wm { display: flex; flex-direction: column; gap: 4px; padding: 7px 12px; }
+.ns-wm-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.ns-wm-one { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.ns-wm-v { font-size: 20px; font-weight: 680; line-height: 1.2; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ns-wm-k { font-size: 10px; letter-spacing: .06em; text-transform: uppercase; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* Row 3: four small cards, one pattern — title + pill | link, the figure, one detail line. */
 .ns-small { display: flex; flex-direction: column; gap: 1px; padding: 6px 12px 7px; min-width: 0; }
 .ns-small-h { display: flex; align-items: center; gap: 6px; min-height: 22px; }
@@ -3677,7 +3669,7 @@ html.ov-fit .page.ns-page { flex: 1 1 auto; min-height: 0; display: flex; flex-d
 .ns-small-f { font-size: 16px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
 .ns-small-d { font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ns-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; vertical-align: baseline; }
-/* Row 4: the tabbed panel, the rest of the height, scrolling inside. */
+/* The tabbed panel (Nodes · Indices · Tasks), right under the cluster line in the top region. */
 .ns-panel { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
 .ns-tabs { display: flex; gap: 2px; flex: none; padding: 0 8px; border-bottom: 1px solid var(--border); }
 .ns-tab { height: 32px; padding: 0 12px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--text-secondary);
@@ -3689,6 +3681,7 @@ html.ov-fit .page.ns-page { flex: 1 1 auto; min-height: 0; display: flex; flex-d
 .ns-tab-n.bad { color: var(--critical-ink); }
 .ns-panel-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 6px 10px 8px; }
 .ns-panel-body > .ns-nodes .table-wrap, .ns-panel-body > .ns-nodes .tbl-wrap { max-height: none; }
+.ns-sbox .tbl-wrap { max-height: none; }
 .ns-nodes tr.ns-data > td { background: color-mix(in srgb, var(--chart-info) 6%, transparent); }
 .ns-shards-sub { font-size: 11.5px; margin: -4px 0 6px; }
 .ns-itbl td.num { white-space: nowrap; }
@@ -3704,16 +3697,19 @@ html.ov-fit .page.ns-page { flex: 1 1 auto; min-height: 0; display: flex; flex-d
   html.ov-fit, html.ov-fit body { height: auto; overflow: auto; }
   html.ov-fit .app { height: auto; min-height: 100vh; }
   .ns-board { display: flex; flex-direction: column; }
+  .ns-top { overflow: visible; }
   .ns-r1, .ns-r3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .ns-r1 > .ns-head { grid-column: 1 / -1; }
   .ns-panel-body { max-height: 70vh; }
+  /* The shards keep their own scroll under their search, at most 85 % of the window; the page scrolls to them. */
+  .ns-sbox { max-height: 85vh; max-height: 85dvh; }
 }
 @media (max-width: 640px) {
   .ns-r1, .ns-r3 { grid-template-columns: minmax(0, 1fr); }
   .ns-refresh .ns-age { display: none; }
   .ns-compact .ns-pressure { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
-/* A phone (390 px) on Nodes & shards: the page's ↻ and interval sit before the chooser, so the
+/* A phone (390 px) on Summary: the page's ↻ and interval sit before the chooser, so the
    chooser keeps a readable width (not "Loca") and the brand gives up its word, keeping its icon. */
 @media (max-width: 520px) {
   .topbar .cluster-pick { flex: 0 1 auto; min-width: 0; }
@@ -3722,7 +3718,7 @@ html.ov-fit .page.ns-page { flex: 1 1 auto; min-height: 0; display: flex; flex-d
   .ns-refresh { margin-right: 2px; }
   /* 0.3.108: a phone gives the menu and the bar a row each. Side by side, the bar took 70 % and
      the menu's tabs scrolled in the rest — a sliver that showed half a tab ("A" of Alerts) — and
-     on Nodes & shards the bar's ↻, interval, chooser and ▶ Play did not fit, so ▶ Play lay over
+     on Summary (was Nodes & shards) the bar's ↻, interval, chooser and ▶ Play did not fit, so ▶ Play lay over
      the chooser. Now the tabs scroll across the whole width, and the bar wraps rather than lays
      one control over another; the chooser keeps its own width. */
   .head-fix { flex-wrap: wrap; }
@@ -3732,55 +3728,25 @@ html.ov-fit .page.ns-page { flex: 1 1 auto; min-height: 0; display: flex; flex-d
   .topbar .ns-refresh { flex: 0 0 auto; }
 }
 
-/* ------------------------------ Clusters: the hover view ------------------------------ */
-/* A row's details float just under it (pages/overview.js; board 3B, 0.3.106), over the rows below:
-   the list never moves. Fixed to the window, so a redraw of the list never removes it; at most as
-   tall as the room it has, scrolling inside. */
-.cl-hover { position: fixed; z-index: 60; overflow: hidden auto; overscroll-behavior: contain; background: var(--surface-1); border: 1px solid var(--border-strong);
-  border-radius: var(--radius); box-shadow: 0 10px 28px rgba(0, 0, 0, .18); padding: 8px 10px 10px; }
-.cl-hover.pinned { border-color: var(--accent); }
-.cl-hover:focus { outline: none; }
-.cl-hover:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.cl-hv-body { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
-.cl-hv-h { display: flex; align-items: center; gap: 8px; min-height: 26px; }
-.cl-hv-name { font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-.cl-hv-age { font-size: 11.5px; white-space: nowrap; }
-.cl-hv-sp { flex: 1 1 auto; }
-.cl-hv-pin[aria-pressed="true"] { color: var(--accent); font-weight: 650; }
-/* The actions that were the name's menu (0.3.112): Edit and the cluster's pages, one row with Pin and ✕. */
-.cl-hv-acts { display: inline-flex; align-items: center; gap: 12px; white-space: nowrap; margin-right: 4px; }
-.cl-hv-edit { height: 24px; padding: 0 8px; }
-.cl-hv-down { display: flex; align-items: center; gap: 8px; padding: 6px 10px; font-size: 12.5px; color: var(--text-secondary);
+/* ------------------------------ Clusters: the expanded row's head ------------------------------ */
+/* Edit and the cluster's pages (0.3.112 the hover view's head; 0.3.114 the expanded row's), the age at the right. */
+.cl-dt-h { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; min-height: 26px; }
+.cl-dt-acts { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; min-width: 0; }
+.cl-dt-edit { height: 24px; padding: 0 8px; }
+.cl-dt-sp { flex: 1 1 auto; }
+.cl-dt-age { font-size: 11.5px; white-space: nowrap; }
+/* A cluster not answering: the head, then where to see why. */
+.cl-dt-down { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 6px 10px; font-size: 12.5px; color: var(--text-secondary);
   background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); }
-/* The not-green list floats over the view, fixed under its button (pages/overview.js placeProblems): it never makes the view scroll. */
-.cl-hover .cl-hp-pop { position: fixed; top: auto; left: auto; z-index: 61; }
-/* Room for fewer than three rows on either side: the list scrolls inside itself, never cut. */
-.cl-hover .cl-hp-pop { overflow-y: auto; overscroll-behavior: contain; }
-/* The four boxes, two by two; content never spills out of a box. */
-.cl-hover .cl-strip { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
-/* The view is 92 % of the window (0.3.112): the four boxes go in one line where it is wide enough. */
-@media (min-width: 1200px) { .cl-hover .cl-strip { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
-.cl-hover .cl-box { height: 34px; min-width: 0; overflow: hidden; }
-.cl-hover .cl-box-v { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cl-hover .cl-box-v > * { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cl-hover .cl-cards { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; }
-.cl-hover .cl-sec .table-wrap, .cl-hover .cl-sec .tbl-wrap { max-height: none; }
-.cl-hover .use-bar { min-width: 0; gap: 4px; }
-.cl-hover .use-bar > .bar-mini { flex: 1 1 40px; min-width: 22px; max-width: 56px; }
-tr.cl-row.open > td { background: var(--accent-soft); }
-@media (max-width: 900px) { .cl-hover .cl-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-/* A phone (390 px): the name on a line of its own, one box and one card per row, so a pill, a
-   legend's figure or a count is never cut or laid over its label. */
-/* Narrower than the head's one row (about 800 px): it wraps, so Pin and ✕ are never cut by the view's edge. */
-@media (max-width: 800px) {
-  .cl-hv-h { flex-wrap: wrap; row-gap: 4px; }
-  .cl-hv-acts { flex-wrap: wrap; white-space: normal; row-gap: 4px; }
-}
+.cl-dt-down > span { min-width: 0; overflow-wrap: anywhere; }
+/* The not-green list is fixed to the window under its button (pages/overview.js placeProblems): the
+   table's scroll box would cut an absolutely placed one. Room for fewer than three rows on either
+   side: it scrolls inside itself, never cut. */
+.cl-detail .cl-hp-pop { position: fixed; top: auto; left: auto; z-index: 61; overflow-y: auto; overscroll-behavior: contain; }
+/* A phone (390 px): a legend's figure is never laid over its label. */
 @media (max-width: 520px) {
-  .cl-hv-name { flex: 1 1 100%; }
-  .cl-hover .cl-strip, .cl-hover .cl-cards { grid-template-columns: minmax(0, 1fr); }
-  .cl-hover .cl-dl { flex-wrap: wrap; }
-  .cl-hover .cl-dc { margin-left: auto; white-space: nowrap; }
+  .cl-detail .cl-dl { flex-wrap: wrap; }
+  .cl-detail .cl-dc { margin-left: auto; white-space: nowrap; }
 }
 
 /* ------------------------------ Reports › Overview: Daily volume ring ------------------------------ */
@@ -3893,7 +3859,7 @@ table.tbl.docs-doc-fields td:last-child { width: 1%; padding: 2px 6px; }
   .docs-fields { max-height: 32vh; }
 }
 
-/* Nodes & shards › slow work (0.3.80): a task's detail — a search's whole query — cut to five
+/* Summary › slow work (0.3.80): a task's detail — a search's whole query — cut to five
    lines; a click shows all of it. Cells sit at the top so Action / Node / Running stay in view. */
 tr.slow-task > td { vertical-align: top; }
 .slow-detail { max-width: 640px; }
@@ -4028,8 +3994,6 @@ td.la-bad { color: var(--critical-ink); font-weight: 600; }
 .bk-bar { margin-top: 10px; }
 .bk-bar-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 10px; font-size: 12px; margin-bottom: 6px; }
 .bk-used { font-weight: 600; }
-.bk-used.low { color: var(--warning-ink); }
-.bk-used.high { color: var(--critical-ink); }
 .bk-disk { height: 8px; }
 .bk-where { max-width: 220px; }
 .bk-repo-line { overflow-wrap: anywhere; min-width: 0; }

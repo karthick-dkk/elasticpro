@@ -1,11 +1,12 @@
 /**
  * The person's activity in the app: one definition of "idle" and one set of listeners for it
- * (0.3.77). The left menu folds itself to its rail after IDLE_MS with no mouse, key, wheel or
- * touch (app.js), and Log Delay › Live's live tail stops itself after the same (logdelay/live-logs.js).
+ * (0.3.77). Log Delay › Live's live tail stops itself after IDLE_MS with no mouse, key, wheel or
+ * touch (logdelay/live-logs.js). (The left menu folded itself to an icon rail after the same until
+ * 0.3.114; the menu is static now.)
  *
- *   IDLE_MS              three minutes, for both
+ *   IDLE_MS              three minutes
  *   idleMs(seam)         IDLE_MS, or a shorter time a browser check put on `window[seam]`
- *                        (`__EP_RAIL_IDLE_MS`, `__EP_TAIL_IDLE_MS`): nobody waits three minutes in a test
+ *                        (`__EP_TAIL_IDLE_MS`): nobody waits three minutes in a test
  *   onActivity(fn)       fn() on every mouse move, press, key, wheel or touch anywhere in the app;
  *                        returns the function that stops it
  *

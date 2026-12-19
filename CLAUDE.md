@@ -35,6 +35,7 @@ node tools/behaviour-check.mjs --config <fixture.json> # and the ones with behav
 tools/hosted-check.sh                                 # the hosted message contract
 tools/compose-upgrade-check.sh                        # deploy.sh --upgrade and the compose file (dry run)
 node tools/fit-check.mjs --config tools/fit-fixture.json  # no page, dialog or panel needs a sideways scrollbar (WebKit + Chromium; bridge + mocks up, see its header)
+node tools/menu-check.mjs --config tools/render-fixture.json  # the side menu never moves or folds, from its first frame (WebKit + Chromium; bridge + mock up)
 cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings
 deploy/trial.sh                                       # hosted stack, four security properties
 ```

@@ -4,7 +4,7 @@ import { h, mount, activatable, reconcile } from '../lib/dom.js';
 import { sortTh, paintSortHeads } from '../lib/table-sort.js';
 import { healthClass, ago, dt, diskUseText, bytes } from '../lib/fmt.js';
 import { diskAgainstWatermarks } from '../core/disk-balance.js';
-import { client, refreshAll } from '../core/state.js';
+import { client, refreshAll, state, diskHeldLevel } from '../core/state.js';
 import { idb } from '../lib/idb.js';
 import { confirmDialog } from '../ui/modal.js';
 import { showCredentialDialog } from '../ui/credential-dialog.js';
@@ -14,7 +14,8 @@ import { slmExempt, ulmLabel, ULM_WHY } from '../core/cluster-kind.js';
 import { reposRead, listingsKnown } from '../core/snapshot-restorable.js';
 import { trustCert, untrustCert, trustHostKey, untrustHostKey, tunnelSecret, tunnelReconnect } from '../core/es.js';
 import { STATUS } from '../lib/charts.js';
-import { usageLevel, USAGE_THRESHOLDS, fullestNode } from '../core/nodes-shards.js';
+import { usageLevel, USAGE_THRESHOLDS, fullestNode, clusterDiskPercent } from '../core/nodes-shards.js';
+import { diskState, diskLines, firstDiskLine, DISK_HYSTERESIS } from '../core/alert-tuning.js';
 import { HEAP_RAISE_READINGS, HEAP_CLEAR_PERCENT } from '../core/alert-rules.js';
 
 export function card(title, sub, body, actions) {
@@ -407,33 +408,76 @@ function fullestOf(d) {
   return best && (d.nodes || []).length > 1 ? best : null;
 }
 
+/** What a disk tone looks like (core/alert-tuning.js DISK_TONE): the bar's fill, and the figure's ink from yellow up. */
+export const DISK_FILL = Object.freeze({ green: STATUS.good, yellow: STATUS.warning, red: STATUS.critical, darkred: 'var(--disk-crit)' });
+// Dark red is not an ink: the figure sits on a dark red chip (ui/css .darkred), so it parts from red in every theme.
+export const DISK_INK = Object.freeze({ yellow: 'var(--warning-ink)', red: 'var(--critical-ink)' });
+
+const LEVEL_WORD = { warning: 'Warning', high: 'High', critical: 'Critical' };
+
+/** A disk percentage against the configured lines (Config › Defaults): core/alert-tuning.js diskState. */
+export const diskOf = (p, prev = null) => diskState(p, diskLines(state.defaults), prev);
+
+/**
+ * A cluster's disk figure as the Clusters list shows, colours and sorts it, and as its disk alert
+ * is raised: core/nodes-shards.js clusterDiskPercent (the fullest data node) through diskState,
+ * with the level the alert holds it at (state.js diskHeldLevel), so a row and its alert agree.
+ * `{pct, node, of, level, tone, held, lines}`; `held` is true when the level is only the
+ * hysteresis' (the disk is just under its line). `c` may be null (no held level).
+ */
+export function clusterDiskOf(c, d) {
+  const cd = clusterDiskPercent(d && d.disk);
+  const lines = diskLines(state.defaults);
+  const prev = c ? diskHeldLevel(c.id) : null;
+  const k = diskState(cd.pct, lines, prev);
+  return { ...cd, ...k, held: !!k.level && k.level !== diskState(cd.pct, lines).level, lines };
+}
+
+/** The tone words a person reads, for a tooltip: "yellow from 80 %, red from 85 %, dark red from 90 %". */
+export function diskRuleText(lines) {
+  return [['warning', 'yellow'], ['high', 'red'], ['critical', 'dark red']]
+    .filter(([lv]) => Number.isFinite(lines[lv])).map(([lv, word]) => `${word} from ${lines[lv]} %`).join(', ');
+}
+
+/**
+ * What a cluster's coloured disk figure is, in words (clusterDiskOf): which figure, its level and
+ * the lines. The Size % and the Disk usage bar on the Clusters list both say this.
+ */
+export function diskFigureText(k) {
+  if (k.pct === null) return 'Disk use not known (no node or cluster figure in _cat/allocation): no colour.';
+  const what = k.of === 'node' ? `Fullest data node ${k.node}: ${k.pct.toFixed(1)} % of its disk used` : `Cluster disk ${k.pct.toFixed(1)} % used (no node figure)`;
+  const lv = k.level ? `${LEVEL_WORD[k.level]}${k.held ? `, held until it falls below ${k.lines[k.level] - DISK_HYSTERESIS} %` : ''}`
+    : Number.isFinite(firstDiskLine(k.lines)) ? `below ${firstDiskLine(k.lines)} %` : 'no disk line set';
+  return `${what} (${lv}). Colour: green below, ${diskRuleText(k.lines)}; the disk alert reads the same figure.`;
+}
+
 /**
  * Disk use as one value ("56 % · 156 of 279 GB") over a bar with a tick at the cluster's
- * high watermark. Where the bar stands against the watermarks is core/disk-balance.js's
- * diskAgainstWatermarks — the same answer the CSV gives. Neutral below the low watermark,
- * amber from it, red from the high one, and the text says so too, so colour is never the
- * only signal. With the watermarks unknown there is no tick and no threshold colour, and the
- * tooltip says which data would provide them.
+ * high watermark — the bar and the figure are the whole cluster's (used ÷ total over the data
+ * nodes). Its COLOUR is the cluster's disk level (clusterDiskOf: the fullest data node against
+ * the disk lines, the figure the alert and the Size % read; `disk` passes the row's own), not
+ * the watermarks (before 0.3.114 it was, so a cluster with raised watermarks drew 90 % green).
+ * Where the cluster stands against its own watermarks (core/disk-balance.js
+ * diskAgainstWatermarks — the same answer the CSV gives) is the tick, the note and the tooltip.
  */
-export function diskCell(d, settings, { dataNodes = false, compact = false } = {}) {
+export function diskCell(d, settings, { dataNodes = false, compact = false, disk = null } = {}) {
   if (!d || !isFinite(d.percent)) return h('span.muted', '\u2013');
   const w = diskAgainstWatermarks(d, settings);
-  // The bar is green until the low watermark, amber from there, red from the high one; a
-  // cluster whose watermarks are not known yet is drawn against Elasticsearch's defaults
-  // (85 / 90) and says so on hover.
-  const level = w.known ? w.level : (d.percent >= 90 ? 'high' : d.percent >= 85 ? 'low' : 'ok');
+  const k = disk || clusterDiskOf(null, { disk: d });
+  const tone = k.tone ? `.${k.tone}` : '';
   const note = w.level === 'high' ? ' \u00b7 above high watermark' : w.level === 'low' ? ' \u00b7 above low watermark' : '';
   const node = fullestOf(d);
   // _cat/allocation lists the nodes that hold shards: data nodes. Master-only and
   // coordinating-only nodes are not in it, so the figure is theirs alone.
   const n = dataNodes && Array.isArray(d.nodes) ? d.nodes.length : 0;
-  const title = (w.known
-    ? `Disk ${d.percent.toFixed(1)} % used. Low watermark ${w.low} %, high ${w.high} % \u2014 `
-      + (w.source === 'set' ? 'set on this cluster.'
-        : w.source === 'reported-default' ? 'the cluster\u2019s own defaults (not changed).'
-        : 'Elasticsearch\u2019s defaults (not set on this cluster).')
-    : `Disk ${d.percent.toFixed(1)} % used. ${w.why}`)
-    + (node ? ` Fullest node: ${node.name} ${node.percent.toFixed(0)} % (watermarks apply per node).` : '')
+  const title = `Bar: the cluster's disk, ${d.percent.toFixed(1)} % used. ${diskFigureText(k)} `
+    + (w.known
+      ? `Low watermark ${w.low} %, high ${w.high} % \u2014 `
+        + (w.source === 'set' ? 'set on this cluster.'
+          : w.source === 'reported-default' ? 'the cluster\u2019s own defaults (not changed).'
+          : 'Elasticsearch\u2019s defaults (not set on this cluster).')
+      : w.why)
+    + (node && k.of !== 'node' ? ` Fullest node: ${node.name} ${node.percent.toFixed(0)} % (watermarks apply per node).` : '')
     + (n ? ` Summed over the ${n} data node${n === 1 ? '' : 's'} _cat/allocation lists; master-only and coordinating-only nodes hold no shards and are not counted.` : '');
   // The Clusters summary's cell (board 2026-11-05): a 40 px bar and "used / total" on one line,
   // clipped to the cell; the % lives in the Size cell beside it, the whole story in the tooltip.
@@ -442,7 +486,7 @@ export function diskCell(d, settings, { dataNodes = false, compact = false } = {
     const same = u !== '–' && t !== '–' && u.split(' ')[1] === t.split(' ')[1];
     const text = t === '–' ? `${Math.round(d.percent)} %` : `${u === '–' ? '–' : same ? u.split(' ')[0] : u} / ${t}`;
     return h('span.cl-dcell', { title, 'aria-label': title },
-      h('span.cl-dbar', h(`i.disk-fill.${level}`, { style: { width: `${Math.min(100, Math.max(1.5, d.percent))}%` } })),
+      h('span.cl-dbar', h(`i.disk-fill${tone}`, { style: { width: `${Math.min(100, Math.max(1.5, d.percent))}%` } })),
       h('span.cl-dtext', text));
   }
   // The figure on the first line; the watermark note and the node count on a second, so a
@@ -451,10 +495,10 @@ export function diskCell(d, settings, { dataNodes = false, compact = false } = {
   if (note) sub.push(note.replace(/^ \u00b7 /, ''));
   if (n) sub.push(`${n} data node${n === 1 ? '' : 's'}`);
   return h('div.disk-cell', { style: { minWidth: '150px' } },
-    h(`span.disk-text${w.level === 'high' ? '.high' : w.level === 'low' ? '.low' : ''}`, diskUseText(d),
+    h(`span.disk-text${k.tone && k.tone !== 'green' ? tone : ''}`, diskUseText(d),
       sub.length ? h('span.disk-note', sub.join(' \u00b7 ')) : null),
     h('div.disk-bar', { role: 'img', title, 'aria-label': title },
-      h(`i.disk-fill.${level}`, { style: { width: `${Math.min(100, Math.max(1.5, d.percent))}%` } }),
+      h(`i.disk-fill${tone}`, { style: { width: `${Math.min(100, Math.max(1.5, d.percent))}%` } }),
       w.known ? h('i.disk-tick', { style: { left: `${Math.min(100, w.high)}%` } }) : null));
 }
 
@@ -517,14 +561,15 @@ export function configErrorBanner(err) {
   return err ? h('div.banner.warn.vol-config-error', { role: 'status' }, configErrorText(err)) : null;
 }
 
-/** The fill and the ink for a usage level (core/nodes-shards.js usageLevel). */
+/** The fill and the ink for a heap or load level (core/nodes-shards.js usageLevel); a disk's are DISK_FILL / DISK_INK. */
 const LEVEL_FILL = { ok: STATUS.good, warn: STATUS.warning, crit: STATUS.critical };
 const LEVEL_INK = { warn: 'var(--warning-ink)', crit: 'var(--critical-ink)' };
 
 /**
  * A percentage as the bar the Disk column has always drawn: a thin track, the filled part
- * coloured by `kind`'s thresholds (heap 75/85, disk and CPU 80/90 — nodes-shards.js, the one
- * set), and the number beside it — in the level's ink from amber up, so colour is never the
+ * coloured by `kind`: 'disk' by core/alert-tuning.js diskState (the disk lines, 80/85/90 by
+ * default: yellow, red, dark red), 'heap' and 'load' (RAM, CPU, load) by nodes-shards.js
+ * USAGE_THRESHOLDS — and the number beside it, in the level's ink from amber up, so colour is never the
  * only signal. A figure the node did not report is a dash. Drawn by the Nodes & shards page
  * and the Clusters › Overview nodes panel; here so the two cannot drift. `text` replaces the
  * number (load's "3.5 / 2.1"), `suffix` follows it in grey, `digits` rounds it.
@@ -534,10 +579,12 @@ export const HEAP_TITLE = `JVM heap used. Amber from ${USAGE_THRESHOLDS.heap.war
 
 export function usageBar(p, kind, title, { text = null, suffix = null, digits = null } = {}) {
   if (!isFinite(p)) return h('span.muted', '–');
-  const level = usageLevel(p, kind);
+  let fill, ink, chip = false;
+  if (kind === 'disk') { const t = diskOf(p).tone; fill = DISK_FILL[t]; ink = DISK_INK[t]; chip = t === 'darkred'; }
+  else { const level = usageLevel(p, kind); fill = LEVEL_FILL[level]; ink = LEVEL_INK[level]; }
   return h('div.use-bar', { title },
-    h('div.bar-mini', h('i', { style: { width: `${Math.min(100, Math.max(1.5, p))}%`, background: LEVEL_FILL[level] } })),
-    h('span.use-num', { style: LEVEL_INK[level] ? { color: LEVEL_INK[level], fontWeight: 640 } : null },
+    h('div.bar-mini', h('i', { style: { width: `${Math.min(100, Math.max(1.5, p))}%`, background: fill } })),
+    h(`span.use-num${chip ? '.darkred' : ''}`, { style: ink ? { color: ink, fontWeight: 640 } : null },
       text !== null ? text : `${digits === null ? p : p.toFixed(digits)}%`),
     suffix ? h('span.muted', { style: { fontSize: '11px', whiteSpace: 'nowrap' } }, suffix) : null);
 }

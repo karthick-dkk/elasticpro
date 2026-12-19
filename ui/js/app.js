@@ -34,7 +34,7 @@ import { confirmDialog } from './ui/modal.js';
 import { isHelpKey } from './core/shortcuts.js';
 import { showShortcuts } from './ui/shortcuts.js';
 import { reports as reportJobs, onReports, jobCounts, pillText as reportJobsText } from './core/reports.js';
-import { openYourSettings, closeYourSettings, normaliseMenuPosition } from './ui/your-settings.js';
+import { openYourSettings } from './ui/your-settings.js';
 import { loadPrefs, savePref } from './core/prefs.js';
 import { snapshotDot, snapshotNote } from './core/snapshot-running.js';
 import { pauseFor, pausedLine, mayStop, stopRefusal } from './core/policy.js';
@@ -67,7 +67,6 @@ import { parseHash, pageAlias } from './reports/route.js';
 import { navDot } from './core/system-health.js';
 import * as pIndices from './pages/indices.js';
 import * as pLogDelay from './pages/log-delay.js';
-import { idleMs, onActivity } from './core/activity.js';
 import * as pSnapshots from './pages/snapshots.js';
 import * as pShards from './pages/shards.js';
 import * as pConsole from './pages/console.js';
@@ -97,16 +96,19 @@ import { registerPages } from './core/page-labels.js';
 const PAGES = [
   // Order is the order of a shift: what is wrong, then what it is wrong on, then the
   // things you reach for to fix it, then the things you only change deliberately.
-  // The page menu (board of 2026-11-05; 0.3.106 board 2A: Nodes & shards after Clusters): Alerts ·
-  // Clusters · Nodes & shards · Indices · Log Delay · REST · Snapshots · Reports · Jobs · Config-Management.
+  // The page menu (board of 2026-11-05; 0.3.106 board 2A: Nodes & shards after Clusters, named Summary
+  // since 0.3.114): Alerts · Clusters · Summary · Indices · Log Delay · REST · Snapshots · Reports · Jobs ·
+  // Config-Management.
   { id: 'alerts',    label: 'Alerts',         icon: '⚠', mod: pAlerts,    multi: true,  minRole: 'user' },
   // `path`: its address is #/clusters; the id stays `overview`, so every navigateTo('overview'),
   // focus and #/overview still land here. The list only (0.3.106): its Overview section is part of
-  // Nodes & shards now, and #/clusters/overview[/<id>] opens that (reports/route.js movedPath).
+  // Summary (was Nodes & shards) now, and #/clusters/overview[/<id>] opens that (reports/route.js movedPath).
   { id: 'overview',  label: 'Clusters',       icon: '▦', mod: pOverview,  multi: true,  minRole: 'guest', path: 'clusters' },
   // One cluster on one screen (0.3.106, Clusters › Overview merged in): the page says so through
   // `singleCluster`, so the chooser offers no "All clusters" here and the shell lends it one.
-  { id: 'shards',    label: 'Nodes & shards', icon: '☷', mod: pShards,    multi: true,  minRole: 'user' },
+  // Summary: the page was "Nodes & shards" until 0.3.114 (the owner renamed it); its id and its
+  // address (#/shards/<cluster>) stay, so every link, bookmark, alert "go to" and Play still land here.
+  { id: 'shards',    label: 'Summary',        icon: '☷', mod: pShards,    multi: true,  minRole: 'user' },
   { id: 'indices',   label: 'Indices',        icon: '≡', mod: pIndices,   multi: false, minRole: 'user' },
   // Log Delay (was "Logs & Delay", id `logs`, until 0.3.60; #/logs still opens it — reports/route.js):
   // the delay boards, Live Watch and Live logs. multi: Live Watch asks every selected cluster at
@@ -148,78 +150,20 @@ registerPages(PAGES);
 const tabOf = (id) => { const p = PAGES.find((x) => x.id === id); return p && p.home ? p.home : id; };
 
 /**
- * Your settings — the page menu's position, the theme and what the app opens on — kept with
- * the account (core/prefs.js, docs/HANDBOOK.md "Your settings"): the account's choice, else
- * this browser's copy, else the shipped default. `source` says which, per setting.
+ * Your settings — the theme and what the app opens on — kept with the account (core/prefs.js,
+ * docs/HANDBOOK.md "Your settings"): the account's choice, else this browser's copy, else the
+ * shipped default. `source` says which, per setting.
  */
-let prefs = { menu: 'left', theme: 'system', opensOn: 'last', source: {}, supported: false };
-// The left menu unless someone chose the top one (the owner, 0.3.72); a choice is kept (prefs).
-let menuPosition = 'left';
-// Drawn on the left from the first paint; the saved choice (initTheme, loadPrefs) replaces it.
-document.documentElement.dataset.menu = menuPosition;
-function applyMenuPosition(v) {
-  // Inside Zabbix the menu stays across the top: Zabbix has its own menu down the left, and a
-  // second one beside it would take the width twice (the default became left in 0.3.72).
-  menuPosition = embedded ? 'top' : normaliseMenuPosition(v);
-  document.documentElement.dataset.menu = menuPosition;
-}
+let prefs = { theme: 'system', opensOn: 'last', source: {}, supported: false };
 /**
- * The left menu folded to an icon rail (the owner, 0.3.71/0.3.72): « at the top of the menu (beside
- * the brand) and at its foot folds it to ~56 px of icons — each with its page name as tooltip and
- * label, the open-alert count a badge on Alerts — and » opens it again; the page takes the width
- * it frees (app.css html[data-rail="on"]). Two ways to be folded:
- *  - by hand (« pressed): kept per browser, icons only, the menu never opens on hover;
- *  - by itself after IDLE_MS (core/activity.js, the app's one "idle") with no mouse, key, wheel or touch anywhere in the app: this visit
- *    only, and the full menu shows over the page while the mouse is on it (html[data-peek]).
- * » (or any rail button) opens it for good again. The top menu has no rail.
+ * The page menu is static (0.3.114, the owner: "Only static menu now"): down the left with each
+ * page's icon and name, always open — no fold to icons, no fold when idle, no choice of Top or
+ * Left. Inside Zabbix it runs across the top instead (Zabbix has its own menu down the left; a
+ * second beside it would take the width twice). Which of the two is decided once, from the
+ * address, before the first paint (js/theme-boot.js stamps html[data-menu]; takeFrameShape says
+ * the same), and never changes while the page is open: the menu's box does not move.
  */
-const RAIL_KEY = 'elasticpro.menu.rail';
-let menuRail = (() => { try { return localStorage.getItem(RAIL_KEY) === '1'; } catch (_) { return false; } })();
-let autoFold = false;
-let railIdleTimer = null;
-let railArmedAt = 0;
-const railOn = () => menuRail || autoFold;
-function applyRail() {
-  if (railOn()) document.documentElement.dataset.rail = 'on';
-  else delete document.documentElement.dataset.rail;
-  if (!autoFold || menuRail) delete document.documentElement.dataset.peek;
-}
-applyRail();
-/** Starts (or restarts) the inactivity count while the full left menu is shown. The browser checks
- *  can shorten it (`window.__EP_RAIL_IDLE_MS`, read by idleMs): nobody waits three minutes in a test. */
-function armRailIdle() {
-  clearTimeout(railIdleTimer);
-  railIdleTimer = null;
-  if (menuPosition !== 'left' || railOn()) return;
-  railArmedAt = Date.now();
-  railIdleTimer = setTimeout(() => {
-    railIdleTimer = null;
-    if (menuPosition !== 'left' || railOn()) return;
-    autoFold = true;
-    applyRail();
-    navBuiltFor = '';
-    renderNav();
-  }, idleMs('__EP_RAIL_IDLE_MS'));
-}
-// Re-armed at most once a second: a moving mouse is one long activity, not a hundred.
-onActivity(() => { if (!railOn() && Date.now() - railArmedAt > 1000) armRailIdle(); });
-function toggleRail() {
-  if (railOn()) { menuRail = false; autoFold = false; } else menuRail = true;
-  try { localStorage.setItem(RAIL_KEY, menuRail ? '1' : '0'); } catch (_) { /* kept for this visit */ }
-  applyRail();
-  navBuiltFor = '';
-  renderNav();
-  armRailIdle();
-  const btn = $('#nav .nav-rail-btn');
-  if (btn) btn.focus();
-}
-/** Folded by itself: the full menu shows over the page while the mouse is on it. Wired once. */
-function wireRailPeek(nav) {
-  if (!nav || nav.dataset.peekWired) return;
-  nav.dataset.peekWired = '1';
-  nav.addEventListener('mouseenter', () => { if (autoFold && !menuRail) document.documentElement.dataset.peek = 'on'; });
-  nav.addEventListener('mouseleave', () => { delete document.documentElement.dataset.peek; });
-}
+const menuOnTop = () => embedded;
 /**
  * The scope the app opens on: this person's own choice when they made one, else the config's
  * default for everyone (System › Defaults › Opens on).
@@ -264,10 +208,8 @@ function layout() {
  */
 async function initTheme() {
   let t = null;
-  let m = null;
-  try { t = await idb.getKV('theme'); m = await idb.getKV('menu'); } catch (_) { /* no store: defaults */ }
+  try { t = await idb.getKV('theme'); } catch (_) { /* no store: defaults */ }
   applyTheme(t || 'system');
-  applyMenuPosition(m);
 }
 /**
  * Paint a theme. Saving it is savePref's (the account and this browser's copy).
@@ -331,23 +273,20 @@ function themeStep(id) {
 
 
 /**
- * "Your settings" (ui/your-settings.js), opened from the person's name: the page menu Top or
- * Left, the theme, and which cluster the app opens on. Applied at once.
+ * "Your settings" (ui/your-settings.js), opened from the person's name: the theme and which
+ * cluster the app opens on. Applied at once.
  */
 function yourSettings(anchor) {
   const theme = themeNow();
   openYourSettings(anchor, {
-    prefs: { menu: menuPosition, theme, opensOn: prefs.source && prefs.source.opensOn !== 'default' ? prefs.opensOn : '' },
+    prefs: { theme, opensOn: prefs.source && prefs.source.opensOn !== 'default' ? prefs.opensOn : '' },
     supported: prefs.supported,
     // Inside Zabbix the theme follows the Zabbix user's; a choice here would be one that the
     // next page load undoes.
     themes: embedded ? null : THEMES,
-    // Inside Zabbix the menu is always across the top, so there is no position to choose.
-    menus: !embedded,
     who: me ? { name: me.name, role: me.role } : null,
     onChange: (key, value) => {
       if (key === 'theme') { setTheme(value); return; }
-      if (key === 'menu') { applyMenuPosition(value); navBuiltFor = ''; topbarKey = ''; closeYourSettings(); renderNav(); renderTopbar(); }
       // Applied at once; kept with the account when the core keeps them, and in this browser always.
       savePref(key, value || null).then((p) => { prefs = p; }).catch((e) => toast(`Not kept: ${e.message}`, 'warn', 5000));
     },
@@ -364,7 +303,7 @@ function meButton() {
   const initials = me ? String(me.name).replace(/@.*/, '').split(/[\s._-]+/).filter(Boolean).slice(0, 2).map((x) => x[0].toUpperCase()).join('') || '?' : '\u2699';
   const b = h('button.btn.sm.ghost.me-btn', {
     type: 'button', 'aria-haspopup': 'dialog',
-    title: me ? `Signed in as ${me.name} (${me.role}) \u2014 your settings${embedded ? '' : ' and sign out'}` : 'Your settings: page menu, theme, opens on',
+    title: me ? `Signed in as ${me.name} (${me.role}) \u2014 your settings${embedded ? '' : ' and sign out'}` : 'Your settings: theme, opens on',
     onclick: (e) => yourSettings(e.currentTarget),
   }, h('span.me-av', { 'aria-hidden': 'true' }, initials), h('span.me-name', label));
   return b;
@@ -632,16 +571,10 @@ function placeChooser() {
   const fresh = bar.querySelector('.cluster-pick') || nav.querySelector('.cluster-pick');
   for (const old of document.querySelectorAll('.cluster-pick')) if (old !== fresh) old.remove();
   if (!fresh) return;
-  if (menuPosition === 'top') {
+  if (menuOnTop()) {
     const brand = nav.querySelector('.nav-brand');
     if (brand && brand.nextElementSibling !== fresh) brand.after(fresh);
   } else if (fresh.parentNode !== bar) bar.insertBefore(fresh, bar.firstElementChild ? bar.firstElementChild.nextSibling : null);
-}
-/** « / », at the top of the left menu and at its foot (one definition for both). */
-function railButton(where) {
-  const label = menuRail ? 'Show the full menu' : autoFold ? 'Keep the menu open' : 'Fold the menu to icons';
-  return h(`button.nav-rail-btn.${where}`, { type: 'button', onclick: toggleRail, 'aria-expanded': String(!railOn()), title: label, 'aria-label': label },
-    railOn() ? '\u00bb' : '\u00ab');
 }
 function renderNav() {
   const nav = $('#nav');
@@ -654,24 +587,20 @@ function renderNav() {
   // The tab's colour is the worst open level: red, orange for High, else yellow.
   const tone = crit ? 'red' : counts && counts.high ? 'high' : 'yellow';
   const shown = visiblePages().filter((p) => !p.noTab);
-  const key = [menuPosition, menuRail, autoFold, me && me.name, ...shown.map((p) => p.id)].join(',');
+  const key = [menuOnTop(), me && me.name, ...shown.map((p) => p.id)].join(',');
   if (navBuiltFor !== key || !nav.firstChild) {
     clear(nav);
     navBuiltFor = key;
     // One row of the pages of a shift, Config-Management last (the ☰ that held Automation,
     // Requests, Accounts and Config is gone: those live in Config-Management now). With the
     // menu on the left the brand heads it and the person's name sits at its foot.
-    nav.append(h('div.nav-brand', h('img', { src: 'icons/icon48.png', alt: '' }), h('b', 'ElasticPro'),
-      menuPosition === 'left' ? railButton('nav-rail-top') : null));
+    nav.append(h('div.nav-brand', h('img', { src: 'icons/icon48.png', alt: '' }), h('b', 'ElasticPro')));
     shown.forEach((p) => {
-      // The name is the tooltip and the label too: in the icon rail (toggleRail) it is all there is.
+      // Every page with its icon and its name, always (0.3.114); the name is the tooltip too.
       nav.append(h('button', { dataset: { page: p.id }, title: p.label, 'aria-label': p.label, onclick: () => go(p.id) },
         h('span.ico', { 'aria-hidden': 'true' }, p.icon), h('span.nav-label', p.label)));
     });
-    if (menuPosition === 'left') nav.append(railButton('nav-rail-foot'));
-    wireRailPeek(nav);
-    armRailIdle();
-    if (menuPosition === 'left' && !(me && layout().evidence)) nav.append(h('div.nav-me', meButton()));
+    if (!menuOnTop() && !(me && layout().evidence)) nav.append(h('div.nav-me', meButton()));
   }
   // ElasticPro's own health, amber or red (PING `health`, docs/HEALTH.md), on the tab of the
   // Request Centre's page — Jobs (Jobs › Requests › ElasticPro health), for whoever may open it.
@@ -698,7 +627,7 @@ function renderNav() {
     runningDot(snapBtn, ev ? null : snapshotRunningTitle());
     // No dot: what is known and what is not, on hover (an older core says nothing).
     const note = !ev && snapshotReply && !snapshotRunningTitle() ? snapshotNote(snapshotReply, state.selected) : null;
-    // Without a note the tab's name is its tooltip, as on every tab (the icon rail shows nothing else).
+    // Without a note the tab's name is its tooltip, as on every tab.
     const want = note || (snapBtn && snapBtn.getAttribute('aria-label')) || '';
     if (snapBtn && (snapBtn.title || '') !== want) snapBtn.title = want;
   }
@@ -823,7 +752,7 @@ function renderTopbar() {
   const L = layout();
   const ev = L.evidence;
   // One cluster at a time, no "All clusters": an evidence page, or a page section that shows one
-  // cluster (Nodes & shards says so through `singleCluster`).
+  // cluster (Summary says so through `singleCluster`).
   const single = ev || !!(page.mod.singleCluster && page.mod.singleCluster());
   const mine = (list) => (ev ? list.filter((c) => c.id === state.selected) : list);
   // Open alerts only — acknowledged or silenced ones are on the Alerts page, not in a count.
@@ -835,7 +764,7 @@ function renderTopbar() {
   const key = JSON.stringify([page.id, page.multi, state.selected, healthSig, clusters().map((c) => `${c.id}\u0001${c.name}`),
     a.length, crit, needCreds.length, badCreds.length, serverHoldsCredentials(),
     theme, isSnapshotMode(), fleetMode(), state.autoRefresh, state.defaults.refreshIntervalSec, redrawPolicy(),
-    me && me.name, embedded, state.snapshot && state.snapshot.host, ev, single, L.needsCluster, pausedKey(state.selected), menuPosition]);
+    me && me.name, embedded, state.snapshot && state.snapshot.host, ev, single, L.needsCluster, pausedKey(state.selected)]);
   if (key === topbarKey && bar.firstChild) { markUnreachable($('#cluster-select')); return; }
   topbarKey = key;
 
@@ -848,7 +777,7 @@ function renderTopbar() {
     // for; picking one cluster withdraws it.
     fleetChosen = e.target.value === 'all';
     setAside = null;
-    // A page whose address names the cluster (Nodes & shards: #/shards/<id>) moves
+    // A page whose address names the cluster (Summary: #/shards/<id>) moves
     // its address first: drawn again under the old one, the page read the old cluster out of it
     // and put the chooser straight back.
     const cur = PAGES.find((p) => p.id === currentPage);
@@ -883,7 +812,7 @@ function renderTopbar() {
     h('h1.sr-only', page.home ? (PAGES.find((p) => p.id === page.home) || page).label : page.label),
     // Evidence: the same chooser, one cluster at a time — no "All clusters", no finder (its
     // placeholder counts the fleet) and the dot is that cluster's, not the fleet's.
-    // The page's own controls before the chooser (Nodes & shards: its one ↻, the interval and the
+    // The page's own controls before the chooser (Summary: its one ↻, the interval and the
     // age of what is on screen — board 1). The page keeps the element, so a rebuilt bar never
     // resets them.
     !ev && page.mod.barTools ? page.mod.barTools() : null,
@@ -941,7 +870,7 @@ function renderTopbar() {
       : null,
     // Inside Zabbix the theme follows the Zabbix user's; a second switch here would be one
     // that the next page load undoes.
-    // The bell lists every cluster's notices. It is drawn on Clusters and Nodes & shards only
+    // The bell lists every cluster's notices. It is drawn on Clusters and Summary only
     // (the owner, 2026-11-17) — never on an evidence page. Elsewhere notices still go into it
     // (ui/menu.js keeps the history whether or not the bell is on screen) and it shows them all
     // the next time it is drawn.
@@ -952,10 +881,10 @@ function renderTopbar() {
       : h('button.btn.sm#play-btn', { type: 'button', onclick: () => { try { fullscreen().request().catch(() => {}); } catch (_) { /* no API: Play opens in the window */ } go('play'); },
           title: 'Play: the fleet as a wall display, full screen, slide after slide (Esc leaves)' }, '\u25B6 Play'),
     ev || (page.id !== 'overview' && page.id !== 'shards') ? null : notificationBell(),
-    // Your settings (page menu, theme, opens on, sign out), from the person's name. With the
-    // menu on the left the name sits at the foot of the menu instead. Not on an evidence page
-    // where accounts exist: the name is not part of a client's screenshot.
-    (me && ev) || menuPosition === 'left' ? null : meButton());
+    // Your settings (theme, opens on, sign out), from the person's name. With the menu on the
+    // left the name sits at the foot of the menu instead. Not on an evidence page where accounts
+    // exist: the name is not part of a client's screenshot.
+    (me && ev) || !menuOnTop() ? null : meButton());
   placeChooser();
 }
 
@@ -1070,7 +999,7 @@ function resolveSelection(page) {
   }
   onFleetList = fleetList;
   // An evidence page shows one cluster: the one it was left on, else the one last chosen,
-  // else the first. So does a page section that shows one cluster (Nodes & shards, `singleCluster`).
+  // else the first. So does a page section that shows one cluster (Summary, `singleCluster`).
   if (EVIDENCE_PAGES.has(page.id) || (page.mod.singleCluster && page.mod.singleCluster())) {
     borrow(evidenceSelection(state.selected, lastCluster, clusters().map((c) => c.id)));
     return;
@@ -1079,7 +1008,7 @@ function resolveSelection(page) {
     borrow(clusters()[0] && clusters()[0].id);
     return;
   }
-  // `defaultSingle`: the page offers every cluster but opens on one. Nodes & shards is
+  // `defaultSingle`: the page offers every cluster but opens on one. Summary is
   // this — a page of per-cluster tables, where the fleet view is one long scroll of
   // repeats and is worth having only when somebody asks for it by name.
   if (page.defaultSingle) {
@@ -1407,7 +1336,8 @@ function takeFrameShape() {
   embedded = launch.embed;
   if (!embedded) return false;
   document.documentElement.classList.add('embedded');
-  applyMenuPosition('top');
+  // The menu across the top: js/theme-boot.js stamped it before the first paint, from the same address.
+  document.documentElement.dataset.menu = 'top';
   const t = themeFor(launch.zabbixTheme);
   rememberEmbedTheme(t);
   if (t) applyTheme(t);
@@ -1426,7 +1356,6 @@ async function boot() {
   if (!isDisplay()) {
     try { prefs = await loadPrefs(); } catch (_) { /* the browser's copy stands */ }
     if (!framed) applyTheme(prefs.theme);
-    applyMenuPosition(prefs.menu);
   }
   // `scoped` and `playOnly` decide whether the emergency stop is offered (policy.js mayStop).
   state.caller = me ? { name: me.name, role: me.role, scoped: !!me.scoped, playOnly: isDisplay() } : null;
@@ -1647,7 +1576,7 @@ window.addEventListener('hashchange', () => {
   // An old address of the page on screen (#/settings/requests/centre while on Jobs › Requests):
   // drawn again, which puts its own address back.
   if (wanted === currentPage && p && p.path && !String(location.hash).startsWith(`#/${p.path}`)) { go(wanted); return; }
-  // A page whose address names its one cluster (Nodes & shards: #/shards/<id>) is drawn again when a
+  // A page whose address names its one cluster (Summary: #/shards/<id>) is drawn again when a
   // link names another — as the shell draws a page: selection, top bar, menu and all.
   if (wanted === currentPage && p && p.mod.singleCluster) { if (location.hash !== routedHash) go(wanted); return; }
   if (wanted === currentPage && p && p.mod.onRoute) { try { p.mod.onRoute(); } catch (err) { console.error(err); } }

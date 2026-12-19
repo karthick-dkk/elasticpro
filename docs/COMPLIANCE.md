@@ -103,9 +103,8 @@ Known gaps, stated plainly:
    release owner generates the key (RELEASE-SIGNING.md). Until then releases are verified by
    checksum plus the cosign signature when cosign is installed, and by checksum only when it is
    not.
-4. **Two accepted image or dependency findings carry dates:**
-   - busybox CVE-2026-38754: the ignore expires 2027-01-17 (R-04);
-   - `rsa` RUSTSEC-2023-0071 waits for russh (R-01).
+4. **One accepted image finding carries a date:** busybox CVE-2026-38754, whose ignore
+   expires 2027-01-17 (R-04). The `rsa` advisory RUSTSEC-2023-0071 (R-01) was closed in 0.3.114.
 5. **Branch protection must be updated by hand** to make the new `security.yml` jobs blocking
    (ORG-EVIDENCE §4). Until then they report but do not block a merge.
 6. **The release core image is now always built on the tag.** The prebuilt image from the

@@ -1,5 +1,5 @@
 /**
- * "Your settings" — page menu position, theme, what the app opens on — as plain rules, no
+ * "Your settings" — the theme and what the app opens on — as plain rules, no
  * DOM and no transport (core/prefs.js is the glue; tools/unit/prefs-rules.test.mjs holds these).
  *
  * The core keeps them with the account (PREFS_GET / PREFS_SET, user_prefs.rs) when PING says
@@ -7,21 +7,22 @@
  * what the browser had (IndexedDB, where the theme lived until 0.3.55), and only then the
  * shipped default. Unknown is not "system": an account that never chose is not told it chose.
  *
- * Keep the three lists equal to MENUS / THEMES / OPENS_ON in user_prefs.rs (the core refuses
- * anything else, and the test reads both).
+ * Keep the lists equal to THEMES / OPENS_ON in user_prefs.rs (the core refuses anything else,
+ * and the test reads both). Where the page menu sits was a third setting (`menu`, top or left)
+ * until 0.3.114: the menu is static now (app.js menuOnTop), so it is neither read nor sent; a
+ * value an account or this browser still holds is left where it is and means nothing.
  */
 
-export const MENUS = ['top', 'left'];
 // 'system' stays a spelling the core keeps (accounts saved it before 0.3.101), but the UI no longer
 // offers it: app.js applyTheme paints it, and an unset theme, as the computer's light or dark.
 export const THEMES = ['system', 'light', 'dark', 'dark-blue', 'warm'];
 export const OPENS_ON = ['last', 'all'];
-export const KEYS = ['menu', 'theme', 'opensOn'];
+export const KEYS = ['theme', 'opensOn'];
 
 /** What a person who never chose anything gets. */
-export const DEFAULTS = { menu: 'left', theme: 'system', opensOn: 'last' };
+export const DEFAULTS = { theme: 'system', opensOn: 'last' };
 
-const CHOICES = { menu: MENUS, theme: THEMES, opensOn: OPENS_ON };
+const CHOICES = { theme: THEMES, opensOn: OPENS_ON };
 
 /** Whether `value` is a spelling the core takes for `key`. */
 export function isChoice(key, value) {
@@ -43,7 +44,7 @@ export function readAnswer(res) {
 /**
  * What to apply, and where each value came from: the account's choice, else the browser's,
  * else the shipped default. `account` is readAnswer().prefs (or null); `browser` is
- * `{menu?, theme?, opensOn?}` from IndexedDB (or null).
+ * `{theme?, opensOn?}` from IndexedDB (or null).
  */
 export function effective(account, browser) {
   const out = { source: {} };

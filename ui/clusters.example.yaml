@@ -33,9 +33,11 @@ defaults:
   autoRefresh: false
   refreshIntervalSec: 30        # how often, when auto-refresh is on
   requestTimeoutMs: 15000
-  diskWarnPercent: 85
-  diskHighPercent: 90
-  diskCritPercent: 95
+  # Disk levels of the fullest data node: Warning 80 (yellow), High 85 (red), Critical 90
+  # (dark red). Leave diskWarnPercent empty for no Warning line.
+  diskWarnPercent: 80
+  diskHighPercent: 85
+  diskCritPercent: 90
   snapshotStaleHours: 26        # alert if no successful SLM snapshot within this window
   maxLogRows: 200
 

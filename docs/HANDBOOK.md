@@ -49,7 +49,7 @@ elasticpro-desktop/
 
 Pages and features carried over: Clusters overview (disk, repo, ILM/SLM, last snapshot,
 alerts), Indices with source/date picker, Log Delay (delay boards, Live Watch, Live logs), Snapshots (from/to
-availability), Nodes & shards, Config; auto-refresh off by default; one credential for all
+availability), Summary (was Nodes & shards), Config; auto-refresh off by default; one credential for all
 URLs with a first-start prompt; snapshot-file mode. Clusters, jump hosts, credentials and
 defaults are created and edited in the UI and saved as JSON with encrypted secrets; the
 REST console is a request bar with **Query | Results** side by side and the history table
@@ -57,52 +57,73 @@ below (click a row to load, *Run* to re-run).
 
 **Clusters** (`#/clusters`) is the list, and only the list: it shows every cluster whenever it is
 opened, whichever one is chosen for the other pages; a cluster picked in the top bar there narrows it.
-Resting the pointer on a row for half a second opens its **hover view** (the *Hover view* switch
-beside the search turns this off, kept per person in this browser; off, only a click opens it). The
-view is 92 % of the window wide (at most 1500 px) and never scrolls (0.3.112): it goes under the row,
-or over it, when all of it fits there, and otherwise covers the row and uses the height between the
-top bar and the window's foot, the nodes and repositories cut to as many rows as fit ("busiest 7 of
-40", "2 of 9 shown") beside their *All N nodes ›* / *Snapshots ›* links. On a phone it is a panel the
-window's width and may scroll. Nothing is read for a row until the half second has passed, so
-crossing the list asks nothing. A click on the row, its name, its ▸ or a tap pins the view (*Pin* / ✕
-in its head); Esc, ✕, a click elsewhere or 15 s with no pointer, key, wheel or touch activity
-(`HOVER_IDLE_MS`; not while a dialog opened from it is open) closes it, and the keyboard goes back to
-what opened it. One view is open at a time; while one is pinned, hovering other rows changes nothing.
-The view's head holds the actions that were the name's menu until 0.3.112: *Edit* (admins and
-operators; "Managed in Zabbix" for a Zabbix cluster the server does not keep), *Nodes & shards ›*,
-*Snapshots ›* and *Live logs ›*. A cluster that is not answering opens the head alone, with Edit. The
-view holds four boxes (health with the *N indices* list, address, jump host, log bucket), the cards
-Shard allocation, Cluster disk, Query pressure, ILM and Backups (SLM), the repositories, and the
-busiest nodes (no RAM, CPU or uptime — those are on Nodes & shards, as is every node: *All N nodes ›*).
-Columns ▾ chooses what the view shows.
+A click on a row (any plain cell), its ▸ (or Enter on it) or its name opens its **expanded row**:
+the cluster's details in a row of their own just under it; the same again closes them, and several
+may be open at once (0.3.114 — the owner: "Remove Hover view completely. Only Expanded view"; the
+hover view of 0.3.106–0.3.113, its *Hover view* switch, its pin and its 15 s idle close are gone). The
+ILM and SLM pills open it too. Its head holds *Edit* (admins and operators; "Managed in Zabbix" for a
+Zabbix cluster the server does not keep, disabled with the reason for one not in the config file),
+*Summary ›*, *Snapshots ›* and *Live logs ›* for that cluster, and how long ago it was read.
+A cluster that is not answering opens too: the head, with Edit, and a line that says its nodes, disk
+and repositories are not known, with *Alerts ›* (reasons, Retry and Diagnose). Below the head: four
+boxes (health with the *N indices* list, address, jump host, log bucket), the cards Shard allocation,
+Cluster disk, Query pressure, ILM and Backups (SLM), the repositories, and the busiest ten nodes (no
+RAM, CPU or uptime — those are on Summary, as is every node: *All N nodes ›*). Nothing is read
+live for a row (its slow tasks and search rates) until it is opened, and an open row redraws only the
+parts that changed, so the keyboard stays where it was. Columns ▾ chooses what the row shows.
 
-**Nodes & shards** (`#/shards/<id>`; since 0.3.106 it also holds what Clusters › Overview showed —
-`#/clusters/overview[/<id>]` and `#/overview/overview[/<id>]` land here) is one cluster on one
-screen. The top bar's chooser is the one cluster choice (no *All clusters* here; with the fleet
-chosen elsewhere it opens on the cluster last chosen), and an address that names a cluster moves the
-chooser. First row: the cluster — name, type and tags, `v 8.15.3`, its address, the open-alerts
-badge in the corner (a click opens Alerts for this cluster) and its health — then the Nodes and
-Indices facts. Second row: **Shard allocation** (assigned / moving / unassigned — the one split,
-`core/cluster-detail.js shardAllocation`; moving is relocating plus initialising), **Query pressure**
-(time per search, rejected, breaker trips, search and write queues between two readings of
-`_nodes/stats` — `core/node-rates.js`; "measuring · next poll" until two exist), **Disk watermark**
-(the cluster's own flood stage: its value, the setting's name and whether it is persistent,
-transient or the default — `core/disk-balance.js floodStage`; *not known* with the request that
-reads it when it was not read) and **Disk & dangling indices** (the cluster disk — every node's data
-path summed — as one ring, and the fullest node by name: two figures, named apart; the first two
-dangling indices, and *Show all N dangling indices* for the rest in a dialog, so a long list never
-stretches the row — `pages/shards.js DANGLING_CAP`, 0.3.112; the settings are read with
-`disk-balance.js CLUSTER_SETTINGS_PATH`, nested, the one path the core's cache asks too). Third row: four
-small cards of one pattern (title and pill | link, the figure, one line): Search (with the searches
-running over a minute), Log delay devices, SLM and ILM. Below, one panel with four tabs — **Nodes**
-(busiest first, every column, data nodes tinted; the heap is amber from 75 % and red above 85 %, the
-High alert's own line — `USAGE_THRESHOLDS.heap`), **Shards** (the shard table with its filters, Move…
-and the unassigned "i"), **Indices** (unhealthy first, then by size) and **Tasks** — that scrolls
-inside itself, so the page never does at 1280×720 and above. One refresh for the page, in the top
-bar: ↻ reads everything on the page again now, the select beside it sets how often the page does it
-by itself (10s / 30s / 1m / 5m, 30s by default, remembered per browser; only while it is on screen
-and the tab visible), and "read 12 s ago" says when the figures on screen were read. A figure the
-cluster did not report is shown as not known, never as zero.
+**Summary** (`#/shards/<id>`; named *Nodes & shards* until 0.3.114 — the id and the address did not
+change, so bookmarks and links still land here; since 0.3.106 it also holds what Clusters › Overview
+showed — `#/clusters/overview[/<id>]` and `#/overview/overview[/<id>]` land here) is one cluster on
+one screen. It is not the *Summary* tab of Indices (index size per day) or of Log Delay (devices day
+by day): those are tabs of their own pages, named with their page. The top bar's chooser is the one
+cluster choice (no *All clusters* here; with the fleet chosen elsewhere it opens on the cluster last
+chosen), and an address that names a cluster moves the chooser.
+
+The page is two regions, one over the other (0.3.114, the owner): the nodes' status on top, in at
+most 45 % of the page's height, and the shards below in the rest. The split is fixed in CSS (the
+board's rows are 45fr and 55fr), so it is in place on the first paint and does not move when the
+readings land; each region scrolls inside itself and the page does not, from 1280 px wide up.
+Narrower, the regions stack and the page scrolls as any other (the shards keep their own scroll
+under their search); nothing needs a sideways scrollbar, a phone included (`tools/split-check.mjs`
+measures this in Chromium and WebKit).
+
+The top region, one block that scrolls inside itself. First row: the cluster — name, type and tags,
+`v 8.15.3`, its address, the open-alerts badge in the corner (a click opens Alerts for this cluster)
+and its health — then the Nodes and Indices facts. Right under it, so the nodes are in view on
+opening, one panel with three tabs — **Nodes** (busiest first, every column, data nodes tinted; the
+heap is amber from 75 % and red above 85 %, the High alert's own line — `USAGE_THRESHOLDS.heap`),
+**Indices** (unhealthy first, then by size) and **Tasks**. Then the cards, in the same scroll: **Shard allocation** (assigned /
+moving / unassigned — the one split, `core/cluster-detail.js shardAllocation`; moving is relocating
+plus initialising), **Query pressure** (time per search, rejected, breaker trips, search and write
+queues between two readings of `_nodes/stats` — `core/node-rates.js`; "measuring · next poll" until
+two exist), **Disk watermark** (numbers only: the cluster's own *low*, *high* and *flood stage*,
+"85 %" each with its short label — `core/disk-balance.js watermarkSetting` and `watermarkFigure`;
+the setting's name, whether it is transient, persistent or the Elasticsearch default, and the raw
+value are each number's tooltip; a watermark set as free space, such as `10gb`, is shown as
+Elasticsearch reports it, never turned into a percentage; one not reported is a dash whose tooltip
+says *not reported* and why, and when the settings were not read at all an "i" gives the request
+that reads them) and **Disk & dangling indices** (disk details only: the cluster disk — every node's
+data path summed — as one ring with index data, not index data and free, in use of the total, and
+the fullest node by name: two figures, named apart. No index names on the card: the dangling indices
+are one line — their count as a link, *3 dangling indices*, that opens the dialog listing each with
+its created date, node and the "i" with *Prepare … in REST*; *no dangling indices* as plain text;
+*no dangling indices found* with the nodes that did not answer when some did not; *could not be
+read* with the reason when `GET /_dangling` failed. The settings are read with `disk-balance.js
+CLUSTER_SETTINGS_PATH`, nested, the one path the core's cache asks too). Third row: four small cards
+of one pattern (title and pill | link, the figure, one line): Search (with the searches running over
+a minute), Log delay devices, SLM and ILM.
+
+The region below: **Shards**, always shown, with its count (and the unassigned count, red), the
+search box and the Node and State filters, *Show hidden (.) indices*, *Retry failed allocations*,
+then every shard (Move…, bulk moves, the unassigned "i"), the table scrolling inside the region
+under its search. A link that asks for the unassigned shards or one node's shards narrows this list.
+
+One refresh for the page, in the top bar: ↻ reads everything on the page again now, the select
+beside it sets how often the page does it by itself (10s / 30s / 1m / 5m, 30s by default,
+remembered per browser; only while it is on screen and the tab visible), and "read 12 s ago" says
+when the figures on screen were read. A figure the cluster did not report is shown as not known,
+never as zero.
 The page's name is shown once, in the menu: no page draws its own name as a heading (the top bar
 keeps an `h1` for screen readers only). The top bar carries the brand, the cluster chooser, the
 bell and the person's name, and speaks up only in an abnormal state (the emergency stop, a failed
@@ -438,7 +459,7 @@ and `hybrid` above — measured at 120 clusters, background sent ~397 requests/m
 fetches everything else while a page looks at it (the watch window); `on-demand` fetches nothing
 on its own — a page's `CLUSTER_DATASET` or `REFRESH` is what sends a request, for that cluster
 only, and with `perCluster: 1` one request at a time; a `REFRESH` also keeps what it named fresh for
-the watch window. The pages that show a fleet (Clusters, Alerts, Nodes & shards, Snapshots) send
+the watch window. The pages that show a fleet (Clusters, Alerts, Summary, Snapshots) send
 that `REFRESH` when they open. To go back to keeping the fleet fresh in the background: Config →
 Requests → Automatic or Background. Emergency stop (`paused: {all: true, minutes: 15|30|60}`,
 Request Centre): nothing new starts (a person's ask stays pending and runs when it ends); in flight
@@ -501,8 +522,9 @@ repeats another or by saying more about one:
 | Many field-volume spikes on a cluster | one row per field/term | one row with the count |
 | A reading older than its dataset allows | shown as current | same level, detail says how old |
 
-Rules: the disk alert is on the fullest data node, High 80, Critical 90 % (no Warning line unless one is set) (one definition,
-`diskLevel`: alerts, mail, Play), with hysteresis (raised at a line, lowered 2 points below it); a snapshot
+Rules: the disk alert is on the fullest data node, Warning 80, High 85, Critical 90 % (one definition,
+`diskLevel` / `diskState` in `core/alert-tuning.js`: alerts, mail, Play, and every disk bar and figure, which are
+coloured yellow / red / dark red at those lines — disk only), with hysteresis (raised at a line, lowered 2 points below it); a snapshot
 repository is critical when two or more runs in a row failed with at least one `FAILED`
 (one bad night or `PARTIAL`-only runs are a warning); a master re-election is critical
 only while the cluster is not green.
@@ -514,9 +536,9 @@ counts, filters or colours by level reads it there:
 
 | Level | Colour | Rules |
 |---|---|---|
-| **Critical** | red | cluster not answering; health red; a data node's disk at 90 % or more (`diskCritPercent`), a node past the flood stage; disk capacity fell; no master; master moved while not green; a repository whose runs keep failing |
-| **High** | orange (`--high`; on Play light blue, with the word) | log delay over 60 min (a device past its critical delay, `classify` CRITICAL); JVM heap over 85 % on any node (`heap`, new) — raised after two node readings in a row over 85 %, cleared only below 80 % (`HEAP_HIGH_PERCENT` / `HEAP_RAISE_READINGS` / `HEAP_CLEAR_PERCENT` in `alert-rules.js`, `heapStep` in `alert-tuning.js`, the disk rule's kind of hysteresis); the node tables colour a heap over 85 % orange, the alert's colour, and say the line in the column's tooltip; an SLM policy whose last run failed (`slm-fail`); a data node's disk at 80 % or more (`diskHighPercent`; 90 in 0.3.94), a node past its high watermark |
-| **Warning** | yellow | everything else: health yellow, a data node's disk at the Warning line when one is set (`diskWarnPercent`, none by default), disk balance, shard data not in the index list, capacity grew, master moved on a green cluster, ILM errors, SLM stopped, no recent snapshot, repository warnings, log delay 30–60 min, field-volume spikes, automations |
+| **Critical** | red | cluster not answering; health red; a data node's disk at 90 % or more (`diskCritPercent`; drawn dark red on disk bars), a node past the flood stage; disk capacity fell; no master; master moved while not green; a repository whose runs keep failing |
+| **High** | orange (`--high`; on Play light blue, with the word) | log delay over 60 min (a device past its critical delay, `classify` CRITICAL); JVM heap over 85 % on any node (`heap`, new) — raised after two node readings in a row over 85 %, cleared only below 80 % (`HEAP_HIGH_PERCENT` / `HEAP_RAISE_READINGS` / `HEAP_CLEAR_PERCENT` in `alert-rules.js`, `heapStep` in `alert-tuning.js`, the disk rule's kind of hysteresis); the node tables colour a heap over 85 % orange, the alert's colour, and say the line in the column's tooltip; an SLM policy whose last run failed (`slm-fail`); a data node's disk at 85 % or more (`diskHighPercent`; 80 in 0.3.96–0.3.113, 90 in 0.3.94; drawn red on disk bars), a node past its high watermark |
+| **Warning** | yellow | everything else: health yellow, a data node's disk at 80 % or more (`diskWarnPercent`; none in 0.3.96–0.3.113; drawn yellow on disk bars), disk balance, shard data not in the index list, capacity grew, master moved on a green cluster, ILM errors, SLM stopped, no recent snapshot, repository warnings, log delay 30–60 min, field-volume spikes, automations |
 
 Changed in this release: `slm-fail` critical → High; `log-delay` past the red line critical →
 High; `heap` is new, High. An automation rule can be set to raise at any of the three. The
@@ -719,7 +741,7 @@ end is a Missing period. A day (on the map, or a period's Days) opens its panel:
 with docs, size and health, the successful snapshots that hold them ("holds N of M"), the snapshots
 named but not counted, ‹ previous / next ›, Copy list and Open in Indices (filtered to the day and
 pattern; the list says "Day YYYY-MM-DD" above it with its own clear — the Indices page has no day or
-status boxes since 0.3.105, only the search box over the table). The ▦ button (Clusters hover view, Nodes & shards' SLM card, Capacity) opens the same result in a dialog on its
+status boxes since 0.3.105, only the search box over the table). The ▦ button (Clusters expanded row, Summary' SLM card, Capacity) opens the same result in a dialog on its
 Periods view, with a Day map tab and a link to this tab.
 
 **Comments (people).** Operators and admins add and edit a comment per period; every role that sees
@@ -758,7 +780,7 @@ An older core, a snapshot file or a `file://` render has no store and the bell s
 
 ## Your settings — the message contract
 
-Where the page menu sits, the theme and what the app opens on are kept with the account
+The theme and what the app opens on are kept with the account
 (`crates/elasticpro-core/src/user_prefs.rs`): `<data dir>/user-prefs.json`, 0600, written by
 tmp + rename; no data dir ⇒ in memory for the life of the process. `PING` says `userPrefs: true`
 when the core keeps them. The owner is always the caller — a session's user, a proxy user, an
@@ -767,14 +789,20 @@ the message, so nobody reads or sets anyone else's. A display link can send neit
 `PLAY_READS`). These are not writes to a cluster: no `WRITE_UNLOCK`, no read-only guard.
 Without a session on an edition with accounts they answer `unauthenticated`.
 
-The shipped default is the **left** menu (since 0.3.72; `ui/js/core/prefs-rules.js` DEFAULTS, the
-one definition). Inside Zabbix (`?embed=1`) the menu is always across the top — Zabbix has its own
-menu down the left — and Your settings offers no menu position there (0.3.74).
+The page menu is not a setting (0.3.114, the owner: "Only static menu now"): it is down the left,
+each page's icon and name, always open — no fold to an icon rail, no fold after three idle minutes,
+no Top/Left choice. Inside Zabbix (`?embed=1`) it runs across the top (Zabbix has its own menu down
+the left). Which of the two is stamped before the first paint (`ui/js/theme-boot.js`) and never
+changes while the page is open. At 900 px wide or less the same menu runs across the top of the page,
+icon and name, scrolling sideways inside itself, with the person's initials at its end. Until 0.3.114
+`menu` (`top`/`left`) was a third key here: a stored one is dropped when `user-prefs.json` is read,
+and a `PREFS_SET` that still names it (a browser on an older page) has it ignored, not refused; the
+browser's own copies (IndexedDB `menu`, localStorage `elasticpro.menu.rail`) are no longer read.
 
 | Message | Role | Answer |
 |---|---|---|
-| `PREFS_GET` | guest | `{ok, user, prefs: {menu, theme, opensOn}, updatedAt, choices}`. Each value is a string from `choices`, or `null` when this person never set it — the UI then keeps what the browser had, then the shipped default; a store that was never asked does not answer "system". `choices` = `{menu: ["top","left"], theme: ["system","light","dark","dark-blue","warm"], opensOn: ["last","all"]}`; `updatedAt` ms, 0 = never. |
-| `PREFS_SET {prefs: {menu?, theme?, opensOn?}}` | guest | The same answer, after the patch. Each key given replaces that value; `null` unsets it; keys left out are kept. An unknown key, a value outside `choices`, a non-string, or an empty or missing `prefs` ⇒ `{ok: false, kind: "bad_message", message}` and **nothing is saved** (the valid half of a refused patch is not kept). The store holds at most 5000 accounts. |
+| `PREFS_GET` | guest | `{ok, user, prefs: {theme, opensOn}, updatedAt, choices}`. Each value is a string from `choices`, or `null` when this person never set it — the UI then keeps what the browser had, then the shipped default; a store that was never asked does not answer "system". `choices` = `{theme: ["system","light","dark","dark-blue","warm"], opensOn: ["last","all"]}`; `updatedAt` ms, 0 = never. |
+| `PREFS_SET {prefs: {theme?, opensOn?}}` | guest | The same answer, after the patch. Each key given replaces that value; `null` unsets it; keys left out are kept. The retired `menu` is skipped, whatever its value (a patch of it alone changes and saves nothing). An unknown key, a value outside `choices`, a non-string, or an empty or missing `prefs` ⇒ `{ok: false, kind: "bad_message", message}` and **nothing is saved** (the valid half of a refused patch is not kept). The store holds at most 5000 accounts. |
 
 Both answer `{ok: false, kind: "forbidden"}` to an API token (`token:…` is not a person, and its
 name is a prefix of the secret, which is never written to a file) and to a display link. Saves
@@ -785,8 +813,7 @@ than being overwritten by the next save.
 
 The UI side (`ui/js/core/prefs.js`, rules in `core/prefs-rules.js`): on start `loadPrefs()` sends
 `PREFS_GET`; each `null` falls back to the browser's IndexedDB copy (`theme` is the key that
-existed before 0.3.55; `menu` and `opensOn` are new), then to the default (`left`, `system`,
-`last`). Since 0.3.101 the UI no longer offers System (the footer button switches Light ↔ Dark;
+existed before 0.3.55; `opensOn` is newer), then to the default (`system`, `last`). Since 0.3.101 the UI no longer offers System (the footer button switches Light ↔ Dark;
 Your settings lists Light, Dark, Dark blue and Warm): an unset theme, or a `system` an account
 saved earlier, is painted as the computer's light or dark at page load, and nothing is saved until
 the person presses a theme. When the account has no value and the browser has one, the browser's goes to the
@@ -852,7 +879,7 @@ availability days before the oldest listed are *not read*. Days are the server's
 far*, not missing. "In no snapshot" is said only when every listing was read whole.
 
 **Log availability map** (0.3.98, `core/log-availability.js`, `ui/log-map.js`): the ▦ button on the
-Clusters page's hover view (Snapshot repositories), Nodes & shards (SLM card) and Reports › Capacity &
+Clusters page's expanded row (Snapshot repositories), Summary (SLM card) and Reports › Capacity &
 retention (beside the cluster name) opens one cell per UTC day, from the oldest day any live index or
 snapshot names to today. **Green**: a live index carries the day (also when a snapshot holds it; the
 hover names both). **Blue**: no live index, a successful snapshot holds it. **Red**: no live index, no
@@ -894,7 +921,7 @@ they were measured ("as of 14:02"); a device not measured since is "late when la
 which shards, time or limit cut its answer, on screen and in the CSV.
 
 **A cluster that is not answering**: the Clusters CSV leaves its figures blank and states why; the
-cluster's Nodes & shards page says when the figures on it were read ("read 12 s ago", top bar). **Alerts**: times in a text carry their
+cluster's Summary page says when the figures on it were read ("read 12 s ago", top bar). **Alerts**: times in a text carry their
 zone; `since_is_first_seen` in the CSV is yes when the start is only when it was first seen here; the
 disk gap and a capacity change name no cause.
 
@@ -1551,7 +1578,7 @@ rename). A Zabbix cluster with no entry takes its type from the host tag `elasti
 (`CI`, `DI`, `On-Prem`), read on the sync's existing `host.get` (`selectTags`). Desktop: the
 cluster's own keys in the config file — `type: ci|di|onprem`, `ulm: true|false` or
 `ulm: {enabled, bucket}`, `slm: expected|none`; an older `logBucket` is still read as the bucket.
-Set in the Edit cluster dialog (*Cluster type*); a Zabbix cluster's Edit (in its hover view's head) opens the
+Set in the Edit cluster dialog (*Cluster type*); a Zabbix cluster's Edit (in its expanded row's head) opens the
 same part alone. ULM and SLM follow the type until an admin changes them.
 
 | Message | Role | Answer |

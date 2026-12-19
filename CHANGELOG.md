@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.114
+
+Four parts, with plain-language notes in `docs/release-notes/0.3.114-{a,b,c,d}.md`.
+
+- **Disk colours (part A).** One rule everywhere: below 80 % green, from 80 yellow, from 85 red, from 90 dark red. The Clusters list, the disk alert, the sort and the node tables all read the one definition (`diskState`), using the fullest figure, not each cluster's own Elasticsearch watermarks. The old default (High 80, Critical 90, no Warning) becomes 80 / 85 / 90 when read; nothing stored is rewritten. To keep the old picture set Warning 80, High 80, Critical 90.
+- **Expanded row only, static menu (part B).** The hover view, its switch, pin and idle close are gone; a cluster's details open in the expanded row, which now holds Edit and the links to Summary, Snapshots and Live logs, and opens for a cluster that is not answering too. The side menu is always on the left with icon and name; the fold, the icon rail, the idle fold and the Top/Left choice are gone, and the page no longer decides its place more than once while starting (the flicker).
+- **Summary (part C).** "Nodes & shards" is now **Summary** (the address `#/shards/<cluster>` is unchanged). The nodes' status takes the top 45 % of the page; the search and the whole shard table sit below. The disk card shows disk details only, with a "N dangling indices" link instead of index names; the disk watermark card shows numbers only.
+- **Packages (part D).** russh 0.66.2 brings rsa 0.10.0, which closes RUSTSEC-2023-0071; no vulnerability advisory is accepted any more (two chrono "unmaintained" notices remain, see RISK-REGISTER R-02). The container images are rebuilt on current Alpine, which clears the busybox findings in the 0.3.113 images.
+
+**Upgrading:** nothing to do beyond `deploy.sh --upgrade`. A per-person "menu" or "Hover view" setting is dropped silently.
+
 ## 0.3.113
 
 **Security release: SOC 2 and CIS Level 2 controls.** Four parts, each with full plain-language notes in `docs/release-notes/0.3.113-{a,b,c,d}.md`; the control mapping is in `docs/COMPLIANCE.md`, `docs/SOC2-CONTROLS.md` and `docs/CIS-L2.md`. Read the upgrade notes first: several defaults change.

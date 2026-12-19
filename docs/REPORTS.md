@@ -59,7 +59,7 @@ disagree, this file wins and the difference is a bug in one of them: fix it.
   Capacity and Measure are fleet-wide (one row per cluster), Daily & monthly and Volume by host
   are one cluster: the one in the top bar's chooser, and only that one (since 0.3.83 there is
   no second picker on these sections; the chooser offers no "All clusters" there and opens on
-  the cluster last chosen, else the first, as Nodes & shards does — `singleCluster` in
+  the cluster last chosen, else the first, as Summary does — `singleCluster` in
   `ui/js/pages/reports.js`). Overview's *Daily ›* on a row chooses that cluster.
 
 ### Overview (board 1)
@@ -155,7 +155,7 @@ snapshot / backup**) over the headers, hidden when a reorder mixes the two group
 | 30% buffer | per day × (1 + `volumeHeadroomPercent`/100), default 30 |
 | Live retention | days of live indices held now: from the first day of the current run of dated indices to today, both counted (a gap of more than 7 days with no index ends the run; older days are named beside it, "+1 older day left out"; the walk starts at the newest day up to today, so an index dated ahead does not move it), or the ILM delete age. The CSV adds *Live retention from* and *Live retention older days left out* |
 | Live retention policy | `liveRetention` set on the cluster by a person, shown as typed; *not set* in amber |
-| Live disk (data nodes) | horizontal bar used/total, **bold %** next to the bar, label "4.75 TB of 5.20 TB, 0.45 TB avail"; red > 90 %, amber > 80 %, blue |
+| Live disk (data nodes) | horizontal bar used/total, **bold %** next to the bar, label "4.75 TB of 5.20 TB, 0.45 TB avail"; coloured as every disk is (`core/alert-tuning.js` diskState, the disk levels): green, yellow from 80 %, red from 85 %, dark red from 90 % |
 | Required live disk | per day × policy days × buffer; *needs a policy* when no policy |
 | Live disk shortfall | required − total; amount in red, *none* in green |
 | Backup policy | `snapshotRetention` (and ULM bucket for CI/DI: "ULM · S3 · 90 days"), as typed |

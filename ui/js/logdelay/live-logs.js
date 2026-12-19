@@ -6,7 +6,7 @@
  *
  * Nothing is searched until Search is pressed, and the live tail is off until Start live tail is.
  * The tail stops by itself when the tab or the page is left, and after IDLE_MS (core/activity.js,
- * three minutes — the same "idle" the menu rail folds on) with no mouse, key, wheel or touch in
+ * three minutes, the app's one "idle") with no mouse, key, wheel or touch in
  * the app; then the card says so, with Start again (0.3.77).
  * Watching a device in "Delayed now" (logdelay/watch.js), or arriving by a row's address
  * (#/log-delay/live/<cluster>/<device>), narrows the filters to that device and waits for Search.
@@ -291,7 +291,7 @@ function stopTail() {
 
 /**
  * The tail's idle stop: IDLE_MS (core/activity.js) after the last activity it stops and says so.
- * A browser check shortens it with `window.__EP_TAIL_IDLE_MS`, as the menu rail's `__EP_RAIL_IDLE_MS`.
+ * A browser check shortens it with `window.__EP_TAIL_IDLE_MS`.
  */
 function armTailIdle() {
   clearTimeout(tailIdleTimer);

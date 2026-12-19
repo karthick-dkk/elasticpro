@@ -149,7 +149,7 @@ say a problem of it opened earlier than it did.
 | Figure | Source |
 |---|---|
 | health, nodes, unassigned | `health` dataset → `healthState()` |
-| disk per node, fullest; its level | `nodes` dataset → `diskBalance()`; `core/alert-tuning.js diskLevel` (High 80, Critical 90 by default, no Warning line; `UI_DISK_HIGH_PERCENT`, `_CRIT_`, and `UI_DISK_WARN_PERCENT` to add one) |
+| disk per node, fullest; its level | `nodes` dataset → `diskBalance()`; `core/alert-tuning.js diskLevel` (Warning 80, High 85, Critical 90 by default: `UI_DISK_WARN_PERCENT`, `_HIGH_`, `_CRIT_`; on the wall in Play's own palette, on the app's pages yellow / red / dark red) |
 | open alerts, severity, merged | `alerts()` → `mergedAlerts()` |
 | acknowledged by / since | NEW shared acks (core) |
 | since when | failing snapshots: the first failed run; else `openSince` (the server's, "Since when" above) |
@@ -335,7 +335,7 @@ at}, now}` — one small call per minute.
   `CLUSTER_META_GET` (User) / `CLUSTER_META_SET` (Admin). Seed for a Zabbix cluster with no
   entry: host tag `elasticpro:type`. Desktop: the clusters file keys `type`, `ulm`, `slm`.
 - Effect: with ULM on and SLM none, the rules `slm-*` and snapshot "none / stale" do not raise
-  for that cluster (Nodes & shards, Alerts, Play); a failing SLM policy that exists still raises.
+  for that cluster (Summary, Alerts, Play); a failing SLM policy that exists still raises.
   Backups shows "ULM · s3 <bucket>". Only the bucket name is kept; the archive is checked by
   the Zabbix log archive (S3) template. Badges CI / DI / On-Prem on the Clusters page and Fleet
   tiles; filter by type.

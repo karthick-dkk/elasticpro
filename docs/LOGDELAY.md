@@ -950,10 +950,9 @@ drawn on Live (Live's Fetch is the browser's).
   cluster, the filter in words and the zone the times are in; *Start live tail* (off until pressed;
   searches again every refresh interval until stopped; not for a custom range) and *Export CSV*.
   The tail **stops by itself** (0.3.77): when the Live tab or the page is left (another tab, another
-  page, `pagehide`), and after `IDLE_MS` — three minutes, `core/activity.js`, the same idle the menu
-  rail folds on, one listener set for both — with no mouse, key, wheel or touch anywhere in the
-  app; then the card says "Live tail stopped after 3 min without activity · Start again". Browser
-  checks shorten it with `window.__EP_TAIL_IDLE_MS` (the rail's is `__EP_RAIL_IDLE_MS`).
+  page, `pagehide`), and after `IDLE_MS` — three minutes, `core/activity.js` — with no mouse, key, wheel or touch anywhere in
+  the app; then the card says "Live tail stopped after 3 min without activity · Start again". Browser
+  checks shorten it with `window.__EP_TAIL_IDLE_MS`.
   Filters: Source (the tenant in the index name), the device field, the address field, tag1 and a
   Query — **Search** sends one search, nothing before. The field names are the cluster's configured
   log fields (`logFilterFields`: `delayFields.device`, the address field where `deviceFieldsFor`
