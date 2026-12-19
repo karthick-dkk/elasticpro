@@ -27,7 +27,7 @@ ARG CARGO_BUILD_JOBS=2
 ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 RUN cargo build --release --locked -p elasticpro-core --features bridge --bin elasticpro-bridge
 
-FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 # ca-certificates only: rustls-native-certs reads the system trust store, and nothing
 # else in the image needs a package. Deliberately no curl — it would pull libcurl and
 # OpenSSL back in, which is most of the CVE surface this base exists to avoid. The
