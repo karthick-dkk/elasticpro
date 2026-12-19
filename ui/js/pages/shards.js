@@ -1191,7 +1191,7 @@ function roleTitle(letters) {
 
 /**
  * Where the shards stand: THE split, cluster health's (core/cluster-detail.js shardAllocation) —
- * the one the Clusters hover view, the Clusters list and Play read. `_cat/shards` (`all`) is the
+ * the one the Clusters expanded row, the Clusters list and Play read. `_cat/shards` (`all`) is the
  * detail only: the unassigned reasons and the Shards tab. Health not read yet: `known: false` and
  * "not read yet", never 0 and never "all assigned".
  *   { known, assigned, moving, unassigned, total, sub }
@@ -1367,7 +1367,7 @@ function pressureCard(c) {
  */
 function diskCard(c, d) {
   const io = diskInfo.get(c.id) || null;
-  // The ring and the fullest node: core/nodes-shards.js diskRing, the one definition the Clusters hover view draws too.
+  // The ring and the fullest node: core/nodes-shards.js diskRing, the one definition the Clusters expanded row draws too.
   const { u, known, drawn: ringDrawn, inUse, fullest } = diskRing(d.disk && d.disk.nodes);
   const share = (v) => (u.total && v !== null ? sharePct(v, u.total, 1, ' ') : '');
   const parts = [

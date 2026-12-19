@@ -272,7 +272,7 @@ export function volumeReport(cluster, data = {}, indices = [], repoBytes = null,
   // Only "at least": the lower bound and why, for the notes only (never in a figure column).
   const repoAtLeastGB = repoGB === null && typeof opts.repoAtLeast === 'number' && isFinite(opts.repoAtLeast) ? bytesToGB(opts.repoAtLeast) : null;
   // Measured, and no figure at all (every snapshot asked failed): the words the Backup disk card,
-  // the repository row and the hover view use (0.3.108) — never "not measured yet". null otherwise.
+  // the repository row and the Clusters expanded row use (0.3.108) — never "not measured yet". null otherwise.
   const rm = opts.repoMeasure && opts.repoMeasure.measured ? opts.repoMeasure : null;
   const repoNoFigure = repoGB === null && repoAtLeastGB === null && rm ? repoNoFigureText(rm) : null;
   const repos = data.repos || [];
@@ -960,7 +960,7 @@ export function repoMeasureText(m, fmt) {
 
 /**
  * The words for a repository a Measure gave no figure, one definition for Backup disk, the
- * repository row and the Clusters hover view (0.3.108): measured, but every snapshot asked failed
+ * repository row and the Clusters expanded row (0.3.108): measured, but every snapshot asked failed
  * — "nothing could be read", never "not measured" under a "measured 1 min ago"; else not measured.
  */
 export function repoNoFigureText(m, { short = false } = {}) {

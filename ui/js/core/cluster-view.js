@@ -34,7 +34,7 @@ export const SUMMARY_COLUMNS = [
 ];
 
 /**
- * What a row's hover view shows, in the same show/hide panel as the columns: the four boxes
+ * What a row's expanded details show, in the same show/hide panel as the columns: the four boxes
  * and the five cards under them (the ids are the old tiles', so a stored choice still applies:
  * health/url/jump/bucket are the boxes, shards/disk/ilm/slm/tasks+rate the cards; tasks and rate
  * are the two halves of the Query pressure card), the two sections under them, and the columns of
@@ -70,7 +70,7 @@ export const REPO_COLUMNS = [
   { id: 'actions', label: 'Actions' },
 ];
 export const NODE_COLUMNS = [
-  // The hover view's node table (board 3B, 0.3.106): no RAM, CPU, JDK or uptime columns (the owner);
+  // An open row's node table (board 3B, 0.3.106): no RAM, CPU, JDK or uptime columns (the owner);
   // the disk is its bar, then Used, Free and Total as on Nodes & shards. A stored choice for a column
   // no longer here is ignored.
   { id: 'name', label: 'Node', fixed: true },
@@ -116,28 +116,9 @@ export function sanitizePrefs(raw) {
     if (!d[g] || typeof d[g] !== 'object') continue;
     for (const [k, v] of Object.entries(d[g])) if (typeof v === 'boolean') out.details[g][k] = v;
   }
-  // `expand` (open every row expanded) went with the expanded row in 0.3.106: a stored one is dropped.
-  // The hover view's switch (0.3.112): kept only when it was set; unset is on.
-  if (typeof raw.hover === 'boolean') out.hover = raw.hover;
+  // `expand` (open every row expanded, until 0.3.106) and `hover` (the hover view's switch, 0.3.112–
+  // 0.3.113) are not read: a stored one is dropped, and the next save leaves it out.
   return out;
-}
-
-/* ------------------------------ the hover view's switch ------------------------------ */
-
-/**
- * Whether resting the pointer on a row opens its hover view (0.3.112, the owner: a switch beside
- * the Find box, on by default, kept per person). Off, only a click opens it — the name, the row or
- * its ▸ — as the pinned view; the keyboard is unchanged.
- */
-export function hoverViewOn(prefs) {
-  return sanitizePrefs(prefs).hover !== false;
-}
-
-/** The same preferences with the switch turned to `on`. */
-export function setHoverView(prefs, on) {
-  const p = sanitizePrefs(prefs);
-  p.hover = !!on;
-  return p;
 }
 
 /** The storage key: one per signed-in user, case-insensitive like the account names. */

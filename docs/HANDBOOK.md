@@ -57,24 +57,20 @@ below (click a row to load, *Run* to re-run).
 
 **Clusters** (`#/clusters`) is the list, and only the list: it shows every cluster whenever it is
 opened, whichever one is chosen for the other pages; a cluster picked in the top bar there narrows it.
-Resting the pointer on a row for half a second opens its **hover view** (the *Hover view* switch
-beside the search turns this off, kept per person in this browser; off, only a click opens it). The
-view is 92 % of the window wide (at most 1500 px) and never scrolls (0.3.112): it goes under the row,
-or over it, when all of it fits there, and otherwise covers the row and uses the height between the
-top bar and the window's foot, the nodes and repositories cut to as many rows as fit ("busiest 7 of
-40", "2 of 9 shown") beside their *All N nodes ›* / *Snapshots ›* links. On a phone it is a panel the
-window's width and may scroll. Nothing is read for a row until the half second has passed, so
-crossing the list asks nothing. A click on the row, its name, its ▸ or a tap pins the view (*Pin* / ✕
-in its head); Esc, ✕, a click elsewhere or 15 s with no pointer, key, wheel or touch activity
-(`HOVER_IDLE_MS`; not while a dialog opened from it is open) closes it, and the keyboard goes back to
-what opened it. One view is open at a time; while one is pinned, hovering other rows changes nothing.
-The view's head holds the actions that were the name's menu until 0.3.112: *Edit* (admins and
-operators; "Managed in Zabbix" for a Zabbix cluster the server does not keep), *Nodes & shards ›*,
-*Snapshots ›* and *Live logs ›*. A cluster that is not answering opens the head alone, with Edit. The
-view holds four boxes (health with the *N indices* list, address, jump host, log bucket), the cards
-Shard allocation, Cluster disk, Query pressure, ILM and Backups (SLM), the repositories, and the
-busiest nodes (no RAM, CPU or uptime — those are on Nodes & shards, as is every node: *All N nodes ›*).
-Columns ▾ chooses what the view shows.
+A click on a row (any plain cell), its ▸ (or Enter on it) or its name opens its **expanded row**:
+the cluster's details in a row of their own just under it; the same again closes them, and several
+may be open at once (0.3.114 — the owner: "Remove Hover view completely. Only Expanded view"; the
+hover view of 0.3.106–0.3.113, its *Hover view* switch, its pin and its 15 s idle close are gone). The
+ILM and SLM pills open it too. Its head holds *Edit* (admins and operators; "Managed in Zabbix" for a
+Zabbix cluster the server does not keep, disabled with the reason for one not in the config file),
+*Nodes & shards ›*, *Snapshots ›* and *Live logs ›* for that cluster, and how long ago it was read.
+A cluster that is not answering opens too: the head, with Edit, and a line that says its nodes, disk
+and repositories are not known, with *Alerts ›* (reasons, Retry and Diagnose). Below the head: four
+boxes (health with the *N indices* list, address, jump host, log bucket), the cards Shard allocation,
+Cluster disk, Query pressure, ILM and Backups (SLM), the repositories, and the busiest ten nodes (no
+RAM, CPU or uptime — those are on Nodes & shards, as is every node: *All N nodes ›*). Nothing is read
+live for a row (its slow tasks and search rates) until it is opened, and an open row redraws only the
+parts that changed, so the keyboard stays where it was. Columns ▾ chooses what the row shows.
 
 **Nodes & shards** (`#/shards/<id>`; since 0.3.106 it also holds what Clusters › Overview showed —
 `#/clusters/overview[/<id>]` and `#/overview/overview[/<id>]` land here) is one cluster on one
@@ -720,7 +716,7 @@ end is a Missing period. A day (on the map, or a period's Days) opens its panel:
 with docs, size and health, the successful snapshots that hold them ("holds N of M"), the snapshots
 named but not counted, ‹ previous / next ›, Copy list and Open in Indices (filtered to the day and
 pattern; the list says "Day YYYY-MM-DD" above it with its own clear — the Indices page has no day or
-status boxes since 0.3.105, only the search box over the table). The ▦ button (Clusters hover view, Nodes & shards' SLM card, Capacity) opens the same result in a dialog on its
+status boxes since 0.3.105, only the search box over the table). The ▦ button (Clusters expanded row, Nodes & shards' SLM card, Capacity) opens the same result in a dialog on its
 Periods view, with a Day map tab and a link to this tab.
 
 **Comments (people).** Operators and admins add and edit a comment per period; every role that sees
@@ -759,7 +755,7 @@ An older core, a snapshot file or a `file://` render has no store and the bell s
 
 ## Your settings — the message contract
 
-Where the page menu sits, the theme and what the app opens on are kept with the account
+The theme and what the app opens on are kept with the account
 (`crates/elasticpro-core/src/user_prefs.rs`): `<data dir>/user-prefs.json`, 0600, written by
 tmp + rename; no data dir ⇒ in memory for the life of the process. `PING` says `userPrefs: true`
 when the core keeps them. The owner is always the caller — a session's user, a proxy user, an
@@ -768,14 +764,20 @@ the message, so nobody reads or sets anyone else's. A display link can send neit
 `PLAY_READS`). These are not writes to a cluster: no `WRITE_UNLOCK`, no read-only guard.
 Without a session on an edition with accounts they answer `unauthenticated`.
 
-The shipped default is the **left** menu (since 0.3.72; `ui/js/core/prefs-rules.js` DEFAULTS, the
-one definition). Inside Zabbix (`?embed=1`) the menu is always across the top — Zabbix has its own
-menu down the left — and Your settings offers no menu position there (0.3.74).
+The page menu is not a setting (0.3.114, the owner: "Only static menu now"): it is down the left,
+each page's icon and name, always open — no fold to an icon rail, no fold after three idle minutes,
+no Top/Left choice. Inside Zabbix (`?embed=1`) it runs across the top (Zabbix has its own menu down
+the left). Which of the two is stamped before the first paint (`ui/js/theme-boot.js`) and never
+changes while the page is open. At 900 px wide or less the same menu runs across the top of the page,
+icon and name, scrolling sideways inside itself, with the person's initials at its end. Until 0.3.114
+`menu` (`top`/`left`) was a third key here: a stored one is dropped when `user-prefs.json` is read,
+and a `PREFS_SET` that still names it (a browser on an older page) has it ignored, not refused; the
+browser's own copies (IndexedDB `menu`, localStorage `elasticpro.menu.rail`) are no longer read.
 
 | Message | Role | Answer |
 |---|---|---|
-| `PREFS_GET` | guest | `{ok, user, prefs: {menu, theme, opensOn}, updatedAt, choices}`. Each value is a string from `choices`, or `null` when this person never set it — the UI then keeps what the browser had, then the shipped default; a store that was never asked does not answer "system". `choices` = `{menu: ["top","left"], theme: ["system","light","dark","dark-blue","warm"], opensOn: ["last","all"]}`; `updatedAt` ms, 0 = never. |
-| `PREFS_SET {prefs: {menu?, theme?, opensOn?}}` | guest | The same answer, after the patch. Each key given replaces that value; `null` unsets it; keys left out are kept. An unknown key, a value outside `choices`, a non-string, or an empty or missing `prefs` ⇒ `{ok: false, kind: "bad_message", message}` and **nothing is saved** (the valid half of a refused patch is not kept). The store holds at most 5000 accounts. |
+| `PREFS_GET` | guest | `{ok, user, prefs: {theme, opensOn}, updatedAt, choices}`. Each value is a string from `choices`, or `null` when this person never set it — the UI then keeps what the browser had, then the shipped default; a store that was never asked does not answer "system". `choices` = `{theme: ["system","light","dark","dark-blue","warm"], opensOn: ["last","all"]}`; `updatedAt` ms, 0 = never. |
+| `PREFS_SET {prefs: {theme?, opensOn?}}` | guest | The same answer, after the patch. Each key given replaces that value; `null` unsets it; keys left out are kept. The retired `menu` is skipped, whatever its value (a patch of it alone changes and saves nothing). An unknown key, a value outside `choices`, a non-string, or an empty or missing `prefs` ⇒ `{ok: false, kind: "bad_message", message}` and **nothing is saved** (the valid half of a refused patch is not kept). The store holds at most 5000 accounts. |
 
 Both answer `{ok: false, kind: "forbidden"}` to an API token (`token:…` is not a person, and its
 name is a prefix of the secret, which is never written to a file) and to a display link. Saves
@@ -786,8 +788,7 @@ than being overwritten by the next save.
 
 The UI side (`ui/js/core/prefs.js`, rules in `core/prefs-rules.js`): on start `loadPrefs()` sends
 `PREFS_GET`; each `null` falls back to the browser's IndexedDB copy (`theme` is the key that
-existed before 0.3.55; `menu` and `opensOn` are new), then to the default (`left`, `system`,
-`last`). Since 0.3.101 the UI no longer offers System (the footer button switches Light ↔ Dark;
+existed before 0.3.55; `opensOn` is newer), then to the default (`system`, `last`). Since 0.3.101 the UI no longer offers System (the footer button switches Light ↔ Dark;
 Your settings lists Light, Dark, Dark blue and Warm): an unset theme, or a `system` an account
 saved earlier, is painted as the computer's light or dark at page load, and nothing is saved until
 the person presses a theme. When the account has no value and the browser has one, the browser's goes to the
@@ -853,7 +854,7 @@ availability days before the oldest listed are *not read*. Days are the server's
 far*, not missing. "In no snapshot" is said only when every listing was read whole.
 
 **Log availability map** (0.3.98, `core/log-availability.js`, `ui/log-map.js`): the ▦ button on the
-Clusters page's hover view (Snapshot repositories), Nodes & shards (SLM card) and Reports › Capacity &
+Clusters page's expanded row (Snapshot repositories), Nodes & shards (SLM card) and Reports › Capacity &
 retention (beside the cluster name) opens one cell per UTC day, from the oldest day any live index or
 snapshot names to today. **Green**: a live index carries the day (also when a snapshot holds it; the
 hover names both). **Blue**: no live index, a successful snapshot holds it. **Red**: no live index, no
@@ -1552,7 +1553,7 @@ rename). A Zabbix cluster with no entry takes its type from the host tag `elasti
 (`CI`, `DI`, `On-Prem`), read on the sync's existing `host.get` (`selectTags`). Desktop: the
 cluster's own keys in the config file — `type: ci|di|onprem`, `ulm: true|false` or
 `ulm: {enabled, bucket}`, `slm: expected|none`; an older `logBucket` is still read as the bucket.
-Set in the Edit cluster dialog (*Cluster type*); a Zabbix cluster's Edit (in its hover view's head) opens the
+Set in the Edit cluster dialog (*Cluster type*); a Zabbix cluster's Edit (in its expanded row's head) opens the
 same part alone. ULM and SLM follow the type until an admin changes them.
 
 | Message | Role | Answer |

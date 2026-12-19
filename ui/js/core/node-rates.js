@@ -237,7 +237,7 @@ export function nextReadingAt(clusterId, gapMs = minGapMs()) {
  * Take one rate reading of a cluster through its client (EsClient.nodesRates, `{json, at, cached}`)
  * and keep it, stamped with when the cluster gave it (`at`: now, or the age of the reading the core
  * answered from its cache) — not when it landed here. The one way every page reads the rates
- * (Nodes & shards, the Clusters hover view). A copy of a reading already held is ignored by
+ * (Nodes & shards, the Clusters expanded row). A copy of a reading already held is ignored by
  * recordReading (it is not newer). Throws what the read threw. Returns `{at, cached, count}`:
  * when the answer was given, whether it was the core's copy, and how many readings are held now.
  */

@@ -214,7 +214,7 @@ export function diskUse(rows) {
 /**
  * The node whose disk is fullest, over `_cat/allocation` rows: its used ÷ total when both are
  * reported, else its `disk.percent`. `{name, percent}`, or null when no node reported one. The one
- * definition the Clusters hover view, Nodes & shards and the disk cell's tooltip read.
+ * definition the Clusters expanded row, Nodes & shards and the disk cell's tooltip read.
  */
 export function fullestNode(rows) {
   let best = null;

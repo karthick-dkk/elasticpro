@@ -69,9 +69,6 @@ const stubReply = (obj) => ({ ok: true, status: 200, headers: { get: () => null 
 /* ----------------------------- the app's own shell ----------------------------- */
 
 const app = await load('app.js');
-// The Clusters hover view closes after 15 s without activity (0.3.112). These checks wait on it far
-// longer than that without moving a pointer; the idle close is checked on its own, with a short wait.
-(await load('pages/overview.js')).setHoverIdleMs(0);
 {
   // Built here rather than through boot(), which would pull in the auth gate and config
   // loading — neither is what any of this is about.
@@ -834,14 +831,15 @@ await go('overview');
   }
 }
 
-/* ------------- the hover view (board 3B, 0.3.106): four boxes, five cards, nodes; the health list opens on hover ------------- */
-// Pinned here with the row's ▸. The mock cluster is yellow (one index with an unassigned replica).
+/* ------------- the expanded row (board 3B, 0.3.106; the only details since 0.3.114): four boxes, five cards, nodes; the health list opens on hover ------------- */
+// Opened here with the row's ▸. The mock cluster is yellow (one index with an unassigned replica).
 {
   await go('overview');
   const rowEl = doc.querySelector('tr.cl-row');
   const chev = rowEl && rowEl.querySelector('button.cl-chev');
   if (chev && !rowEl.classList.contains('open')) { chev.click(); await settleFor(250); }
-  const det = await waitFor(() => doc.querySelector('#cl-hover'), 'overview: the hover view');
+  const detOf = () => { const r = doc.querySelector('tr.cl-row.open'); const n = r && r.nextElementSibling; return n && n.matches('tr.cl-detail-row') ? n.querySelector('.cl-detail') : null; };
+  const det = await waitFor(detOf, 'overview: the expanded row under the opened row');
   if (det) {
     const txt = (el) => el.textContent.replace(/\s+/g, ' ').trim();
     const strip = det.querySelector('.cl-strip');
@@ -852,13 +850,13 @@ await go('overview');
     ok(!!strip && [...strip.querySelectorAll('.cl-box')].every((b) => b.firstElementChild && b.firstElementChild.classList.contains('cl-box-k') && b.children.length === 2), 'expanded row: a strip box is not "label value"');
     ok(/None \(direct\)/.test(txt(strip || det)), 'expanded row: a directly reached cluster does not say "None (direct)" as its Jump host');
     const cards = [...det.querySelectorAll('.cl-card')].map((c) => c.getAttribute('data-tile'));
-    ok(JSON.stringify(cards) === JSON.stringify(['shards', 'disk', 'pressure', 'ilm', 'slm']), `hover view: the cards are ${cards.join(', ')}`);
-    ok(!!det.querySelector('.cl-card[data-tile="disk"] .ring-gauge svg') || /not reported/.test(txt(det.querySelector('.cl-card[data-tile="disk"]') || det)), 'hover view: the Cluster disk card is neither a ring nor says why not');
+    ok(JSON.stringify(cards) === JSON.stringify(['shards', 'disk', 'pressure', 'ilm', 'slm']), `expanded row: the cards are ${cards.join(', ')}`);
+    ok(!!det.querySelector('.cl-card[data-tile="disk"] .ring-gauge svg') || /not reported/.test(txt(det.querySelector('.cl-card[data-tile="disk"]') || det)), 'expanded row: the Cluster disk card is neither a ring nor says why not');
     // 0.3.108: the share in use sits in the ring's middle, as on Nodes & shards.
     { const rc = det.querySelector('.cl-card[data-tile="disk"] .ring-gauge .ring-centre');
-      ok(!det.querySelector('.cl-card[data-tile="disk"] .ring-gauge') || (rc && /^(\d+|<\d|>\d|–)/.test(txt(rc))), `hover view: the disk ring has no share in its middle (${rc ? txt(rc) : 'none'})`); }
-    ok(/Cluster disk/.test(txt(det.querySelector('.cl-card[data-tile="disk"]') || det)) && /per search/.test(txt(det.querySelector('.cl-card[data-tile="pressure"]') || det)), 'hover view: the Cluster disk / Query pressure cards are not named as drawn');
-    ok(det.querySelectorAll('.cl-strip .cl-box').length === 4 && [...det.querySelectorAll('.cl-strip .cl-box')].every((b) => b.scrollWidth <= b.clientWidth + 1 || getComputedStyle(b).overflow === 'hidden'), 'hover view: the four boxes do not hold their content');
+      ok(!det.querySelector('.cl-card[data-tile="disk"] .ring-gauge') || (rc && /^(\d+|<\d|>\d|–)/.test(txt(rc))), `expanded row: the disk ring has no share in its middle (${rc ? txt(rc) : 'none'})`); }
+    ok(/Cluster disk/.test(txt(det.querySelector('.cl-card[data-tile="disk"]') || det)) && /per search/.test(txt(det.querySelector('.cl-card[data-tile="pressure"]') || det)), 'expanded row: the Cluster disk / Query pressure cards are not named as drawn');
+    ok(det.querySelectorAll('.cl-strip .cl-box').length === 4 && [...det.querySelectorAll('.cl-strip .cl-box')].every((b) => b.scrollWidth <= b.clientWidth + 1 || getComputedStyle(b).overflow === 'hidden'), 'expanded row: the four boxes do not hold their content');
     ok(!det.querySelector('.cl-tile'), 'expanded row: the old tiles are still drawn');
     ok(!!det.querySelector('.cl-card[data-tile="shards"] svg.cl-donut'), 'expanded row: the Shard allocation card is not a donut');
     // ILM: a donut when Elasticsearch said which policy each log index has — as the mock does (its
@@ -870,7 +868,7 @@ await go('overview');
     ok(!!ilmC && !!ilmC.querySelector('svg.cl-donut'), `expanded row: the ILM card is not a donut although the mock says which policy each index has: "${ilmC && txt(ilmC)}"`);
     ok(!!ilmPill && !/^(Not known|No policy)$/.test(txt(ilmPill)), `expanded row: the ILM pill says "${ilmPill && txt(ilmPill)}" for a cluster whose log indices are all managed`);
     const shardHead = det.querySelector('.cl-card[data-tile="shards"] .cl-dhead');
-    ok(!!shardHead && /\d+(\.\d)?%\s*assigned/.test(txt(shardHead)), `hover view: the shard headline is "${shardHead && txt(shardHead)}", not "NN.N% assigned" beside the ring (the one wording)`);
+    ok(!!shardHead && /\d+(\.\d)?%\s*assigned/.test(txt(shardHead)), `expanded row: the shard headline is "${shardHead && txt(shardHead)}", not "NN.N% assigned" beside the ring (the one wording)`);
     const bk = det.querySelector('.cl-card[data-tile="slm"]');
     ok(!!bk && !!bk.querySelector('a.cl-card-t') && /Backups \(SLM\)/.test(txt(bk)), 'expanded row: the Backups (SLM) title is not a link');
     const quick = [...det.querySelectorAll('.cl-strip a, .cl-cards a')].map(txt).filter((t) => /^(Indices|Snapshots|REST console|Nodes) ›$/.test(t));
@@ -887,7 +885,7 @@ await go('overview');
       // So never hold the table found first: look it up again each time, and wait for the final
       // state (no "…" placeholder left in it), not for the first draw.
       const liveTbl = () => {
-        const pop = doc.querySelector('#cl-hover .cl-hp .cl-hp-pop') || hp.querySelector('.cl-hp-pop');
+        const pop = (detOf() && detOf().querySelector('.cl-hp .cl-hp-pop')) || hp.querySelector('.cl-hp-pop');
         return pop && pop.querySelector('table.cl-hp-tbl');
       };
       const settled = () => {
@@ -908,18 +906,20 @@ await go('overview');
     }
     // Nodes (board 3B): Node, IP, Roles, Heap, Load, Disk, Used, Free, Total, Shards, Version — no RAM, CPU or uptime; data rows tinted.
     const heads = [...det.querySelectorAll('[data-section="nodes"] thead th')].map(txt);
-    ok(JSON.stringify(heads) === JSON.stringify(['Node', 'IP', 'Roles', 'Heap', 'Load 1m', 'Disk', 'Used', 'Free', 'Total', 'Shards', 'Version']), `hover view: the node columns are ${heads.join(' | ')}`);
-    ok(!heads.some((x) => /^(RAM|CPU|Uptime|Tier)$/.test(x)), 'hover view: a RAM, CPU, Uptime or Tier column is back');
-    ok(det.querySelectorAll('[data-section="nodes"] tbody tr').length <= 5, 'hover view: more than the five busiest nodes');
+    ok(JSON.stringify(heads) === JSON.stringify(['Node', 'IP', 'Roles', 'Heap', 'Load 1m', 'Disk', 'Used', 'Free', 'Total', 'Shards', 'Version']), `expanded row: the node columns are ${heads.join(' | ')}`);
+    ok(!heads.some((x) => /^(RAM|CPU|Uptime|Tier)$/.test(x)), 'expanded row: a RAM, CPU, Uptime or Tier column is back');
+    { const ovm = await load('pages/overview.js');
+      ok(det.querySelectorAll('[data-section="nodes"] tbody tr').length <= ovm.DETAIL_NODES && ovm.DETAIL_NODES === 10, `expanded row: more than the ${ovm.DETAIL_NODES} busiest nodes`); }
     ok(det.querySelectorAll('[data-section="nodes"] tbody tr.cl-data').length > 0, 'expanded row: no data node row is tinted');
     // 2026-11-07: no "Data node" legend, and a data node shows one plain "data" chip (tiers in its tooltip).
     ok(!/Data node/.test(txt(det.querySelector('[data-section="nodes"] .cl-sec-h') || det)) && !det.querySelector('.cl-key'), 'expanded row: the "Data node" key is back in the Nodes header');
     const chips = [...det.querySelectorAll('[data-section="nodes"] .cl-role')].map(txt);
     ok(chips.includes('data') && !chips.some((t) => /^data[:_]|hot·|·warm/.test(t)), `expanded row: the Roles column lists data tiers: ${chips.join(', ')}`);
     const nodeLinks = [...det.querySelectorAll('[data-section="nodes"] .cl-sec-h a')].map(txt);
-    ok(nodeLinks.length === 1 && /^All \d+ nodes? ›$/.test(nodeLinks[0]), `hover view: the Nodes header links are ${nodeLinks.join(', ')}`);
-    ok([...det.querySelectorAll('.cl-hv-h a')].some((a) => /Nodes & shards ›/.test(txt(a))) && !!det.querySelector('.cl-hv-pin') && !!det.querySelector('.cl-hv-x'), 'hover view: the head has no Nodes & shards link, Pin or ✕');
-    ok(!!det.querySelector('[data-section="repo"] .lm-btn, [data-section="repo"] button[aria-label*="availability" i], [data-section="repo"] button[title*="availability" i]') || !!det.querySelector('[data-section="repo"] .cl-sec-links button'), 'hover view: the log availability button is not reachable');
+    ok(nodeLinks.length === 1 && /^All \d+ nodes? ›$/.test(nodeLinks[0]), `expanded row: the Nodes header links are ${nodeLinks.join(', ')}`);
+    // 0.3.114: the head holds the actions (Edit and the cluster's pages); no Pin, no ✕ — the ▸ closes it.
+    ok([...det.querySelectorAll('.cl-dt-h a')].some((a) => /Nodes & shards ›/.test(txt(a))) && !det.querySelector('.cl-hv-pin, .cl-hv-x, [class*="cl-hv"]'), 'expanded row: the head has no Nodes & shards link, or a hover view\'s Pin / ✕ is back');
+    ok(!!det.querySelector('[data-section="repo"] .lm-btn, [data-section="repo"] button[aria-label*="availability" i], [data-section="repo"] button[title*="availability" i]') || !!det.querySelector('[data-section="repo"] .cl-sec-links button'), 'expanded row: the log availability button is not reachable');
     ok(/Data covered/.test(txt(det.querySelector('[data-section="repo"]') || det)), 'expanded row: the repositories table has no "Data covered" column');
   }
   // The summary line: disk % large with the index size, a 40 px bar with used / total.
@@ -2933,15 +2933,17 @@ await go('overview');
     ok(jdkCell && /17\.0\.9/.test(jdkCell.getAttribute('title') || ''),
       'overview: the JDK cell should carry the per-version breakdown');
 
-    // The ▸ at the START of the row pins the hover view (board 3B, 0.3.106); it says whether its
-    // view is open (aria-expanded), is a real button (so Tab and Enter/Space reach it), and the
-    // view opens on document.body — no row is added to the table, the list does not move.
+    // The ▸ at the START of the row opens its expanded row (0.3.114: the only details; the hover
+    // view of 0.3.106–0.3.113 is gone): it says whether its row is open (aria-expanded) and which
+    // details it opened (aria-controls), is a real button (so Tab and Enter/Space reach it), and the
+    // details are a row of the table, right under it. Pressing it again closes them; the keyboard
+    // stays on the ▸ throughout, and the row itself is not rebuilt.
     ok(![...firstRow.querySelectorAll('button')].some((b) => /Details/i.test(b.textContent)), 'overview: the per-row Details button is still there');
     const expand = firstRow.querySelector('td:first-child button.cl-chev');
     ok(!!expand, 'overview: no chevron button at the start of a summary row');
     if (expand) {
       ok(expand.tagName === 'BUTTON' && expand.type === 'button' && expand.tabIndex >= 0, 'overview: the chevron is not a keyboard-reachable button');
-      ok(expand.getAttribute('aria-expanded') === 'false' && expand.getAttribute('aria-haspopup') === 'dialog', 'overview: a closed row should say so, and that its ▸ opens a view');
+      ok(expand.getAttribute('aria-expanded') === 'false' && !expand.hasAttribute('aria-haspopup'), 'overview: a closed row should say so, and its ▸ opens no popup');
       ok(/^Details of /.test(expand.getAttribute('aria-label') || ''), `overview: the chevron's name is "${expand.getAttribute('aria-label')}"`);
       const rowId = firstRow.dataset.cluster;
       const before = summary.querySelectorAll('table.cl-tbl > tbody > tr').length;
@@ -2950,22 +2952,27 @@ await go('overview');
       await settleFor(300);
       const after = [...doc.querySelectorAll('section.card')]
         .find((sec) => (sec.querySelector('header h2') || {}).textContent === 'Cluster summary');
-      ok(after.querySelectorAll('table.cl-tbl > tbody > tr').length === before && !doc.querySelector('#view tr.cl-detail-row'),
-        'overview: pinning the view added a row to the table (the list must not move)');
-      const hv = doc.getElementById('cl-hover');
-      ok(!!hv && hv.parentElement === doc.body && hv.classList.contains('pinned'), 'overview: the ▸ did not open a pinned hover view on the page');
-      ok(hv && /Endpoint/.test(hv.textContent) && /Shard allocation/.test(hv.textContent),
-        'overview: the hover view does not show the details (Endpoint, Shard allocation)');
-      ok(hv && !/Cluster UUID|Lucene|path\.repo|Our requests/.test(hv.textContent),
-        'overview: the hover view still shows a tile the board removed');
+      const rowNow = after.querySelector(`tbody tr[data-cluster="${rowId}"]`);
+      const dr = rowNow && rowNow.nextElementSibling;
+      ok(after.querySelectorAll('table.cl-tbl > tbody > tr').length === before + 1 && !!dr && dr.matches('tr.cl-detail-row'),
+        'overview: the ▸ did not add the details row right under its row');
+      ok(!doc.getElementById('cl-hover') && !doc.querySelector('.cl-hover'), 'overview: a hover view is still drawn');
+      const det = dr && dr.querySelector('.cl-detail');
+      ok(det && /Endpoint/.test(det.textContent) && /Shard allocation/.test(det.textContent),
+        'overview: the expanded row does not show the details (Endpoint, Shard allocation)');
+      ok(det && !/Cluster UUID|Lucene|path\.repo|Our requests/.test(det.textContent),
+        'overview: the expanded row still shows a tile the board removed');
+      // heads has every <th>, the ▸ column's own ("Details") with them.
+      ok(dr && dr.firstElementChild.colSpan === heads.length, `overview: the details cell spans ${dr && dr.firstElementChild.colSpan} columns, not all ${heads.length}`);
       const now = after.querySelector(`tbody tr[data-cluster="${rowId}"] button.cl-chev`);
-      ok(now === expand && now.getAttribute('aria-expanded') === 'true' && now.getAttribute('aria-controls') === 'cl-hover', 'overview: an open row should say it is open, and what it opened');
-      ok(hv && doc.activeElement === hv, `overview: the keyboard did not move into the pinned view (${doc.activeElement && (doc.activeElement.id || doc.activeElement.className)})`);
+      ok(now === expand && rowNow === firstRow, 'overview: opening the row rebuilt it (the element under the pointer must stay)');
+      ok(now.getAttribute('aria-expanded') === 'true' && !!det && now.getAttribute('aria-controls') === det.id && now.textContent === '▾', 'overview: an open row should say it is open, and what it opened');
+      ok(doc.activeElement === expand, `overview: the keyboard left the ▸ when the row opened (${doc.activeElement && (doc.activeElement.id || doc.activeElement.className)})`);
       now.click();
       await settleFor(250);
       const closed = doc.querySelector(`#view tbody tr[data-cluster="${rowId}"] button.cl-chev`);
-      ok(closed && closed.getAttribute('aria-expanded') === 'false' && !doc.getElementById('cl-hover'), 'overview: the chevron did not close the view');
-      ok(closed && doc.activeElement === closed, 'overview: the keyboard did not come back to the chevron when the view closed');
+      ok(closed && closed.getAttribute('aria-expanded') === 'false' && !doc.querySelector('#view tr.cl-detail-row'), 'overview: the chevron did not close the expanded row');
+      ok(closed && doc.activeElement === closed, 'overview: the keyboard did not stay on the chevron when the row closed');
     }
 
     // The Alerts cell is a link to THAT cluster's alerts, or a dash with no link at all.
@@ -3131,58 +3138,69 @@ await go('overview');
     ok(headNames().includes('Version') && headIds().includes('ilm'), 'overview: Reset did not restore the names and the hidden column');
   }
 
-  // A cluster's name opens its hover view, pinned (0.3.112: no menu on the name any more); the view's
-  // head has Edit (an admin), Nodes & shards, Snapshots and Live logs, each going to the right page
-  // with that cluster selected.
+  // A cluster's name opens its expanded row, as its ▸ does (0.3.114: the hover view it opened in
+  // 0.3.112 is gone; no menu on the name since then); the row's head has Edit (an admin), Nodes &
+  // shards, Snapshots and Live logs, each going to the right page with that cluster selected.
   {
     const target = config.clusters[config.clusters.length - 1];
     const trigger = () => [...summary().querySelectorAll('button.cl-name')].find((b) => b.textContent.includes(target.name));
-    const view = () => doc.getElementById('cl-hover');
+    const rowT = () => summary().querySelector(`tbody tr[data-cluster="${target.id}"]`);
+    const view = () => { const r = rowT(); const n = r && r.nextElementSibling; return n && n.matches('tr.cl-detail-row') ? n.querySelector('.cl-detail') : null; };
     const openView = async () => {
-      const v0 = view();
-      if (!(v0 && v0.getAttribute('aria-label') === `Details of ${target.name}`)) { press(trigger()); await settleFor(250); }
+      // The keyboard on the name, as Tab then Enter would leave it (a click alone does not focus a
+      // button in jsdom, nor in Safari).
+      if (!view()) { trigger().focus(); press(trigger()); await settleFor(250); }
       return view();
     };
-    const acts = (v) => (v ? [...v.querySelectorAll('.cl-hv-h .cl-hv-acts a, .cl-hv-h .cl-hv-acts button')] : []);
+    const closeView = async () => { if (view()) { press(trigger()); await settleFor(150); } };
+    const acts = (v) => (v ? [...v.querySelectorAll('.cl-dt-h .cl-dt-acts a, .cl-dt-h .cl-dt-acts button')] : []);
     const act = (v, label) => acts(v).find((b) => b.textContent.replace('\u270e', '').trim() === label);
     let v = await openView();
-    ok(!!v && v.classList.contains('pinned') && v.getAttribute('aria-label') === `Details of ${target.name}`, 'overview: clicking a cluster name did not open its hover view, pinned');
+    ok(!!v && v.getAttribute('aria-label') === `Details of ${target.name}` && rowT().classList.contains('open'), 'overview: clicking a cluster name did not open its expanded row');
     ok(!doc.querySelector('.menu-pop') && !trigger().querySelector('.cl-caret') && !/\u25be/.test(trigger().textContent), 'overview: the name still opens a menu or shows a caret');
     if (v) {
-      for (const l of ['Edit', 'Nodes & shards \u203a', 'Snapshots \u203a', 'Live logs \u203a']) ok(!!act(v, l), `overview: the hover view's head has no "${l}" (has ${acts(v).map((b) => b.textContent.trim()).join(', ')})`);
-      const head = v.querySelector('.cl-hv-h');
-      ok(!!head.querySelector('.cl-hv-pin') && !!head.querySelector('.cl-hv-x'), 'overview: Pin and \u2715 are not in the same head row as the actions');
-      ok(doc.activeElement === v, 'overview: the name did not move the keyboard into the view');
-      key('Escape'); await settleFor(120);
-      ok(!view() && doc.activeElement === trigger(), 'overview: Esc did not close the view and hand the keyboard back to the name');
+      for (const l of ['Edit', 'Nodes & shards \u203a', 'Snapshots \u203a', 'Live logs \u203a']) ok(!!act(v, l), `overview: the expanded row's head has no "${l}" (has ${acts(v).map((b) => b.textContent.trim()).join(', ')})`);
+      ok(!v.querySelector('.cl-hv-pin, .cl-hv-x'), 'overview: a hover view\'s Pin or \u2715 is in the expanded row');
+      ok(doc.activeElement === trigger(), 'overview: the keyboard left the name when its row opened');
+      // Focus kept across a redraw: the keyboard on Edit in the head stays on that Edit when the page redraws.
+      const e0 = act(v, 'Edit');
+      if (e0) {
+        e0.focus();
+        (await load('pages/overview.js')).onData(); await settleFor(150);
+        ok(!!view() && doc.activeElement && doc.activeElement.isConnected && view().contains(doc.activeElement) && /Edit/.test(doc.activeElement.textContent),
+          `overview: a redraw took the keyboard off Edit in the open row (now on ${doc.activeElement && (doc.activeElement.className || doc.activeElement.tagName)})`);
+      }
+      press(trigger()); await settleFor(150);
+      ok(!view() && !rowT().classList.contains('open'), 'overview: the name did not close its expanded row again');
     }
     const go2 = async (label) => {
       await go('overview');
       st.state.selected = 'all';
       const item = act(await openView(), label);
+      ok(!!item, `expanded row: no "${label}" in its head`);
       // Cancelable, as a browser's is: the link's own href (#/log-delay) must not win over where it navigates.
       if (item) item.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
       await settleFor(450);
     };
     await go2('Nodes & shards \u203a');
-    ok(window.location.hash === `#/shards/${encodeURIComponent(target.id)}` && st.state.selected === target.id, `hover view → Nodes & shards: at ${window.location.hash}, selected ${st.state.selected}`);
+    ok(window.location.hash === `#/shards/${encodeURIComponent(target.id)}` && st.state.selected === target.id, `expanded row → Nodes & shards: at ${window.location.hash}, selected ${st.state.selected}`);
     await go2('Snapshots \u203a');
-    ok(/#\/snapshots$/.test(window.location.hash) && st.state.selected === target.id, `hover view → Snapshots: at ${window.location.hash}, selected ${st.state.selected}`);
-    ok(!!panel('Repositories') && !doc.querySelector('input[aria-label="Search snapshots"]'), 'hover view → Snapshots: the repositories view is not the one open');
+    ok(/#\/snapshots$/.test(window.location.hash) && st.state.selected === target.id, `expanded row → Snapshots: at ${window.location.hash}, selected ${st.state.selected}`);
+    ok(!!panel('Repositories') && !doc.querySelector('input[aria-label="Search snapshots"]'), 'expanded row → Snapshots: the repositories view is not the one open');
     // Log Delay › Live logs, for that cluster (the page was Logs & Delay, #/logs, until 0.3.60).
     await go2('Live logs \u203a');
-    ok(window.location.hash === `#/log-delay/live/${encodeURIComponent(target.id)}` && st.state.selected === target.id, `hover view → Live logs: at ${window.location.hash}, selected ${st.state.selected}`);
+    ok(window.location.hash === `#/log-delay/live/${encodeURIComponent(target.id)}` && st.state.selected === target.id, `expanded row → Live logs: at ${window.location.hash}, selected ${st.state.selected}`);
     await go2('Edit');
     const dlg = doc.querySelector('.modal-overlay .modal');
-    ok(dlg && /Edit cluster/.test(dlg.textContent), 'hover view → Edit: the cluster editor did not open');
-    ok(!!view() && view().classList.contains('pinned'), 'hover view → Edit: the view did not stay open, pinned, under the dialog');
+    ok(dlg && /Edit cluster/.test(dlg.textContent), 'expanded row → Edit: the cluster editor did not open');
+    ok(!!view(), 'expanded row → Edit: the row did not stay open under the dialog');
     if (dlg) { const cancel = [...dlg.querySelectorAll('button')].find((b) => b.textContent === 'Cancel'); press(cancel); await settleFor(150); }
     // A role that may not change clusters is not offered Edit, nor "+ Add cluster".
     st.state.caller = { name: 'columns-check', role: 'user' };
     await go('overview');
     v = await openView();
-    ok(!!v && !act(v, 'Edit') && !v.querySelector('.cl-hv-edit'), 'hover view: Edit offered to a role that cannot edit');
-    key('Escape'); await settleFor(60);
+    ok(!!v && !act(v, 'Edit') && !v.querySelector('.cl-dt-edit') && !!act(v, 'Nodes & shards \u203a'), 'expanded row: Edit offered to a role that cannot edit (or its pages are gone with it)');
+    await closeView();
     ok(!doc.getElementById('cl-add'), 'overview: "+ Add cluster" offered to a user');
     // An operator is offered both (the core's CLUSTER_SAVE is theirs), but the dialog has
     // no Remove and no credential fields: those stay an admin's. Saving goes to the core,
@@ -3192,7 +3210,7 @@ await go('overview');
     ok(!!doc.getElementById('cl-add'), 'overview: no "+ Add cluster" for an operator');
     v = await openView();
     const editItem = act(v, 'Edit');
-    ok(!!editItem && !editItem.disabled, 'hover view: no Edit for an operator');
+    ok(!!editItem && !editItem.disabled, 'expanded row: no Edit for an operator');
     if (editItem) {
       press(editItem); await settleFor(300);
       const od = doc.querySelector('.modal-overlay .modal');
@@ -3210,7 +3228,7 @@ await go('overview');
         const cancel = still && [...still.querySelectorAll('button')].find((b) => b.textContent === 'Cancel'); if (cancel) { press(cancel); await settleFor(150); }
       }
     }
-    if (view()) { key('Escape'); await settleFor(60); }
+    await closeView();
     st.state.caller = { name: 'columns-check', role: 'admin' };
     st.state.selected = 'all';
   }
@@ -3254,18 +3272,31 @@ await go('overview');
           const i = colAt(id);
           if (i > 0) ok(A.children[i].textContent.trim() === '\u2014', `unreachable: ${id} reads "${A.children[i].textContent.trim()}", expected a dash`);
         }
-        ok(!A.querySelector('button.cl-chev'), 'unreachable: an unreachable row has an expand chevron');
         ok(!!A.querySelector('button.cl-name'), 'unreachable: the name is gone from the row');
-        // Its name is the way to Edit (0.3.112: the menu went): the view's head alone, with Edit and the way to Alerts.
-        A.querySelector('button.cl-name').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
-        await settleFor(250);
-        const dv = doc.getElementById('cl-hover');
-        ok(!!dv && !!dv.querySelector('.cl-hv-edit') && !!dv.querySelector('.cl-hv-down') && !dv.querySelector('.cl-strip, .cl-cards, .cl-sec'),
-          `unreachable: its name did not open the head alone with Edit (${dv ? dv.textContent.replace(/\s+/g, ' ').slice(0, 160) : 'nothing opened'})`);
-        // A redraw (a push from the core, or a save from Edit) does not close it: it was opened on a cluster already down.
+        // 0.3.114: an unreachable row opens too (its ▸, its name, the row): the head alone, with Edit
+        // and the cluster's pages, and a line that sends to Alerts — Edit is never out of reach when
+        // a cluster is down.
+        const dch = A.querySelector('button.cl-chev');
+        ok(!!dch && dch.getAttribute('aria-expanded') === 'false', 'unreachable: an unreachable row has no ▸ to open its details');
+        if (dch) { dch.click(); await settleFor(250); }
+        const dvOf = () => { const r = rowOf(a); const n = r && r.nextElementSibling; return n && n.matches('tr.cl-detail-row') ? n.querySelector('.cl-detail') : null; };
+        const dv = dvOf();
+        const down = dv && dv.querySelector('.cl-dt-down');
+        ok(!!dv && !!dv.querySelector('.cl-dt-edit') && !!down && !dv.querySelector('.cl-strip, .cl-cards, .cl-sec'),
+          `unreachable: its ▸ did not open the head alone with Edit and the not-answering line (${dv ? dv.textContent.replace(/\s+/g, ' ').slice(0, 160) : 'nothing opened'})`);
+        const toAlerts = down && [...down.querySelectorAll('a')].find((x) => /Alerts/.test(x.textContent));
+        ok(!!toAlerts && /not answering/.test(down.textContent), `unreachable: the not-answering line has no link to Alerts (${down && down.textContent})`);
+        ok(!!dv && [...dv.querySelectorAll('.cl-dt-acts a')].some((x) => /Nodes & shards/.test(x.textContent)), 'unreachable: the head of a down cluster lost its pages');
+        // A redraw (a push from the core, or a save from Edit) leaves it open.
         (await load('pages/overview.js')).onData(); await settleFor(150);
-        ok(!!doc.getElementById('cl-hover') && !doc.querySelector('#view .cl-hv-closed'), 'unreachable: the head-only view closed on the next redraw');
-        if (doc.getElementById('cl-hover')) { doc.body.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await settleFor(120); }
+        ok(!!dvOf() && rowOf(a).classList.contains('open'), 'unreachable: the open details of a down cluster closed on the next redraw');
+        if (toAlerts) {
+          toAlerts.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true })); await settleFor(300);
+          ok(/#\/alerts/.test(window.location.hash), `unreachable: the not-answering line's Alerts link went to ${window.location.hash}`);
+          await go('overview');
+        }
+        if (dvOf()) { rowOf(a).querySelector('button.cl-chev').click(); await settleFor(150); }
+        ok(!dvOf(), 'unreachable: the ▸ did not close the down cluster\'s details');
         ok(A.children.length === headCells().length + 1, 'unreachable: the row has a different number of cells than the heads');
         const al = A.children[colAt('alerts')];
         ok(!!al.querySelector('a.cl-alink') && /^\d+ \u2192$/.test(al.textContent.trim()), `unreachable: its Alerts cell reads "${al.textContent.trim()}"`);
@@ -5648,15 +5679,16 @@ restoreConsole();
   const badgeOf = (c) => { const r = rowOf(c); const b = r && r.querySelector('.cl-type'); return b ? b.textContent : null; };
   const target = config.clusters[0];
   const trigger = () => [...summary().querySelectorAll('button.cl-name')].find((b) => b.textContent.includes(target.name));
-  // Edit is in the hover view's head (0.3.112), which the name opens.
+  // Edit is in the expanded row's head (0.3.114; the hover view's head in 0.3.112), which the name opens.
+  const detailOf = () => { const r = rowOf(target); const n = r && r.nextElementSibling; return n && n.matches('tr.cl-detail-row') ? n.querySelector('.cl-detail') : null; };
   const menuItem = async (label) => {
     // Opened afresh each time: the cluster may have been changed in place since (source: zabbix).
-    const x = doc.querySelector('#cl-hover .cl-hv-x');
-    if (x) { press(x); await settleFor(120); }
+    const was = !!detailOf();
+    if (was) { press(trigger()); await settleFor(120); }
     press(trigger()); await settleFor(250);
-    const v = doc.getElementById('cl-hover');
-    if (!v) problems.push(`cluster type: the name of ${target.name} opened no hover view (a view was open before: ${!!x})`);
-    return v && [...v.querySelectorAll('.cl-hv-acts a, .cl-hv-acts button')].find((b) => b.textContent.replace('\u270e', '').trim() === label);
+    const v = detailOf();
+    if (!v) problems.push(`cluster type: the name of ${target.name} opened no expanded row (one was open before: ${was})`);
+    return v && [...v.querySelectorAll('.cl-dt-acts a, .cl-dt-acts button')].find((b) => b.textContent.replace('\u270e', '').trim() === label);
   };
   // Who was signed in and what was selected go back afterwards: later cases depend on them.
   const before = { caller: st.state.caller, selected: st.state.selected };
@@ -5751,11 +5783,11 @@ restoreConsole();
         try {
           st.state.config.clusters = arr0.map((x) => (x.id === target.id ? { ...x, tags: ['fresh-after-save'] } : x));
           (await load('pages/overview.js')).onData(); await settleFor(200);
-          const e2 = [...doc.querySelectorAll('#cl-hover .cl-hv-acts button')].find((b) => /Edit/.test(b.textContent));
+          const e2 = detailOf() && [...detailOf().querySelectorAll('.cl-dt-acts button')].find((b) => /Edit/.test(b.textContent));
           press(e2); await settleFor(300);
           const d2 = doc.querySelector('.modal-overlay .modal');
           const tags = d2 && d2.querySelector('#ce-tags');
-          ok(!!tags && /fresh-after-save/.test(tags.value), `hover view: Edit in a view kept across a save opened on the old cluster (tags "${tags ? tags.value : 'no dialog'}")`);
+          ok(!!tags && /fresh-after-save/.test(tags.value), `expanded row: Edit in a row kept open across a save opened on the old cluster (tags "${tags ? tags.value : 'no dialog'}")`);
           const cancel = d2 && [...d2.querySelectorAll('button')].find((b) => b.textContent === 'Cancel');
           if (cancel) { press(cancel); await settleFor(150); }
         } finally {
@@ -5763,6 +5795,13 @@ restoreConsole();
           doc.querySelectorAll('.modal-overlay').forEach((m) => m.remove());
         }
       }
+      // Not hosted (the server keeps no credentials): a Zabbix cluster is managed in Zabbix — the
+      // head says so on a disabled button, with the host, and opens nothing.
+      sc.setHostedEdition(false);
+      await go('overview');
+      const managed = await menuItem('Managed in Zabbix');
+      ok(!!managed && managed.disabled && /zbx-host-1/.test(managed.title) && !(await menuItem('Edit')), `expanded row: a Zabbix cluster (not hosted) is not "Managed in Zabbix", disabled (${managed ? `${managed.textContent} · ${managed.title}` : 'none'})`);
+      if (detailOf()) { press(trigger()); await settleFor(120); }
     } finally {
       live.source = was.source; live.zabbix = was.zabbix;
     }
@@ -10559,75 +10598,37 @@ await settleFor(300);
   ok(!!doc.querySelector('#view .ov-board') || true, '');
 }
 
-/* ------- The left menu folds to an icon rail (0.3.71/0.3.72): « at the top and the foot; by hand (remembered, no hover) or by itself after idle minutes (hover shows it); the top menu has none ------- */
+/* ------- The page menu is static (0.3.114, the owner): every page's icon and name, always; no fold, no idle fold, no Top/Left choice ------- */
 {
   await go('alerts');
-  const pickMenu = async (id) => {
-    const me = doc.querySelector('#topbar .me-btn, #nav .me-btn');
-    if (me) { me.click(); await settleFor(200); }
-    const b = doc.querySelector(`.ys-seg button[data-menu="${id}"]`);
-    if (b) { b.click(); await settleFor(300); }
-    return !!b;
-  };
-  // The left menu is the default (0.3.72); the top one has no fold button, puts the cluster chooser
-  // first after the brand, and its account button is the initials alone.
-  ok(doc.documentElement.dataset.menu === 'left', `rail: the default menu is ${doc.documentElement.dataset.menu}, not left`);
-  if (await pickMenu('top')) {
-    ok(!doc.querySelector('#nav .nav-rail-btn'), 'rail: the top menu offers the fold button');
-    const brand = doc.querySelector('#nav .nav-brand');
-    ok(!!brand && !!brand.nextElementSibling && brand.nextElementSibling.classList.contains('cluster-pick') && !!brand.nextElementSibling.querySelector('#cluster-select'),
-      'top menu: the cluster chooser is not first after the brand');
-    ok(doc.querySelectorAll('.cluster-pick').length === 1, `top menu: ${doc.querySelectorAll('.cluster-pick').length} cluster choosers drawn`);
-    ok(!doc.querySelector('#nav button.nav-sub'), 'top menu: the "└ Overview" sub-item is still drawn (it belongs to the left menu only)');
-    for (const id of ['jobs', 'settings']) {
-      const b = doc.querySelector(`#nav button[data-page="${id}"]`);
-      ok(!b || (b.title && b.getAttribute('aria-label') && b.querySelector('.nav-label')), `top menu: ${id} has no name for its icon`);
-    }
-  }
-  // The idle fold is shortened for the check (app.js armRailIdle reads __EP_RAIL_IDLE_MS); nothing here moves the mouse.
-  window.__EP_RAIL_IDLE_MS = 60 * 60 * 1000;
-  if (await pickMenu('left')) {
-    const html = doc.documentElement;
-    const foot = () => doc.querySelector('#nav .nav-rail-foot');
-    const top = () => doc.querySelector('#nav .nav-brand .nav-rail-top');
-    let fold = foot();
-    ok(html.dataset.menu === 'left' && !!fold && fold.getAttribute('aria-expanded') === 'true' && fold.textContent === '«', `rail: the left menu has no « at its foot (${fold && fold.textContent})`);
-    ok(!!top() && top().textContent === '«', 'rail: no « at the top of the menu, beside the brand');
-    ok(!!fold && !!fold.nextElementSibling && fold.nextElementSibling.classList.contains('nav-me') || !doc.querySelector('#nav .nav-me'), 'rail: « is not just above the account button');
-    const pages = [...doc.querySelectorAll('#nav button[data-page]:not(.nav-sub)')];
-    ok(pages.length > 3 && pages.every((b) => b.title && b.getAttribute('aria-label') && b.querySelector('.nav-label')), 'rail: a menu button has no page name as tooltip and label');
-    // Folded by hand from the TOP button: icons only, remembered, and it never opens on hover.
-    if (top()) { top().click(); await settleFor(200); }
-    fold = foot();
-    ok(html.dataset.rail === 'on' && !!fold && fold.textContent === '»' && fold.getAttribute('aria-expanded') === 'false', `rail: « did not fold the menu (${html.dataset.rail}, ${fold && fold.textContent})`);
-    ok(window.localStorage.getItem('elasticpro.menu.rail') === '1', 'rail: the folded menu is not remembered');
-    ok(!!doc.querySelector('#nav button[data-page][aria-current="page"]'), 'rail: the page on screen is not marked in the rail');
-    const al = doc.querySelector('#nav button[data-page="alerts"]');
-    if (al && al.querySelector('.pill')) ok(/^Alerts, \d+ open/.test(al.getAttribute('aria-label')), `rail: the Alerts icon does not say its count (${al.getAttribute('aria-label')})`);
-    doc.getElementById('nav').dispatchEvent(new window.MouseEvent('mouseenter'));
-    ok(html.dataset.peek !== 'on', 'rail: folded by hand, the menu still opens on hover');
-    doc.getElementById('nav').dispatchEvent(new window.MouseEvent('mouseleave'));
-    if (fold) { fold.click(); await settleFor(200); }
-    ok(!html.dataset.rail && window.localStorage.getItem('elasticpro.menu.rail') === '0', 'rail: » did not open the menu again');
-    // Folded by itself after the idle time: not remembered, and the full menu shows over the page while the mouse is on it.
-    window.__EP_RAIL_IDLE_MS = 300;
-    if (foot()) { foot().click(); await settleFor(150); }   // fold by hand …
-    if (foot()) { foot().click(); await settleFor(100); }   // … and open again: the idle count starts from here
-    await settleFor(700);
-    ok(html.dataset.rail === 'on' && window.localStorage.getItem('elasticpro.menu.rail') === '0', `rail: the menu did not fold itself after the idle time (rail=${html.dataset.rail})`);
-    ok(!!foot() && foot().title === 'Keep the menu open', `rail: the folded-by-itself menu's button reads "${foot() && foot().title}"`);
-    doc.getElementById('nav').dispatchEvent(new window.MouseEvent('mouseenter'));
-    ok(html.dataset.peek === 'on', 'rail: folded by itself, the menu does not open while the mouse is on it');
-    doc.getElementById('nav').dispatchEvent(new window.MouseEvent('mouseleave'));
-    ok(html.dataset.peek !== 'on', 'rail: the menu stays open after the mouse left it');
-    window.__EP_RAIL_IDLE_MS = 60 * 60 * 1000;
-    if (foot()) { foot().click(); await settleFor(200); }
-    ok(!html.dataset.rail, 'rail: » did not open the self-folded menu');
-    await pickMenu('top');
-    ok(html.dataset.menu === 'top' && !doc.querySelector('#nav .nav-rail-btn'), 'rail: back on top, the fold button is still there');
-    await pickMenu('left');
-    ok(html.dataset.menu === 'left' && !!doc.querySelector('#topbar .cluster-pick') && doc.querySelectorAll('.cluster-pick').length === 1, 'rail: back on the left, the chooser did not return to the first row');
-  } else ok(false, 'rail: Your settings has no Page menu: Left');
+  const html = doc.documentElement;
+  const nav = doc.getElementById('nav');
+  const pages = () => [...doc.querySelectorAll('#nav button[data-page]')];
+  const shape = () => pages().map((b) => `${b.dataset.page}:${(b.querySelector('.ico') || {}).textContent}:${(b.querySelector('.nav-label') || {}).textContent}`).join('|');
+  ok(pages().length > 3 && pages().every((b) => (b.querySelector('.ico') || {}).textContent && (b.querySelector('.nav-label') || {}).textContent === b.getAttribute('aria-label').replace(/,.*$/, '')),
+    `static menu: a page has no icon or no name (${shape()})`);
+  ok(!doc.querySelector('#nav .nav-rail-btn, #nav [class*="rail"]') && !html.dataset.rail && !html.dataset.peek, 'static menu: a fold button, an icon rail or a peek is still drawn');
+  ok(html.dataset.menu !== 'top', `static menu: outside Zabbix the menu is "${html.dataset.menu}", not the left one`);
+  ok(!!doc.querySelector('#nav .nav-me .me-btn') && !doc.querySelector('#topbar .me-btn'), 'static menu: the account button is not at the foot of the menu (or is in the top bar too)');
+  ok(!!doc.querySelector('#topbar .cluster-pick') && doc.querySelectorAll('.cluster-pick').length === 1, 'static menu: the cluster chooser is not the first thing in the content\'s first row');
+  // Your settings offers the theme and what opens first: no page menu position.
+  const me = doc.querySelector('#nav .me-btn');
+  if (me) { me.click(); await settleFor(200); }
+  const ys = doc.querySelector('.ys-pop');
+  ok(!!ys && !ys.querySelector('button[data-menu], [aria-label="Page menu"]') && !!ys.querySelector('#ys-theme') && !!ys.querySelector('#ys-open'),
+    `static menu: Your settings still offers a page menu position, or lost the theme / opens on (${ys ? ys.textContent.replace(/\s+/g, ' ').slice(0, 120) : 'not open'})`);
+  if (ys) { doc.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await settleFor(100); }
+  // What an older release left in this browser changes nothing: the folded rail it remembered, an
+  // idle fold that would have come after 300 ms, a redraw of the menu, a move to another page.
+  const before = shape();
+  const kept = pages()[0];
+  window.localStorage.setItem('elasticpro.menu.rail', '1');
+  window.__EP_RAIL_IDLE_MS = 300;
+  await go('overview'); await settleFor(700);
+  await go('alerts'); await settleFor(200);
+  ok(!html.dataset.rail && !html.dataset.peek && shape() === before && pages()[0] === kept && doc.getElementById('nav') === nav,
+    `static menu: an old rail setting, idle time or navigation changed the menu (rail=${html.dataset.rail}, peek=${html.dataset.peek}, ${shape() === before ? 'same' : 'different'} items, ${pages()[0] === kept ? 'same' : 'new'} buttons)`);
+  ok(!!doc.querySelector('#nav button[data-page="alerts"][aria-current="page"]'), 'static menu: the page on screen is not marked');
   window.localStorage.removeItem('elasticpro.menu.rail');
   delete window.__EP_RAIL_IDLE_MS;
 }
@@ -10768,323 +10769,154 @@ for (const id of ['snapshots', 'indices', 'shards', 'jobs', 'console']) {
   await go('overview');
 }
 
-/* -------- Clusters › List: the hover view (board 3B) — dwell, pin, Esc, a click elsewhere, one at a time -------- */
+/* -------- Clusters › List: the expanded row (0.3.114, the only details) — no hover, several open, kept across redraws -------- */
 {
   await go('overview');
   const st = await load('core/state.js');
   const ov = await load('pages/overview.js');
   const list = () => [...doc.querySelectorAll('#view table.cl-tbl > tbody > tr[data-cluster]')];
   const rowsUp = () => list().filter((tr) => tr.classList.contains('cl-row'));
-  const panel = () => doc.getElementById('cl-hover');
   const over = (el) => el.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true, relatedTarget: doc.body }));
   const out = (el, to = doc.body) => el.dispatchEvent(new window.MouseEvent('mouseout', { bubbles: true, relatedTarget: to }));
   ok(rowsUp().length > 1, 'clusters: the fixture should have more than one reachable row');
-  ok(ov.HOVER_DWELL_MS === 500, `hover: the dwell is ${ov.HOVER_DWELL_MS} ms, not half a second`);
-  ok(!doc.querySelector('#view button.cl-ov') && !doc.querySelector('#view tr.cl-detail-row'), 'clusters: "Overview →" or the in-row expanded view is still drawn');
-  // Nothing open to start with.
-  if (panel()) { doc.body.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await settleFor(100); }
-  // A row is drawn again when what it shows changes (a live reading landing, a minute passing), so
-  // each use looks its row up again rather than holding a node that may have been replaced.
+  // Nothing of the hover view is left: no switch, no floating panel, no idle close, no Esc of its own.
+  ok(!doc.getElementById('cl-hover-toggle') && !doc.querySelector('.cl-hvt, .cl-hover, #cl-hover'), 'clusters: the Hover view switch or a hover view is still drawn');
+  for (const k of ['HOVER_DWELL_MS', 'HOVER_IDLE_MS', 'setHoverIdleMs', 'hoverPlacement', 'fitRows', 'idleCloser', 'onKey', 'HOVER_NODES']) ok(!(k in ov), `clusters: pages/overview.js still exports ${k}`);
+  const CV = await load('core/cluster-view.js');
+  ok(!('hoverViewOn' in CV) && !('setHoverView' in CV) && !('hover' in CV.sanitizePrefs({ hover: false })), 'clusters: the hover switch is still a stored choice');
+  // Start with every row closed.
+  for (const tr of list()) if (tr.classList.contains('open')) { tr.querySelector('button.cl-chev').click(); await settleFor(120); }
   const [idA, idB] = rowsUp().map((tr) => tr.dataset.cluster);
   const rowOf = (id) => list().find((tr) => tr.dataset.cluster === id);
   const cellOf = (id) => rowOf(id).querySelector('td:nth-child(4)');
-  // The dwell: crossing a row opens nothing and reads nothing; resting on it opens it, unpinned.
-  {
-    const n = sent.length;
-    over(cellOf(idA)); await settleFor(200);
-    ok(!panel(), 'hover: the view opened before the pointer rested half a second');
-    out(cellOf(idA)); await settleFor(450);
-    ok(!panel(), 'hover: a row the pointer only crossed opened later');
-    ok(!sent.slice(n).some((m) => m.type === 'ES' && /^\/_(tasks|nodes\/stats)/.test(m.path || '')), 'hover: crossing a row read its tasks or node stats');
-    over(cellOf(idA)); await settleFor(650);
-    ok(!!panel() && !panel().classList.contains('pinned') && panel().parentElement === doc.body, 'hover: resting on a row did not open its view (unpinned, on the page)');
-    ok(rowOf(idA).classList.contains('open') && rowOf(idA).querySelector('button.cl-chev').getAttribute('aria-expanded') === 'true', 'hover: the open row is not marked');
-    ok(!!panel() && !!panel().querySelector('.cl-hv-pin') && !!panel().querySelector('.cl-hv-x') && /hover view/.test((panel().querySelector('.cl-hv-age') || {}).textContent || ''), 'hover: the head has no Pin / ✕ or no "hover view · read …"');
-    ok(!!panel() && [...panel().querySelectorAll('a')].some((x) => /Nodes & shards/.test(x.textContent)), 'hover: no link to Nodes & shards in the view');
-    // The pointer moves into the panel: it stays; leaving to elsewhere closes it after the grace.
-    panel().dispatchEvent(new window.MouseEvent('mouseenter'));
-    out(cellOf(idA), panel()); await settleFor(350);
-    ok(!!panel(), 'hover: moving from the row into its view closed it');
-    panel().dispatchEvent(new window.MouseEvent('mouseleave', { relatedTarget: doc.body })); await settleFor(400);
-    ok(!panel() && !rowOf(idA).classList.contains('open'), 'hover: leaving the view did not close it');
-  }
-  // A click pins; another row's hover then changes nothing; a click on another row moves the one view there.
-  {
-    const n0 = list().length;
-    cellOf(idA).click(); await settleFor(250);
-    ok(!!panel() && panel().classList.contains('pinned') && panel().querySelector('.cl-hv-pin').getAttribute('aria-pressed') === 'true', 'pin: a click on a row did not pin its view');
-    ok(list().length === n0 && !doc.querySelector('#view tr.cl-detail-row'), 'pin: the list grew a row');
-    over(cellOf(idB)); await settleFor(650);
-    ok(doc.querySelectorAll('#cl-hover').length === 1 && rowOf(idA).classList.contains('open') && !rowOf(idB).classList.contains('open'), 'pin: hovering another row moved a pinned view');
-    out(cellOf(idB));
-    cellOf(idB).click(); await settleFor(250);
-    ok(doc.querySelectorAll('#cl-hover').length === 1 && rowOf(idB).classList.contains('open') && !rowOf(idA).classList.contains('open'), 'one at a time: a click on a second row did not move the one view there');
-    cellOf(idB).click(); await settleFor(250);
-    ok(!panel() && !rowOf(idB).classList.contains('open'), 'pin: a second click on the pinned row did not close it');
-  }
-  // Esc closes and gives the keyboard back to the row's ▸; ✕ the same; a press elsewhere closes.
-  {
-    const chev = () => rowOf(idA).querySelector('button.cl-chev');
-    chev().focus(); chev().click(); await settleFor(250);
-    ok(!!panel() && doc.activeElement === panel(), 'keyboard: the ▸ did not move the keyboard into the view');
-    doc.activeElement.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await settleFor(150);
-    ok(!panel() && doc.activeElement === rowOf(idA).querySelector('button.cl-chev'), `keyboard: Esc did not close the view and return to the ▸ (${doc.activeElement && (doc.activeElement.className || doc.activeElement.tagName)})`);
-    chev().click(); await settleFor(250);
-    const x = panel() && panel().querySelector('.cl-hv-x');
-    if (x) { x.click(); await settleFor(150); }
-    ok(!panel() && doc.activeElement === rowOf(idA).querySelector('button.cl-chev'), 'keyboard: ✕ did not close the view and return to the ▸');
-    cellOf(idA).click(); await settleFor(250);
-    doc.body.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true })); await settleFor(150);
-    ok(!panel(), 'pin: a press elsewhere on the page did not close the view');
-  }
-  // The Hover view switch beside the Find box (0.3.112): on by default; off, resting opens nothing and a
-  // click still opens the view pinned; the choice is kept per person, in this browser.
-  {
-    const tg = () => doc.getElementById('cl-hover-toggle');
-    const CV = await load('core/cluster-view.js');
-    const who = (st.state.caller && st.state.caller.name) || 'local';
-    ok(!!tg() && tg().getAttribute('aria-pressed') === 'true' && /Hover view/.test(tg().textContent), `hover switch: not beside the Find box, or not on by default (${tg() && tg().getAttribute('aria-pressed')})`);
-    ok(!!tg() && tg().closest('header') === doc.querySelector('#view .cl-searchbox').closest('header'), 'hover switch: not in the card head with the Find box');
-    tg().click(); await settleFor(150);
-    ok(tg().getAttribute('aria-pressed') === 'false', 'hover switch: pressing it did not turn it off');
-    const kept = JSON.parse(window.localStorage.getItem(CV.prefsKey(who)) || '{}');
-    ok(kept.hover === false, `hover switch: off was not kept for ${who} (${JSON.stringify(kept.hover)})`);
-    over(cellOf(idA)); await settleFor(700);
-    ok(!panel(), 'hover switch: off, resting on a row still opened its view');
-    out(cellOf(idA));
-    cellOf(idA).click(); await settleFor(250);
-    ok(!!panel() && panel().classList.contains('pinned'), 'hover switch: off, a click on the row did not open the view pinned');
-    if (panel()) { panel().querySelector('.cl-hv-x').click(); await settleFor(120); }
-    const nm = rowOf(idA).querySelector('button.cl-name');
-    nm.click(); await settleFor(250);
-    ok(!!panel() && panel().classList.contains('pinned'), 'hover switch: off, a click on the name did not open the view pinned');
-    if (panel()) { panel().querySelector('.cl-hv-x').click(); await settleFor(120); }
-    // Read again as the page opens: still off.
-    await go('overview');
-    ok(tg().getAttribute('aria-pressed') === 'false', 'hover switch: off did not survive the page opening again');
-    tg().click(); await settleFor(150);
-    ok(tg().getAttribute('aria-pressed') === 'true' && JSON.parse(window.localStorage.getItem(CV.prefsKey(who)) || '{}').hover === true, 'hover switch: on again was not kept');
-    over(cellOf(idA)); await settleFor(650);
-    ok(!!panel() && !panel().classList.contains('pinned'), 'hover switch: on again, resting on a row did not open its view');
-    out(cellOf(idA), doc.body); await settleFor(400);
-  }
-  // Idle close (0.3.112): the open view goes after HOVER_IDLE_MS without activity, pinned or not; a key
-  // or a move puts the wait back; a dialog open over it holds it. Tried with a short wait.
-  {
-    ok(ov.HOVER_IDLE_MS === 15000, `hover: the idle close is ${ov.HOVER_IDLE_MS} ms, not 15 s`);
-    ov.setHoverIdleMs(400);
-    try {
-      cellOf(idA).click(); await settleFor(150);
-      ok(!!panel(), 'idle: no pinned view to wait on');
-      await settleFor(150);
-      doc.dispatchEvent(new window.MouseEvent('mousemove', { bubbles: true, clientX: 11, clientY: 22, screenX: 11, screenY: 22 }));
-      await settleFor(250);
-      ok(!!panel(), 'idle: a pointer move did not put the wait back');
-      doc.dispatchEvent(new window.MouseEvent('mousemove', { bubbles: true, clientX: 11, clientY: 22, screenX: 11, screenY: 22 }));
-      await settleFor(300);
-      ok(!panel(), 'idle: a move that did not move (the page changed under a still pointer) kept the view open');
-      cellOf(idA).click(); await settleFor(150);
-      const M = await load('ui/modal.js');
-      M.modal('Idle check', '', [doc.createTextNode('over the view')], () => []);
-      await settleFor(700);
-      ok(!!panel(), 'idle: a dialog open over the view did not hold it');
-      doc.querySelectorAll('.modal-overlay').forEach((m) => m.remove());
-      await settleFor(700);
-      ok(!panel(), 'idle: the view did not close once the dialog was gone');
-    } finally {
-      ov.setHoverIdleMs(0);
-      if (panel()) { panel().querySelector('.cl-hv-x').click(); await settleFor(120); }
-    }
-  }
-  // Everything the old row offered is still reachable: the ILM / SLM cells pin the view; the view's
-  // links open Nodes & shards on that cluster.
-  {
-    const lc = rowOf(idA).querySelector('button.cl-pillbtn');
-    if (lc) { lc.click(); await settleFor(250); ok(!!panel() && rowOf(idA).classList.contains('open'), `hover: the ${lc.textContent} button did not open the view`); }
-    if (!panel()) { cellOf(idA).click(); await settleFor(250); }
-    const id = rowOf(idA).dataset.cluster;
-    const link = panel() && [...panel().querySelectorAll('a')].find((x) => /Nodes & shards/.test(x.textContent));
-    if (link) {
-      press(link); await settleFor(600);
-      ok(location.hash === `#/shards/${encodeURIComponent(id)}` && st.state.selected === id && !panel(), `hover: "Nodes & shards" opened ${location.hash} on ${st.state.selected}, the view left open: ${!!panel()}`);
-    } else ok(false, 'hover: no Nodes & shards link to follow');
-    await go('overview');
-  }
-  // A link that names a cluster (Alerts): every cluster is listed, that one's view is pinned.
-  {
-    const { navigateTo } = await load('core/intent.js');
-    const named = rowsUp()[0].dataset.cluster, n = list().length;
-    await go('alerts');
-    navigateTo('overview', null, { cluster: named }); await settleFor(450);
-    ok(list().length === n && st.state.selected === 'all', `clusters: a link to ${named} lists ${list().length} of ${n} clusters (chooser ${st.state.selected})`);
-    const opened = doc.querySelector(`#view tr.cl-row.open[data-cluster="${named}"]`);
-    ok(!!opened && doc.querySelectorAll('#cl-hover').length === 1 && panel().classList.contains('pinned'), `clusters: a link to ${named} did not pin its view`);
-    await go('reports');
-    ok(!panel(), 'hover: the view outlived its page');
-    ok(st.state.selected === named, `clusters: after a link to ${named}, Reports shows ${st.state.selected}`);
-    await go('overview');
-  }
-  // The 0.3.106 review. Esc with a dialog, a menu or a popover over a pinned view is theirs, not the view's.
-  const first = () => rowsUp()[0];
-  const pinFirst = async () => {
-    if (panel()) return;
-    const row = await waitFor(() => first(), 'hover: a reachable row to pin');
-    if (row) { row.querySelector('td:nth-child(4)').click(); await settleFor(250); }
-  };
-  {
-    // Real layers, opened the way a person opens them: a ui/modal.js dialog, the
-    // Columns panel; and a native <dialog open>, which stops nothing, so the page itself must leave Esc to it.
-    const M = await load('ui/modal.js');
-    const esc = () => (doc.activeElement && doc.activeElement !== doc.body ? doc.activeElement : doc.body)
-      .dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
-    const layers = [
-      ['a dialog', '.modal-overlay', async () => { M.modal('Esc check', '', [doc.createTextNode('over the view')], () => []); }],
-      ['the Columns panel', '.pop.cl-cols', async () => { const b = doc.getElementById('cl-columns'); if (b) b.click(); }],
-      ['a native dialog', 'dialog[open]', async () => { const d = doc.createElement('dialog'); d.setAttribute('open', ''); d.className = 'esc-check'; doc.body.append(d); }],
-    ];
-    for (const [what, sel, open] of layers) {
-      await pinFirst();
-      await open(); await settleFor(150);
-      const layer = doc.querySelector(sel);
-      ok(!!layer && !!panel(), `keyboard: ${what} did not open over the pinned view (layer ${!!layer}, view ${!!panel()})`);
-      esc(); await settleFor(120);
-      ok(!!panel(), `keyboard: Esc with ${what} open closed the pinned hover view under it`);
-      if (sel !== 'dialog[open]') ok(!doc.querySelector(sel), `keyboard: Esc did not close ${what}`);
-      doc.querySelectorAll('dialog.esc-check').forEach((d) => d.remove());
-    }
-    await pinFirst();
-    const handled = new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
-    handled.preventDefault();
-    doc.body.dispatchEvent(handled); await settleFor(120);
-    ok(!!panel(), 'keyboard: an Esc another handler already took closed the pinned hover view');
-    await pinFirst();
-    doc.body.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await settleFor(120);
-    ok(!panel(), 'keyboard: Esc with nothing over the view did not close it');
-  }
-  // A pinned view is rebuilt only when what it shows changed: a minute passing keeps it, and the keyboard
-  // with it; a real change rebuilds it with the keyboard on the same control.
-  {
-    const search = () => doc.getElementById('clusters-search');
-    const redraw = () => search().dispatchEvent(new window.Event('input', { bubbles: true }));
-    // The search box is drawn once opened; typing in it redraws the list (draw(), then the open view).
-    if (!search()) { const sb = doc.getElementById('clusters-search-btn'); if (sb) sb.click(); await settleFor(150); }
-    ok(!!search(), 'hover: the search box did not open');
-    await pinFirst();
-    const id = first().dataset.cluster;
-    // The clock crosses a minute and nothing else: first to 5 s before the next minute (the view's own
-    // live reading falls due there and is let finish), then just past it — before that reading is due again.
-    const realNow = Date.now;
-    const boundary = Math.ceil((realNow() + 40_000) / 60_000) * 60_000;
-    let pin = null, was = null;
-    try {
-      Date.now = () => boundary - 5_000;
-      redraw(); await settleFor(800);
-      // The view's own live reading can land later than 800 ms on a busy runner and rebuild the view
-      // after this point. Wait until the view has stayed the same for two looks in a row (up to 6 s).
-      for (let i = 0, prev = null, same = 0; i < 15 && same < 2; i++) {
-        const cur = panel() && panel().querySelector('.cl-hv-body').firstElementChild;
-        same = cur && cur === prev ? same + 1 : 0; prev = cur;
-        await settleFor(400);
-      }
-      pin = panel() && panel().querySelector('.cl-hv-pin');
-      if (pin) pin.focus();
-      was = panel() && panel().querySelector('.cl-hv-body').firstElementChild;
-      Date.now = () => boundary + 1;
-      redraw(); await settleFor(150);
-    } finally { Date.now = realNow; }
-    ok(!!panel() && !!was && panel().querySelector('.cl-hv-body').firstElementChild === was && doc.activeElement === pin,
-      `hover: a minute passing rebuilt the pinned view or dropped the keyboard (on ${doc.activeElement && (doc.activeElement.className || doc.activeElement.tagName)})`);
-    const d0 = st.state.data.get(id);
-    if (d0 && d0.health) {
-      // 0.3.109: a real change rebuilds only the parts it touched — the head, its Pin and the
-      // keyboard on it stay put (at 390 px the whole view was rebuilt and the focus blinked out).
-      const body0 = panel() && panel().querySelector('.cl-hv-body');
-      const partsBefore = body0 ? [...body0.children] : [];
-      const printBefore = body0 ? body0.innerHTML : '';
-      st.state.data.set(id, { ...d0, health: { ...d0.health, active_shards: Number(d0.health.active_shards) + 7 } });
-      redraw(); await settleFor(150);
-      const body1 = panel() && panel().querySelector('.cl-hv-body');
-      const now = panel() && panel().querySelector('.cl-hv-pin');
-      ok(!!body1 && body1.innerHTML !== printBefore && [...body1.children].some((p, i) => p !== partsBefore[i]), 'hover: a real change did not redraw what it touched');
-      ok(!!body1 && body1.firstElementChild === was && now === pin && doc.activeElement === pin,
-        `hover: after a real change the head was rebuilt or the keyboard left Pin (on ${doc.activeElement && (doc.activeElement.className || doc.activeElement.tagName)})`);
-      st.state.data.set(id, d0);
-      redraw(); await settleFor(150);
-    } else ok(false, `hover: ${id} has no health to change`);
-    // Filtered out: the pinned view closes and the list says so, with the cluster's name.
-    const name = (st.clusters().find((c) => c.id === id) || {}).name || id;
-    search().value = 'zz-no-cluster-has-this-zz'; redraw(); await settleFor(200);
-    const note = doc.querySelector('#view .cl-hv-closed');
-    ok(!panel() && !!note && note.textContent.includes(name) && /filtered out/.test(note.textContent),
-      `hover: a pinned view whose row was filtered out closed without a word (${note ? note.textContent : 'no note'})`);
-    search().value = ''; redraw(); await settleFor(200);
-    // Stopped answering: the pinned view closes and the list says so.
+  const detOf = (id) => { const r = rowOf(id); const n = r && r.nextElementSibling; return n && n.matches('tr.cl-detail-row') ? n.querySelector('.cl-detail') : null; };
+  const realFetch = globalThis.fetch;
+  const sent = [];
+  globalThis.fetch = async (input, init) => { try { if (init && init.body) sent.push(JSON.parse(init.body)); } catch (_) { /* not JSON */ } return realFetch(input, init); };
+  try {
+    // Resting the pointer on a row opens nothing and reads nothing (the hover view is gone).
     {
-      await pinFirst();
-      const sid = first().dataset.cluster;
-      const sname = (st.clusters().find((c) => c.id === sid) || {}).name || sid;
-      const d1 = st.state.data.get(sid);
-      // The keyboard is inside the view when it closes: it goes to the note's ✕, not to the page.
-      const inside = panel() && panel().querySelector('.cl-hv-pin');
-      if (inside) inside.focus();
-      st.state.data.set(sid, { ...d1, reachable: false, updatedAt: d1.updatedAt || Date.now() });
-      redraw(); await settleFor(200);
-      const n2 = doc.querySelector('#view .cl-hv-closed');
-      ok(!panel() && !!n2 && n2.textContent.includes(sname) && /stopped answering/.test(n2.textContent),
-        `hover: a pinned view whose cluster stopped answering closed without a word (${n2 ? n2.textContent : 'no note'})`);
-      ok(!!n2 && doc.activeElement === n2.querySelector('button'),
-        `hover: the keyboard was in the view and is now on ${doc.activeElement && (doc.activeElement.className || doc.activeElement.tagName)}, not the note`);
-      st.state.data.set(sid, d1);
-      redraw(); await settleFor(200);
+      const n = sent.length;
+      over(cellOf(idA)); await settleFor(900);
+      ok(!detOf(idA) && !rowOf(idA).classList.contains('open'), 'clusters: resting the pointer on a row opened its details');
+      ok(!sent.slice(n).some((m) => m.type === 'ES' && /^\/_(tasks|nodes\/stats)/.test(m.path || '')), 'clusters: resting on a row read its tasks or node stats');
+      out(cellOf(idA));
     }
-    // A plain hover on another row leaves the note; only ✕ or a pin takes it away.
+    // A click on a plain cell opens the row under it; a second row opens beside it; each closes on its own.
     {
-      const other = rowsUp()[1] || rowsUp()[0];
-      const cell = other.querySelector('td:nth-child(4)');
-      over(cell); await settleFor(650);
-      redraw(); await settleFor(150);
-      ok(!!doc.querySelector('#view .cl-hv-closed'), 'hover: resting on another row took the closed-view note away');
-      out(cell); await settleFor(400);
-    }
-    // Closing outside a list redraw (Pin pressed in a view whose cluster has just stopped answering) says so too.
-    {
-      const x0 = doc.querySelector('#view .cl-hv-closed button');
-      if (x0) { x0.click(); await settleFor(150); }
-      const row = first(), cell = row.querySelector('td:nth-child(4)');
-      over(cell); await settleFor(650);
-      const sid2 = row.dataset.cluster, d2 = st.state.data.get(sid2);
-      const pinBtn = panel() && panel().querySelector('.cl-hv-pin');
-      st.state.data.set(sid2, { ...d2, reachable: false, updatedAt: d2.updatedAt || Date.now() });
-      if (pinBtn) { pinBtn.click(); await settleFor(200); }
-      const n3 = doc.querySelector('#view .cl-hv-closed');
-      ok(!!pinBtn && !panel() && !!n3 && /stopped answering/.test(n3.textContent),
-        `hover: pinned from inside the view after its cluster stopped answering, it closed without a word (${n3 ? n3.textContent : 'no note'})`);
-      st.state.data.set(sid2, d2);
-      out(cell); redraw(); await settleFor(200);
-    }
-    // A scroll inside the view is its own: the view is not re-placed (which would let go of its height and
-    // its scroll); a scroll of the page is, and re-places it. (jsdom has no layout: a re-place here hides it.)
-    {
-      await pinFirst();
-      const v = panel();
-      if (v) {
-        for (const inner of [v, v.querySelector('.cl-hv-body')].filter(Boolean)) {
-          v.style.visibility = 'visible';
-          inner.dispatchEvent(new window.Event('scroll'));
-          await settleFor(50);
-          ok(v.style.visibility === 'visible', `hover: a scroll inside the view (${inner === v ? 'the view' : 'its body'}) re-placed it`);
-        }
-        doc.dispatchEvent(new window.Event('scroll'));
-        await settleFor(50);
-        ok(v.style.visibility === 'hidden', 'hover: a scroll of the page did not re-place the view');
-      } else ok(false, 'hover: no pinned view to scroll');
+      const n0 = list().length;
+      cellOf(idA).click(); await settleFor(250);
+      ok(!!detOf(idA) && rowOf(idA).classList.contains('open') && list().length === n0, 'clusters: a click on a row did not open its details right under it');
+      ok(doc.querySelectorAll('#view tr.cl-detail-row').length === 1, 'clusters: one click opened more than one row');
+      cellOf(idB).click(); await settleFor(250);
+      ok(!!detOf(idA) && !!detOf(idB) && doc.querySelectorAll('#view tr.cl-detail-row').length === 2, 'clusters: opening a second row closed the first (several may be open)');
+      // Esc is no longer the page's: the rows stay open.
       doc.body.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await settleFor(120);
+      ok(!!detOf(idA) && !!detOf(idB), 'clusters: Esc closed an expanded row');
+      cellOf(idB).click(); await settleFor(200);
+      ok(!!detOf(idA) && !detOf(idB) && !rowOf(idB).classList.contains('open'), 'clusters: a second click did not close that row alone');
+      // Nothing live is read for a row until it is open: idA is, so its tasks were asked for.
+      ok(sent.some((m) => m.type === 'ES' && /^\/_tasks/.test(m.path || '')) || sent.some((m) => /TASK/.test(m.type || '')), 'clusters: an open row read nothing live (slow tasks)');
+      cellOf(idA).click(); await settleFor(200);
+      ok(!detOf(idA) && !doc.querySelector('#view tr.cl-detail-row'), 'clusters: a second click did not close the row');
     }
-    const x = doc.querySelector('#view .cl-hv-closed button');
-    if (x) { x.click(); await settleFor(150); }
-    ok(!doc.querySelector('#view .cl-hv-closed'), 'hover: the closed-view note does not go away');
-    const sb = doc.getElementById('clusters-search-btn');
-    if (search() && sb) { sb.click(); await settleFor(150); }
+    // The ILM / SLM pills open the row (and never close it).
+    {
+      const lc = rowOf(idA).querySelector('button.cl-pillbtn');
+      if (lc) {
+        lc.click(); await settleFor(250);
+        ok(!!detOf(idA), `clusters: the ${lc.textContent} pill did not open the row`);
+        rowOf(idA).querySelector('button.cl-pillbtn').click(); await settleFor(200);
+        ok(!!detOf(idA), `clusters: the ${lc.textContent} pill closed an open row`);
+      } else ok(false, 'clusters: no ILM / SLM pill to press');
+      // The head's link opens Nodes & shards on that cluster.
+      const link = detOf(idA) && [...detOf(idA).querySelectorAll('.cl-dt-acts a')].find((x) => /Nodes & shards/.test(x.textContent));
+      if (link) {
+        press(link); await settleFor(600);
+        ok(location.hash === `#/shards/${encodeURIComponent(idA)}` && st.state.selected === idA, `clusters: "Nodes & shards" in the head opened ${location.hash} on ${st.state.selected}`);
+      } else ok(false, 'clusters: no Nodes & shards link in the open row\'s head');
+      await go('overview');
+      // Rows the operator opened stay open when the page is opened again.
+      ok(!!detOf(idA), 'clusters: an open row closed when the page was left and opened again');
+      rowOf(idA).querySelector('button.cl-chev').click(); await settleFor(150);
+    }
+    // A link that names a cluster (Alerts): every cluster is listed, and that one's row is open.
+    {
+      const { navigateTo } = await load('core/intent.js');
+      const named = rowsUp()[0].dataset.cluster, n = list().filter((tr) => !tr.matches('.cl-detail-row')).length;
+      await go('alerts');
+      navigateTo('overview', null, { cluster: named }); await settleFor(450);
+      ok(list().length === n && st.state.selected === 'all', `clusters: a link to ${named} lists ${list().length} of ${n} clusters (chooser ${st.state.selected})`);
+      ok(!!detOf(named) && rowOf(named).classList.contains('open'), `clusters: a link to ${named} did not open its row`);
+      await go('reports');
+      ok(!doc.querySelector('#view tr.cl-detail-row, .cl-detail'), 'clusters: an expanded row outlived its page');
+      ok(st.state.selected === named, `clusters: after a link to ${named}, Reports shows ${st.state.selected}`);
+      await go('overview');
+      if (detOf(named)) { rowOf(named).querySelector('button.cl-chev').click(); await settleFor(150); }
+    }
+    // An open row is filled again only when what it shows changed: a minute passing keeps every part
+    // (and the keyboard on a control in it); a real change rebuilds only the parts it touched, the head
+    // and the keyboard on its link staying put.
+    {
+      const search = () => doc.getElementById('clusters-search');
+      const redraw = () => search().dispatchEvent(new window.Event('input', { bubbles: true }));
+      if (!search()) { const sb = doc.getElementById('clusters-search-btn'); if (sb) sb.click(); await settleFor(150); }
+      ok(!!search(), 'clusters: the search box did not open');
+      const id = rowsUp()[0].dataset.cluster;
+      if (!detOf(id)) { cellOf(id).click(); await settleFor(250); }
+      const realNow = Date.now;
+      const boundary = Math.ceil((realNow() + 40_000) / 60_000) * 60_000;
+      let link = null, was = null;
+      try {
+        Date.now = () => boundary - 5_000;
+        redraw(); await settleFor(800);
+        // Its own live reading may land late on a busy runner: wait until the head stays the same twice.
+        for (let i = 0, prev = null, same = 0; i < 15 && same < 2; i++) {
+          const cur = detOf(id) && detOf(id).firstElementChild;
+          same = cur && cur === prev ? same + 1 : 0; prev = cur;
+          await settleFor(400);
+        }
+        was = detOf(id) && detOf(id).firstElementChild;
+        link = was && [...was.querySelectorAll('a')].find((x) => /Snapshots/.test(x.textContent));
+        if (link) link.focus();
+        Date.now = () => boundary + 1;
+        redraw(); await settleFor(150);
+      } finally { Date.now = realNow; }
+      ok(!!was && !!link && detOf(id).firstElementChild === was && doc.activeElement === link,
+        `clusters: a minute passing rebuilt the open row's head or dropped the keyboard (on ${doc.activeElement && (doc.activeElement.className || doc.activeElement.tagName)})`);
+      const d0 = st.state.data.get(id);
+      if (d0 && d0.health) {
+        const partsBefore = [...detOf(id).children];
+        const printBefore = detOf(id).innerHTML;
+        st.state.data.set(id, { ...d0, health: { ...d0.health, active_shards: Number(d0.health.active_shards) + 7 } });
+        redraw(); await settleFor(150);
+        const body1 = detOf(id);
+        ok(!!body1 && body1.innerHTML !== printBefore && [...body1.children].some((p, i) => p !== partsBefore[i]), 'clusters: a real change did not redraw what it touched in the open row');
+        ok(!!body1 && body1.firstElementChild === was && doc.activeElement === link,
+          `clusters: after a real change the head was rebuilt or the keyboard left its link (on ${doc.activeElement && (doc.activeElement.className || doc.activeElement.tagName)})`);
+        st.state.data.set(id, d0);
+        redraw(); await settleFor(150);
+      } else ok(false, `clusters: ${id} has no health to change`);
+      // Filtered out: the row and its details leave the list; the filter cleared, it is back, still open.
+      search().value = 'zz-no-cluster-has-this-zz'; redraw(); await settleFor(200);
+      ok(!detOf(id) && !doc.querySelector('#view tr.cl-detail-row'), 'clusters: an open row stayed on screen with its cluster filtered out');
+      search().value = ''; redraw(); await settleFor(200);
+      ok(!!detOf(id), 'clusters: an open row filtered out and back came back closed');
+      // Stopped answering: the open row keeps its head (Edit, the pages) and says where to look.
+      const d1 = st.state.data.get(id);
+      st.state.data.set(id, { ...d1, reachable: false, updatedAt: d1.updatedAt || Date.now() });
+      redraw(); await settleFor(200);
+      const dn = detOf(id);
+      ok(!!dn && !!dn.querySelector('.cl-dt-down') && !!dn.querySelector('.cl-dt-acts') && !dn.querySelector('.cl-cards'), `clusters: an open row whose cluster stopped answering is not its head and the not-answering line (${dn ? dn.textContent.slice(0, 120) : 'closed'})`);
+      st.state.data.set(id, d1);
+      redraw(); await settleFor(200);
+      ok(!!detOf(id) && !!detOf(id).querySelector('.cl-cards'), 'clusters: the open row did not come back whole when its cluster answered again');
+      rowOf(id).querySelector('button.cl-chev').click(); await settleFor(150);
+      const sb = doc.getElementById('clusters-search-btn');
+      if (search() && sb) { sb.click(); await settleFor(150); }
+    }
+  } finally {
+    globalThis.fetch = realFetch;
   }
 }
 
@@ -12198,6 +12030,6 @@ if (problems.length) {
   for (const p of problems) console.error('  ✗ ' + p);
   process.exit(1);
 }
-console.log('ok: strip, console, shards, the Clusters page (columns, the name and the hover view head, the Hover view switch, idle close, unreachable rows, Overview button, alerts link), Reports (sections, Columns menu, Storage plan, Measure size, exports), Indices › Summary (day buttons, Columns / Rows, tag1 chips, the "i", CSV, empty record), Indices › Log availability (tiles, band, day map and its range menu, the day panel, comments, families) and the ▦ dialog, hand-off, refresh, snapshots, tasks, toasts, accounts split and pinned Zabbix roles, the log-delay preflight, a quiet Config page, Config › Volume fields, report jobs and the Reports pill, the mailed report and the mail server, the Request Centre and the redraw gate, the request policy, the coverage bar, the Tasks panel and the console tabs, template management, the Alerts page grouped by cluster with merged repeats, cluster type (badge, Type filter, edit dialog to file keys and CLUSTER_META_SET), Go to, playbooks and the bell, and the default credential (no password asked for a new cluster, promote, never replaced unticked), and Config › Play (links, revoke, exclusion, locked fields, watch rules), and Config › History store (gated switch, test, arm, delay destination), and Play (slides, keys, zoom, takeover, exclusion, display link, an older core), and Reports (Planning recalculates, the backup target, Based on a cluster, CSV; plan templates save and delete; which indices count), and Reports › Log delay (fleet, cluster, device, fixes: links, filters, unknown not zero) with its settings (levels, fields, the report generator), and Edit cluster › Collection (switches, hours, only what is off saved), and Jobs (a switched-off skip in amber, strip, running now kept while it moves, the governor and allocations when reported, up next, sorting with unknowns last, history pages, settings an administrator\'s, Create job checks, refusals in words)');
+console.log('ok: strip, console, shards, the Clusters page (columns, the name and the expanded row head, several rows open, kept across redraws, unreachable rows, Overview button, alerts link), the static menu, Reports (sections, Columns menu, Storage plan, Measure size, exports), Indices › Summary (day buttons, Columns / Rows, tag1 chips, the "i", CSV, empty record), Indices › Log availability (tiles, band, day map and its range menu, the day panel, comments, families) and the ▦ dialog, hand-off, refresh, snapshots, tasks, toasts, accounts split and pinned Zabbix roles, the log-delay preflight, a quiet Config page, Config › Volume fields, report jobs and the Reports pill, the mailed report and the mail server, the Request Centre and the redraw gate, the request policy, the coverage bar, the Tasks panel and the console tabs, template management, the Alerts page grouped by cluster with merged repeats, cluster type (badge, Type filter, edit dialog to file keys and CLUSTER_META_SET), Go to, playbooks and the bell, and the default credential (no password asked for a new cluster, promote, never replaced unticked), and Config › Play (links, revoke, exclusion, locked fields, watch rules), and Config › History store (gated switch, test, arm, delay destination), and Play (slides, keys, zoom, takeover, exclusion, display link, an older core), and Reports (Planning recalculates, the backup target, Based on a cluster, CSV; plan templates save and delete; which indices count), and Reports › Log delay (fleet, cluster, device, fixes: links, filters, unknown not zero) with its settings (levels, fields, the report generator), and Edit cluster › Collection (switches, hours, only what is off saved), and Jobs (a switched-off skip in amber, strip, running now kept while it moves, the governor and allocations when reported, up next, sorting with unknowns last, history pages, settings an administrator\'s, Create job checks, refusals in words)');
 // The pages leave auto-refresh timers and a live tail running; nothing here waits on them.
 process.exit(0);

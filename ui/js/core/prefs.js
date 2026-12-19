@@ -4,7 +4,7 @@
  * browser's own copy, which is the fallback when the core has no answer: an older core, a
  * snapshot file, a file:// render).
  *
- *   const p = await loadPrefs();          // {menu, theme, opensOn, source, supported}
+ *   const p = await loadPrefs();          // {theme, opensOn, source, supported}
  *   await savePref('theme', 'warm');      // the account when supported; the browser copy always
  *
  * The migration is one PREFS_SET on the first load that finds the account without a value
@@ -16,7 +16,7 @@ import { idb } from '../lib/idb.js';
 import { KEYS, readAnswer, effective, migrationPatch, changePatch } from './prefs-rules.js';
 
 /** The IndexedDB key for each setting. `theme` is the one that already existed. */
-const IDB_KEYS = { menu: 'menu', theme: 'theme', opensOn: 'opensOn' };
+const IDB_KEYS = { theme: 'theme', opensOn: 'opensOn' };
 
 let account = { supported: null, prefs: null };
 
