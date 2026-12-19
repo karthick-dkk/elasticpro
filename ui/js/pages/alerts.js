@@ -721,7 +721,8 @@ function itemsList(m) {
       const g = gotoFor(m, it);
       return h('div.aitem', { role: 'listitem' },
         h('span.aitem-label', it.label),
-        h('span.aitem-value', { class: LEVEL_CLASS[levelOf(it.level)] }, it.value || ''),
+        // A disk figure in the disk's colours (yellow / red / dark red); any other in its level's.
+        h('span.aitem-value', { class: it.tone || LEVEL_CLASS[levelOf(it.level)] }, it.value || ''),
         it.handled ? h('span.apill.grey', it.silenced ? 'silenced' : 'acknowledged') : null,
         h('span.muted.aitem-since', `since ${ageShort(Date.now() - it.since)}`),
         g.page ? goLink(g, m, unit, { class: 'aitem-link' }) : null);

@@ -39,10 +39,11 @@ export const DEFAULTS = {
   // optional: a plain daily index (logstash-2026.09.23) is dated too.
   indexNameRegex: '^(?<prefix>[a-z0-9_.-]*?logstash)(?:-(?<source>.+))?-(?<date>\\d{4}[.\\-]\\d{2}[.\\-]\\d{2})$',
   timeField: '@timestamp',
-  // Disk levels of the fullest data node (alert-tuning.js diskLines): High 80, Critical 90, no
-  // Warning line (owner, 2026-11-26). A Warning line can be set; null or empty means none.
-  diskWarnPercent: null,
-  diskHighPercent: 80,
+  // Disk levels of the fullest data node (alert-tuning.js diskLines / diskState): Warning 80
+  // (yellow), High 85 (red), Critical 90 (dark red) — the owner's trigger, 2026-12-19. A config
+  // that sets them keeps its own; an empty Warning means no Warning line.
+  diskWarnPercent: 80,
+  diskHighPercent: 85,
   diskCritPercent: 90,
   // Capacity planning defaults, overridable per cluster. Empty means "not stated" —
   // the volume report then says so rather than assuming a number.

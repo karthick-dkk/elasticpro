@@ -11,7 +11,7 @@
 import { h } from '../lib/dom.js';
 import { bytes } from '../lib/fmt.js';
 import { diskLevel } from '../core/alert-tuning.js';
-import { countLevels } from '../core/alert-levels.js';
+import { countLevels, LEVEL_TONE } from '../core/alert-levels.js';
 import { heldLine } from '../core/alert-groups.js';
 import { FLEET_KEYS, readFleetOrder } from '../core/play-config.js';
 import { donut, unknown, fitRows, openFor, clockText } from './parts.js';
@@ -148,8 +148,12 @@ export function sinceText(ctx, p) {
 }
 
 const pct = (n) => `${Math.floor(n)} %`;
-/** A disk's colour: its level; below every line, green. */
-const diskTone = (p, lines) => ({ critical: 'red', high: 'orange', warning: 'yellow' })[diskLevel(p, null, lines)] || 'green';
+/**
+ * A disk's colour on the wall: its level (core/alert-tuning.js diskLevel, the lines every page uses)
+ * in Play's own palette (alert-levels.js LEVEL_TONE, the wall's light colours, owner 2026-11-25);
+ * below every line, green. The app's pages draw the same levels yellow / red / dark red (DISK_TONE).
+ */
+const diskTone = (p, lines) => LEVEL_TONE[diskLevel(p, null, lines)] || 'green';
 const track = (p, tone, line) => h('span.pl-trk', h(`i.${tone}`, { style: { width: `${Math.min(100, Math.max(0, p))}%` } }),
   Number.isFinite(line) ? h('u', { style: { left: `${line}%` } }) : null);
 

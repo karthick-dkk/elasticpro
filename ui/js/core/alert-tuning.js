@@ -21,7 +21,7 @@
  *     and its detail says how old the reading is.
  *
  * Plus `diskLevel`, the disk rule's hysteresis: raised at the threshold, cleared only two
- * points below it, so a disk sitting at 79.9–80.0% stops opening and closing an alert on
+ * points below it, so a disk sitting at 84.9–85.0% stops opening and closing an alert on
  * every refresh. And `openAlerts` / `alertCounts`, the one definition of "open" (neither
  * acknowledged nor silenced) and of how many are at each level — the Clusters page, the nav
  * badge and the top bar all said "open" while counting acknowledged ones.
@@ -33,15 +33,16 @@ import { heapOverHigh, HEAP_CLEAR_PERCENT, HEAP_RAISE_READINGS } from './alert-r
 /** Points below a threshold before a raised disk alert clears. */
 export const DISK_HYSTERESIS = 2;
 
-/**
- * The three disk lines, percent of a node's disk: Warning, High and Critical from (85 / 90 / 95
- * unless the settings say otherwise). The one definition: the Alerts page, the mail and Play's
- * Fleet page all read it. Lines out of order (a Warning kept at 92 from before there was a High
- * line of 90) leave no room for High: it is not used, rather than raised below Warning.
- */
 /** The lowest disk line there is (Warning, else High, else Critical); NaN when none is set. */
 export const firstDiskLine = (lines) => [lines.warning, lines.high, lines.critical].find(Number.isFinite) ?? NaN;
 
+/**
+ * The three disk lines, percent of a node's disk: Warning, High and Critical from (80 / 85 / 90
+ * unless the settings say otherwise: core/config.js DEFAULTS, UI_DISK_*_PERCENT). The one
+ * definition: the Alerts page, the mail, Play and every disk bar read it. Lines out of order (a
+ * Warning kept at 92 from before there was a High line of 90) leave no room for High: it is not
+ * used, rather than raised below Warning.
+ */
 export function diskLines(defaults = {}) {
   const line = (v) => (v === null || v === undefined || v === '' ? NaN : Number(v));
   const warning = line(defaults.diskWarnPercent), critical = line(defaults.diskCritPercent), high = line(defaults.diskHighPercent);
@@ -62,6 +63,34 @@ export function diskLevel(pct, prev, lines, band = DISK_HYSTERESIS) {
   }
   return null;
 }
+
+/**
+ * The colour of each disk level (owner, 2026-12-19: "80 % above Yellow. 85 % Red. 90 % Dark Red"):
+ * Warning yellow, High red, Critical dark red; below every line green. Disk only — the alert
+ * levels' own colours (alert-levels.js LEVEL_TONE: High is orange there) stay as they are for
+ * every other rule, and Play keeps its wall palette (owner, 2026-11-25).
+ */
+export const DISK_TONE = Object.freeze({ critical: 'darkred', high: 'red', warning: 'yellow' });
+
+/** The tone of a disk level that is already known (diskLevel's word, or null for below every line). */
+export const diskTone = (level) => (level ? DISK_TONE[level] || 'yellow' : 'green');
+
+/**
+ * THE one mapping of a disk percentage to its level and colour: `{pct, level, tone}`. `level` is
+ * diskLevel's (null below every line), `tone` DISK_TONE's word, or 'green' below every line. A
+ * percentage not known (null, '', NaN) is `{pct: null, level: null, tone: null}`: no number, no
+ * colour — unknown is not zero. `prev` is the level held by the hysteresis, as diskLevel takes it.
+ * Every disk bar, disk percentage, disk sort and the disk alert read their level through this.
+ */
+export function diskState(pct, lines, prev = null) {
+  const p = pct === null || pct === undefined || pct === '' ? NaN : Number(pct);
+  if (!Number.isFinite(p)) return { pct: null, level: null, tone: null };
+  const level = diskLevel(p, prev, lines || {});
+  return { pct: p, level, tone: diskTone(level) };
+}
+
+/** A whole-number disk percentage that never reads as a higher level than it is: 89.6 is "89", not "90". */
+export const diskPctText = (p) => `${Math.floor(p)} %`;
 
 /**
  * One node's heap rule after one more node reading: `{streak, raised}`, from what it was

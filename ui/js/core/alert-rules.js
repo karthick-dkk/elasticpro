@@ -55,9 +55,9 @@ export const ALERT_RULES = [
     // The words the Zabbix template carries (tools/zabbix-alert-template.mjs), unchanged.
     zabbixWhy: 'Elasticsearch stops allocating shards at the high watermark and stops writing at the flood stage.',
     thresholds: [
-      { key: 'diskWarnPercent', label: 'Warn at', unit: '%', min: 50, max: 99, optional: true },
-      { key: 'diskHighPercent', label: 'High at', unit: '%', min: 50, max: 99 },
-      { key: 'diskCritPercent', label: 'Critical at', unit: '%', min: 50, max: 99 },
+      { key: 'diskWarnPercent', label: 'Warn at (yellow)', unit: '%', min: 50, max: 99, optional: true },
+      { key: 'diskHighPercent', label: 'High at (red)', unit: '%', min: 50, max: 99 },
+      { key: 'diskCritPercent', label: 'Critical at (dark red)', unit: '%', min: 50, max: 99 },
     ] },
   { id: 'disk-balance', page: 'shards', label: 'Disk unevenly spread across nodes', level: 'warning',
     why: 'One node filling while others have room is a placement problem, not a capacity one.' },

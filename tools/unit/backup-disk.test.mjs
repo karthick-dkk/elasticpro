@@ -128,11 +128,11 @@ test('free, used % and the level follow the capacity; over it, nothing is free',
   const store = storeOf(d, { bytes: 1000 * GiB, incOf: () => 100 * GiB });
   const f = B.backupDisk({ data: d, store, capacity: 1250 * GiB, lines: LINES, now: NOW });
   assert.deepEqual([f.state, f.size, f.free, f.usedPct, f.level], ['full', 1000 * GiB, 250 * GiB, 80, 'high']);
-  assert.equal(B.levelClass(f.level), 'low', 'High is amber, as on the node disk');
+  assert.equal(B.levelClass(f.level), 'red', 'High is red, as on the node disk (alert-tuning.js DISK_TONE)');
   const crit = B.backupDisk({ data: d, store, capacity: 1100 * GiB, lines: LINES, now: NOW });
-  assert.deepEqual([crit.level, B.levelClass(crit.level)], ['critical', 'high'], 'Critical is red');
+  assert.deepEqual([crit.level, B.levelClass(crit.level)], ['critical', 'darkred'], 'Critical is dark red');
   const ok = B.backupDisk({ data: d, store, capacity: 2000 * GiB, lines: LINES, now: NOW });
-  assert.deepEqual([ok.usedPct, ok.level, B.levelClass(ok.level)], [50, null, 'ok']);
+  assert.deepEqual([ok.usedPct, ok.level, B.levelClass(ok.level)], [50, null, 'green']);
   const over = B.backupDisk({ data: d, store, capacity: 900 * GiB, lines: LINES, now: NOW });
   assert.deepEqual([over.free, over.lasts], [-100 * GiB, 0], 'over the capacity: no free space, lasts 0');
   assert.equal(B.capacityBytes({ backupCapacity: '2.5TB' }), 2.5 * 1024 * GiB);

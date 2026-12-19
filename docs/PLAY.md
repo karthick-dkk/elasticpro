@@ -149,7 +149,7 @@ say a problem of it opened earlier than it did.
 | Figure | Source |
 |---|---|
 | health, nodes, unassigned | `health` dataset → `healthState()` |
-| disk per node, fullest; its level | `nodes` dataset → `diskBalance()`; `core/alert-tuning.js diskLevel` (High 80, Critical 90 by default, no Warning line; `UI_DISK_HIGH_PERCENT`, `_CRIT_`, and `UI_DISK_WARN_PERCENT` to add one) |
+| disk per node, fullest; its level | `nodes` dataset → `diskBalance()`; `core/alert-tuning.js diskLevel` (Warning 80, High 85, Critical 90 by default: `UI_DISK_WARN_PERCENT`, `_HIGH_`, `_CRIT_`; on the wall in Play's own palette, on the app's pages yellow / red / dark red) |
 | open alerts, severity, merged | `alerts()` → `mergedAlerts()` |
 | acknowledged by / since | NEW shared acks (core) |
 | since when | failing snapshots: the first failed run; else `openSince` (the server's, "Since when" above) |

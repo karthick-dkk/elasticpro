@@ -9,7 +9,8 @@ import { nodeCache, objId } from '../lib/keyed.js';
 import { bytes, num, pct, ago, dt, toCsv, download } from '../lib/fmt.js';
 import { ringGauge } from '../lib/charts.js';
 import { state, clusters, activeClusters, client, healthState, refreshAll, openAlertsNow, requestsFor, requestLoad, jvmSummary, clusterRev, askForPage, keepFresh, fleetMode, datasetFreshness } from '../core/state.js';
-import { card, table, diskCell, lastSnapshotOf, snapshotCellFor, empty, usageBar, HEAP_TITLE } from './common.js';
+import { card, table, diskCell, lastSnapshotOf, snapshotCellFor, empty, usageBar, HEAP_TITLE, clusterDiskOf, diskFigureText, diskOf } from './common.js';
+import { diskPctText } from '../core/alert-tuning.js';
 import { refreshButton } from '../lib/freshness.js';
 import { CLUSTER_TYPES, clusterKind, clusterKindRev } from '../core/cluster-kind.js';
 import { isSnapshotMode } from '../core/snapshot.js';
@@ -67,7 +68,8 @@ export const SORTS = {
   name:     { label: 'Cluster name',  get: (r) => r.c.name },
   size:     { label: 'Cluster size',  get: (r) => known(clusterSize(r)) },
   health:   { label: 'Health',        get: (r) => healthRank(r) },
-  disk:     { label: 'Disk used %',   get: (r) => (r.d.disk && isFinite(r.d.disk.percent) ? r.d.disk.percent : null) },
+  // The figure the Size % shows and the row is coloured by (common.js clusterDiskOf: the fullest data node), so the order and the colours agree.
+  disk:     { label: 'Disk used % (fullest node)', get: (r) => clusterDiskOf(r.c, r.d).pct },
   diskFree: { label: 'Disk free',     get: (r) => (r.d.disk && isFinite(r.d.disk.total) ? (r.d.disk.total || 0) - (r.d.disk.used || 0) : null) },
   nodes:    { label: 'Nodes',         get: (r) => (r.d.health && isFinite(r.d.health.number_of_nodes) ? r.d.health.number_of_nodes : null) },
   // The one shard split (core/cluster-detail.js shardAllocation): every shard, as the cards count them.
@@ -663,20 +665,21 @@ const CELLS = {
   },
   // Centred, and every cell below clips to its column (.cl-clip): nothing overlaps its neighbour.
   nodes: (r) => h('td.num', h('span.cl-clip', r.d.health ? `${r.d.health.number_of_nodes} (${r.d.health.number_of_data_nodes} data)` : '–')),
-  // The disk used % large, coloured against the cluster's OWN watermarks like the bar beside it (diskAgainstWatermarks; none while its settings are unread), the index size small after it.
+  // The disk used % large — the cluster's disk figure (common.js clusterDiskOf: its fullest data
+  // node), coloured by its disk level like the bar beside it and the alert (0.3.114: it was the
+  // cluster average against the cluster's own watermarks, so 90 % could be green) — the index size small after it.
   size: (r) => {
-    const sz = clusterSize(r), p = r.d.disk && r.d.disk.percent;
-    const lvl = diskAgainstWatermarks(r.d.disk, r.d.clusterSettings).level;
-    const pct = !(isFinite(p) && p !== null) ? null : h(`span.cl-size-pct${lvl === 'high' ? '.bad' : lvl === 'low' ? '.warn' : ''}`, `${Math.round(p)} %`);
+    const sz = clusterSize(r), k = clusterDiskOf(r.c, r.d);
+    const pct = k.pct === null ? null : h(`span.cl-size-pct${k.tone ? `.${k.tone}` : ''}`, diskPctText(k.pct));
     const idx = sz >= 0 ? h('span.cl-size-idx', bytes(sz)) : null;
-    return h('td.num', { title: `${pct ? `Disk used ${Math.round(p)} %, ` : ''}${sz >= 0 ? `index size ${bytes(sz)} (store size of the indices on this cluster)` : 'index size not known'}` },
+    return h('td.num', { title: `${pct ? `${diskFigureText(k)} ` : ''}${sz >= 0 ? `Index size ${bytes(sz)} (store size of the indices on this cluster).` : 'Index size not known.'}` },
       h('span.cl-clip', pct || idx ? [pct, idx] : h('span.muted', '–')));
   },
   disk: (r) => h('td.cl-disk-td', isDown(r)
     // Not answering: what the disk held at the last answer is not what it holds now. No bar,
     // no tick, no threshold colour — and it says why.
     ? h('span.muted', { title: 'The cluster is not answering, so its disk use is not known now.' }, 'unknown while unreachable')
-    : h('span.cl-clip', diskCell(r.d.disk, r.d.clusterSettings, { dataNodes: true, compact: true }))),
+    : h('span.cl-clip', diskCell(r.d.disk, r.d.clusterSettings, { dataNodes: true, compact: true, disk: clusterDiskOf(r.c, r.d) }))),
   // A button, as in 0.3.2: Running in green only when it looks after the log indices, red
   // otherwise (0.3.44), a red dot beside it when a log index is in an ILM error step
   // (lifecycle-errors.js — the one definition). Click opens the row.
@@ -730,6 +733,9 @@ export function lifecycleButton(r, label, view, errs, titleOf) {
   }, view.word), errs.count ? h('i.cl-errdot', { title: titleOf(errs), role: 'img', 'aria-label': 'errors' }) : null);
 }
 
+/** One summary cell, as the list draws it (CELLS): for tools/unit, which checks the disk colours. */
+export const summaryCell = (id, r) => CELLS[id](r);
+
 /** The CSV's yes / no / empty (unknown) for "looks after the log indices". */
 const coveredCsv = (v) => (v.covered === true ? 'yes' : v.covered === false ? 'no' : v.covered === 'part' ? 'part' : '');
 
@@ -746,6 +752,9 @@ const CSV = {
   nodes: [['', (r) => (r.d.health ? r.d.health.number_of_nodes : '')], ['data', (r) => (r.d.health ? r.d.health.number_of_data_nodes : '')]],
   size: [['bytes', (r) => (clusterSize(r) >= 0 ? clusterSize(r) : '')]],
   disk: [['%', (r) => (r.d.disk && isFinite(r.d.disk.percent) ? r.d.disk.percent.toFixed(2) : '')],
+    // The figure the row is coloured and sorted by (clusterDiskOf), and its level: what the Size % shows.
+    ['fullest node %', (r) => { const k = clusterDiskOf(r.c, r.d); return k.of === 'node' ? k.pct.toFixed(2) : ''; }],
+    ['level', (r) => { const k = clusterDiskOf(r.c, r.d); return k.pct === null ? '' : k.level || 'ok'; }],
     ['used bytes', (r) => (r.d.disk && isFinite(r.d.disk.used) ? r.d.disk.used : '')],
     ['total bytes', (r) => (r.d.disk && isFinite(r.d.disk.total) ? r.d.disk.total : '')],
     // Where it stands against the cluster's own watermarks: the same answer as the bar.
@@ -2130,9 +2139,10 @@ function diskCard(d) {
   // The ring and the fullest node: core/nodes-shards.js diskRing, the one definition Nodes & shards draws too.
   const { u, known, drawn, inUse, fullest } = diskRing(d.disk && d.disk.nodes);
   const lvl = fullest ? diskAgainstWatermarks({ percent: fullest.percent }, d.clusterSettings) : null;
+  // Coloured by the disk level (common.js diskOf, the one rule: yellow / red / dark red), the watermark said in words.
   const pill = !fullest ? { tone: 'grey', text: 'Unknown' }
-    : { tone: lvl.level === 'high' ? 'red' : lvl.level === 'low' ? 'yellow' : lvl.level === 'ok' ? 'green' : 'grey',
-      text: `fullest node ${Math.round(fullest.percent)} %`,
+    : { tone: diskOf(fullest.percent).tone,
+      text: `fullest node ${diskPctText(fullest.percent)}`,
       title: `${fullest.name}: ${pct(fullest.percent, 1, ' ')} in use — ${lvl.level === 'unknown' ? 'the cluster’s watermarks are not read' : `${lvl.label} watermark`}` };
   if (!known) return card4('disk', '', cardHead('Cluster disk', pill), h('div.cl-card-note', 'Disk use not reported (_cat/allocation).'));
   const parts = [
@@ -2276,7 +2286,8 @@ export const HOVER_NODES = 40;
  * The panel's nodes (board 3B): the five busiest (CPU, then heap — the order Nodes & shards uses,
  * core/cluster-overview.js busiestFirst), with Node, IP, Roles, Heap, Load, Disk, Used, Free, Total,
  * Shards and Version — no RAM, CPU or uptime (the owner). Heap and disk are coloured by the ONE
- * definition (core/nodes-shards.js USAGE_THRESHOLDS through common.js usageBar); a cell over its red
+ * definition (common.js usageBar: heap by core/nodes-shards.js USAGE_THRESHOLDS, disk by
+ * core/alert-tuning.js diskState); a cell over its red
  * line carries Elastic's troubleshooting page. Rows of nodes that hold data are tinted.
  */
 function nodesSection(c, d) {
@@ -2294,7 +2305,9 @@ function nodesSection(c, d) {
     const heap = fig(n['heap.percent']), disk = fig(n['disk.used_percent']);
     const used = fig(n['disk.used']), total = fig(n['disk.total']);
     const free = nodeFreeBytes(n);
-    const over = usageLevel(heap, 'heap') === 'crit' || usageLevel(disk, 'disk') === 'crit';
+    // A disk at red or dark red (common.js diskOf: High or Critical) is over its red line.
+    const diskRed = ['red', 'darkred'].includes(diskOf(disk).tone);
+    const over = usageLevel(heap, 'heap') === 'crit' || diskRed;
     const size = (v) => (Number.isFinite(v) ? bytes(v) : h('span.muted', { title: 'This node did not report its disk' }, '–'));
     const cell = {
       name: () => h('td.cl-nm', h('span.mono', n.name), isMaster ? h('span.cl-star', { title: 'Elected master', 'aria-label': 'elected master' }, ' ★') : null),
@@ -2312,7 +2325,7 @@ function nodesSection(c, d) {
         usageLevel(heap, 'heap') === 'crit' ? docLink(DOCS.heap, 'Why high?') : null)),
       load: () => h('td.num.mono', n.load_1m ?? '–'),
       disk: () => h('td', h('span.cl-pc', usageBar(disk, 'disk', Number.isFinite(used) && Number.isFinite(total) ? `disk ${bytes(used)} of ${bytes(total)} used on this node` : `disk ${n['disk.used_percent']}%`),
-        usageLevel(disk, 'disk') === 'crit' ? docLink(DOCS.watermark, 'Watermark') : null)),
+        diskRed ? docLink(DOCS.watermark, 'Watermark') : null)),
       used: () => h('td.num.mono', size(used)),
       // total − used (else disk.avail); not reported is a dash, never 0 B.
       free: () => h('td.num.mono', free === null ? h('span.muted', { title: 'This node did not report its disk' }, '–') : bytes(free)),

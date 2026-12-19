@@ -1147,9 +1147,9 @@ export function defaultsFields() {
       f('Auto-refresh', 'autoRefresh', select('ce-ar', d.autoRefresh ? 'yes' : 'no', [['no', 'off'], ['yes', 'on']])),
       f('Refresh every (s)', 'refreshIntervalSec', text('ce-ri', d.refreshIntervalSec, { mono: true }))),
     grid(
-      f('Disk warn % (empty: none)', 'diskWarnPercent', text('ce-dw', d.diskWarnPercent ?? '', { mono: true })),
-      f('Disk high %', 'diskHighPercent', text('ce-dh', d.diskHighPercent, { mono: true })),
-      f('Disk critical %', 'diskCritPercent', text('ce-dc', d.diskCritPercent, { mono: true }))),
+      f('Disk warn %, yellow (empty: none)', 'diskWarnPercent', text('ce-dw', d.diskWarnPercent ?? '', { mono: true })),
+      f('Disk high %, red', 'diskHighPercent', text('ce-dh', d.diskHighPercent, { mono: true })),
+      f('Disk critical %, dark red', 'diskCritPercent', text('ce-dc', d.diskCritPercent, { mono: true }))),
     grid(
       f('Snapshot stale (h)', 'snapshotStaleHours', text('ce-ss', d.snapshotStaleHours, { mono: true })),
       f('Log index pattern', 'logIndexPattern', text('ce-lp', d.logIndexPattern, { mono: true })),

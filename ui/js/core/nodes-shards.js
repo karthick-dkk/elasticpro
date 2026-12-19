@@ -118,30 +118,29 @@ export function visibleShards(rows, showHidden, indexFilter) {
 /* ---------------------------------- nodes ---------------------------------- */
 
 /**
- * Where a usage figure turns amber, then red, in per cent. `heap` is where the JVM starts
- * collecting hard (the thresholds the heap cell has always used); `disk` is the shape of
- * Elasticsearch's own watermarks and is what RAM, CPU and load are read against too, there
- * being no Elasticsearch-defined line for those.
- */
-/**
- * The ONE definition of a node's usage levels (0.3.106: the Clusters hover view's node table had a
- * second one, NODE_LOAD_LEVELS, that disagreed — heap red at 90, disk amber at 85). Every node
- * table reads these through common.js usageBar. Heap turns red at the High alert's line
- * (alert-rules.js HEAP_HIGH_PERCENT), so a cell and the alert it raises agree.
+ * Where a node's heap, RAM, CPU or load turns amber, then red, in per cent. `heap` is where the
+ * JVM starts collecting hard and turns red at the High alert's line (alert-rules.js
+ * HEAP_HIGH_PERCENT), so a cell and the alert it raises agree; `load` is what RAM, CPU and the
+ * load average are read against, there being no Elasticsearch-defined line for those. Every node
+ * table reads these through common.js usageBar (0.3.106: the hover view had a second set).
+ * Disk is NOT here: a disk percentage takes its level and colour from core/alert-tuning.js
+ * diskState, the one definition the disk alert reads too (0.3.114: 80/90 here disagreed with it).
  */
 export const USAGE_THRESHOLDS = Object.freeze({
   heap: Object.freeze({ warn: 75, crit: HEAP_HIGH_PERCENT }),
-  disk: Object.freeze({ warn: 80, crit: 90 }),
+  load: Object.freeze({ warn: 80, crit: 90 }),
 });
 
 /** A figure _cat left blank, or nothing at all: not a number, and never 0 (Number('') is). */
 const blank = (v) => v === '' || v === null || v === undefined || (typeof v === 'string' && !v.trim());
 
-/** 'ok' | 'warn' | 'crit' for a percentage, or null when it is not a number (unknown is not zero). */
-export function usageLevel(p, kind = 'disk') {
+/** 'ok' | 'warn' | 'crit' for a heap or load percentage, or null when it is not a number (unknown is not zero). */
+export function usageLevel(p, kind = 'load') {
+  // A disk is coloured by alert-tuning.js diskState; asked here, it would get a second set of lines.
+  if (kind === 'disk') throw new TypeError('usageLevel: a disk percentage takes its level from alert-tuning.js diskState');
   const n = blank(p) ? NaN : Number(p);
   if (!Number.isFinite(n)) return null;
-  const t = USAGE_THRESHOLDS[kind] || USAGE_THRESHOLDS.disk;
+  const t = USAGE_THRESHOLDS[kind] || USAGE_THRESHOLDS.load;
   // Heap: red exactly where the High alert counts a reading (alert-rules.js heapOverHigh: over 85 %, not at it).
   const crit = kind === 'heap' ? heapOverHigh(n) : n >= t.crit;
   return crit ? 'crit' : n >= t.warn ? 'warn' : 'ok';
@@ -228,6 +227,22 @@ export function fullestNode(rows) {
     if (Number.isFinite(p) && (!best || p > best.percent)) best = { name: r.node, percent: p };
   }
   return best;
+}
+
+/**
+ * THE disk percentage a cluster is coloured, sorted and alerted by (0.3.114): its fullest data
+ * node's (fullestNode over the `_cat/allocation` rows in `disk.nodes`) — Elasticsearch acts on a
+ * node, not on the average, so a cluster at 78 % with one node at 91 % is a node about to stop
+ * taking shards. The cluster's own used ÷ total only when no node reported a figure.
+ * `{pct, node, of}`: `of` is 'node' or 'cluster' — say which on screen — and `pct` null when
+ * neither is known. The Clusters list's Size % and Disk usage colour, its Disk sort, the disk
+ * alert (state.js) and the hover view's Cluster disk pill read it.
+ */
+export function clusterDiskPercent(disk) {
+  const best = fullestNode(disk && disk.nodes);
+  if (best) return { pct: best.percent, node: best.name, of: 'node' };
+  const p = disk && disk.percent !== null && disk.percent !== undefined ? Number(disk.percent) : NaN;
+  return Number.isFinite(p) ? { pct: p, node: null, of: 'cluster' } : { pct: null, node: null, of: null };
 }
 
 /**

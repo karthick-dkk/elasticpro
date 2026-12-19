@@ -164,7 +164,7 @@ export function capacityDefs(rows = []) {
       cell: (r) => (r.plan.livePolicy ? String(r.cluster.liveRetention) : amber('not set', 'Set liveRetention on the cluster')),
       csv: (r) => (r.plan.livePolicy ? String(r.cluster.liveRetention) : 'not set') },
     { key: 'liveDisk', label: 'Live disk (data nodes)', group: GROUP_LIVE, title: 'Disk on data nodes only: used of total',
-      cell: (r) => (r.disk.measured ? diskBar(r.disk.used, r.disk.total, { what: 'Live disk on data nodes' }) : amber('not measured', r.disk.reason)),
+      cell: (r) => (r.disk.measured ? diskBar(r.disk.used, r.disk.total, { what: 'Live disk on data nodes', lines: diskLines(state.defaults) }) : amber('not measured', r.disk.reason)),
       csv: (r) => (r.disk.measured ? `${gbCell(r.disk.used)} of ${gbCell(r.disk.total)} GB, ${gbCell(r.disk.avail)} GB avail` : 'not measured'),
       sortType: 'percent', sortValue: (r) => (r.disk.measured && r.disk.total ? (r.disk.used / r.disk.total) * 100 : null) },
     { key: 'liveRequired', label: 'Required live disk', num: true, group: GROUP_LIVE, title: 'Per day × live retention policy × buffer',

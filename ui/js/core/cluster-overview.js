@@ -7,7 +7,7 @@
  *
  * Unknown is not zero: a figure `_cat` left blank is NaN, never 0, and a list never read is null.
  *
- * Thresholds are core/nodes-shards.js USAGE_THRESHOLDS (heap 75/85, disk and CPU 80/90) — the
+ * Thresholds are core/nodes-shards.js USAGE_THRESHOLDS (heap 75/85, RAM, CPU and load 80/90; a disk's are core/alert-tuning.js diskState) — the
  * same lines the Nodes & shards page colours its bars by.
  */
 
