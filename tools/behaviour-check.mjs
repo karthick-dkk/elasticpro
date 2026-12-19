@@ -2962,7 +2962,8 @@ await go('overview');
         'overview: the expanded row does not show the details (Endpoint, Shard allocation)');
       ok(det && !/Cluster UUID|Lucene|path\.repo|Our requests/.test(det.textContent),
         'overview: the expanded row still shows a tile the board removed');
-      ok(dr && dr.firstElementChild.colSpan === heads.length + 1, `overview: the details cell spans ${dr && dr.firstElementChild.colSpan} columns, not all ${heads.length + 1}`);
+      // heads has every <th>, the ▸ column's own ("Details") with them.
+      ok(dr && dr.firstElementChild.colSpan === heads.length, `overview: the details cell spans ${dr && dr.firstElementChild.colSpan} columns, not all ${heads.length}`);
       const now = after.querySelector(`tbody tr[data-cluster="${rowId}"] button.cl-chev`);
       ok(now === expand && rowNow === firstRow, 'overview: opening the row rebuilt it (the element under the pointer must stay)');
       ok(now.getAttribute('aria-expanded') === 'true' && !!det && now.getAttribute('aria-controls') === det.id && now.textContent === '▾', 'overview: an open row should say it is open, and what it opened');
@@ -3146,7 +3147,9 @@ await go('overview');
     const rowT = () => summary().querySelector(`tbody tr[data-cluster="${target.id}"]`);
     const view = () => { const r = rowT(); const n = r && r.nextElementSibling; return n && n.matches('tr.cl-detail-row') ? n.querySelector('.cl-detail') : null; };
     const openView = async () => {
-      if (!view()) { press(trigger()); await settleFor(250); }
+      // The keyboard on the name, as Tab then Enter would leave it (a click alone does not focus a
+      // button in jsdom, nor in Safari).
+      if (!view()) { trigger().focus(); press(trigger()); await settleFor(250); }
       return view();
     };
     const closeView = async () => { if (view()) { press(trigger()); await settleFor(150); } };
