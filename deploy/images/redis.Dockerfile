@@ -7,6 +7,6 @@
 # Pinned by digest (the tag is kept for people). The image's own user, redis (uid 999), is
 # made the default: the compose file starts Redis with its own entrypoint, which skipped the
 # official image's step down from root, so before 0.3.113 Redis ran as root.
-FROM redis:8-alpine@sha256:2bde1a2433be5f310d1be735ac9024348caee9e03de84e20f17bc324d8c04177
+FROM redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
 RUN apk --no-cache upgrade
 USER 999
