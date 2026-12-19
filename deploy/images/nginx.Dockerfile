@@ -19,7 +19,7 @@
 # nginx=<built version>, so nginx is unpinned with `apk add -u`). The stack's nginx.conf loads none of them
 # (no load_module), so they are removed: a smaller image and nginx can be patched. No
 # configuration is changed and nothing is added.
-FROM nginxinc/nginx-unprivileged:1.30-alpine@sha256:f5116ed4606f3eb015dd4a8e28cb9b351476dc0ad4bc6e9f93b19cec130cdf03
+FROM nginxinc/nginx-unprivileged:1.31-alpine@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e
 USER root
 RUN apk --no-cache del nginx-module-xslt nginx-module-geoip nginx-module-image-filter nginx-module-njs \
  && apk --no-cache add -u nginx \
