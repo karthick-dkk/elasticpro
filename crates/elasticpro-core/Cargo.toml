@@ -45,7 +45,7 @@ serde = { version = "1", features = ["derive"] }
 # raw_value: the fleet cache holds bodies as JSON text, not parsed (fleet::entry::Body).
 serde_json = { version = "1", features = ["raw_value"] }
 serde_yaml = "0.9"
-base64 = "0.22"
+base64 = "0.23"
 regex = "1"
 thiserror = "2"
 tracing = "0.1"
