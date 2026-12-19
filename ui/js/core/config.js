@@ -142,13 +142,44 @@ function requireYaml() {
   return y;
 }
 
+const DISK_KEYS = ['diskWarnPercent', 'diskHighPercent', 'diskCritPercent'];
+const unset = (v) => v === undefined || v === null || (typeof v === 'string' && !v.trim());
+
+/**
+ * Whether the disk lines a config STATES are the shipped defaults of 0.3.96–0.3.113 — High 80,
+ * Critical 90 and no Warning line (absent, null or empty: the example file left it out, and the
+ * Config › Defaults form saved it empty) — rather than levels somebody chose. `explicit` is
+ * every layer the config states, merged (file, Alert triggers, config.txt), never DEFAULTS.
+ */
+export function isOldDiskDefault(explicit) {
+  const e = explicit || {};
+  return unset(e.diskWarnPercent) && Number(e.diskHighPercent) === 80 && Number(e.diskCritPercent) === 90;
+}
+
+/**
+ * The disk lines in force (0.3.114, the owner's rule: Warning 80 yellow, High 85 red, Critical 90
+ * dark red). `resolved` is the defaults after every layer; `layers` the explicit ones in the same
+ * order (each may be null). When what they state together is the old shipped default
+ * (isOldDiskDefault), the three lines are today's DEFAULTS; anything else stated stays as
+ * stated — High 81, or a Warning of 80 beside High 80, keeps the old picture. Read where the
+ * defaults are resolved (normalize, state.js, the Defaults editor), so every reader sees one answer;
+ * the stored config is not rewritten.
+ */
+export function resolveDiskDefaults(resolved, layers = []) {
+  const explicit = {};
+  for (const l of layers) for (const k of DISK_KEYS) if (l && k in l) explicit[k] = l[k];
+  if (!isOldDiskDefault(explicit)) return resolved;
+  return { ...resolved, diskWarnPercent: DEFAULTS.diskWarnPercent, diskHighPercent: DEFAULTS.diskHighPercent, diskCritPercent: DEFAULTS.diskCritPercent };
+}
+
 /** Turn the raw YAML object into the shape the app uses. */
 export function normalize(raw, sourceName = 'clusters.yaml') {
   if (!raw || typeof raw !== 'object') throw new ConfigError('Config file is empty or not a YAML mapping.');
 
   // config.txt last: a cluster that states nothing of its own gets the managed default, and
   // `tls: insecure` below is the managed one when it is.
-  const defaults = { ...DEFAULTS, ...(raw.defaults || {}), ...managedDefaults() };
+  // The 0.3.96–0.3.113 shipped disk lines, stated by an old example or a saved form, read as today's (resolveDiskDefaults).
+  const defaults = resolveDiskDefaults({ ...DEFAULTS, ...(raw.defaults || {}), ...managedDefaults() }, [raw.defaults, managedDefaults()]);
   // `volume` is nested: file (or the converted legacy list), then config.txt per sub-key.
   defaults.volume = effectiveVolume(raw.defaults, managedDefaults());
   // Config → Defaults → Certificates = insecure: accept any certificate on every cluster.

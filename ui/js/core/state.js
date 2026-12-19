@@ -16,7 +16,8 @@ import { alertHistory } from './alert-history.js';
 // only touch the other inside functions, never while the modules are evaluating.
 import { fieldVolumeSpikes, clearFieldVolume } from './field-volume.js';
 import { diskBalance, balanceHeadline, primaryAction, CLUSTER_SETTINGS_PATH } from './disk-balance.js';
-import { DEFAULTS, authHeaderFor, loadZabbixClusters, mergeZabbixClusters, zabbixDrift, zabbixListProblem } from './config.js';
+import { managedDefaults } from './managed.js';
+import { DEFAULTS, resolveDiskDefaults, authHeaderFor, loadZabbixClusters, mergeZabbixClusters, zabbixDrift, zabbixListProblem } from './config.js';
 import { isOff } from './collection.js';
 import { loadClusterMeta, slmExempt } from './cluster-kind.js';
 import { ZABBIX_ITEMS, fromZabbix } from './zabbix-metrics.js';
@@ -315,8 +316,11 @@ export async function setConfig(config, handle) {
   // Shipped defaults, then the file's, then whatever an admin retuned on the Config page.
   // Applied here so every reader of state.defaults — alerts, pages, charts — sees one
   // answer, rather than each of them remembering to consult the settings.
-  state.defaults = effectiveDefaults({ ...DEFAULTS, ...config.defaults },
-    loadAlertSettings(config.raw));
+  // The disk lines once more over every layer that states them (file, Alert triggers, config.txt):
+  // the old shipped High 80 / Critical 90 with no Warning reads as today's 80 / 85 / 90 (config.js resolveDiskDefaults).
+  const alertSettings = loadAlertSettings(config.raw);
+  state.defaults = resolveDiskDefaults(effectiveDefaults({ ...DEFAULTS, ...config.defaults }, alertSettings),
+    [config.raw && config.raw.defaults, alertSettings.disk && alertSettings.disk.thresholds, managedDefaults()]);
   applySessionCredential();
   state.clients.clear();
   for (const c of config.clusters) {

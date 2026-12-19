@@ -61,14 +61,50 @@ test('diskState: the hysteresis holds a level two points under its line, and say
   assert.equal(T.diskState(91, LINES, 'warning').tone, 'darkred', 'a held lower level never hides a higher one');
 });
 
-test('a config that saved its own lines keeps them: no Warning line, High 80, Critical 90', () => {
-  const old = T.diskLines({ diskWarnPercent: null, diskHighPercent: 80, diskCritPercent: 90 });
-  assert.deepEqual([79, 80, 89, 90].map((p) => T.diskState(p, old).tone), ['green', 'red', 'red', 'darkred']);
-  // A config made from the 0.3.96–0.3.113 example (diskHighPercent 80, diskCritPercent 90, no
-  // diskWarnPercent key) over the new DEFAULTS: Warning 80 from the defaults, but High at the same
-  // line is checked first — red from 80, no yellow. Kept as written; the release note says how to change it.
-  const fromExample = T.diskLines({ ...C.DEFAULTS, diskHighPercent: 80, diskCritPercent: 90 });
-  assert.deepEqual([79, 80, 85, 90].map((p) => T.diskState(p, fromExample).tone), ['green', 'red', 'red', 'darkred']);
+/* ------------------- what a stored config means: the old shipped default is migrated ------------------- */
+
+/** The tones at 79 / 80 / 85 / 90 for the lines a config resolves to, through the same resolution as the app. */
+const tonesFor = (layers) => {
+  const resolved = C.resolveDiskDefaults(Object.assign({ ...C.DEFAULTS }, ...layers.filter(Boolean)), layers);
+  return [79, 80, 85, 90].map((p) => T.diskState(p, T.diskLines(resolved)).tone).join(' ');
+};
+const OWNER = 'green yellow red darkred';
+
+test('the shapes a stored config can have, and the colours each gives', () => {
+  // [what the config states, the tones at 79 / 80 / 85 / 90]
+  const shapes = [
+    ['nothing', [], OWNER],
+    ['the 0.3.96–0.3.113 example: High 80, Critical 90, no Warning key', [{ diskHighPercent: 80, diskCritPercent: 90 }], OWNER],
+    ['the Defaults form saved under 0.3.96–0.3.113: Warning empty (null)', [{ diskWarnPercent: null, diskHighPercent: 80, diskCritPercent: 90 }], OWNER],
+    ['the same with an empty-string Warning', [{ diskWarnPercent: '', diskHighPercent: '80', diskCritPercent: '90' }], OWNER],
+    ['config.txt: UI_DISK_HIGH_PERCENT=80, UI_DISK_CRIT_PERCENT=90, no UI_DISK_WARN_PERCENT', [null, { diskHighPercent: 80, diskCritPercent: 90 }], OWNER],
+    ['file Warning 70, config.txt High 80 / Critical 90: a chosen Warning, kept', [{ diskWarnPercent: 70 }, { diskHighPercent: 80, diskCritPercent: 90 }], 'yellow red red darkred'],
+    ['before 0.3.94: Warning 80, Critical 90, no High key', [{ diskWarnPercent: 80, diskCritPercent: 90 }], OWNER],
+    ['opt out, the old picture: Warning 80, High 80, Critical 90', [{ diskWarnPercent: 80, diskHighPercent: 80, diskCritPercent: 90 }], 'green red red darkred'],
+    ['opt out: High 81, Critical 90, no Warning', [{ diskHighPercent: 81, diskCritPercent: 90 }], 'green yellow red darkred'],
+    ['0.3.94: Warning 85, High 90, Critical 95', [{ diskWarnPercent: 85, diskHighPercent: 90, diskCritPercent: 95 }], 'green green yellow red'],
+  ];
+  for (const [what, layers, tones] of shapes) assert.equal(tonesFor(layers), tones, what);
+});
+
+test('isOldDiskDefault: only High 80, Critical 90 and no Warning is the old shipped default', () => {
+  assert.equal(C.isOldDiskDefault({ diskHighPercent: 80, diskCritPercent: 90 }), true);
+  assert.equal(C.isOldDiskDefault({ diskWarnPercent: null, diskHighPercent: 80, diskCritPercent: 90 }), true);
+  assert.equal(C.isOldDiskDefault({ diskWarnPercent: 80, diskHighPercent: 80, diskCritPercent: 90 }), false, 'a Warning stated is a choice');
+  assert.equal(C.isOldDiskDefault({ diskHighPercent: 80, diskCritPercent: 91 }), false);
+  assert.equal(C.isOldDiskDefault({ diskHighPercent: 80 }), false);
+  assert.equal(C.isOldDiskDefault({}), false, 'nothing stated: the defaults are today\'s anyway');
+  // A later layer overrides an earlier one, key by key.
+  assert.deepEqual(C.resolveDiskDefaults({ x: 1 }, [{ diskHighPercent: 80, diskCritPercent: 90 }, { diskHighPercent: 82 }]), { x: 1 }, 'config.txt High 82 wins: kept');
+});
+
+test('normalize resolves the old shipped lines, and the stored file is not rewritten', () => {
+  const raw = { defaults: { diskHighPercent: 80, diskCritPercent: 90 }, clusters: [{ name: 'a', url: 'http://a:9200' }] };
+  const cfgOut = C.normalize(raw);
+  assert.deepEqual([cfgOut.defaults.diskWarnPercent, cfgOut.defaults.diskHighPercent, cfgOut.defaults.diskCritPercent], [80, 85, 90]);
+  assert.deepEqual(raw.defaults, { diskHighPercent: 80, diskCritPercent: 90 }, 'the raw config is as it was');
+  const chosen = C.normalize({ defaults: { diskHighPercent: 81, diskCritPercent: 90 }, clusters: [] }).defaults;
+  assert.deepEqual([chosen.diskWarnPercent, chosen.diskHighPercent, chosen.diskCritPercent], [80, 81, 90], 'High 81 is a choice; Warning from the defaults');
 });
 
 test('one level-to-tone map: DISK_TONE, read by the backup bar and the reports bar too', () => {
@@ -203,4 +239,14 @@ test('the alert and the row agree: same figure, same level, and the row shows a 
   assert.deepEqual(toneOf(sizePct(r)), ['yellow']);
   S.state.config = null;
   S.state.data.delete(r.c.id);
+});
+
+test('Config › Defaults shows the lines in force: an old shipped High 80 / Critical 90 shows as 80 / 85 / 90', async () => {
+  const E = await imp('ui/js/ui/config-editor.js');
+  const val = (els, id) => { const box = document.createElement('div'); box.append(...els); return box.querySelector(`#${id}`).value; };
+  S.state.config = { raw: { defaults: { diskWarnPercent: null, diskHighPercent: 80, diskCritPercent: 90 } }, clusters: [] };
+  assert.deepEqual(['ce-dw', 'ce-dh', 'ce-dc'].map((id) => val(E.defaultsFields(), id)), ['80', '85', '90']);
+  S.state.config = { raw: { defaults: { diskHighPercent: 81, diskCritPercent: 90 } }, clusters: [] };
+  assert.deepEqual(['ce-dw', 'ce-dh', 'ce-dc'].map((id) => val(E.defaultsFields(), id)), ['80', '81', '90'], 'a chosen High is shown as chosen');
+  S.state.config = null;
 });

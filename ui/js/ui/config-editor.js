@@ -1133,7 +1133,8 @@ async function editDefaultCredential(r) {
 export function defaultsFields() {
   const r = raw() || {};
   const managed = managedDefaults();
-  const d = { ...cfg.DEFAULTS, ...r.defaults, ...managed };
+  // The disk lines as they are in force: an old shipped High 80 / Critical 90 shows as 80 / 85 / 90 (config.js resolveDiskDefaults).
+  const d = cfg.resolveDiskDefaults({ ...cfg.DEFAULTS, ...r.defaults, ...managed }, [r.defaults, managed]);
   const f = (label, key, input, hint) => {
     if (!(key in managed)) return field(label, input, hint);
     input.disabled = true;
