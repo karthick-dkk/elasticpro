@@ -221,7 +221,6 @@ review date and compensating controls. The ones a scanner will show you:
 
 | ID | What | Register |
 |---|---|---|
-| RUSTSEC-2023-0071 / CVE-2023-49092 (medium) | timing side channel in `rsa`. No fix is reachable: russh pins a release candidate. Only used for RSA jump-host keys. | R-01 |
 | RUSTSEC-2026-0543, -0555 | `chrono`, `chrono-tz` marked unmaintained. Not a vulnerability. | R-02 |
 | node:22-alpine | HIGH findings in npm's bundled dependencies, in the optional scraper/plan containers, which never run npm | R-03 |
 | CVE-2026-38754 (high) | busybox ash DoS in all Alpine-based images. The fix is not yet in the Alpine repositories. The ignore expires 2027-01-17. | R-04 |

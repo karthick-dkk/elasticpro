@@ -24,13 +24,15 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 # yanked crates fail too: a yanked version is one its author withdrew.
 yanked = "deny"
 ignore = [
-    # Vulnerability. Same entry and reasoning as .cargo/audit.toml. Marvin Attack timing
-    # side channel in `rsa`; no fixed release reachable: russh 0.65 pins rsa 0.10.0-rc.18.
-    # Reached only when a jump host is authenticated with an RSA key. RISK-REGISTER R-01.
-    { id = "RUSTSEC-2023-0071", reason = "vulnerability: no fixed rsa reachable through russh; RSA jump-host keys only; RISK-REGISTER R-01" },
+    # No vulnerability is accepted. RUSTSEC-2023-0071 (rsa, Marvin Attack) was closed in
+    # 0.3.114: russh 0.66.2 takes rsa 0.10.0, the fixed release (RISK-REGISTER R-01, closed).
+    #
     # Unmaintained, not a vulnerability. chrono and chrono-tz are direct dependencies (log
     # time zones, report schedules); the advisory itself says no safe upgrade exists yet.
-    # cargo audit reports these as warnings. RISK-REGISTER R-02.
+    # cargo audit reports these as warnings. RISK-REGISTER R-02. Checked 2026-12-20: still
+    # "patched = []" for both; chrono 0.4.46 and chrono-tz 0.10.4 (latest) are both affected.
+    # Revisit when the advisory names a fixed release or a maintained successor, or when the
+    # code moves to jiff/time in a planned release.
     { id = "RUSTSEC-2026-0543", reason = "unmaintained: chrono, no maintained successor yet; RISK-REGISTER R-02" },
     { id = "RUSTSEC-2026-0555", reason = "unmaintained: chrono-tz, no maintained successor yet; RISK-REGISTER R-02" },
 ]
@@ -69,7 +71,8 @@ ignore = false
 
 [bans]
 # Duplicates are reported, not failed: the RustCrypto stack is mid-way between 0.10 and 0.11
-# (russh needs the release candidates), so two versions of digest/cipher/rand are expected.
+# (russh is on the new line, the rest of the tree on the old), so two versions of
+# digest/cipher/rand are expected.
 multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true

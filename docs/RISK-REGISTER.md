@@ -21,7 +21,7 @@ earlier when a listed trigger fires.
 
 | ID | Risk | Type | Owner | Review by |
 |---|---|---|---|---|
-| R-01 | `rsa` timing side channel (RUSTSEC-2023-0071) | dependency vulnerability | Product security owner | 2027-03-17 |
+| R-01 | `rsa` timing side channel (RUSTSEC-2023-0071) | dependency vulnerability | Product security owner | **Closed 2026-12-20** (0.3.114) |
 | R-02 | `chrono` / `chrono-tz` unmaintained | dependency maintenance | Product security owner | 2027-03-17 |
 | R-03 | HIGH findings in `node:22-alpine` (optional scraper/plan containers) | third-party image | Product security owner | 2027-03-17 |
 | R-04 | busybox CVE-2026-38754 in the Alpine-based images | image vulnerability, fix pending upstream | Product security owner | **2027-01-17** (ignore expires) |
@@ -37,28 +37,25 @@ earlier when a listed trigger fires.
 
 ---
 
-## R-01 — `rsa` timing side channel (RUSTSEC-2023-0071, CVE-2023-49092, medium)
+## R-01 — `rsa` timing side channel (RUSTSEC-2023-0071, CVE-2023-49092, medium) — CLOSED
 
+**Closed 2026-12-20 in 0.3.114.** russh 0.66.2 accepts `rsa 0.10.0`, the stable release the
+advisory lists as fixed (`patched = [">= 0.10.0"]`: the move to `crypto-bigint` and constant-time
+operations). `Cargo.lock` now holds `rsa 0.10.0` and no release candidate; `cargo tree -i rsa`
+shows it only under russh and ssh-key 0.7.0. The ignore entries are deleted from
+`.cargo/audit.toml` and `deny.toml`, and the SECURITY.md disclosure is removed. RSA jump-host
+keys keep working (russh feature `key-rsa`).
+
+History, for the record:
 - **What.** The "Marvin Attack": an attacker who can measure many RSA private-key operations
   precisely may recover the key.
-- **Why accepted.** No fixed release is reachable. `russh 0.65` requires `rsa 0.10.0-rc.18`
-  (Trivy reports a fix in `rsa 0.10.0`, but russh does not accept it yet).
-- **Exposure.** Only when a jump host is authenticated with an RSA key (the `rsa` feature of
-  russh). The private-key operation is a client signature at SSH connect, on the core's own
-  host. An attacker would need precise timing of many such operations from a network position
-  between the core and the jump host.
-- **Compensating controls.**
-  - Ed25519 jump-host keys are supported and recommended (docs/HANDBOOK.md), and are not
-    affected.
-  - Jump-host connections are pinned by host key (no MITM without a pin mismatch, which is
-    refused).
-  - Connections are infrequent: tunnels are reused.
-- **Evidence.**
-  - `.cargo/audit.toml` and `deny.toml` (same entry).
-  - CI job `dependency advisories` (cargo audit) and `cargo-deny`.
-  - `cargo tree -i rsa`.
-- **Trigger to revisit.** A russh release that accepts `rsa >= 0.10.0`. Dependabot proposes it,
-  and the ignore entries are then deleted.
+- **Why it was accepted (0.3.113).** `russh 0.65.1` required `rsa 0.10.0-rc.18`; no fixed
+  release was reachable.
+- **Exposure while open.** Only when a jump host was authenticated with an RSA key, at SSH
+  connect, from a network position between the core and the jump host.
+- **Evidence of closure.** `Cargo.lock` (`rsa 0.10.0`, `russh 0.66.2`); CI `dependency
+  advisories` (cargo audit) and `cargo-deny` pass with no vulnerability ignored;
+  docs/release-notes/0.3.114-d.md.
 
 ## R-02 — `chrono`, `chrono-tz` marked unmaintained (RUSTSEC-2026-0543, RUSTSEC-2026-0555)
 
@@ -70,7 +67,13 @@ earlier when a listed trigger fires.
     "unmaintained" notice is accepted, by ID.
   - Weekly scheduled scans.
 - **Evidence.** `deny.toml` (`reason = "unmaintained: …"`). cargo audit reports both as warnings.
-- **Trigger.** A maintained successor or fork is published. Migrate in a planned release.
+- **Checked 2026-12-20 (0.3.114).** Both advisories still list no patched version
+  (`patched = []`, "all versions are affected"). The latest releases, chrono 0.4.46 (taken in
+  0.3.114) and chrono-tz 0.10.4 (already in use), are still covered. russh no longer pulls chrono
+  in (russh-util 0.66 dropped it), so the only users are the core's own time-zone and schedule
+  code. The advisory suggests `jiff` or `time` as replacements.
+- **Trigger.** The advisory names a fixed release, or a maintained successor or fork is
+  published. Otherwise migrate to `jiff` or `time` in a planned release.
 
 ## R-03 — HIGH findings in `node:22-alpine` (optional scraper and plan containers)
 
