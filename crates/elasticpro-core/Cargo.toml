@@ -46,7 +46,7 @@ hex = "0.4"
 rand = "0.8"
 keyring = { version = "3", optional = true }
 axum = { version = "0.8", optional = true }
-tower-http = { version = "0.6", optional = true, features = ["fs", "cors"] }
+tower-http = { version = "0.7", optional = true, features = ["fs", "cors"] }
 # The fleet cache's disk copy of a large dataset is gzipped.
 flate2 = "1"
 # Server-local time of day, for the daily volume run's `collectAt` (TZ of the process).
