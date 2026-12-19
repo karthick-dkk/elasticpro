@@ -412,4 +412,71 @@ mod tests {
         assert!(check(&pins, KEY_A).await);
         assert!(pins.accepted().is_empty(), "the pinned key again: nothing accepted only by the switch");
     }
+
+    /// russh 0.66 put its algorithms behind crate features. With the wrong feature list the
+    /// client still builds but speaks Ed25519 + Curve25519 + ChaCha20 only, and jump hosts that
+    /// need AES, DH, ECDSA or RSA stop connecting. The list here is what 0.65 offered.
+    #[test]
+    fn the_client_still_offers_what_jump_hosts_need() {
+        let p = client::Config::default().preferred;
+        let kex: Vec<&str> = p.kex.iter().map(|n| n.as_ref()).collect();
+        for k in ["mlkem768x25519-sha256", "curve25519-sha256", "diffie-hellman-group-exchange-sha256",
+                  "diffie-hellman-group16-sha512", "diffie-hellman-group14-sha256"] {
+            assert!(kex.contains(&k), "kex {k} missing from {kex:?}");
+        }
+        let ciphers: Vec<&str> = p.cipher.iter().map(|n| n.as_ref()).collect();
+        for c in ["chacha20-poly1305@openssh.com", "aes256-gcm@openssh.com", "aes256-ctr", "aes192-ctr", "aes128-ctr"] {
+            assert!(ciphers.contains(&c), "cipher {c} missing from {ciphers:?}");
+        }
+        use russh::keys::{Algorithm, EcdsaCurve};
+        for a in [Algorithm::Ed25519,
+                  Algorithm::Ecdsa { curve: EcdsaCurve::NistP256 },
+                  Algorithm::Ecdsa { curve: EcdsaCurve::NistP521 },
+                  Algorithm::Rsa { hash: Some(HashAlg::Sha512) },
+                  Algorithm::Rsa { hash: Some(HashAlg::Sha256) },
+                  Algorithm::Rsa { hash: None }] {
+            assert!(p.key.contains(&a), "host key {a} missing from {:?}", p.key);
+        }
+        let comp: Vec<&str> = p.compression.iter().map(|n| n.as_ref()).collect();
+        assert!(comp.contains(&"zlib@openssh.com"), "{comp:?}");
+    }
+
+    /// Deterministic bytes for key generation in a test (not for anything real).
+    struct TestRng(u64);
+    impl russh::keys::ssh_key::rand_core::TryRng for TestRng {
+        type Error = std::convert::Infallible;
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            Ok(self.try_next_u64()? as u32)
+        }
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            Ok(self.0)
+        }
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+            for c in dst.chunks_mut(8) {
+                let v = self.try_next_u64()?.to_le_bytes();
+                c.copy_from_slice(&v[..c.len()]);
+            }
+            Ok(())
+        }
+    }
+    impl russh::keys::ssh_key::rand_core::TryCryptoRng for TestRng {}
+
+    /// A passphrase-protected ECDSA key file (the `key-encryption` and `key-ecdsa` features):
+    /// without the passphrase it asks for one, with the wrong one it fails, with the right one
+    /// it opens to the same key. The same two calls `connect` makes.
+    #[test]
+    fn a_passphrase_protected_ecdsa_key_still_opens() {
+        use russh::keys::ssh_key::LineEnding;
+        use russh::keys::{Algorithm, EcdsaCurve, PrivateKey};
+        let mut rng = TestRng(0x9E37_79B9_7F4A_7C15);
+        let key = PrivateKey::random(&mut rng, Algorithm::Ecdsa { curve: EcdsaCurve::NistP256 }).unwrap();
+        let text = key.encrypt(&mut rng, "jump-pass").unwrap().to_openssh(LineEnding::LF).unwrap();
+        assert!(matches!(decode_secret_key(&text, None), Err(russh::keys::Error::KeyIsEncrypted)));
+        assert!(decode_secret_key(&text, Some("wrong")).is_err());
+        let opened = decode_secret_key(&text, Some("jump-pass")).unwrap();
+        assert_eq!(opened.public_key(), key.public_key());
+    }
 }

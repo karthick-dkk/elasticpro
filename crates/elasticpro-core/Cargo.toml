@@ -29,7 +29,18 @@ sha2 = "0.10"
 aes-gcm = "0.10"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 hmac = "0.12"
-russh = { version = "0.65", default-features = false, features = ["ring", "rsa", "flate2"] }
+# russh 0.66 put its algorithms behind features; with default-features off and only "ring" it
+# would speak Ed25519 + Curve25519 + ChaCha20 alone. The list below keeps exactly what 0.65
+# spoke to jump hosts: AES ciphers, DH/ECDH/ML-KEM key exchange, RSA and ECDSA keys,
+# passphrase-protected key files, SHA-1 MACs. Defaults stay off (they pull in aws-lc-rs);
+# the 0.66 opt-ins (ML-DSA keys, NIST ML-KEM hybrids, sntrup, 3DES, DSA) stay off.
+russh = { version = "0.66", default-features = false, features = [
+    "ring", "flate2",
+    "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm",
+    "kex-dh", "kex-ecdh", "kex-mlkem",
+    "key-rsa", "key-ecdsa", "key-encryption",
+    "hash-sha1",
+] }
 serde = { version = "1", features = ["derive"] }
 # raw_value: the fleet cache holds bodies as JSON text, not parsed (fleet::entry::Body).
 serde_json = { version = "1", features = ["raw_value"] }
