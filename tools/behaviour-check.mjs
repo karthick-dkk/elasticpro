@@ -942,7 +942,7 @@ await go('overview');
     ok(chips.includes('data') && !chips.some((t) => /^data[:_]|hot·|·warm/.test(t)), `expanded row: the Roles column lists data tiers: ${chips.join(', ')}`);
     const nodeLinks = [...det.querySelectorAll('[data-section="nodes"] .cl-sec-h a')].map(txt);
     ok(nodeLinks.length === 1 && /^All \d+ nodes? ›$/.test(nodeLinks[0]), `hover view: the Nodes header links are ${nodeLinks.join(', ')}`);
-    ok([...det.querySelectorAll('.cl-hv-h a')].some((a) => /Nodes & shards ›/.test(txt(a))) && !!det.querySelector('.cl-hv-pin') && !!det.querySelector('.cl-hv-x'), 'hover view: the head has no Nodes & shards link, Pin or ✕');
+    ok([...det.querySelectorAll('.cl-hv-h a')].some((a) => /Summary ›/.test(txt(a))) && !!det.querySelector('.cl-hv-pin') && !!det.querySelector('.cl-hv-x'), 'hover view: the head has no Summary link, Pin or ✕');
     ok(!!det.querySelector('[data-section="repo"] .lm-btn, [data-section="repo"] button[aria-label*="availability" i], [data-section="repo"] button[title*="availability" i]') || !!det.querySelector('[data-section="repo"] .cl-sec-links button'), 'hover view: the log availability button is not reachable');
     ok(/Data covered/.test(txt(det.querySelector('[data-section="repo"]') || det)), 'expanded row: the repositories table has no "Data covered" column');
   }
@@ -3182,7 +3182,7 @@ await go('overview');
   }
 
   // A cluster's name opens its hover view, pinned (0.3.112: no menu on the name any more); the view's
-  // head has Edit (an admin), Nodes & shards, Snapshots and Live logs, each going to the right page
+  // head has Edit (an admin), Summary, Snapshots and Live logs, each going to the right page
   // with that cluster selected.
   {
     const target = config.clusters[config.clusters.length - 1];
@@ -3199,7 +3199,7 @@ await go('overview');
     ok(!!v && v.classList.contains('pinned') && v.getAttribute('aria-label') === `Details of ${target.name}`, 'overview: clicking a cluster name did not open its hover view, pinned');
     ok(!doc.querySelector('.menu-pop') && !trigger().querySelector('.cl-caret') && !/\u25be/.test(trigger().textContent), 'overview: the name still opens a menu or shows a caret');
     if (v) {
-      for (const l of ['Edit', 'Nodes & shards \u203a', 'Snapshots \u203a', 'Live logs \u203a']) ok(!!act(v, l), `overview: the hover view's head has no "${l}" (has ${acts(v).map((b) => b.textContent.trim()).join(', ')})`);
+      for (const l of ['Edit', 'Summary \u203a', 'Snapshots \u203a', 'Live logs \u203a']) ok(!!act(v, l), `overview: the hover view's head has no "${l}" (has ${acts(v).map((b) => b.textContent.trim()).join(', ')})`);
       const head = v.querySelector('.cl-hv-h');
       ok(!!head.querySelector('.cl-hv-pin') && !!head.querySelector('.cl-hv-x'), 'overview: Pin and \u2715 are not in the same head row as the actions');
       ok(doc.activeElement === v, 'overview: the name did not move the keyboard into the view');
@@ -3214,8 +3214,8 @@ await go('overview');
       if (item) item.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
       await settleFor(450);
     };
-    await go2('Nodes & shards \u203a');
-    ok(window.location.hash === `#/shards/${encodeURIComponent(target.id)}` && st.state.selected === target.id, `hover view → Nodes & shards: at ${window.location.hash}, selected ${st.state.selected}`);
+    await go2('Summary \u203a');
+    ok(window.location.hash === `#/shards/${encodeURIComponent(target.id)}` && st.state.selected === target.id, `hover view → Summary: at ${window.location.hash}, selected ${st.state.selected}`);
     await go2('Snapshots \u203a');
     ok(/#\/snapshots$/.test(window.location.hash) && st.state.selected === target.id, `hover view → Snapshots: at ${window.location.hash}, selected ${st.state.selected}`);
     ok(!!panel('Repositories') && !doc.querySelector('input[aria-label="Search snapshots"]'), 'hover view → Snapshots: the repositories view is not the one open');
@@ -6162,10 +6162,10 @@ restoreConsole();
   ok(!!doc.querySelector('#topbar [aria-label^="Fleet health"], #topbar [aria-label^="Cluster health"]'), 'top bar: the health dot on the chooser is gone');
   const first = st.clusters()[0];
   if (first) {
-    // The old Clusters › Overview address lands on Nodes & shards (0.3.106), which keeps the bell.
+    // The old Clusters › Overview address lands on Summary (was Nodes & shards) (0.3.106), which keeps the bell.
     location.hash = `#/clusters/overview/${first.id}`; await settleFor(600);
-    ok(/^#\/shards\//.test(location.hash) && !!bell(), `top bar: no bell on Nodes & shards, reached by the old Overview address (${location.hash})`);
-    ok(!fleetPill(), `top bar: the fleet health pill is on Nodes & shards ("${fleetPill()}")`);
+    ok(/^#\/shards\//.test(location.hash) && !!bell(), `top bar: no bell on Summary, reached by the old Overview address (${location.hash})`);
+    ok(!fleetPill(), `top bar: the fleet health pill is on Summary ("${fleetPill()}")`);
   }
   for (const p of ['indices', 'console', 'snapshots', 'log-delay', 'reports', 'jobs', 'alerts']) {
     await go(p);
@@ -10689,7 +10689,7 @@ for (const id of ['snapshots', 'indices', 'shards', 'jobs', 'console']) {
   ok(!/🔒 read-only|✎ writes allowed|writes enabled \(config\)/.test(t), `${id}: the read-only / writes-allowed toggle is still drawn`);
 }
 
-/* ------- Nodes & shards (0.3.106): the board of one cluster, kept between pushes; the chooser and the address agree ------- */
+/* ------- Summary (was Nodes & shards; 0.3.106): the board of one cluster, kept between pushes; the chooser and the address agree ------- */
 {
   const st = await load('core/state.js');
   const view = () => doc.getElementById('view');
@@ -10707,7 +10707,7 @@ for (const id of ['snapshots', 'indices', 'shards', 'jobs', 'console']) {
     ok(marked.length === 1 && marked[0] === 'shards', `shards: the menu marks ${marked.join(', ') || 'nothing'}`);
   }
   ok(!!view().querySelector('.ns-board') && doc.documentElement.classList.contains('ov-fit') && view().classList.contains('ns-page'), 'shards: the board or its fit classes are missing');
-  ok(!view().querySelector('h1') && !/\bNodes & shards\b/.test(view().textContent.slice(0, 200)), 'shards: the page repeats its name (the menu says it once)');
+  ok(!view().querySelector('h1') && !/\bNodes & shards\b|^\s*Summary\b/.test(view().textContent.slice(0, 200)), 'shards: the page repeats its name (the menu says it once)');
   // The header card: the address, the alerts badge in its corner (when there are any) with the titles on hover.
   const cfg = st.clusters().find((c) => c.id === st.state.selected);
   const headTxt = (card('cluster') || {}).textContent || '';
@@ -10850,7 +10850,7 @@ for (const id of ['snapshots', 'indices', 'shards', 'jobs', 'console']) {
     ok(!!panel() && !panel().classList.contains('pinned') && panel().parentElement === doc.body, 'hover: resting on a row did not open its view (unpinned, on the page)');
     ok(rowOf(idA).classList.contains('open') && rowOf(idA).querySelector('button.cl-chev').getAttribute('aria-expanded') === 'true', 'hover: the open row is not marked');
     ok(!!panel() && !!panel().querySelector('.cl-hv-pin') && !!panel().querySelector('.cl-hv-x') && /hover view/.test((panel().querySelector('.cl-hv-age') || {}).textContent || ''), 'hover: the head has no Pin / ✕ or no "hover view · read …"');
-    ok(!!panel() && [...panel().querySelectorAll('a')].some((x) => /Nodes & shards/.test(x.textContent)), 'hover: no link to Nodes & shards in the view');
+    ok(!!panel() && [...panel().querySelectorAll('a')].some((x) => /Summary/.test(x.textContent)), 'hover: no link to Summary in the view');
     // The pointer moves into the panel: it stays; leaving to elsewhere closes it after the grace.
     panel().dispatchEvent(new window.MouseEvent('mouseenter'));
     out(cellOf(idA), panel()); await settleFor(350);
@@ -10947,17 +10947,17 @@ for (const id of ['snapshots', 'indices', 'shards', 'jobs', 'console']) {
     }
   }
   // Everything the old row offered is still reachable: the ILM / SLM cells pin the view; the view's
-  // links open Nodes & shards on that cluster.
+  // links open Summary on that cluster.
   {
     const lc = rowOf(idA).querySelector('button.cl-pillbtn');
     if (lc) { lc.click(); await settleFor(250); ok(!!panel() && rowOf(idA).classList.contains('open'), `hover: the ${lc.textContent} button did not open the view`); }
     if (!panel()) { cellOf(idA).click(); await settleFor(250); }
     const id = rowOf(idA).dataset.cluster;
-    const link = panel() && [...panel().querySelectorAll('a')].find((x) => /Nodes & shards/.test(x.textContent));
+    const link = panel() && [...panel().querySelectorAll('a')].find((x) => /Summary/.test(x.textContent));
     if (link) {
       press(link); await settleFor(600);
-      ok(location.hash === `#/shards/${encodeURIComponent(id)}` && st.state.selected === id && !panel(), `hover: "Nodes & shards" opened ${location.hash} on ${st.state.selected}, the view left open: ${!!panel()}`);
-    } else ok(false, 'hover: no Nodes & shards link to follow');
+      ok(location.hash === `#/shards/${encodeURIComponent(id)}` && st.state.selected === id && !panel(), `hover: "Summary" opened ${location.hash} on ${st.state.selected}, the view left open: ${!!panel()}`);
+    } else ok(false, 'hover: no Summary link to follow');
     await go('overview');
   }
   // A link that names a cluster (Alerts): every cluster is listed, that one's view is pinned.
