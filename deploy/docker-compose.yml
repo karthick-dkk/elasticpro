@@ -37,7 +37,7 @@ services:
     #
     # The default is this release's tag (tools/version.sh moves it with the others), never
     # :latest — a tag that moves under a running install is not a version anyone chose.
-    image: ${ELASTICPRO_IMAGE:-karthickdk02/elasticpro-core:0.3.113}
+    image: ${ELASTICPRO_IMAGE:-karthickdk02/elasticpro-core:0.3.114}
     build:
       context: ..
       dockerfile: deploy/Dockerfile
@@ -175,7 +175,7 @@ services:
   # A new volume belongs to root; this makes it so on every start, with only the two
   # capabilities that needs, and is gone once it has run.
   activity-init:
-    image: ${ELASTICPRO_IMAGE:-karthickdk02/elasticpro-core:0.3.113}
+    image: ${ELASTICPRO_IMAGE:-karthickdk02/elasticpro-core:0.3.114}
     user: "0"
     read_only: true
     cap_drop: [ALL]
@@ -198,7 +198,7 @@ services:
   # the core answers report actions with `worker_unavailable` until it is back, and scheduled
   # work picks up from jobs.json and the collection checkpoints.
   worker:
-    image: ${ELASTICPRO_IMAGE:-karthickdk02/elasticpro-core:0.3.113}
+    image: ${ELASTICPRO_IMAGE:-karthickdk02/elasticpro-core:0.3.114}
     # The same build as the core (one image, one tag): `docker compose up --build` builds it
     # once — the second is a cache hit — and never tries to pull a locally built tag.
     build:
@@ -278,7 +278,7 @@ services:
   redis:
     # One `apk upgrade` over redis:8-alpine, which clears the last zlib advisory.
     # Pulled rather than built, for the reason given on nginx above.
-    image: ${ELASTICPRO_REDIS_IMAGE:-karthickdk02/elasticpro-redis:0.3.113}
+    image: ${ELASTICPRO_REDIS_IMAGE:-karthickdk02/elasticpro-redis:0.3.114}
     restart: unless-stopped
     profiles: ["cache"]
     # The image's redis user (uid 999), never root; nothing is written but a small tmpfs.
@@ -330,7 +330,7 @@ services:
     # inside a build container, and on a host whose Docker bridge could not resolve DNS the
     # install died there. Build it yourself with:
     #   docker build -t elasticpro-nginx:local -f images/nginx.Dockerfile images
-    image: ${ELASTICPRO_NGINX_IMAGE:-karthickdk02/elasticpro-nginx:0.3.113}
+    image: ${ELASTICPRO_NGINX_IMAGE:-karthickdk02/elasticpro-nginx:0.3.114}
     restart: unless-stopped
     # uid 101, not root (images/nginx.Dockerfile): it listens on 8443 inside, so it needs no
     # capability at all. The supplementary group is this install's (ELASTICPRO_GID), which is
@@ -402,7 +402,7 @@ services:
   # LOGSHIP_TARGET is set. What it has read is kept in the logship-state volume, so a restart
   # neither skips nor repeats lines; what it could not send yet is buffered there too.
   logship-init:
-    image: ${ELASTICPRO_IMAGE:-karthickdk02/elasticpro-core:0.3.113}
+    image: ${ELASTICPRO_IMAGE:-karthickdk02/elasticpro-core:0.3.114}
     profiles: ["logship"]
     # One-shot: hands the state volume to uid 4998 (a new volume belongs to root). Root with the
     # single capability that needs, nothing else, and gone once it has run.
