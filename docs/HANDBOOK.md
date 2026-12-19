@@ -49,7 +49,7 @@ elasticpro-desktop/
 
 Pages and features carried over: Clusters overview (disk, repo, ILM/SLM, last snapshot,
 alerts), Indices with source/date picker, Log Delay (delay boards, Live Watch, Live logs), Snapshots (from/to
-availability), Nodes & shards, Config; auto-refresh off by default; one credential for all
+availability), Summary (was Nodes & shards), Config; auto-refresh off by default; one credential for all
 URLs with a first-start prompt; snapshot-file mode. Clusters, jump hosts, credentials and
 defaults are created and edited in the UI and saved as JSON with encrypted secrets; the
 REST console is a request bar with **Query | Results** side by side and the history table
@@ -63,42 +63,67 @@ may be open at once (0.3.114 — the owner: "Remove Hover view completely. Only 
 hover view of 0.3.106–0.3.113, its *Hover view* switch, its pin and its 15 s idle close are gone). The
 ILM and SLM pills open it too. Its head holds *Edit* (admins and operators; "Managed in Zabbix" for a
 Zabbix cluster the server does not keep, disabled with the reason for one not in the config file),
-*Nodes & shards ›*, *Snapshots ›* and *Live logs ›* for that cluster, and how long ago it was read.
+*Summary ›*, *Snapshots ›* and *Live logs ›* for that cluster, and how long ago it was read.
 A cluster that is not answering opens too: the head, with Edit, and a line that says its nodes, disk
 and repositories are not known, with *Alerts ›* (reasons, Retry and Diagnose). Below the head: four
 boxes (health with the *N indices* list, address, jump host, log bucket), the cards Shard allocation,
 Cluster disk, Query pressure, ILM and Backups (SLM), the repositories, and the busiest ten nodes (no
-RAM, CPU or uptime — those are on Nodes & shards, as is every node: *All N nodes ›*). Nothing is read
+RAM, CPU or uptime — those are on Summary, as is every node: *All N nodes ›*). Nothing is read
 live for a row (its slow tasks and search rates) until it is opened, and an open row redraws only the
 parts that changed, so the keyboard stays where it was. Columns ▾ chooses what the row shows.
 
-**Nodes & shards** (`#/shards/<id>`; since 0.3.106 it also holds what Clusters › Overview showed —
-`#/clusters/overview[/<id>]` and `#/overview/overview[/<id>]` land here) is one cluster on one
-screen. The top bar's chooser is the one cluster choice (no *All clusters* here; with the fleet
-chosen elsewhere it opens on the cluster last chosen), and an address that names a cluster moves the
-chooser. First row: the cluster — name, type and tags, `v 8.15.3`, its address, the open-alerts
-badge in the corner (a click opens Alerts for this cluster) and its health — then the Nodes and
-Indices facts. Second row: **Shard allocation** (assigned / moving / unassigned — the one split,
-`core/cluster-detail.js shardAllocation`; moving is relocating plus initialising), **Query pressure**
-(time per search, rejected, breaker trips, search and write queues between two readings of
-`_nodes/stats` — `core/node-rates.js`; "measuring · next poll" until two exist), **Disk watermark**
-(the cluster's own flood stage: its value, the setting's name and whether it is persistent,
-transient or the default — `core/disk-balance.js floodStage`; *not known* with the request that
-reads it when it was not read) and **Disk & dangling indices** (the cluster disk — every node's data
-path summed — as one ring, and the fullest node by name: two figures, named apart; the first two
-dangling indices, and *Show all N dangling indices* for the rest in a dialog, so a long list never
-stretches the row — `pages/shards.js DANGLING_CAP`, 0.3.112; the settings are read with
-`disk-balance.js CLUSTER_SETTINGS_PATH`, nested, the one path the core's cache asks too). Third row: four
-small cards of one pattern (title and pill | link, the figure, one line): Search (with the searches
-running over a minute), Log delay devices, SLM and ILM. Below, one panel with four tabs — **Nodes**
-(busiest first, every column, data nodes tinted; the heap is amber from 75 % and red above 85 %, the
-High alert's own line — `USAGE_THRESHOLDS.heap`), **Shards** (the shard table with its filters, Move…
-and the unassigned "i"), **Indices** (unhealthy first, then by size) and **Tasks** — that scrolls
-inside itself, so the page never does at 1280×720 and above. One refresh for the page, in the top
-bar: ↻ reads everything on the page again now, the select beside it sets how often the page does it
-by itself (10s / 30s / 1m / 5m, 30s by default, remembered per browser; only while it is on screen
-and the tab visible), and "read 12 s ago" says when the figures on screen were read. A figure the
-cluster did not report is shown as not known, never as zero.
+**Summary** (`#/shards/<id>`; named *Nodes & shards* until 0.3.114 — the id and the address did not
+change, so bookmarks and links still land here; since 0.3.106 it also holds what Clusters › Overview
+showed — `#/clusters/overview[/<id>]` and `#/overview/overview[/<id>]` land here) is one cluster on
+one screen. It is not the *Summary* tab of Indices (index size per day) or of Log Delay (devices day
+by day): those are tabs of their own pages, named with their page. The top bar's chooser is the one
+cluster choice (no *All clusters* here; with the fleet chosen elsewhere it opens on the cluster last
+chosen), and an address that names a cluster moves the chooser.
+
+The page is two regions, one over the other (0.3.114, the owner): the nodes' status on top, in at
+most 45 % of the page's height, and the shards below in the rest. The split is fixed in CSS (the
+board's rows are 45fr and 55fr), so it is in place on the first paint and does not move when the
+readings land; each region scrolls inside itself and the page does not, from 1280 px wide up.
+Narrower, the regions stack and the page scrolls as any other (the shards keep their own scroll
+under their search); nothing needs a sideways scrollbar, a phone included (`tools/split-check.mjs`
+measures this in Chromium and WebKit).
+
+The top region, one block that scrolls inside itself. First row: the cluster — name, type and tags,
+`v 8.15.3`, its address, the open-alerts badge in the corner (a click opens Alerts for this cluster)
+and its health — then the Nodes and Indices facts. Right under it, so the nodes are in view on
+opening, one panel with three tabs — **Nodes** (busiest first, every column, data nodes tinted; the
+heap is amber from 75 % and red above 85 %, the High alert's own line — `USAGE_THRESHOLDS.heap`),
+**Indices** (unhealthy first, then by size) and **Tasks**. Then the cards, in the same scroll: **Shard allocation** (assigned /
+moving / unassigned — the one split, `core/cluster-detail.js shardAllocation`; moving is relocating
+plus initialising), **Query pressure** (time per search, rejected, breaker trips, search and write
+queues between two readings of `_nodes/stats` — `core/node-rates.js`; "measuring · next poll" until
+two exist), **Disk watermark** (numbers only: the cluster's own *low*, *high* and *flood stage*,
+"85 %" each with its short label — `core/disk-balance.js watermarkSetting` and `watermarkFigure`;
+the setting's name, whether it is transient, persistent or the Elasticsearch default, and the raw
+value are each number's tooltip; a watermark set as free space, such as `10gb`, is shown as
+Elasticsearch reports it, never turned into a percentage; one not reported is a dash whose tooltip
+says *not reported* and why, and when the settings were not read at all an "i" gives the request
+that reads them) and **Disk & dangling indices** (disk details only: the cluster disk — every node's
+data path summed — as one ring with index data, not index data and free, in use of the total, and
+the fullest node by name: two figures, named apart. No index names on the card: the dangling indices
+are one line — their count as a link, *3 dangling indices*, that opens the dialog listing each with
+its created date, node and the "i" with *Prepare … in REST*; *no dangling indices* as plain text;
+*no dangling indices found* with the nodes that did not answer when some did not; *could not be
+read* with the reason when `GET /_dangling` failed. The settings are read with `disk-balance.js
+CLUSTER_SETTINGS_PATH`, nested, the one path the core's cache asks too). Third row: four small cards
+of one pattern (title and pill | link, the figure, one line): Search (with the searches running over
+a minute), Log delay devices, SLM and ILM.
+
+The region below: **Shards**, always shown, with its count (and the unassigned count, red), the
+search box and the Node and State filters, *Show hidden (.) indices*, *Retry failed allocations*,
+then every shard (Move…, bulk moves, the unassigned "i"), the table scrolling inside the region
+under its search. A link that asks for the unassigned shards or one node's shards narrows this list.
+
+One refresh for the page, in the top bar: ↻ reads everything on the page again now, the select
+beside it sets how often the page does it by itself (10s / 30s / 1m / 5m, 30s by default,
+remembered per browser; only while it is on screen and the tab visible), and "read 12 s ago" says
+when the figures on screen were read. A figure the cluster did not report is shown as not known,
+never as zero.
 The page's name is shown once, in the menu: no page draws its own name as a heading (the top bar
 keeps an `h1` for screen readers only). The top bar carries the brand, the cluster chooser, the
 bell and the person's name, and speaks up only in an abnormal state (the emergency stop, a failed
@@ -434,7 +459,7 @@ and `hybrid` above — measured at 120 clusters, background sent ~397 requests/m
 fetches everything else while a page looks at it (the watch window); `on-demand` fetches nothing
 on its own — a page's `CLUSTER_DATASET` or `REFRESH` is what sends a request, for that cluster
 only, and with `perCluster: 1` one request at a time; a `REFRESH` also keeps what it named fresh for
-the watch window. The pages that show a fleet (Clusters, Alerts, Nodes & shards, Snapshots) send
+the watch window. The pages that show a fleet (Clusters, Alerts, Summary, Snapshots) send
 that `REFRESH` when they open. To go back to keeping the fleet fresh in the background: Config →
 Requests → Automatic or Background. Emergency stop (`paused: {all: true, minutes: 15|30|60}`,
 Request Centre): nothing new starts (a person's ask stays pending and runs when it ends); in flight
@@ -716,7 +741,7 @@ end is a Missing period. A day (on the map, or a period's Days) opens its panel:
 with docs, size and health, the successful snapshots that hold them ("holds N of M"), the snapshots
 named but not counted, ‹ previous / next ›, Copy list and Open in Indices (filtered to the day and
 pattern; the list says "Day YYYY-MM-DD" above it with its own clear — the Indices page has no day or
-status boxes since 0.3.105, only the search box over the table). The ▦ button (Clusters expanded row, Nodes & shards' SLM card, Capacity) opens the same result in a dialog on its
+status boxes since 0.3.105, only the search box over the table). The ▦ button (Clusters expanded row, Summary' SLM card, Capacity) opens the same result in a dialog on its
 Periods view, with a Day map tab and a link to this tab.
 
 **Comments (people).** Operators and admins add and edit a comment per period; every role that sees
@@ -854,7 +879,7 @@ availability days before the oldest listed are *not read*. Days are the server's
 far*, not missing. "In no snapshot" is said only when every listing was read whole.
 
 **Log availability map** (0.3.98, `core/log-availability.js`, `ui/log-map.js`): the ▦ button on the
-Clusters page's expanded row (Snapshot repositories), Nodes & shards (SLM card) and Reports › Capacity &
+Clusters page's expanded row (Snapshot repositories), Summary (SLM card) and Reports › Capacity &
 retention (beside the cluster name) opens one cell per UTC day, from the oldest day any live index or
 snapshot names to today. **Green**: a live index carries the day (also when a snapshot holds it; the
 hover names both). **Blue**: no live index, a successful snapshot holds it. **Red**: no live index, no
@@ -896,7 +921,7 @@ they were measured ("as of 14:02"); a device not measured since is "late when la
 which shards, time or limit cut its answer, on screen and in the CSV.
 
 **A cluster that is not answering**: the Clusters CSV leaves its figures blank and states why; the
-cluster's Nodes & shards page says when the figures on it were read ("read 12 s ago", top bar). **Alerts**: times in a text carry their
+cluster's Summary page says when the figures on it were read ("read 12 s ago", top bar). **Alerts**: times in a text carry their
 zone; `since_is_first_seen` in the CSV is yes when the start is only when it was first seen here; the
 disk gap and a capacity change name no cause.
 

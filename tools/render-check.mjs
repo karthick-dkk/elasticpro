@@ -93,7 +93,7 @@ const LD_MOVED = [['reports/log-delay', 'fleet'], ['reports/log-delay/fixes', 'd
 const CONFIG_TABS = ['clusters/clusters', 'clusters/creds', 'clusters/trust', 'zabbix/zabbix', 'alerts/triggers',
   'requests/policy', 'reports/fields', 'reports/mail', 'reports/templates', 'play/play', 'system/defaults', 'system/file', 'system/backup'];
 const HOSTED = new Set(['automation', 'accounts']);
-// `shards`: Nodes & shards, one cluster on one screen (0.3.106: Clusters › Overview merged in); drawn on
+// `shards`: Summary (was Nodes & shards), one cluster on one screen (0.3.106: Clusters › Overview merged in); drawn on
 // the first cluster, as the shell lends it one, and its address is #/shards/<cluster>.
 // `indices/docs/logstash-*`: Indices › Documents, the documents of every open logstash index (0.3.68),
 // drawn in place of the list from its own address.
@@ -153,11 +153,13 @@ for (const name of PAGES) {
     await new Promise((r) => setTimeout(r, section || name === 'shards' ? (name === 'indices/availability' ? 2500 : 900) : 350));
     if (mod.onData) mod.onData();
     await new Promise((r) => setTimeout(r, 150));
-    // Nodes & shards (board 2A): the board, the four tabs, the one ↻ for the top bar; the address names the cluster.
+    // Summary (was Nodes & shards; board 2A): the board in two regions (0.3.114: the nodes on top, the
+    // shards below), the three tabs, the one ↻ for the top bar; the address names the cluster.
     if (name === 'shards' && configured) {
       if (!view.querySelector('.ns-board')) errors.push(`${name}: the board is not drawn`);
       const tabs = [...view.querySelectorAll('.ns-tabs [data-tab]')].map((b) => b.dataset.tab).join(',');
-      if (tabs !== 'nodes,shards,indices,tasks') errors.push(`${name}: the tabs read ${tabs || 'nothing'}, not nodes,shards,indices,tasks`);
+      if (tabs !== 'nodes,indices,tasks') errors.push(`${name}: the tabs read ${tabs || 'nothing'}, not nodes,indices,tasks`);
+      if (!view.querySelector('.ns-board > .ns-top') || !view.querySelector('.ns-board > .ns-sbox .ns-shards')) errors.push(`${name}: the board is not the two regions (nodes on top, shards below)`);
       if (!mod.barTools || !mod.barTools().querySelector('#ns-refresh')) errors.push(`${name}: no ↻ for the top bar`);
       if (!/^#\/shards\/./.test(window.location.hash)) errors.push(`${name}: the address ${window.location.hash} does not name the cluster`);
       for (const k of ['cluster', 'nodes', 'indices', 'watermark', 'search', 'devices', 'slm', 'ilm']) if (!view.querySelector(`[data-card="${k}"]`)) errors.push(`${name}: no ${k} card`);

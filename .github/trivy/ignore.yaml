@@ -6,8 +6,8 @@
 #     that date, and the weekly scheduled scan fails until someone reviews it again,
 #   - scope it as narrowly as Trivy allows (paths / purls), never a whole severity.
 #
-# At 0.3.113 the filesystem scan is clean at HIGH/CRITICAL. The accepted MEDIUM advisory (rsa, RUSTSEC-2023-0071 / CVE-2023-49092)
-# is below the gate and is tracked in .cargo/audit.toml, deny.toml and RISK-REGISTER R-01.
+# At 0.3.114 the filesystem scan is clean at every severity: the rsa advisory (RUSTSEC-2023-0071 / CVE-2023-49092)
+# was closed by russh 0.66.2 (RISK-REGISTER R-01, closed).
 #
 # Example entry:
 # vulnerabilities:

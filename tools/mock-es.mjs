@@ -263,7 +263,7 @@ function catProject(url, rows) {
 // write this fixture honours. In memory only: restarting the mock brings both snapshots back,
 // which the index checks below rely on.
 /* PUT /_cluster/settings is remembered (flat keys, a null clears one, as Elasticsearch does), so the
- * Nodes & shards allocation switch reads back what it wrote and a watermark set in REST shows on the
+ * Summary page's allocation switch reads back what it wrote and a watermark set in REST shows on the
  * Disk watermark card. GET answers as a real cluster does (tools/lib/mock-settings.mjs): nested
  * unless flat_settings=true, filter_path applied — the old flat filter is `{}` there too. */
 const clusterSettings = { persistent: {}, transient: {} };
@@ -433,7 +433,7 @@ const routes = [
       'heap.percent': '38', 'ram.percent': '52', cpu: '4', load_1m: '0.30', load_5m: '0.40',
       'disk.used': '21000000000', 'disk.avail': '79000000000', 'disk.total': '100000000000',
       'disk.used_percent': '21', uptime: '10d' }])],
-  // The processor count behind the Load column's bar (Nodes & shards). node-3 reports none,
+  // The processor count behind the Load column's bar (Summary). node-3 reports none,
   // so its load is shown as text alone — the "unknown is not zero" path is on screen too.
   // The same call brings the search and write pools' queue sizes (the Query pressure card's scale).
   [(u) => u.startsWith('/_nodes/_all/os'), () => ({ nodes: {

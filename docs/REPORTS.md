@@ -59,7 +59,7 @@ disagree, this file wins and the difference is a bug in one of them: fix it.
   Capacity and Measure are fleet-wide (one row per cluster), Daily & monthly and Volume by host
   are one cluster: the one in the top bar's chooser, and only that one (since 0.3.83 there is
   no second picker on these sections; the chooser offers no "All clusters" there and opens on
-  the cluster last chosen, else the first, as Nodes & shards does — `singleCluster` in
+  the cluster last chosen, else the first, as Summary does — `singleCluster` in
   `ui/js/pages/reports.js`). Overview's *Daily ›* on a row chooses that cluster.
 
 ### Overview (board 1)

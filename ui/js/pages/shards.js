@@ -1,15 +1,22 @@
 /**
- * Page — Nodes & shards: one cluster on one screen (0.3.106: Clusters › Overview merged in;
- * docs/HANDBOOK.md "Nodes & shards"; the approved boards 1, 2A and 2A phone of 2026-12-03).
+ * Page — Summary (was "Nodes & shards" until 0.3.114; the id and address stay `shards`): one
+ * cluster on one screen (0.3.106: Clusters › Overview merged in; docs/HANDBOOK.md "Summary"; the
+ * approved boards 1, 2A and 2A phone of 2026-12-03, split in two by the owner for 0.3.114).
  *
+ * The page is two regions, one over the other (app.css .ns-board): the top at most 45 % of the
+ * page's height, the shards in the rest. Each scrolls inside itself; the page does not.
+ *
+ *   TOP — the nodes' status, one block that scrolls inside itself:
  *   1  the cluster (name, type · tags, version; its address; the open-alerts badge and health) ·
  *      the Nodes fact · the Indices fact
- *   2  Shard allocation (with the allocation switch) · Query pressure · Disk watermark (the
- *      cluster's own flood stage, as Elasticsearch has it) · Cluster disk & dangling indices
+ *   ·  one panel with tabs — Nodes (busiest first) · Indices (unhealthy first) · Tasks
+ *   2  Shard allocation (with the allocation switch) · Query pressure · Disk watermark (low,
+ *      high and flood stage, numbers only) · Disk & dangling indices (the ring; the dangling
+ *      indices as a count that opens their dialog)
  *   3  four small cards, one pattern (title + pill | link, figure, detail): Search, Log delay
  *      devices, SLM, ILM
- *   4  one panel with tabs — Nodes (busiest first) · Shards (filters, Move…, Retry, explain) ·
- *      Indices (unhealthy first) · Tasks — the rest of the height, scrolling inside itself
+ *   BELOW — the shards: the search box and filters, then every shard (Move…, Retry, explain),
+ *      the table scrolling inside the region under its search
  *
  * One cluster: the top bar's chooser (no "All clusters" here, `singleCluster`); with "All
  * clusters" chosen elsewhere the shell lends this page the cluster last chosen. The address names
@@ -52,7 +59,7 @@ import { explainInWords, explainBody } from '../core/shard-fixes.js';
 import { withFreshReads } from '../core/es.js';
 import { nodeFreeBytes, isDataNode } from '../core/cluster-boxes.js';
 import { nodeRoles, shardAllocation, shardSummary } from '../core/cluster-detail.js';
-import { floodStage, CLUSTER_SETTINGS_PATH } from '../core/disk-balance.js';
+import { clusterWatermarks, watermarkFigure, CLUSTER_SETTINGS_PATH } from '../core/disk-balance.js';
 import { clusterKind } from '../core/cluster-kind.js';
 import { openClusterAlerts } from '../core/alert-goto.js';
 import { unreachableReason } from '../core/alert-groups.js';
@@ -109,13 +116,12 @@ const loading = new Set();
 /* ------------------------------------ the tabbed panel ------------------------------------ */
 
 /**
- * The panel's tabs (board 2A): the tables of the two pages that were merged, one at a time, in a
- * card that takes the rest of the screen and scrolls inside. The tab is remembered for the visit;
- * a link that asks for something (core/focus.js) picks the tab that shows it.
+ * The top region's panel tabs (board 2A; 0.3.114: the shards left it for the region below, always
+ * shown). One at a time; the tab is remembered for the visit; a link that asks for something
+ * (core/focus.js) picks the tab that shows it.
  */
 export const TABS = Object.freeze([
   { id: 'nodes', label: 'Nodes' },
-  { id: 'shards', label: 'Shards' },
   { id: 'indices', label: 'Indices' },
   { id: 'tasks', label: 'Tasks' },
 ]);
@@ -129,10 +135,11 @@ function setTab(id) {
 }
 
 /**
- * A link that opened this page with a problem in view (core/focus.js): `unassigned` opens the
- * Shards tab on the shards with nowhere to go, `disk`/`nodes` the Nodes tab, `dangling` brings the
- * disk card into view, and a `node` narrows the shard table to that node, largest first — for that
- * visit only; the remembered order is not touched. Applied once, on arrival.
+ * A link that opened this page with a problem in view (core/focus.js): `unassigned` narrows the
+ * shard list below to the shards with nowhere to go, `disk`/`nodes` open the Nodes tab, `tasks` the
+ * Tasks tab, `dangling` brings the disk card into view, and a `node` narrows the shard list to that
+ * node, largest first — for that visit only; the remembered order is not touched. Applied once, on
+ * arrival.
  */
 let reveal = null;
 function applyFocus(arriving) {
@@ -146,10 +153,10 @@ function applyFocus(arriving) {
   else if (f.section === 'disk' || f.section === 'nodes') { tab = 'nodes'; reveal = '[data-focus="panel"]'; }
   else if (f.section === 'tasks') { tab = 'tasks'; reveal = '[data-focus="panel"]'; }
   // Largest first for this visit only: the remembered Shards order is left as it is.
-  if (f.node) { ui.node = f.node; ui.state = 'all'; tab = 'shards'; SHARD_SORT.forVisit({ key: 'store', dir: -1 }); }
+  if (f.node) { ui.node = f.node; ui.state = 'all'; reveal = '[data-focus="sbox"]'; SHARD_SORT.forVisit({ key: 'store', dir: -1 }); }
 }
-/** The shard table narrowed to the unassigned shards and brought into view (the tile's "show", a link's focus). */
-function showUnassigned() { ui.state = 'UNASSIGNED'; ui.node = 'all'; tab = 'shards'; reveal = '[data-focus="panel"]'; }
+/** The shard list narrowed to the unassigned shards and brought into view (the tile's "show", a link's focus). */
+function showUnassigned() { ui.state = 'UNASSIGNED'; ui.node = 'all'; reveal = '[data-focus="sbox"]'; }
 const focusable = (el, name) => { if (el.dataset.focus !== name) el.dataset.focus = name; return el; };
 
 /**
@@ -236,7 +243,7 @@ export function render(el) {
   host = el;
   shown = null;
   el.classList.add('dense', 'ns-page');
-  // The window is the board from 1280 px up: html/body stop scrolling, the panel scrolls inside (app.css).
+  // The window is the board from 1280 px up: html/body stop scrolling, the two regions scroll inside (app.css).
   document.documentElement.classList.add('ov-fit');
   // An address that names a cluster (a link, a bookmark, an old Overview address) is the choice:
   // the chooser follows it. Our own address, put back by the shell, is not a choice.
@@ -704,21 +711,28 @@ function block(c) {
   const tasks = (load2.get(c.id) || {}).tasks;
   const snapSig = Object.entries(d.snapshots || {}).map(([k, v]) => `${k}:${(v || []).length}:${v && v[0] ? v[0].id : ''}`).join(',');
 
+  // Two regions (0.3.114, the owner): the nodes' status on top, at most 45 % of the height and
+  // scrolling inside itself; the shards below in the rest. Both are always drawn, so nothing jumps
+  // when a reading lands (app.css .ns-board holds the split).
   return keptBox(`board:${c.id}`, 'div.ns-board', {}, [
+    keptBox(`top:${c.id}`, 'div.ns-top', { role: 'region', 'aria-label': 'Cluster and nodes', tabIndex: 0 }, [
     keptBox(`r1:${c.id}`, 'div.ns-r1', {}, [
       built.get(`head:${c.id}`, `${rev}|${objId(c)}|${healthState(d)}|${alerts.count}|${alerts.worst}|${alerts.titles.join('|')}`, () => headCard(c, d, alerts)),
       built.get(`fnodes:${c.id}`, `${rev}|${objId(d.nodes)}`, () => nodesFact(d)),
       built.get(`fidx:${c.id}`, `${objId(idx)}`, () => indicesFact(idx))]),
+    // The nodes' status right under the cluster line (0.3.114, the owner: "only show nodes status"
+    // on top), so the node table is in view on opening; the cards follow it in the same scroll.
+    panel(c, d, idx),
     // Shard allocation, Query pressure, Disk watermark, Disk & dangling indices: kept, so an open
     // "i" in one card outlives a redraw of another.
     keptBox(`r2:${c.id}`, 'div.ns-r2', {}, [allocationCard(c, all, d), pressureCard(c),
-      built.get(`flood:${c.id}`, `${objId(d.clusterSettings)}`, () => watermarkCard(c, d)), diskCard(c, d)]),
+      built.get(`wm:${c.id}`, `${objId(d.clusterSettings)}`, () => watermarkCard(c, d)), diskCard(c, d)]),
     keptBox(`r3:${c.id}`, 'div.ns-r3', {}, [
       built.get(`search:${c.id}`, `${rateSig(rates, 'searchPerSec', 'indexPerSec', 'sinceMs', 'why')}|${objId(tasks)}|${(ratesIo.get(c.id) || {}).error || ''}|${readingCount(c.id)}|${gapMs()}`, () => searchCard(c, rates, tasks)),
       built.get(`ld:${c.id}`, `${objId(ldRead.get(c.id))}|${Math.floor(Date.now() / 60000)}`, () => devicesCard(c, ldRead.get(c.id) || null)),
       built.get(`slm:${c.id}`, `${rev}|${objId(d.slm)}|${objId(d.slmStatus)}|${snapSig}|${objId(c)}|${objId(state.defaults)}|${objId(idx)}`, () => slmCardEl(c, d)),
-      built.get(`ilm:${c.id}`, `${rev}|${objId(c)}|${objId(idx)}|${objId(state.defaults)}|${Math.floor(Date.now() / 3600000)}`, () => ilmCardEl(c, d, idx))]),
-    panel(c, d, all, raw, idx)]);
+      built.get(`ilm:${c.id}`, `${rev}|${objId(c)}|${objId(idx)}|${objId(state.defaults)}|${Math.floor(Date.now() / 3600000)}`, () => ilmCardEl(c, d, idx))])]),
+    shardsRegion(c, d, all, raw)]);
 }
 
 /* ------------------------------------ row 1 ------------------------------------ */
@@ -786,23 +800,26 @@ function indicesFact(idx) {
 /* ------------------------------------ row 2: Disk watermark ------------------------------------ */
 
 /**
- * Disk watermark (the owner, 2026-12-03): the cluster's flood stage as set in Elasticsearch — the
- * value, the setting's name and its scope. No ElasticPro level, no scale, no colour: it is the
- * cluster's own line, read, or "not known" with what would read it.
+ * Disk watermark (the owner, 0.3.114: "only show Number %"): the cluster's low, high and flood
+ * stage as Elasticsearch has them, a number and its short label each — no sentence, no scale, no
+ * colour. Which setting, its scope (transient, persistent, Elasticsearch default) and the raw value
+ * are in each number's tooltip, so nothing is lost for an auditor; a watermark not reported is a
+ * dash, and its tooltip says why. One definition: core/disk-balance.js watermarkSetting and
+ * watermarkFigure. When the settings were not read at all, the "i" says what would read them.
  */
 function watermarkCard(c, d) {
-  const f = floodStage(d.clusterSettings);
-  const value = f.state === 'set' ? (f.free ? `${f.raw} free` : f.percent !== null ? `${Math.round(f.percent * 10) / 10}%` : f.raw) : '–';
-  const line = f.state === 'set' ? 'flood stage, the highest watermark' : f.state === 'unset' ? 'flood stage not reported' : 'flood stage not known';
-  const scope = f.state === 'set' ? `${f.setting} · ${f.scopeText}` : f.setting;
-  const help = f.state === 'set' ? null : infoButton({ id: c.name, head: 'disk watermark · not known', label: 'Why the flood stage is not shown', title: 'Why, and what would show it',
-    items: [{ title: f.state === 'unset' ? 'Not reported' : 'Not read', cause: f.why, fix: f.fix || `Read the setting in REST: GET ${CLUSTER_SETTINGS_PATH.slice(1)}`,
-      actions: [inRest(c, 'GET', CLUSTER_SETTINGS_PATH, 'Open it in REST', 'Opens the request in the REST console')] }] });
-  return h('section.card.ns-wm', { dataset: { card: 'watermark', state: f.state } },
-    h('div.ns-small-h', h('b.ns-small-t', 'Disk watermark'), h('span.ns-spacer'), help || h('span.muted.ns-small-l', 'cluster setting')),
-    h('div.ns-wm-v', { title: f.state === 'set' ? `${f.setting} = ${f.raw} (${f.scopeText})` : f.why }, value),
-    h('div.muted.ns-small-d', line),
-    h('div.mono.muted.ns-wm-s', { title: scope }, scope));
+  const all = clusterWatermarks(d.clusterSettings);
+  const unread = all.find((w) => w.state === 'unknown');
+  const help = unread ? infoButton({ id: c.name, head: 'disk watermark · not read', label: 'Why the watermarks are not shown', title: 'Why, and what would show them',
+    items: [{ title: 'Not read', cause: unread.why, fix: unread.fix || `Read the settings in REST: GET ${CLUSTER_SETTINGS_PATH.slice(1)}`,
+      actions: [inRest(c, 'GET', CLUSTER_SETTINGS_PATH, 'Open it in REST', 'Opens the request in the REST console')] }] }) : null;
+  return h('section.card.ns-wm', { dataset: { card: 'watermark', state: unread ? 'unknown' : all.every((w) => w.state === 'set') ? 'set' : 'partial' } },
+    h('div.ns-small-h', h('b.ns-small-t', 'Disk watermark'), h('span.ns-spacer'), help),
+    h('div.ns-wm-grid', ...all.map((w) => {
+      const f = watermarkFigure(w);
+      return h('div.ns-wm-one', { title: f.title, dataset: { wm: w.name, state: w.state } },
+        h('b.ns-wm-v', f.text), h('span.ns-wm-k', f.label));
+    })));
 }
 
 /* ------------------------------------ row 3: four small cards ------------------------------------ */
@@ -828,7 +845,7 @@ function searchCard(c, r, tasks) {
   const list = Array.isArray(tasks) ? longRunningSearches(tasks) : undefined;
   const pillEl = list === undefined ? null : list.length ? pagePill('yellow', `${num(list.length)} long-running`,
     list.slice(0, 5).map((t) => `${t.description || '(no description)'} · ${t.node || '?'} · ${dur(t.ms)}`).join('\n')) : null;
-  const link = h('a.ns-link', { href: '#/shards', title: 'The Tasks tab below', onclick: (e) => { e.preventDefault(); setTab('tasks'); reveal = '[data-focus="panel"]'; draw(); } }, 'Tasks');
+  const link = h('a.ns-link', { href: '#/shards', title: 'The Tasks tab above', onclick: (e) => { e.preventDefault(); setTab('tasks'); reveal = '[data-focus="panel"]'; draw(); } }, 'Tasks');
   const err = (ratesIo.get(c.id) || {}).error;
   if (!r.measured) {
     return smallCard('search', 'Search', pillEl, link, '–',
@@ -894,23 +911,20 @@ function ilmCardEl(c, d, idx) {
 
 /* ------------------------------------ the panel ------------------------------------ */
 
-/** The tab strip and the one table it shows (board 2A): the rest of the height, scrolling inside. */
-function panel(c, d, all, raw, idx) {
+/** The top region's tab strip and the one table it shows (board 2A): Nodes, Indices, Tasks. */
+function panel(c, d, idx) {
   const nodes = d.nodes || [];
   // A node list that was not read (or could not be) is not "0": the tab says '–'.
   const nodesRead = nodesReadOf(d);
   const nodesKnown = Array.isArray(d.nodes) && nodesRead === true;
-  const mix = shardMix(all, d);
   const tasksBody = loadBody(c);
   const counts = {
     nodes: nodesKnown ? num(nodes.length) : '–',
-    // The tab counts the rows its table lists; the unassigned figure is the one split's.
-    shards: Array.isArray(raw) ? `${num(all.length)}${mix.unassigned ? ` · ${num(mix.unassigned)} unassigned` : ''}` : '–',
     indices: idx ? num(idx.length) : '–',
     tasks: tasksBody ? num(tasksBody.count) : '–',
   };
   const strip = keptBox(`tabs:${c.id}`, 'div.ns-tabs', { role: 'tablist', 'aria-label': 'Tables' }, TABS.map((t) =>
-    built.get(`tab:${t.id}`, `${tab === t.id}|${counts[t.id]}|${t.id === 'shards' && mix.unassigned ? 1 : 0}`, () => h('button.ns-tab', {
+    built.get(`tab:${t.id}`, `${tab === t.id}|${counts[t.id]}`, () => h('button.ns-tab', {
       type: 'button', role: 'tab', id: `ns-tab-${t.id}`, 'aria-selected': String(tab === t.id), 'aria-controls': 'ns-panel-body',
       tabIndex: tab === t.id ? 0 : -1, dataset: { tab: t.id },
       onclick: () => setTab(t.id),
@@ -919,10 +933,9 @@ function panel(c, d, all, raw, idx) {
         const to = e.key === 'ArrowRight' ? TABS[(i + 1) % TABS.length] : e.key === 'ArrowLeft' ? TABS[(i + TABS.length - 1) % TABS.length] : null;
         if (to) { e.preventDefault(); setTab(to.id); }
       },
-    }, t.label, h(`span.ns-tab-n${t.id === 'shards' && mix.unassigned ? '.bad' : ''}`, counts[t.id])))));
+    }, t.label, h('span.ns-tab-n', counts[t.id])))));
   // The Nodes tab's body is the place a link to the nodes lands (data-focus="nodes"), drawn or not yet.
   const body = tab === 'nodes' ? (nodesKnown && nodes.length ? nodesBody(c, d) : focusable(h('div.ns-nodes', empty(nodesRead === false ? 'The node list could not be read: the cluster did not answer _cat/nodes.' : nodesKnown ? 'The cluster did not return a node list.' : 'The node list has not been read yet')), 'nodes'))
-    : tab === 'shards' ? shardsCard(c, d, all, raw)
     : tab === 'indices' ? indicesBody(c, idx)
     : tasksBody ? tasksBody.node : empty('No tasks, thread pools or pending cluster tasks were reported.', { detail: loading.has(c.id) ? 'Loading…' : null });
   return focusable(keptBox(`panel:${c.id}`, 'section.card.ns-panel', {}, [strip,
@@ -1256,7 +1269,7 @@ function allocationCard(c, all, d) {
             edgeTile(num(mix.unassigned), 'unassigned', { edge: STATUS.critical, alert: mix.unassigned > 0,
               title: mix.unassigned ? `unassigned, by reason: ${reasonWords}` : 'every shard is placed',
               extra: mix.unassigned ? [h('span', reasonWords),
-                h('button.btn.sm.ghost', { title: 'Show only the unassigned shards, in the Shards tab below', onclick: () => { showUnassigned(); draw(); } }, 'show')] : null }))));
+                h('button.btn.sm.ghost', { title: 'Show only the unassigned shards, in the shard list below', onclick: () => { showUnassigned(); draw(); } }, 'show')] : null }))));
 
   return snug(card('Shard allocation', mix.known && mix.total ? `${num(mix.total)} shards · ${mix.sub}` : mix.sub, body, [allocationControl(c)]));
 }
@@ -1362,8 +1375,10 @@ function pressureCard(c) {
 
 /**
  * The cluster's disk as one ring (core/nodes-shards.js diskUse): index data, what is in use but is
- * not index data, and free, the share in use in its middle; and whether there are dangling indices,
- * which are part of "not index data".
+ * not index data, and free, the share in use in its middle; used, free and total in its line. The
+ * dangling indices (which are part of "not index data") are ONE line (0.3.114, the owner: disk
+ * details only, no index names by default): their count as a link that opens the dialog listing
+ * them, "no dangling indices" as plain text, or why they could not be read.
  */
 function diskCard(c, d) {
   const io = diskInfo.get(c.id) || null;
@@ -1392,13 +1407,6 @@ function diskCard(c, d) {
     [diskHelp(c)])), 'dangling');
 }
 
-/**
- * How many dangling indices the card lists before "Show all N dangling indices" (0.3.112, the owner:
- * 33 of them stretched the card, and Shard allocation, Query pressure and Disk watermark beside it
- * grew to its height and looked empty). The rest are in a dialog; the page never grows for them.
- */
-export const DANGLING_CAP = 2;
-
 /** A node's name for a /_dangling node id (its whole id; _cat/nodes gives its first characters): only when exactly one node's id begins it. */
 function danglingNodeName(c) {
   const nodes = (state.data.get(c.id) || {}).nodes || [];
@@ -1406,54 +1414,66 @@ function danglingNodeName(c) {
 }
 
 /**
- * The dangling indices as a table — the ONE table the card and the Show all dialog both draw: Index
- * (its UUID in the tooltip), Created, On node, and the "i" with the fix. `beforeRest` runs before an
- * "i" opens the REST console (the dialog closes itself first, or it would stay over the console).
+ * The dangling indices as a table, for the dialog: Index (its UUID in the tooltip), Created, On
+ * node, and the "i" with the fix. `beforeRest` runs before an "i" opens the REST console (the
+ * dialog closes itself first, or it would stay over the console).
  */
-function danglingTable(c, list, beforeRest = null, { few = false } = {}) {
+function danglingTable(c, list, beforeRest = null) {
   const nameOf = danglingNodeName(c);
   const on = (x) => (x.node_ids || []).map(nameOf).join(', ') || '–';
   const rows = list.map((x) => h('tr',
-    h('td', h('span.ns-name', { title: `${x.index_name} · UUID ${x.index_uuid}${few ? ` · on ${on(x)}` : ''}` }, x.index_name)),
+    h('td', h('span.ns-name', { title: `${x.index_name} · UUID ${x.index_uuid}` }, x.index_name)),
     h('td.muted', x.creation_date_millis ? new Date(Number(x.creation_date_millis)).toISOString().slice(0, 10) : '–'),
-    few ? null : h('td', on(x)),
+    h('td', on(x)),
     h('td', danglingHelp(c, x, beforeRest))));
-  // The card's few: no head and no On node column (in the name's tooltip, and in Show all), so the
-  // card stays about as tall as its neighbours.
-  return few ? h('div.tbl-wrap', h('table.tbl.ns-dangling-few', h('tbody', rows))) : table(['Index', 'Created', 'On node', ''], rows);
+  return table(['Index', 'Created', 'On node', ''], rows);
 }
 
-/** Every dangling index of the cluster, in a dialog (the card shows DANGLING_CAP of them). Fits a phone: no UUID column. */
+/** Every dangling index of the cluster, in a dialog (the card shows only their count). Fits a phone: no UUID column. */
 export function danglingDialog(c, dang = danglingFor(c.id)) {
   const list = (dang && dang.indices) || [];
   let close = null;
+  const partly = dang && dang.failed ? ` · ${num(dang.failed)} node${dang.failed === 1 ? '' : 's'} did not answer, so there may be more` : '';
   return modal(`Dangling indices · ${c.name}`,
-    `${num(list.length)} on the nodes' disks, not in the cluster state${dang && dang.at ? ` · checked ${ago(dang.at)}` : ''} · Elasticsearch does not report their size`,
+    `${num(list.length)} on the nodes' disks, not in the cluster state${partly}${dang && dang.at ? ` · checked ${ago(dang.at)}` : ''} · Elasticsearch does not report their size`,
     [h('div.ns-nodes.ns-dangling-all', danglingTable(c, list, () => { if (close) close(null); }))],
     (ctx) => { close = ctx.done; return [h('span', { style: { flex: '1' } }), h('button.btn', { type: 'button', onclick: () => ctx.done(null) }, 'Close')]; },
     { width: '720px', cls: 'ns-dangling-dlg' });
 }
 
-/** The dangling line: none, the first DANGLING_CAP and Show all, or why it is not known. */
+/**
+ * The dangling line (pure in what it says): a count that opens the dialog; "no dangling indices"
+ * as plain text; when some nodes did not answer, that there may be more (or some); and when the
+ * list could not be read, that it could not — never "none" (unknown is not zero).
+ */
+export function danglingLine(dang, io) {
+  if (!dang && io && io.inflight) return { kind: 'checking', text: 'Checking for dangling indices…' };
+  if (!dang) {
+    return io && io.problem ? { kind: 'unread', text: 'Dangling indices could not be read', note: io.problem.why }
+      : { kind: 'unchecked', text: 'Dangling indices not checked yet', note: 'press ↻ in the top bar' };
+  }
+  const n = dang.indices.length;
+  const failed = dang.failed ? `${num(dang.failed)} node${dang.failed === 1 ? '' : 's'} did not answer, so there may be ${n ? 'more' : 'some'}` : null;
+  if (!n) return { kind: 'none', text: failed ? 'no dangling indices found' : 'no dangling indices', warn: failed };
+  return { kind: 'some', count: n, text: `${num(n)} dangling ${n === 1 ? 'index' : 'indices'}`, warn: failed };
+}
+
+/** The dangling line, drawn: danglingLine's words, the count as a link to the dialog. */
 function danglingBody(c, io) {
   const dang = danglingFor(c.id);
-  const line = (...kids) => h('div.ns-dangling', h('span', 'Dangling indices: '), ...kids);
-  if (!dang && io && io.inflight) return h('div.ns-dangling.muted', 'Checking for dangling indices…');
-  if (!dang) {
-    return io && io.problem ? line(h('b', 'not known'), h('span.muted', ` · ${io.problem.why}`))
-      : line(h('b', 'not checked'), h('span.muted', ' · press ↻ in the top bar'));
+  const say = danglingLine(dang, io);
+  const asked = dang ? `${dang.answered === null || dang.answered === undefined ? '' : `${num(dang.answered)} node${dang.answered === 1 ? '' : 's'} answered · `}checked ${ago(dang.at)}` : '';
+  const warn = say.warn ? h('b.ns-dangling-warn', ` · ${say.warn}`) : null;
+  const when = dang ? h('span.muted', { title: `${asked} · Elasticsearch does not report their size` }, ` · checked ${ago(dang.at)}`) : null;
+  if (say.kind === 'checking') return h('div.ns-dangling.muted', { dataset: { dangling: say.kind } }, say.text);
+  if (say.kind === 'unread' || say.kind === 'unchecked') {
+    return h('div.ns-dangling', { dataset: { dangling: say.kind } }, h('b', say.text), h('span.muted', ` · ${say.note}`));
   }
-  const asked = `${dang.answered === null ? '' : `${num(dang.answered)} node${dang.answered === 1 ? '' : 's'} answered · `}checked ${ago(dang.at)}`;
-  const missing = dang.failed ? h('b', { style: { color: 'var(--warning-ink)' } }, ` · ${num(dang.failed)} node${dang.failed === 1 ? '' : 's'} did not answer, so there may be more`) : null;
-  if (!dang.indices.length) return line(h('b', dang.failed ? 'none found' : 'none'), missing, h('span.muted', ` · ${asked}`));
-  const n = dang.indices.length;
-  // Show all sits on the count's line (at the right where there is room), the first few under it.
-  const all = n > DANGLING_CAP ? h('button.btn.sm.ns-dangling-all-btn', { type: 'button', 'aria-haspopup': 'dialog',
-    title: `The ${num(n)} dangling indices in a dialog, each with its fix`, onclick: () => danglingDialog(c, dang) }, `Show all ${num(n)} dangling indices`) : null;
-  return h('div',
-    line(h('b', { style: { color: 'var(--critical-ink)' } }, `${num(n)} found`), missing,
-      h('span.muted', { title: `${asked} · Elasticsearch does not report their size` }, ` · checked ${ago(dang.at)}`), all),
-    h('div.ns-nodes', danglingTable(c, dang.indices.slice(0, DANGLING_CAP), null, { few: true })));
+  if (say.kind === 'none') return h('div.ns-dangling', { dataset: { dangling: say.kind } }, h('span', say.text), warn, when);
+  return h('div.ns-dangling', { dataset: { dangling: say.kind } },
+    h('button.ns-dangling-link', { type: 'button', 'aria-haspopup': 'dialog',
+      title: `The ${say.text} in a dialog: name, created, node, and the fix for each`, onclick: () => danglingDialog(c, dang) }, say.text),
+    warn, when);
 }
 
 const inRest = (c, method, path, label, title, before = null) => h('button.btn.sm', { title, onclick: () => { if (before) before(); navigateTo('console', { method, path, body: '' }, { cluster: c.id }); } }, label);
@@ -1502,6 +1522,21 @@ function normalise(r) {
   };
 }
 
+/**
+ * The region below the nodes (0.3.114, the owner: "below shards search, and complete shards
+ * page"): every shard of the cluster, always shown — its title with the count, the search box and
+ * filters, then the table, which scrolls inside the region under them. The count is the rows the
+ * listing has; the unassigned figure is cluster health's one split (shardMix).
+ */
+function shardsRegion(c, d, all, raw) {
+  const mix = shardMix(all, d);
+  const count = Array.isArray(raw) ? `${num(all.length)} shard${all.length === 1 ? '' : 's'}` : '';
+  const head = built.get(`sbox-h:${c.id}`, `${count}|${mix.unassigned || 0}`, () => h('div.ns-sbox-h',
+    h('h2.ns-sbox-t', 'Shards'), count ? h('span.ns-tab-n', count) : null,
+    mix.unassigned ? h('span.ns-tab-n.bad', `${num(mix.unassigned)} unassigned`) : null));
+  return focusable(keptBox(`sbox:${c.id}`, 'section.card.ns-sbox', { 'aria-label': 'Shards' }, [head, shardsCard(c, d, all, raw)]), 'sbox');
+}
+
 function shardsCard(c, d, all, raw) {
   // Every reason the table can be empty, said out loud. "Nothing here" was indisputably
   // the worst of the states this page could be in: it looks the same whether the listing
@@ -1512,11 +1547,11 @@ function shardsCard(c, d, all, raw) {
     : !all.length ? 'Elasticsearch returned no shards for this cluster.'
     : null;
   if (raw && raw.error && raw.paused) {
-    return card('Shards', 'emergency stop',
+    return h('div.ns-shards-err',
       h('div.banner.warn', { style: { margin: 0 } }, h('div', h('div.ttl', 'Emergency stop'), h('div', raw.error))));
   }
   if (raw && raw.error) {
-    return card('Shards', 'could not be read',
+    return h('div.ns-shards-err',
       h('div', { style: { display: 'grid', gap: '8px' } },
         h('div.banner.err', { style: { margin: 0 } },
           h('div', h('div.ttl', 'The shard listing failed'), h('div.mono', raw.error))),

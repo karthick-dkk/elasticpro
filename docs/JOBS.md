@@ -155,7 +155,7 @@ person can do, where ElasticPro knows: `{label, text, page}`).
 | `AUTH` | 401, 403, unauthorized, forbidden, security_exception, not primed | None — config issue | check the cluster's user and password (Config › Clusters) |
 | `BUSY` | 429, too many requests, rejected execution, circuit breaking, "is busy" | When the cluster eases (automatic) | — (tried again by itself) |
 | `INDEX_NOT_FOUND` | index_not_found, no such index, no device aggregation, no index matches | None — config issue | log delay: set the cluster's log index (Config › Clusters); volume and hosts: set the cluster's volume index pattern (Reports › Settings) |
-| `SHARD_FAILURE` | shard(s) failed, search_phase_execution, a partial answer | the job's own | look at shard allocation (Nodes & shards) |
+| `SHARD_FAILURE` | shard(s) failed, search_phase_execution, a partial answer | the job's own | look at shard allocation (Summary) |
 | `TIMEOUT` | timed out, timeout, deadline | the job's own | look at the cluster's health and load (Clusters) |
 | `UNREACHABLE` | connection refused, unreachable, DNS, tunnel, jump host, SSH | the job's own | check the cluster's address or jump host (Config › Clusters) |
 | `OTHER` | anything else | the job's own | — |
@@ -890,7 +890,7 @@ what ElasticPro may ask one cluster for, and when its heavy jobs may run. One de
 
 | switch | holds back | where it shows |
 |---|---|---|
-| ILM checks | the poller's `ilm_errors` and `ilm_assign` | the Clusters page's ILM pill reads *Off* (its tooltip: where to turn it on); Nodes & shards' ILM card *Off* |
+| ILM checks | the poller's `ilm_errors` and `ilm_assign` | the Clusters page's ILM pill reads *Off* (its tooltip: where to turn it on); Summary's ILM card *Off* |
 | Snapshots | the poller's `snapshots`, `snapshots_full`, `snapshot_status`, and the snapshot size measurement (`repo.size`, *Measure*) | the Clusters page's snapshot cell *Off*; the Snapshots page's block for the cluster says so |
 | Log delay | the measurement, scheduled and *Fetch now* | a `skipped` part of each scheduled run; *Fetch now* is refused (`switched_off`); the Log Delay page says so |
 | Hosts collection | the hosts collection (volume by host), by the timer, *Run now* and a report | one `skipped` run a day; *Run now* skips it with the reason; Reports › Volume by host says so (days already held stay readable) |

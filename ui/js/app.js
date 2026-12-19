@@ -96,16 +96,19 @@ import { registerPages } from './core/page-labels.js';
 const PAGES = [
   // Order is the order of a shift: what is wrong, then what it is wrong on, then the
   // things you reach for to fix it, then the things you only change deliberately.
-  // The page menu (board of 2026-11-05; 0.3.106 board 2A: Nodes & shards after Clusters): Alerts ·
-  // Clusters · Nodes & shards · Indices · Log Delay · REST · Snapshots · Reports · Jobs · Config-Management.
+  // The page menu (board of 2026-11-05; 0.3.106 board 2A: Nodes & shards after Clusters, named Summary
+  // since 0.3.114): Alerts · Clusters · Summary · Indices · Log Delay · REST · Snapshots · Reports · Jobs ·
+  // Config-Management.
   { id: 'alerts',    label: 'Alerts',         icon: '⚠', mod: pAlerts,    multi: true,  minRole: 'user' },
   // `path`: its address is #/clusters; the id stays `overview`, so every navigateTo('overview'),
   // focus and #/overview still land here. The list only (0.3.106): its Overview section is part of
-  // Nodes & shards now, and #/clusters/overview[/<id>] opens that (reports/route.js movedPath).
+  // Summary (was Nodes & shards) now, and #/clusters/overview[/<id>] opens that (reports/route.js movedPath).
   { id: 'overview',  label: 'Clusters',       icon: '▦', mod: pOverview,  multi: true,  minRole: 'guest', path: 'clusters' },
   // One cluster on one screen (0.3.106, Clusters › Overview merged in): the page says so through
   // `singleCluster`, so the chooser offers no "All clusters" here and the shell lends it one.
-  { id: 'shards',    label: 'Nodes & shards', icon: '☷', mod: pShards,    multi: true,  minRole: 'user' },
+  // Summary: the page was "Nodes & shards" until 0.3.114 (the owner renamed it); its id and its
+  // address (#/shards/<cluster>) stay, so every link, bookmark, alert "go to" and Play still land here.
+  { id: 'shards',    label: 'Summary',        icon: '☷', mod: pShards,    multi: true,  minRole: 'user' },
   { id: 'indices',   label: 'Indices',        icon: '≡', mod: pIndices,   multi: false, minRole: 'user' },
   // Log Delay (was "Logs & Delay", id `logs`, until 0.3.60; #/logs still opens it — reports/route.js):
   // the delay boards, Live Watch and Live logs. multi: Live Watch asks every selected cluster at
@@ -749,7 +752,7 @@ function renderTopbar() {
   const L = layout();
   const ev = L.evidence;
   // One cluster at a time, no "All clusters": an evidence page, or a page section that shows one
-  // cluster (Nodes & shards says so through `singleCluster`).
+  // cluster (Summary says so through `singleCluster`).
   const single = ev || !!(page.mod.singleCluster && page.mod.singleCluster());
   const mine = (list) => (ev ? list.filter((c) => c.id === state.selected) : list);
   // Open alerts only — acknowledged or silenced ones are on the Alerts page, not in a count.
@@ -774,7 +777,7 @@ function renderTopbar() {
     // for; picking one cluster withdraws it.
     fleetChosen = e.target.value === 'all';
     setAside = null;
-    // A page whose address names the cluster (Nodes & shards: #/shards/<id>) moves
+    // A page whose address names the cluster (Summary: #/shards/<id>) moves
     // its address first: drawn again under the old one, the page read the old cluster out of it
     // and put the chooser straight back.
     const cur = PAGES.find((p) => p.id === currentPage);
@@ -809,7 +812,7 @@ function renderTopbar() {
     h('h1.sr-only', page.home ? (PAGES.find((p) => p.id === page.home) || page).label : page.label),
     // Evidence: the same chooser, one cluster at a time — no "All clusters", no finder (its
     // placeholder counts the fleet) and the dot is that cluster's, not the fleet's.
-    // The page's own controls before the chooser (Nodes & shards: its one ↻, the interval and the
+    // The page's own controls before the chooser (Summary: its one ↻, the interval and the
     // age of what is on screen — board 1). The page keeps the element, so a rebuilt bar never
     // resets them.
     !ev && page.mod.barTools ? page.mod.barTools() : null,
@@ -867,7 +870,7 @@ function renderTopbar() {
       : null,
     // Inside Zabbix the theme follows the Zabbix user's; a second switch here would be one
     // that the next page load undoes.
-    // The bell lists every cluster's notices. It is drawn on Clusters and Nodes & shards only
+    // The bell lists every cluster's notices. It is drawn on Clusters and Summary only
     // (the owner, 2026-11-17) — never on an evidence page. Elsewhere notices still go into it
     // (ui/menu.js keeps the history whether or not the bell is on screen) and it shows them all
     // the next time it is drawn.
@@ -996,7 +999,7 @@ function resolveSelection(page) {
   }
   onFleetList = fleetList;
   // An evidence page shows one cluster: the one it was left on, else the one last chosen,
-  // else the first. So does a page section that shows one cluster (Nodes & shards, `singleCluster`).
+  // else the first. So does a page section that shows one cluster (Summary, `singleCluster`).
   if (EVIDENCE_PAGES.has(page.id) || (page.mod.singleCluster && page.mod.singleCluster())) {
     borrow(evidenceSelection(state.selected, lastCluster, clusters().map((c) => c.id)));
     return;
@@ -1005,7 +1008,7 @@ function resolveSelection(page) {
     borrow(clusters()[0] && clusters()[0].id);
     return;
   }
-  // `defaultSingle`: the page offers every cluster but opens on one. Nodes & shards is
+  // `defaultSingle`: the page offers every cluster but opens on one. Summary is
   // this — a page of per-cluster tables, where the fleet view is one long scroll of
   // repeats and is worth having only when somebody asks for it by name.
   if (page.defaultSingle) {
@@ -1573,7 +1576,7 @@ window.addEventListener('hashchange', () => {
   // An old address of the page on screen (#/settings/requests/centre while on Jobs › Requests):
   // drawn again, which puts its own address back.
   if (wanted === currentPage && p && p.path && !String(location.hash).startsWith(`#/${p.path}`)) { go(wanted); return; }
-  // A page whose address names its one cluster (Nodes & shards: #/shards/<id>) is drawn again when a
+  // A page whose address names its one cluster (Summary: #/shards/<id>) is drawn again when a
   // link names another — as the shell draws a page: selection, top bar, menu and all.
   if (wanted === currentPage && p && p.mod.singleCluster) { if (location.hash !== routedHash) go(wanted); return; }
   if (wanted === currentPage && p && p.mod.onRoute) { try { p.mod.onRoute(); } catch (err) { console.error(err); } }

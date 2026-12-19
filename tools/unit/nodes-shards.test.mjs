@@ -1,5 +1,5 @@
 /**
- * What the Nodes & shards page decides before it draws (core/nodes-shards.js): how a shard
+ * What the Summary page decides before it draws (core/nodes-shards.js): how a shard
  * population splits, which indices are hidden and when they show anyway, the usage levels
  * the bars are coloured by, and how a load average becomes a bar — or does not.
  */
@@ -202,7 +202,7 @@ test('a refresh tick never lands just inside the core\'s minimum gap after the r
 /*
  * 0.3.109: a background poller that reads the health more often than the page's interval (auto or
  * hybrid polling every 180–300 s, a Play display, a gap as long as the health's interval) pushed
- * the Nodes & shards tick on with every push in 0.3.108, so it never went. The page's tick as
+ * the Summary tick on with every push in 0.3.108, so it never went. The page's tick as
  * shards.js runs it — schedule() sets it (tickDelay), every push moves it (tickMovedTo) — driven
  * through a pretend clock.
  */

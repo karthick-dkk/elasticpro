@@ -196,3 +196,28 @@ test('nestSettings is Elasticsearch\'s: a value with children keeps them as dott
   assert.deepEqual(MS.applyFilterPath({ x: { 'a.b': 1, a: { b: 2 } } }, '*.a.b'), { x: { a: { b: 2 } } }, 'a dotted key is one key');
   assert.deepEqual(MS.applyFilterPath({ x: { y: { z: 1 } }, q: 2 }, '**.z'), { x: { y: { z: 1 } } });
 });
+
+/* ---- 0.3.114: the Disk watermark card shows low, high and flood stage, numbers only ---- */
+
+test('the card\'s three watermarks: "85 %" each, the setting and its scope in the tooltip, never a default made up', async () => {
+  const { clusterWatermarks, watermarkFigure, watermarkSetting, floodStage } = await imp('ui/js/core/disk-balance.js');
+  const s = settings({ persistent: { [K('high')]: '0.875' }, transient: { [K('flood_stage')]: '10gb' } });
+  const figs = clusterWatermarks(s).map(watermarkFigure);
+  assert.deepEqual(figs.map((f) => f.label), ['Low', 'High', 'Flood stage']);
+  assert.deepEqual(figs.map((f) => f.text), ['85 %', '87.5 %', '10gb'], 'a byte value is shown raw, as Elasticsearch has it');
+  assert.equal(figs[0].title, `${K('low')} = 85% (Elasticsearch default)`);
+  assert.equal(figs[1].title, `${K('high')} = 0.875 (persistent)`);
+  assert.match(figs[2].title, /= 10gb \(transient\) · set as free disk space left on each node, not as a percentage/);
+  // Not read: a dash, "not reported" and why — for all three, not 85/90/95.
+  for (const f of clusterWatermarks({}).map(watermarkFigure)) {
+    assert.equal(f.text, '–');
+    assert.match(f.title, /not reported · The cluster’s settings \(_cluster\/settings\) have not been read yet/);
+  }
+  // Read, but one not named anywhere: that one is a dash, the others are numbers.
+  const noLow = { defaults: { [K('high')]: '90%', [K('flood_stage')]: '95%' } };
+  const f2 = clusterWatermarks(noLow).map(watermarkFigure);
+  assert.deepEqual(f2.map((f) => f.text), ['–', '90 %', '95 %']);
+  assert.match(f2[0].title, /not reported · The answer names no low watermark in any scope/);
+  // floodStage is the same reading (one definition).
+  assert.deepEqual(floodStage(s), watermarkSetting(s, 'flood_stage'));
+});
