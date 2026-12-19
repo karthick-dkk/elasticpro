@@ -212,6 +212,16 @@ export function applySettings(list, settings) {
  * config.txt manages, last, because a managed value wins over every other source
  * (see managed.js). This is the one place that order is decided.
  */
+/**
+ * Every layer that can state the disk lines, in the order they win: the file's defaults, the
+ * disk rule's Alert-triggers thresholds, config.txt. The old-default migration
+ * (config.js resolveDiskDefaults) is decided over these, wherever the lines are resolved or shown.
+ */
+export function diskLayers(raw) {
+  const disk = loadAlertSettings(raw).disk;
+  return [raw && raw.defaults, disk && disk.thresholds, managedDefaults()];
+}
+
 export function effectiveDefaults(defaults, settings) {
   const out = { ...defaults };
   for (const rule of ALERT_RULES) {

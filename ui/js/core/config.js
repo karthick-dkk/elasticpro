@@ -156,19 +156,30 @@ export function isOldDiskDefault(explicit) {
   return unset(e.diskWarnPercent) && Number(e.diskHighPercent) === 80 && Number(e.diskCritPercent) === 90;
 }
 
+export const DISK_LINE_KEYS = Object.freeze([...DISK_KEYS]);
+
+/** The disk lines the layers state, later over earlier, key by key: `{}` when none does. */
+export function statedDiskLines(layers = []) {
+  const explicit = {};
+  for (const l of layers) for (const k of DISK_KEYS) if (l && typeof l === 'object' && k in l) explicit[k] = l[k];
+  return explicit;
+}
+
+/** Whether these layers (file, Alert triggers, config.txt; each may be null) together state the old shipped default. */
+export const oldDiskDefaultIn = (layers) => isOldDiskDefault(statedDiskLines(layers));
+
 /**
  * The disk lines in force (0.3.114, the owner's rule: Warning 80 yellow, High 85 red, Critical 90
  * dark red). `resolved` is the defaults after every layer; `layers` the explicit ones in the same
  * order (each may be null). When what they state together is the old shipped default
  * (isOldDiskDefault), the three lines are today's DEFAULTS; anything else stated stays as
- * stated — High 81, or a Warning of 80 beside High 80, keeps the old picture. Read where the
- * defaults are resolved (normalize, state.js, the Defaults editor), so every reader sees one answer;
- * the stored config is not rewritten.
+ * stated: High 81 is kept, and a Warning of 80 beside High 80 keeps the old picture. It is read
+ * wherever the defaults are resolved or shown (normalize; state.js over every layer, alert-rules.js
+ * diskLayers; the Defaults and Alert-triggers forms, whose untouched save keeps the stored lines),
+ * so every reader sees one answer. The stored config is not rewritten.
  */
 export function resolveDiskDefaults(resolved, layers = []) {
-  const explicit = {};
-  for (const l of layers) for (const k of DISK_KEYS) if (l && k in l) explicit[k] = l[k];
-  if (!isOldDiskDefault(explicit)) return resolved;
+  if (!oldDiskDefaultIn(layers)) return resolved;
   return { ...resolved, diskWarnPercent: DEFAULTS.diskWarnPercent, diskHighPercent: DEFAULTS.diskHighPercent, diskCritPercent: DEFAULTS.diskCritPercent };
 }
 

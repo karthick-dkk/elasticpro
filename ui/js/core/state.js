@@ -16,15 +16,14 @@ import { alertHistory } from './alert-history.js';
 // only touch the other inside functions, never while the modules are evaluating.
 import { fieldVolumeSpikes, clearFieldVolume } from './field-volume.js';
 import { diskBalance, balanceHeadline, primaryAction, CLUSTER_SETTINGS_PATH } from './disk-balance.js';
-import { managedDefaults } from './managed.js';
-import { DEFAULTS, resolveDiskDefaults, authHeaderFor, loadZabbixClusters, mergeZabbixClusters, zabbixDrift, zabbixListProblem } from './config.js';
+import { DEFAULTS, resolveDiskDefaults, statedDiskLines, authHeaderFor, loadZabbixClusters, mergeZabbixClusters, zabbixDrift, zabbixListProblem } from './config.js';
 import { isOff } from './collection.js';
 import { loadClusterMeta, slmExempt } from './cluster-kind.js';
 import { ZABBIX_ITEMS, fromZabbix } from './zabbix-metrics.js';
 import { shardAllocation } from './cluster-detail.js';
 import { bridge, subscribe } from './transport.js';
 import { automationAlerts } from './automation.js';
-import { loadAlertSettings, applySettings, effectiveDefaults, isEnabled, HEAP_HIGH_PERCENT } from './alert-rules.js';
+import { loadAlertSettings, applySettings, effectiveDefaults, diskLayers, isEnabled, HEAP_HIGH_PERCENT } from './alert-rules.js';
 // Bounded fan-out for the fleet refresh loop — see runBounded's own doc comment for why:
 // a page asking every cluster something at once is a simultaneous aggregation against
 // each one, and the clusters this app watches are the ones already under load.
@@ -318,9 +317,11 @@ export async function setConfig(config, handle) {
   // answer, rather than each of them remembering to consult the settings.
   // The disk lines once more over every layer that states them (file, Alert triggers, config.txt):
   // the old shipped High 80 / Critical 90 with no Warning reads as today's 80 / 85 / 90 (config.js resolveDiskDefaults).
+  // config.defaults has the file's layers resolved already; the disk lines start again from what the
+  // file and config.txt STATE, so an Alert-triggers value (say Warning 75) lands on them as stated.
   const alertSettings = loadAlertSettings(config.raw);
-  state.defaults = resolveDiskDefaults(effectiveDefaults({ ...DEFAULTS, ...config.defaults }, alertSettings),
-    [config.raw && config.raw.defaults, alertSettings.disk && alertSettings.disk.thresholds, managedDefaults()]);
+  const layers = diskLayers(config.raw);
+  state.defaults = resolveDiskDefaults(effectiveDefaults({ ...DEFAULTS, ...config.defaults, ...statedDiskLines([layers[0], layers[2]]) }, alertSettings), layers);
   applySessionCredential();
   state.clients.clear();
   for (const c of config.clusters) {
