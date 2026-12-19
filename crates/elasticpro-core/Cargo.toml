@@ -41,7 +41,7 @@ tracing = "0.1"
 # "json": the hosted bridge writes structured audit lines a log collector can parse.
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 parking_lot = "0.12"
-dirs = "6"
+dirs = "7"
 hex = "0.4"
 rand = "0.8"
 keyring = { version = "3", optional = true }
