@@ -89,33 +89,71 @@ export function settingsRead(settings) {
   return !!settings && typeof settings === 'object' && !!settings.defaults && typeof settings.defaults === 'object';
 }
 
-/** The setting the Disk watermark card names. */
-export const FLOOD_SETTING = 'cluster.routing.allocation.disk.watermark.flood_stage';
+/** The three disk watermarks, lowest first, by their setting's last word. */
+export const WATERMARK_NAMES = Object.freeze(['low', 'high', 'flood_stage']);
+/** A watermark's full setting name. */
+export const watermarkKey = (name) => `cluster.routing.allocation.disk.watermark.${name}`;
+/** The setting the Disk watermark card names last (the highest line). */
+export const FLOOD_SETTING = watermarkKey('flood_stage');
+/** How each watermark is named in words (the card's short label, and the reasons). */
+export const WATERMARK_WORDS = Object.freeze({ low: 'low', high: 'high', flood_stage: 'flood stage' });
 /** How each scope reads on the card. */
 export const SCOPE_WORDS = { transient: 'transient', persistent: 'persistent', defaults: 'Elasticsearch default' };
 
 /**
- * The cluster's highest disk watermark — the flood stage — exactly as Elasticsearch has it, for the
- * Disk watermark card (the owner, 2026-12-03: the cluster's own setting, no ElasticPro level, scale
- * or colour). `settings` is data.clusterSettings (`_cluster/settings?include_defaults=true`).
+ * One disk watermark exactly as Elasticsearch has it, for the Disk watermark card (the owner,
+ * 2026-12-03: the cluster's own setting, no ElasticPro level, scale or colour; 0.3.114: low, high
+ * and flood stage, numbers only). `settings` is data.clusterSettings
+ * (`_cluster/settings?include_defaults=true`). Never a fallback: an unread or unnamed watermark is
+ * said as such, not given Elasticsearch's documented default (that is `watermarks()`, for the
+ * disk-balance arithmetic, which says when it assumed).
  *   { state: 'unknown', why, fix }       settings not read: never a default passed off as reported
  *   { state: 'unset', why }              read, but no scope (not even the defaults) names it
  *   { state: 'set', raw, percent|null, free: bool, scope, scopeText, setting }
  * `percent` is the setting as a percentage when it is one ("95%", "0.95"); `free` when it is set
- * as free space ("5gb"), which the card shows as set: "5gb free".
+ * as free space ("5gb"), which cannot be a percentage without each node's disk size: shown as the
+ * raw value Elasticsearch reports.
  */
-export function floodStage(settings) {
+export function watermarkSetting(settings, name) {
+  const setting = watermarkKey(name);
   if (!settingsRead(settings)) {
-    return { state: 'unknown', setting: FLOOD_SETTING,
+    return { state: 'unknown', name, setting,
       why: 'The cluster\u2019s settings (_cluster/settings) have not been read yet.',
       fix: 'They are read with the cluster\u2019s policies: press \u21bb on this page, or allow the "policies" data for this cluster (Edit cluster \u203a Collection).' };
   }
-  const r = readWatermark(settings, 'flood_stage');
+  const r = readWatermark(settings, name);
   if (!r) {
-    return { state: 'unset', setting: FLOOD_SETTING,
-      why: 'The answer names no flood stage in any scope, so Elasticsearch\u2019s built-in default applies; this cluster did not report what that is.' };
+    return { state: 'unset', name, setting,
+      why: `The answer names no ${name === 'flood_stage' ? 'flood stage' : `${WATERMARK_WORDS[name] || name} watermark`} in any scope, so Elasticsearch\u2019s built-in default applies; this cluster did not report what that is.` };
   }
-  return { state: 'set', setting: FLOOD_SETTING, raw: r.raw, percent: r.value, free: !!r.absolute, scope: r.source, scopeText: SCOPE_WORDS[r.source] || r.source };
+  return { state: 'set', name, setting, raw: r.raw, percent: r.value, free: !!r.absolute, scope: r.source, scopeText: SCOPE_WORDS[r.source] || r.source };
+}
+
+/** The cluster's highest disk watermark — the flood stage (watermarkSetting, the one definition). */
+export function floodStage(settings) { return watermarkSetting(settings, 'flood_stage'); }
+
+/** Low, high and flood stage, lowest first, each as watermarkSetting reads it. */
+export function clusterWatermarks(settings) { return WATERMARK_NAMES.map((n) => watermarkSetting(settings, n)); }
+
+/** The Disk watermark card's short label for each. */
+export const WATERMARK_LABELS = Object.freeze({ low: 'Low', high: 'High', flood_stage: 'Flood stage' });
+
+/** "85 %", "85.5 %": a percentage as the card shows it (no trailing ".0"). */
+const pctText = (p) => `${Number.isInteger(p) ? p : Math.round(p * 10) / 10} %`;
+
+/**
+ * One watermark as the Disk watermark card shows it (pure): `{ label, text, title }`. A percentage
+ * is "85 %"; a value set as free space ("10gb") or in any other form is the raw value as
+ * Elasticsearch reports it, never turned into a percentage; one not reported is "–". The title
+ * carries the setting, its scope and the raw value, or why it is not reported.
+ */
+export function watermarkFigure(w) {
+  const label = WATERMARK_LABELS[w.name] || w.name;
+  if (w.state !== 'set') return { label, text: '–', title: `${w.setting}: not reported · ${w.why}${w.fix ? ` ${w.fix}` : ''}` };
+  const src = `${w.setting} = ${w.raw} (${w.scopeText})`;
+  if (w.percent !== null && w.percent !== undefined) return { label, text: pctText(w.percent), title: src };
+  return { label, text: w.raw,
+    title: `${src} · ${w.free ? 'set as free disk space left on each node, not as a percentage, so it is shown as Elasticsearch reports it' : 'not a percentage, so it is shown as Elasticsearch reports it'}` };
 }
 
 /** Watermarks as the cluster actually has them, with a note when they are assumed. */

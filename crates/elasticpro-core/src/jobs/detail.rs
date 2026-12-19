@@ -156,7 +156,7 @@ pub fn what_to_do(job: &str, code: ErrorCode) -> Option<Todo> {
         ErrorCode::IndexNotFound if job == super::LOGDELAY_MEASURE => todo("Set log index", "set the cluster's log index (Config › Clusters)", "settings"),
         ErrorCode::IndexNotFound => todo("Set index pattern", "set the cluster's volume index pattern (Reports › Settings)", "reports"),
         ErrorCode::Timeout => todo("Cluster health", "the cluster did not answer in time: look at its health and load (Clusters)", "overview"),
-        ErrorCode::ShardFailure => todo("Shard status", "some shards failed: look at shard allocation (Nodes & shards)", "shards"),
+        ErrorCode::ShardFailure => todo("Shard status", "some shards failed: look at shard allocation (Summary)", "shards"),
         ErrorCode::Auth => todo("Credentials", "check the cluster's user and password (Config › Clusters)", "settings"),
         ErrorCode::Unreachable => todo("Connection", "check the cluster's address or jump host (Config › Clusters)", "settings"),
         ErrorCode::Busy | ErrorCode::Other => None,

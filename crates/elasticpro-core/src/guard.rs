@@ -136,7 +136,7 @@ fn is_read_post(bare: &str) -> bool {
         ("_index_template", ["_simulate"]) => k == 0,
         ("_index_template", ["_simulate" | "_simulate_index", name]) => k == 0 && !name.starts_with('_'),
         // Why one shard is unassigned: the shard is named in the body, so the API is a POST,
-        // and it changes nothing (the Nodes & shards "i" on an unassigned row).
+        // and it changes nothing (the Summary page's "i" on an unassigned row).
         ("_cluster", ["allocation", "explain"]) => k == 0,
         _ => false,
     }

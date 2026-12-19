@@ -554,7 +554,7 @@ async function openEditor(c) {
  */
 function nameButton(c) {
   return h('button.cl-name', { type: 'button', 'aria-haspopup': 'dialog',
-    title: `${c.url}${c.tags && c.tags.length ? '\n' + c.tags.join(', ') : ''}\nOpen its details: Edit, Nodes & shards, Snapshots, Live logs`,
+    title: `${c.url}${c.tags && c.tags.length ? '\n' + c.tags.join(', ') : ''}\nOpen its details: Edit, Summary, Snapshots, Live logs`,
     onclick: (e) => { e.stopPropagation(); togglePin(c.id, { focus: true, from: 'name' }); } }, h('span.cl-name-t', c.name));
 }
 
@@ -585,7 +585,7 @@ const latest = (c) => clusters().find((x) => x.id === c.id) || c;
 /** The head's actions: Edit, and the cluster's pages with it already chosen — each only where the role may go. */
 function hoverActions(c) {
   return [editButton(c),
-    pageLink('Nodes & shards', 'shards', null, c, { title: `${c.name} on one screen: nodes, shards, indices, tasks` }),
+    pageLink('Summary', 'shards', null, c, { title: `${c.name} on one screen: nodes, shards, indices, tasks` }),
     pageLink('Snapshots', 'snapshots', { view: 'summary' }, c, { title: `${c.name}'s repositories and snapshots` }),
     pageLink('Live logs', 'log-delay', { view: 'live', cluster: c.id }, c, { title: `Log Delay › Live logs for ${c.name}` })];
 }

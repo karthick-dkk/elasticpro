@@ -105,8 +105,13 @@ async function go(id) {
 }
 /** A link pressed as a person would: the harness's anchor click() only captures downloads. */
 const press = (a) => a && a.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
-/** Nodes & shards (0.3.106): open one tab of the panel (nodes, shards, indices, tasks), if it is not open. */
+/**
+ * Summary (was Nodes & shards; 0.3.106): open one tab of the top panel (nodes, indices, tasks), if it
+ * is not open. The shards are no tab since 0.3.114: always shown in the region below, so asking for
+ * them only says whether that region is there.
+ */
 async function nsTab(id) {
+  if (id === 'shards') return !!doc.querySelector('#view .ns-sbox .ns-shards');
   const t = doc.querySelector(`#view .ns-tabs [data-tab="${id}"]`);
   if (t && t.getAttribute('aria-selected') !== 'true') { press(t); await settleFor(200); }
   return !!t;
@@ -325,8 +330,9 @@ await go('console');
 
 /* ---------------------------- charts start unfolded ---------------------------- */
 
-// Nodes & shards (0.3.106): one cluster, the board, and one panel of tabs — the node table on
-// Nodes, the shard table on Shards. What is checked is that the surface is actually there.
+// Summary (was Nodes & shards; 0.3.106): one cluster, the board — the node table on the top
+// panel's Nodes tab, the shard table in the region below (0.3.114). What is checked is that the
+// surface is actually there.
 await go('shards');
 {
   const titles = [...doc.querySelectorAll('section.card header h2')].map((x) => x.textContent);
@@ -335,15 +341,14 @@ await go('shards');
   ok(!titles.includes('Cluster at a glance'), `shards: the glance card is back — ${titles.join(' | ')}`);
   ok(titles.includes('Shard allocation') && titles.includes('Query pressure'), `shards: the allocation / pressure row is missing — ${titles.join(' | ')}`);
 
-  const headsNow = () => [...doc.querySelectorAll('#view .ns-panel-body table.tbl thead th')].map((x) => x.textContent.replace(/[▲▼↕]/g, '').trim());
+  const headsIn = (sel) => [...doc.querySelectorAll(`#view ${sel} table.tbl thead th`)].map((x) => x.textContent.replace(/[▲▼↕]/g, '').trim());
   await nsTab('nodes');
-  const nodeHeads = headsNow();
-  await nsTab('shards');
-  const heads = [...headsNow(), ...nodeHeads];
+  const nodeHeads = headsIn('.ns-panel-body');
+  const heads = [...headsIn('.ns-sbox'), ...nodeHeads];
   for (const col of ['Index', 'Shard', 'Type', 'State', 'Node', 'Store', 'Unassigned reason']) {
     ok(heads.includes(col), `shards: the table has no "${col}" column, saw ${heads.join(', ')}`);
   }
-  // One cluster on the page (0.3.106), its shard table in the Shards tab.
+  // One cluster on the page (0.3.106), its shard table in the region below the nodes (0.3.114).
   const shown = doc.querySelectorAll('#view .ns-shards').length;
   ok(shown === 1, `shards: ${shown} shard tables, expected the one cluster's`);
   const shardRows = [...doc.querySelectorAll('#view .ns-shards table.tbl tbody tr')].length;
@@ -427,40 +432,50 @@ await go('shards');
   ok(!doc.querySelector('.stat'), 'shards: the stat tiles are still here');
   ok(!/Indices hold|Unaccounted/.test(doc.getElementById('view').textContent), 'shards: the storage accounting is still on this page (it belongs to the Clusters overview)');
 
-  // Disk & dangling indices: one ring over the cluster, its three figures, and the dangling indices.
+  // Disk & dangling indices: one ring over the cluster, its three figures, and the dangling indices as
+  // ONE line (0.3.114, the owner): their count as a link that opens the dialog with their names, "no
+  // dangling indices" as plain text — never a name on the card.
   {
     const dc = () => [...doc.querySelectorAll('section.card')].find((sec) => (sec.querySelector('header h2') || {}).textContent === 'Disk & dangling indices');
     const { bytes: fmtBytes } = await load('lib/fmt.js');
     ok(!!dc(), 'shards: no disk card');
-    await waitFor(() => /1 found/.test(dc().textContent), `shards: the dangling list was not read (${dc() && dc().textContent.slice(0, 300)})`);
+    await waitFor(() => /1 dangling index/.test(dc().textContent), `shards: the dangling indices were not read (${dc() && dc().textContent.slice(0, 300)})`);
     ok(dc().querySelectorAll('.ring-gauge').length === 1 && dc().querySelectorAll('.ring-gauge circle').length === 4, 'shards: the disk is not one ring of three parts');
     // The fixture: 300 GB, 167 in use, 154 of it index data.
     ok([...dc().querySelectorAll('.ns-disk-legend b')].map((b) => b.textContent).join(' ') === [154e9, 13e9, 133e9].map((v) => fmtBytes(v)).join(' ')
       && dc().querySelector('.ring-centre').textContent === '56%', `shards: the disk reads ${dc().textContent.slice(0, 200)}`);
-    ok(dc().querySelectorAll('table.tbl').length === 1 && /logstash-old-2025\.01\.02/.test(dc().textContent) && /2025-01-02/.test(dc().textContent), `shards: the dangling table reads ${dc().textContent}`);
-    press(dc().querySelector('table.tbl button.ld-ibtn'));
-    ok(/Prepare the import in REST/.test((doc.querySelector('.ld-fixpop') || {}).textContent || ''), 'shards: a dangling index has no fix');
-    press(doc.querySelector('.ld-fixpop-x'));
-    ok(!dc().querySelector('.ns-dangling-all-btn'), 'shards: one dangling index offers "Show all"');
-    // Many (0.3.112, the owner's 33): the card lists the first few, and "Show all 33 dangling indices"
-    // opens them all in a dialog with the same columns; the row beside it does not grow.
+    ok(!dc().querySelector('table') && !/logstash-old-2025\.01\.02/.test(dc().textContent), `shards: the disk card names a dangling index (the owner: the count only): ${dc().textContent}`);
+    ok(!dc().querySelector('.ns-dangling-all-btn'), 'shards: the old "Show all" button is still drawn');
+    const link = () => dc() && dc().querySelector('button.ns-dangling-link');
+    ok(!!link() && link().textContent === '1 dangling index' && link().getAttribute('aria-haspopup') === 'dialog', `shards: the dangling count is not a link to the dialog (${link() && link().textContent})`);
+    // The link opens the dialog: name, created, node, and the "i" with the fix.
+    press(link()); await settleFor(150);
+    {
+      const m = doc.querySelector('.modal-overlay .modal');
+      const heads = m ? [...m.querySelectorAll('thead th')].map((th) => th.textContent) : [];
+      ok(!!m && m.querySelectorAll('tbody tr').length === 1 && heads.join('|') === 'Index|Created|On node|'
+        && /logstash-old-2025\.01\.02/.test(m.textContent) && /2025-01-02/.test(m.textContent), `shards: the dangling link opened ${m ? m.textContent.slice(0, 200) : 'no dialog'}`);
+      press(m && m.querySelector('tbody tr button.ld-ibtn'));
+      ok(/Prepare the import in REST/.test((doc.querySelector('.ld-fixpop') || {}).textContent || ''), 'shards: a dangling index in the dialog has no fix');
+      press(doc.querySelector('.ld-fixpop-x'));
+      const closeBtn = m && [...m.querySelectorAll('button')].find((b) => b.textContent === 'Close');
+      press(closeBtn); await settleFor(150);
+      ok(!doc.querySelector('.modal-overlay'), 'shards: the dangling dialog did not close');
+    }
+    // Many (the owner's 33): still one line on the card; the dialog lists them all. None: plain text.
     const stS = await load('core/state.js');
-    const SH = await load('pages/shards.js');
     const cid = config.clusters.map((c) => c.id).find((id) => stS.danglingFor(id) && stS.danglingFor(id).indices.length === 1);
     const was = stS.danglingFor(cid);
     const many = { ...was, indices: Array.from({ length: 33 }, (_, i) => ({ index_name: `logstash-lost-${String(i).padStart(2, '0')}`, index_uuid: `u${i}`, creation_date_millis: 1738368000000 + i * 864e5, node_ids: ['nope'] })) };
     try {
       stS.setDangling(cid, many);
       await go('shards'); await settleFor(200);
-      const rows = dc() ? dc().querySelectorAll('table.tbl tbody tr').length : -1;
-      ok(rows === SH.DANGLING_CAP, `shards: with 33 dangling indices the card lists ${rows} rows, not ${SH.DANGLING_CAP}`);
-      const all = dc() && dc().querySelector('.ns-dangling-all-btn');
-      ok(!!all && all.textContent === 'Show all 33 dangling indices', `shards: no "Show all 33 dangling indices" (${all && all.textContent})`);
-      if (all) {
-        press(all); await settleFor(150);
+      ok(!!link() && link().textContent === '33 dangling indices' && !dc().querySelector('table') && !/logstash-lost/.test(dc().textContent),
+        `shards: with 33 dangling indices the card reads ${dc() && dc().querySelector('.ns-dangling') && dc().querySelector('.ns-dangling').textContent}`);
+      if (link()) {
+        press(link()); await settleFor(150);
         const m = doc.querySelector('.modal-overlay .modal');
-        const heads = m ? [...m.querySelectorAll('thead th')].map((th) => th.textContent) : [];
-        ok(!!m && m.querySelectorAll('tbody tr').length === 33 && heads.join('|') === 'Index|Created|On node|', `shards: the dialog lists ${m ? m.querySelectorAll('tbody tr').length : 0} rows under ${heads.join('|')}`);
+        ok(!!m && m.querySelectorAll('tbody tr').length === 33, `shards: the dialog lists ${m ? m.querySelectorAll('tbody tr').length : 0} rows, not 33`);
         // Its "i" prepares the request in REST, and the dialog does not stay over the console.
         press(m && m.querySelector('tbody tr button.ld-ibtn'));
         const pop = doc.querySelector('.ld-fixpop');
@@ -469,6 +484,15 @@ await go('shards');
         press(prep); await settleFor(450);
         ok(!doc.querySelector('.modal-overlay') && /#\/console/.test(window.location.hash), `shards: "Prepare the import in REST" from the dialog left it open or went to ${window.location.hash}`);
       }
+      // Zero dangling: plain text, no link.
+      stS.setDangling(cid, { ...was, indices: [], failed: 0 });
+      await go('shards'); await settleFor(200);
+      const line = () => dc() && dc().querySelector('.ns-dangling');
+      ok(!!line() && /^no dangling indices/.test(line().textContent) && !link() && line().dataset.dangling === 'none', `shards: zero dangling reads "${line() && line().textContent}"`);
+      // Zero found while a node did not answer: not "none" — there may be some.
+      stS.setDangling(cid, { ...was, indices: [], failed: 1 });
+      await go('shards'); await settleFor(200);
+      ok(!!line() && /no dangling indices found/.test(line().textContent) && /1 node did not answer, so there may be some/.test(line().textContent), `shards: a partial answer reads "${line() && line().textContent}"`);
     } finally {
       stS.setDangling(cid, was);
       doc.querySelectorAll('.modal-overlay').forEach((x) => x.remove());
@@ -2398,7 +2422,7 @@ await go('settings');
   ok(!doc.querySelector('#view .cm'), 'late loader: Config-Management was painted over the Clusters page');
 }
 
-/* --------- Nodes & shards (board 2A, 0.3.106): one cluster on one screen, Clusters › Overview merged in --------- */
+/* --------- Summary (was Nodes & shards; board 2A, 0.3.106): one cluster on one screen, Clusters › Overview merged in --------- */
 
 {
   const st = await load('core/state.js');
@@ -2412,9 +2436,15 @@ await go('settings');
   ok(sel && ![...sel.options].some((o) => o.value === 'all'), 'shards: "All clusters" is offered on a one-cluster page');
   ok(doc.querySelectorAll('#view .ns-board').length === 1, `shards: ${doc.querySelectorAll('#view .ns-board').length} boards, expected one`);
   ok((location.hash || '').startsWith('#/shards/'), `shards: the address ${location.hash} does not name the cluster`);
-  // The menu: Nodes & shards right after Clusters; no "└ Overview" sub-item anywhere.
+  // The menu: Summary right after Clusters; no "└ Overview" sub-item anywhere. The page is named
+  // Summary (0.3.114, the owner; it was Nodes & shards) and its id and address stay `shards`.
   const order = [...doc.querySelectorAll('#nav button[data-page]')].map((b) => b.dataset.page);
   ok(order.indexOf('shards') === order.indexOf('overview') + 1, `shards: the menu order is ${order.join(', ')}`);
+  const navBtn = doc.querySelector('#nav button[data-page="shards"]');
+  ok(!!navBtn && navBtn.textContent.includes('Summary') && !/Nodes & shards/.test(navBtn.textContent) && navBtn.title === 'Summary',
+    `shards: the menu item reads "${navBtn && navBtn.textContent}" (title ${navBtn && navBtn.title}), not Summary`);
+  ok([...doc.querySelectorAll('#nav button[data-page]')].filter((b) => /Summary/.test(b.textContent)).length === 1, 'shards: two menu items are called Summary');
+  ok(!/Nodes & shards/.test(doc.body.textContent), 'shards: "Nodes & shards" is still said somewhere on the page');
   ok(!doc.querySelector('#nav button.nav-sub'), 'shards: the "└ Overview" sub-item is still drawn');
   // The old Overview address lands here, on the cluster it names.
   const other = config.clusters[config.clusters.length - 1];
@@ -2451,7 +2481,7 @@ await go('shards');
   }
 }
 
-/* ------------- the board: rows of cards, then the tabbed panel ------------- */
+/* ------------- the board: on top rows of cards and the tabbed panel, below the shards (0.3.114) ------------- */
 
 {
   const pane = doc.getElementById('view');
@@ -2466,9 +2496,17 @@ await go('shards');
   const r2 = pane.querySelector('.ns-r2');
   const r2t = r2 ? [...r2.children].map((x) => (x.querySelector('header h2') || x.querySelector('.ns-small-t') || {}).textContent) : [];
   ok(r2t.join(' | ') === 'Shard allocation | Query pressure | Disk watermark | Disk & dangling indices', `shards: row 2 is ${r2t.join(' | ')}`);
+  // Disk watermark (0.3.114, the owner: "only show Number %"): low, high, flood stage as numbers with
+  // their short labels; the setting, its scope and the raw value in each number's tooltip; no
+  // sentence, no scope words, no hint on the card. The fixture reports Elasticsearch 9.1.8's defaults.
   const wm = card('watermark');
-  ok(!!wm && (/cluster\.routing\.allocation\.disk\.watermark\.flood_stage/.test(txt(wm))) && (/flood stage/.test(txt(wm))), `shards: the Disk watermark card reads "${txt(wm)}"`);
-  ok(!!wm && !wm.querySelector('.use-bar, .ring-gauge, svg'), 'shards: the Disk watermark card draws a scale or a ring (the owner: the setting only)');
+  const wmVals = wm ? [...wm.querySelectorAll('.ns-wm-one')].map((x) => `${txt(x.querySelector('.ns-wm-k'))}=${txt(x.querySelector('.ns-wm-v'))}`) : [];
+  ok(wmVals.join(' | ') === 'Low=85 % | High=90 % | Flood stage=95 %', `shards: the Disk watermark card reads ${wmVals.join(' | ') || txt(wm)}`);
+  ok(!!wm && txt(wm) === 'Disk watermark85 %Low90 %High95 %Flood stage', `shards: the Disk watermark card carries more than its numbers: "${txt(wm)}"`);
+  const wmTitles = wm ? [...wm.querySelectorAll('.ns-wm-one')].map((x) => x.title) : [];
+  ok(wmTitles.length === 3 && wmTitles[2] === 'cluster.routing.allocation.disk.watermark.flood_stage = 95% (Elasticsearch default)'
+    && /watermark\.low = 85% \(Elasticsearch default\)/.test(wmTitles[0]), `shards: the watermark tooltips lost the setting and its scope: ${wmTitles.join(' / ')}`);
+  ok(!!wm && !wm.querySelector('.use-bar, .ring-gauge, svg, .ld-ibtn'), 'shards: the Disk watermark card draws a scale, a ring or a hint (the owner: the numbers only)');
   // The shard split, one wording: Assigned / Moving / Unassigned.
   const alloc = r2 && r2.children[0];
   ok(!!alloc && /assigned/.test(txt(alloc)) && /moving/.test(txt(alloc)) && !/placed|in flight/.test(txt(alloc)), `shards: the allocation card's words: "${txt(alloc)}"`);
@@ -2481,9 +2519,19 @@ await go('shards');
     ok(!!c && !!c.querySelector('.ns-small-h .ns-small-t') && !!c.querySelector('.ns-small-f') && !!c.querySelector('.ns-small-d'), `shards: the ${id} card is not title | figure | detail`);
   }
   ok(!!card('slm') && !!card('slm').querySelector('.lm-btn'), 'shards: the SLM card lost the log availability map button');
-  // The panel: four tabs; Nodes first, busiest first, with Uptime and RAM; data rows tinted.
+  // Two regions (0.3.114): on top the cards and the panel, below the shards; nothing else on the board.
+  const board = pane.querySelector('.ns-board');
+  ok(!!board && [...board.children].map((x) => x.className.split(' ').find((k) => k === 'ns-top' || k === 'ns-sbox')).join(',') === 'ns-top,ns-sbox',
+    `shards: the board's regions are ${board ? [...board.children].map((x) => x.className).join(' / ') : 'not drawn'}`);
+  const top = pane.querySelector('.ns-top');
+  ok(!!top && ['.ns-r1', '.ns-r2', '.ns-r3', '.ns-panel'].every((k) => top.querySelector(`:scope > ${k}`)), 'shards: the top region does not hold the cards and the panel');
+  ok(!!top && !top.querySelector('.ns-shards'), 'shards: the shard table is in the top region');
+  const sbox = pane.querySelector('.ns-sbox');
+  ok(!!sbox && /^Shards/.test(txt(sbox.querySelector('.ns-sbox-h'))) && !!sbox.querySelector('input[id^="shards-filter-"]') && !!sbox.querySelector('.ns-shards table.tbl'),
+    `shards: the region below is not the shards with their search: "${txt(sbox && sbox.querySelector('.ns-sbox-h'))}"`);
+  // The panel: three tabs (the shards are below, always shown); Nodes first, busiest first, with Uptime and RAM; data rows tinted.
   const tabs = [...pane.querySelectorAll('.ns-tabs [role="tab"]')];
-  ok(tabs.map((t) => t.dataset.tab).join(',') === 'nodes,shards,indices,tasks', `shards: the tabs are ${tabs.map((t) => t.dataset.tab).join(',')}`);
+  ok(tabs.map((t) => t.dataset.tab).join(',') === 'nodes,indices,tasks', `shards: the tabs are ${tabs.map((t) => t.dataset.tab).join(',')}`);
   // The tab stays as it was left for the session; Nodes is the first.
   await nsTab('nodes');
   const first = pane.querySelector('.ns-tabs [role="tab"]');
@@ -2493,11 +2541,10 @@ await go('shards');
   ok(pane.querySelectorAll('.ns-panel-body tbody tr.ns-data').length > 0, 'shards: no data node row is tinted');
   const heapTh = [...pane.querySelectorAll('.ns-panel-body thead th')].find((th) => txt(th) === 'Heap');
   ok(!!heapTh && /red above 85 %/.test(heapTh.title || (heapTh.querySelector('[title]') || {}).title || ''), 'shards: the Heap column does not say its lines (one definition)');
-  // Shards tab: the table with its filters; the keyboard moves along the tabs.
-  await nsTab('shards');
-  ok(!!pane.querySelector('.ns-panel-body input[id^="shards-filter-"]') && pane.querySelector('.ns-tabs [data-tab="shards"]').getAttribute('aria-selected') === 'true', 'shards: the Shards tab did not show the shard table');
-  const sTab = pane.querySelector('.ns-tabs [data-tab="shards"]');
-  sTab.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })); await settleFor(200);
+  // The keyboard moves along the tabs; the shard list below stays on screen whichever is open.
+  const nTab = pane.querySelector('.ns-tabs [data-tab="nodes"]');
+  nTab.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })); await settleFor(200);
+  ok(!!pane.querySelector('.ns-sbox input[id^="shards-filter-"]'), 'shards: opening the Indices tab took the shard list away');
   ok(pane.querySelector('.ns-tabs [data-tab="indices"]').getAttribute('aria-selected') === 'true' && !!pane.querySelector('.ns-panel-body tr[data-index], .ns-panel-body .empty'), 'shards: → did not open the Indices tab');
   press(pane.querySelector('.ns-tabs [data-tab="tasks"]')); await settleFor(200);
   ok(pane.querySelector('.ns-tabs [data-tab="tasks"]').getAttribute('aria-selected') === 'true', 'shards: the Tasks tab did not open');

@@ -79,7 +79,7 @@ test('a Zabbix problem opens in Zabbix, not in a page here', () => {
 
 test('the label is the one the tab says — from the page list, so a rename flows through', () => {
   assert.equal(labels.pageLabel('shards'), 'shards', 'before the shell registers, the id stands in');
-  labels.registerPages([{ id: 'snapshots', label: 'Snapshots' }, { id: 'shards', label: 'Nodes & shards' }]);
+  labels.registerPages([{ id: 'snapshots', label: 'Snapshots' }, { id: 'shards', label: 'Summary' }]);
   const g = GOTO.gotoFor(fake(ALERT_RULES.find((r) => r.id === 'slm-fail')));
   assert.equal(g.label, 'Snapshots');
   labels.registerPages([{ id: 'snapshots', label: 'Snapshots & SLM' }]);

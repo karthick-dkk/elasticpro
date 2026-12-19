@@ -855,7 +855,7 @@ table.cl-tbl > tbody > tr.cl-detail-row > td { white-space: normal; }
 /* Tokens only (light and dark come from :root); nothing here is a fixed colour. */
 .alerts-bar { align-items: flex-end; }
 .alerts-bar .field { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--text-muted); }
-/* A tick box in a filters row (Alerts, Nodes & shards): on one line with its words, as tall as the fields beside it. */
+/* A tick box in a filters row (Alerts, Summary): on one line with its words, as tall as the fields beside it. */
 .toolbar label.field.check, .alerts-bar .field.check { flex-direction: row; align-items: center; gap: 6px; height: 30px; color: var(--text-secondary); font-size: 12.5px; white-space: nowrap; }
 .toolbar label.field.check > input[type="checkbox"] { width: 16px; height: 16px; flex: none; margin: 0; }
 .alerts-bar-end { margin-left: auto; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
@@ -1000,14 +1000,14 @@ a.arow-cluster:hover { text-decoration: underline; }
 .bar-mini { height: 6px; border-radius: 3px; background: var(--surface-3); overflow: hidden; min-width: 60px; }
 .bar-mini > i { display: block; height: 100%; border-radius: 3px; }
 
-/* A usage figure as a bar with its number beside it (Nodes & shards: heap, RAM, CPU, load). The
+/* A usage figure as a bar with its number beside it (Summary: heap, RAM, CPU, load). The
    number keeps a fixed slot so the bars of a column line up, and the cell stays one 32 px row. */
 .use-bar { display: inline-flex; align-items: center; gap: 6px; width: 100%; min-width: 92px; }
 .use-bar > .bar-mini { flex: 1 1 56px; min-width: 40px; }
 .use-num { font-variant-numeric: tabular-nums; font-size: 11.5px; min-width: 34px; text-align: right; white-space: nowrap; flex: none; }
 
 
-/* Nodes & shards: Shard allocation, Query pressure and Disk & dangling indices in one row of three
+/* Summary (was Nodes & shards): Shard allocation, Query pressure and Disk & dangling indices in one row of three
    (the owner, 0.3.101; it was two over one), and the tiles they are built from (pages/common.js
    edgeTile): one 22 px number over a small upper-case label, a 3 px colour edge. Narrower windows:
    two and the disk under them (below 1100 px), then one column (below 760 px). In a third of the width the allocation counts
@@ -1018,14 +1018,6 @@ a.arow-cluster:hover { text-decoration: underline; }
 .ns-r2 .ns-compact .ns-alloc-tiles { grid-template-columns: minmax(0, 1fr); gap: 4px; flex: 1 1 110px; }
 .ns-r2 .ns-compact .ns-pressure { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .ns-r2 .ns-disk-dangling { flex-basis: 100%; }
-.ns-r2 .ns-disk-dangling .ns-nodes { overflow-x: auto; }
-/* The UUID is in the index name's tooltip (no column), so the "i" with the fix stays in view; the card
-   lists DANGLING_CAP of them in rows a little shorter than the node table's, and Show all opens the rest
-   in a dialog (pages/shards.js danglingDialog, 0.3.112): the row never grows to fit a long list. */
-.ns-r2 .ns-disk-dangling .ns-nodes .ns-name { max-width: 120px; }
-.ns-r2 .ns-disk-dangling .ns-nodes table.tbl td { height: 24px; }
-.ns-r2 .ns-disk-dangling .ns-nodes table.ns-dangling-few td:first-child { width: 100%; max-width: 0; }
-.ns-r2 .ns-disk-dangling .ns-nodes table.ns-dangling-few .ns-name { max-width: 100%; display: block; }
 /* The ring and its legend side by side in a quarter of the row: label and figure, the share in the row's tooltip. */
 .ns-r2 .ns-disk { gap: 6px 12px; flex-wrap: wrap; }
 .ns-r2 .ns-disk-legend { flex: 1 1 130px; min-width: 0; gap: 2px; }
@@ -1034,7 +1026,12 @@ a.arow-cluster:hover { text-decoration: underline; }
 .ns-r2 .ns-disk-dangling .ns-dangling { min-height: 22px; }
 /* Its head: the "i" stays on the title's line and the figures go under them, so a narrow quarter does not spend a line on the "i" alone. */
 .ns-r2 > .card[data-focus="dangling"] > header > .sub { order: 2; flex-basis: 100%; }
-.ns-disk-dangling .ns-dangling-all-btn { margin-left: auto; height: 22px; padding: 0 8px; font-size: 11.5px; }
+/* The dangling indices are one line (0.3.114, the owner: no names on the card): the count is a link
+   that opens the dialog listing them (pages/shards.js danglingBody). A button that reads as a link. */
+.ns-dangling-link { border: 0; padding: 0; background: none; font: inherit; font-weight: 600; color: var(--accent); text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+.ns-dangling-link:hover { color: var(--text-primary); }
+.ns-dangling-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+.ns-dangling-warn { color: var(--warning-ink); font-weight: 600; }
 /* The dialog: fixed columns, so a long name is cut with … (its tooltip has it whole, with the UUID)
    and the dialog never scrolls sideways, a phone included; the node ids wrap. */
 .ns-dangling-all table.tbl { table-layout: fixed; width: 100%; }
@@ -1507,7 +1504,7 @@ html:has(.modal-overlay) { overflow: hidden; scrollbar-gutter: stable; }
 
 /* ------------------------------ inside Zabbix ------------------------------ */
 /* Zabbix shows who is signed in and its menu opens the main pages, so the logo and the page
-   title would say something twice. The tab row stays: Alerts, Nodes & shards, Live logs,
+   title would say something twice. The tab row stays: Alerts, Summary, Live logs,
    Volume report, Automation and Accounts are reached from it, as when the app runs alone. */
 .embedded .topbar > h1 { display: none; }
 
@@ -3629,24 +3626,40 @@ tr.jb-focus td { background: var(--accent-soft); }
 .app-foot .theme-btn:focus-visible { outline: 2px solid #fff; outline-offset: 1px; }
 .app-foot .theme-btn svg { display: block; }
 html.play .app-foot { display: none; }
-/* The Nodes & shards board gives the footer its row: the page shrinks, the footer never pushes it to scroll. */
+/* The Summary board gives the footer its row: the page shrinks, the footer never pushes it to scroll. */
 html.ov-fit .app > .app-foot { flex: none; }
 
 /* Config-Management's header: the tab's status pill after the page's line (no page name — it is in the menu). */
 .cm-head-pill { margin-left: 8px; }
 .cm-head-pill .pill { font-size: 11px; }
 
-/* ------------------------------ Nodes & shards: the board ------------------------------ */
+/* ------------------------------ Summary (was Nodes & shards): the board ------------------------------ */
 /* One cluster on one screen (pages/shards.js; board 2A, 0.3.106 — Clusters › Overview merged in;
-   docs/HANDBOOK.md "Nodes & shards"). The window is the board from 1280 px up: html and body stop
-   scrolling, the board is a grid whose last row (the tabbed panel) takes what is left and scrolls
-   inside itself. Below 1280 px the rows stack and the page scrolls as any other. Tokens only. */
+   docs/HANDBOOK.md "Summary"). The window is the board from 1280 px up: html and body stop
+   scrolling. 0.3.114 (the owner): two regions, one over the other — the nodes' status on top in at
+   most 45 % of the page's height, the shards in the rest — each scrolling inside itself. The rows
+   are fixed shares of the board (45fr / 55fr, both with a 0 floor), not sized by what is in them,
+   so the line between the regions is where it is on the first paint and stays there when the
+   readings land: nothing is measured by script. Below 1280 px the regions stack and the page
+   scrolls as any other. Tokens only. */
 html.ov-fit, html.ov-fit body { height: 100%; overflow: hidden; }
 html.ov-fit .app { height: 100vh; height: 100dvh; min-height: 0; }
 html.ov-fit .main { min-height: 0; }
 html.ov-fit .page.ns-page { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; padding: 6px 16px 10px; }
-.ns-board { display: grid; grid-template-rows: auto auto auto minmax(0, 1fr); gap: 8px; min-height: 0; flex: 1 1 auto; }
+.ns-board { display: grid; grid-template-rows: minmax(0, 45fr) minmax(0, 55fr); grid-template-columns: minmax(0, 1fr); gap: 8px; min-height: 0; flex: 1 1 auto; }
 .ns-board .card { margin: 0; min-width: 0; }
+/* The top region: rows 1–3 and the Nodes · Indices · Tasks panel, one block that scrolls inside itself. */
+.ns-top { min-height: 0; min-width: 0; overflow: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 8px; }
+.ns-top > * { flex: none; }
+.ns-top:focus { outline: none; }
+.ns-top:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* The region below: Shards, its search and filters, then the table scrolling under them. */
+.ns-sbox { display: flex; flex-direction: column; min-height: 0; overflow: hidden; padding: 4px 10px 8px; }
+.ns-sbox-h { display: flex; align-items: baseline; gap: 8px; flex: none; min-height: 26px; padding: 2px 0; }
+.ns-sbox-t { margin: 0; font-size: 13px; font-weight: 650; }
+.ns-sbox > .ns-shards, .ns-sbox > .ns-shards-err { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.ns-sbox > .ns-shards > * { flex: none; }
+.ns-sbox > .ns-shards > .tbl-wrap { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; }
 .ns-r1 { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
 .ns-r3 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
 /* Row 1: the cluster, and two facts. */
@@ -3660,10 +3673,13 @@ html.ov-fit .page.ns-page { flex: 1 1 auto; min-height: 0; display: flex; flex-d
 .ns-fact { display: flex; flex-direction: column; justify-content: center; gap: 2px; padding: 7px 12px; }
 .ns-fact-t { font-size: 16px; font-weight: 680; }
 .ns-fact-s { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-/* Row 2: Disk watermark — the cluster's own setting, as read. */
-.ns-wm { display: flex; flex-direction: column; gap: 1px; padding: 7px 12px; }
-.ns-wm-v { font-size: 22px; font-weight: 680; line-height: 1.2; font-variant-numeric: tabular-nums; }
-.ns-wm-s { font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Row 2: Disk watermark — low, high and flood stage as the cluster has them, a number and its label
+   each (0.3.114, the owner: numbers only; the setting and its scope are each number's tooltip). */
+.ns-wm { display: flex; flex-direction: column; gap: 4px; padding: 7px 12px; }
+.ns-wm-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.ns-wm-one { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.ns-wm-v { font-size: 20px; font-weight: 680; line-height: 1.2; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ns-wm-k { font-size: 10px; letter-spacing: .06em; text-transform: uppercase; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* Row 3: four small cards, one pattern — title + pill | link, the figure, one detail line. */
 .ns-small { display: flex; flex-direction: column; gap: 1px; padding: 6px 12px 7px; min-width: 0; }
 .ns-small-h { display: flex; align-items: center; gap: 6px; min-height: 22px; }
@@ -3677,7 +3693,7 @@ html.ov-fit .page.ns-page { flex: 1 1 auto; min-height: 0; display: flex; flex-d
 .ns-small-f { font-size: 16px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
 .ns-small-d { font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ns-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; vertical-align: baseline; }
-/* Row 4: the tabbed panel, the rest of the height, scrolling inside. */
+/* Row 4: the tabbed panel (Nodes · Indices · Tasks), at the end of the top region. */
 .ns-panel { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
 .ns-tabs { display: flex; gap: 2px; flex: none; padding: 0 8px; border-bottom: 1px solid var(--border); }
 .ns-tab { height: 32px; padding: 0 12px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--text-secondary);
@@ -3689,6 +3705,7 @@ html.ov-fit .page.ns-page { flex: 1 1 auto; min-height: 0; display: flex; flex-d
 .ns-tab-n.bad { color: var(--critical-ink); }
 .ns-panel-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 6px 10px 8px; }
 .ns-panel-body > .ns-nodes .table-wrap, .ns-panel-body > .ns-nodes .tbl-wrap { max-height: none; }
+.ns-sbox .tbl-wrap { max-height: none; }
 .ns-nodes tr.ns-data > td { background: color-mix(in srgb, var(--chart-info) 6%, transparent); }
 .ns-shards-sub { font-size: 11.5px; margin: -4px 0 6px; }
 .ns-itbl td.num { white-space: nowrap; }
@@ -3704,16 +3721,19 @@ html.ov-fit .page.ns-page { flex: 1 1 auto; min-height: 0; display: flex; flex-d
   html.ov-fit, html.ov-fit body { height: auto; overflow: auto; }
   html.ov-fit .app { height: auto; min-height: 100vh; }
   .ns-board { display: flex; flex-direction: column; }
+  .ns-top { overflow: visible; }
   .ns-r1, .ns-r3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .ns-r1 > .ns-head { grid-column: 1 / -1; }
   .ns-panel-body { max-height: 70vh; }
+  /* The shards keep their own scroll under their search; the page scrolls to them. */
+  .ns-sbox { height: 85vh; height: 85dvh; min-height: 320px; }
 }
 @media (max-width: 640px) {
   .ns-r1, .ns-r3 { grid-template-columns: minmax(0, 1fr); }
   .ns-refresh .ns-age { display: none; }
   .ns-compact .ns-pressure { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
-/* A phone (390 px) on Nodes & shards: the page's ↻ and interval sit before the chooser, so the
+/* A phone (390 px) on Summary: the page's ↻ and interval sit before the chooser, so the
    chooser keeps a readable width (not "Loca") and the brand gives up its word, keeping its icon. */
 @media (max-width: 520px) {
   .topbar .cluster-pick { flex: 0 1 auto; min-width: 0; }
@@ -3722,7 +3742,7 @@ html.ov-fit .page.ns-page { flex: 1 1 auto; min-height: 0; display: flex; flex-d
   .ns-refresh { margin-right: 2px; }
   /* 0.3.108: a phone gives the menu and the bar a row each. Side by side, the bar took 70 % and
      the menu's tabs scrolled in the rest — a sliver that showed half a tab ("A" of Alerts) — and
-     on Nodes & shards the bar's ↻, interval, chooser and ▶ Play did not fit, so ▶ Play lay over
+     on Summary (was Nodes & shards) the bar's ↻, interval, chooser and ▶ Play did not fit, so ▶ Play lay over
      the chooser. Now the tabs scroll across the whole width, and the bar wraps rather than lays
      one control over another; the chooser keeps its own width. */
   .head-fix { flex-wrap: wrap; }
@@ -3893,7 +3913,7 @@ table.tbl.docs-doc-fields td:last-child { width: 1%; padding: 2px 6px; }
   .docs-fields { max-height: 32vh; }
 }
 
-/* Nodes & shards › slow work (0.3.80): a task's detail — a search's whole query — cut to five
+/* Summary › slow work (0.3.80): a task's detail — a search's whole query — cut to five
    lines; a click shows all of it. Cells sit at the top so Action / Node / Running stay in view. */
 tr.slow-task > td { vertical-align: top; }
 .slow-detail { max-width: 640px; }

@@ -1,6 +1,6 @@
 /**
  * The 0.3.106 review (feat/requests-ui-0407): each finding has a test here that failed before its
- * fix. Nodes & shards' address, the Daily volume ring and Top 10 with a record that could not be
+ * fix. Summary's address, the Daily volume ring and Top 10 with a record that could not be
  * read, the one shard split, the hover view's keys, rebuilds and placement, and the heap line.
  */
 import { test } from 'node:test';
@@ -22,7 +22,7 @@ const PS = await at('ui/js/play/status.js');
 
 /* ---- 1. an address that names a cluster is obeyed on arrival, and an unknown one is said ---- */
 
-test("Nodes & shards: arriving at #/shards/A moves the chooser to A, even when A was this page's last address", () => {
+test("Summary: arriving at #/shards/A moves the chooser to A, even when A was this page's last address", () => {
   // On A, then away (Indices), B chosen there, then a bookmark / Back to #/shards/A.
   assert.deepEqual(NS.addressChoice('#/shards/A', { lastAddr: '#/shards/A', arriving: true, selected: 'B', known: ['A', 'B'] }), { select: 'A' });
   // Within one visit, the page's own address put back by the shell is not a choice.
@@ -31,12 +31,12 @@ test("Nodes & shards: arriving at #/shards/A moves the chooser to A, even when A
   assert.equal(NS.addressChoice('#/shards', { arriving: true, selected: 'A', known: ['A'] }), null);
 });
 
-test('Nodes & shards: an address naming a cluster that is not known is said, not replaced by the chosen one', () => {
+test('Summary: an address naming a cluster that is not known is said, not replaced by the chosen one', () => {
   assert.deepEqual(NS.addressChoice('#/shards/gone', { arriving: true, selected: 'A', known: ['A', 'B'] }), { unknown: 'gone' });
   assert.deepEqual(NS.addressChoice('#/shards/gone', { lastAddr: '#/shards/A', arriving: false, selected: 'A', known: ['A'] }), { unknown: 'gone' });
 });
 
-test('Nodes & shards: a switched-off cluster in the address is named as switched off, not as unknown', () => {
+test('Summary: a switched-off cluster in the address is named as switched off, not as unknown', () => {
   const all = [{ id: 'A', name: 'Alpha', enabled: true }, { id: 'off1', name: 'Old East', enabled: false }];
   const off = NS.unknownNotice('off1', all);
   assert.match(off.title, /“Old East” is switched off/);
@@ -120,7 +120,7 @@ test('Top 10: the card says which days it compares', () => {
 const CD = await at('ui/js/core/cluster-detail.js');
 const HEALTH = { status: 'yellow', active_shards: 100, relocating_shards: 1, initializing_shards: 2, unassigned_shards: 3, active_shards_percent_as_number: 95.2 };
 
-test("Nodes & shards' allocation card reads cluster health's split, not the shard listing's", () => {
+test("Summary's allocation card reads cluster health's split, not the shard listing's", () => {
   const a = CD.shardAllocation(HEALTH);
   // Listing not read yet (no rows): the card still has health's figures, initialising counted.
   const m = NS.shardMix([], { health: HEALTH });
@@ -131,7 +131,7 @@ test("Nodes & shards' allocation card reads cluster health's split, not the shar
   assert.equal(NS.shardMix(rows, { health: HEALTH }).total, a.total);
 });
 
-test('Nodes & shards: health not read yet says "not read yet", never "all assigned" beside zero tiles', () => {
+test('Summary: health not read yet says "not read yet", never "all assigned" beside zero tiles', () => {
   const m = NS.shardMix([], {});
   assert.equal(m.known, false);
   assert.match(m.sub, /not read yet/);
@@ -325,7 +325,7 @@ test('the ring and Top 10 name a cluster drawn from an old record whose last rea
 
 /* ---- R2-2. a healthy Zabbix-fed cluster (no active_shards, 0 unassigned, 0 moving) is not "All assigned" ---- */
 
-test('0 unassigned and 0 moving with no total: "None unassigned" on the card, the same words on Nodes & shards', () => {
+test('0 unassigned and 0 moving with no total: "None unassigned" on the card, the same words on Summary', () => {
   const calmZ = { status: 'green', unassigned_shards: 0, initializing_shards: 0, relocating_shards: 0 };
   const card = CB.shardCard(calmZ);
   assert.deepEqual(card.pill, { tone: 'green', text: 'None unassigned' });
@@ -375,10 +375,30 @@ test('not ranked: no daily record is its own clause, not one of "fewer than 14 c
   assert.ok(!/fewer than 14 complete days[^·]*\by\b/.test(n.text), n.text);
 });
 
-/* ---- 0.3.112: Show all dangling indices ---- */
+/* ---- 0.3.112: Show all dangling indices; 0.3.114: the card shows only their count ---- */
 
-test('dangling indices: the card lists a few (DANGLING_CAP); the dialog lists all, in the card\'s four columns', async () => {
-  assert.ok(NS.DANGLING_CAP >= 2 && NS.DANGLING_CAP <= 5, `the card lists ${NS.DANGLING_CAP}`);
+test('dangling indices (0.3.114): the card says a count that opens the dialog, "no dangling indices", or that they could not be read', () => {
+  const at = Date.now();
+  const three = { indices: [1, 2, 3].map((i) => ({ index_name: `lost-${i}`, index_uuid: `u-${i}` })), answered: 3, failed: 0, at };
+  assert.deepEqual(NS.danglingLine(three, null), { kind: 'some', count: 3, text: '3 dangling indices', warn: null });
+  assert.equal(NS.danglingLine({ ...three, indices: three.indices.slice(0, 1) }, null).text, '1 dangling index');
+  assert.deepEqual(NS.danglingLine({ indices: [], answered: 3, failed: 0, at }, null), { kind: 'none', text: 'no dangling indices', warn: null });
+  // Some nodes did not answer: zero found is not "none", and a count is a lower bound.
+  const partZero = NS.danglingLine({ indices: [], answered: 2, failed: 1, at }, null);
+  assert.equal(partZero.text, 'no dangling indices found');
+  assert.match(partZero.warn, /1 node did not answer, so there may be some/);
+  assert.match(NS.danglingLine({ ...three, failed: 2 }, null).warn, /2 nodes did not answer, so there may be more/);
+  // Unknown is not zero.
+  const unread = NS.danglingLine(null, { problem: { why: 'GET /_dangling answered 403' } });
+  assert.equal(unread.kind, 'unread');
+  assert.equal(unread.text, 'Dangling indices could not be read');
+  assert.equal(unread.note, 'GET /_dangling answered 403');
+  assert.equal(NS.danglingLine(null, null).kind, 'unchecked');
+  assert.equal(NS.danglingLine(null, { inflight: true }).kind, 'checking');
+  assert.ok(!('DANGLING_CAP' in NS), 'the card no longer lists names');
+});
+
+test('dangling indices: the dialog lists all, in four columns', async () => {
   const indices = Array.from({ length: 33 }, (_, i) => ({ index_name: `lost-${i}`, index_uuid: `u-${i}`, creation_date_millis: 1738368000000, node_ids: ['n1'] }));
   const shown = NS.danglingDialog({ id: 'c1', name: 'prod' }, { indices, answered: 3, failed: 0, at: Date.now() });
   const m = document.querySelector('.modal-overlay .modal');
