@@ -433,13 +433,17 @@ check "nor with a script"                              "$(as_jar "$JTV" -d "$(es
 # guest's too; unset is null, not a default; a patch the store does not take saves nothing; a
 # display link has none. The running-snapshot reading: any signed-in user, not a display link,
 # and with no cluster it answers at once, empty — it never fetches.
-pref() { python3 -c 'import json,sys;p=json.load(sys.stdin)["prefs"];print(p["theme"],p["menu"],p["opensOn"])'; }
-check "unset is null, not a default"            "$(as_jar "$JUS" -d '{"type":"PREFS_GET"}' | pref)" "None None None"
-as_jar "$JUS" -d '{"type":"PREFS_SET","prefs":{"theme":"warm","menu":"left"}}' >/dev/null
-check "a setting is kept with the account"      "$(as_jar "$JUS" -d '{"type":"PREFS_GET"}' | pref)" "warm left None"
-check "another account has its own"             "$(as_jar "$JOP" -d '{"type":"PREFS_GET"}' | pref)" "None None None"
-check "a value the store does not take is refused" "$(as_jar "$JUS" -d '{"type":"PREFS_SET","prefs":{"theme":"neon","menu":"top"}}' | field kind)" "bad_message"
-check "and the refused patch saved nothing"     "$(as_jar "$JUS" -d '{"type":"PREFS_GET"}' | pref)" "warm left None"
+pref() { python3 -c 'import json,sys;p=json.load(sys.stdin)["prefs"];print(p["theme"],p["opensOn"],"menu" in p)'; }
+check "unset is null, not a default"            "$(as_jar "$JUS" -d '{"type":"PREFS_GET"}' | pref)" "None None False"
+as_jar "$JUS" -d '{"type":"PREFS_SET","prefs":{"theme":"warm","opensOn":"all"}}' >/dev/null
+check "a setting is kept with the account"      "$(as_jar "$JUS" -d '{"type":"PREFS_GET"}' | pref)" "warm all False"
+check "another account has its own"             "$(as_jar "$JOP" -d '{"type":"PREFS_GET"}' | pref)" "None None False"
+check "a value the store does not take is refused" "$(as_jar "$JUS" -d '{"type":"PREFS_SET","prefs":{"theme":"neon","opensOn":"last"}}' | field kind)" "bad_message"
+check "and the refused patch saved nothing"     "$(as_jar "$JUS" -d '{"type":"PREFS_GET"}' | pref)" "warm all False"
+# The menu position was a setting until 0.3.114 (the menu is static now): an older browser that
+# still sends it is answered ok, the key ignored and never kept.
+check "the retired menu key is not refused"     "$(as_jar "$JUS" -d '{"type":"PREFS_SET","prefs":{"theme":"dark","menu":"top"}}' | field ok)" "True"
+check "and only the rest of the patch is kept"  "$(as_jar "$JUS" -d '{"type":"PREFS_GET"}' | pref)" "dark all False"
 check "the message cannot name a user"          "$(as_jar "$JOP" -d '{"type":"PREFS_SET","prefs":{"user":"hc-user","theme":"dark"}}' | field kind)" "bad_message"
 check "a display link has no settings"          "$(as_jar "$JTV" -d '{"type":"PREFS_GET"}' | field kind)" "forbidden"
 check "a user reads the running-snapshot reading" "$(as_jar "$JUS" -d '{"type":"SNAPSHOT_RUNNING"}' | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["ok"], d["unknown"], d["running"])')" "True [] []"

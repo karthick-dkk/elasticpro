@@ -56,18 +56,19 @@ async fn settings_follow_the_account_and_reach_nobody_else() {
     assert_eq!(c.handle(json!({ "type": "PREFS_GET" })).await["kind"], json!("unauthenticated"));
     assert_eq!(c.handle(json!({ "type": "PREFS_SET", "prefs": { "theme": "warm" } })).await["kind"], json!("unauthenticated"));
 
-    // Never set: every value null — not "system", not "top". The choices come along.
+    // Never set: every value null — not "system". The choices come along.
     let r = get(&c, &ann).await;
     assert_eq!(r["user"], json!("ann"));
-    assert_eq!(r["prefs"], json!({ "menu": null, "theme": null, "opensOn": null }));
+    assert_eq!(r["prefs"], json!({ "theme": null, "opensOn": null }));
     assert_eq!(r["updatedAt"], json!(0));
     assert_eq!(r["choices"]["theme"], json!(["system", "light", "dark", "dark-blue", "warm"]));
-    assert_eq!(r["choices"]["menu"], json!(["top", "left"]));
+    assert_eq!(r["choices"].get("menu"), None, "the menu position is no choice since 0.3.114");
     assert_eq!(r["choices"]["opensOn"], json!(["last", "all"]));
 
+    // An older page still sends the retired `menu` beside the theme: ignored, the theme kept.
     let r = set(&c, &ann, json!({ "theme": "warm", "menu": "left" })).await;
     assert_eq!(r["ok"], json!(true), "{r}");
-    assert_eq!(r["prefs"], json!({ "menu": "left", "theme": "warm", "opensOn": null }));
+    assert_eq!(r["prefs"], json!({ "theme": "warm", "opensOn": null }));
     assert!(r["updatedAt"].as_u64().unwrap() > 0);
 
     // A guest keeps their own; ann's are not theirs to see, and the message cannot name a user.
@@ -80,16 +81,18 @@ async fn settings_follow_the_account_and_reach_nobody_else() {
     assert_eq!(get(&c, &bob).await["prefs"]["theme"], Value::Null, "ann's theme is ann's");
 
     // A value outside the choices refuses the whole patch: the valid half is not kept.
-    let r = set(&c, &ann, json!({ "theme": "neon", "menu": "top" })).await;
+    let r = set(&c, &ann, json!({ "theme": "neon", "opensOn": "all" })).await;
     assert_eq!(r["kind"], json!("bad_message"), "{r}");
     assert!(r["message"].as_str().unwrap().contains("neon"));
-    assert_eq!(get(&c, &ann).await["prefs"]["menu"], json!("left"));
+    assert_eq!(get(&c, &ann).await["prefs"]["opensOn"], Value::Null);
     assert_eq!(set(&c, &ann, json!({})).await["kind"], json!("bad_message"));
     assert_eq!(c.handle(json!({ "type": "PREFS_SET", "session": ann })).await["kind"], json!("bad_message"), "no prefs object");
 
     // null unsets one value and leaves the rest.
-    let r = set(&c, &ann, json!({ "menu": null })).await;
-    assert_eq!(r["prefs"], json!({ "menu": null, "theme": "warm", "opensOn": null }));
+    let r = set(&c, &ann, json!({ "opensOn": "all" })).await;
+    assert_eq!(r["prefs"], json!({ "theme": "warm", "opensOn": "all" }));
+    let r = set(&c, &ann, json!({ "opensOn": null })).await;
+    assert_eq!(r["prefs"], json!({ "theme": "warm", "opensOn": null }));
 
     // Kept on disk, 0600, and back after a restart.
     #[cfg(unix)]

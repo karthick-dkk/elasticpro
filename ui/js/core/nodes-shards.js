@@ -124,7 +124,7 @@ export function visibleShards(rows, showHidden, indexFilter) {
  * being no Elasticsearch-defined line for those.
  */
 /**
- * The ONE definition of a node's usage levels (0.3.106: the Clusters hover view's node table had a
+ * The ONE definition of a node's usage levels (0.3.106: the Clusters row details' node table had a
  * second one, NODE_LOAD_LEVELS, that disagreed — heap red at 90, disk amber at 85). Every node
  * table reads these through common.js usageBar. Heap turns red at the High alert's line
  * (alert-rules.js HEAP_HIGH_PERCENT), so a cell and the alert it raises agree.
@@ -215,7 +215,7 @@ export function diskUse(rows) {
 /**
  * The node whose disk is fullest, over `_cat/allocation` rows: its used ÷ total when both are
  * reported, else its `disk.percent`. `{name, percent}`, or null when no node reported one. The one
- * definition the Clusters hover view, Nodes & shards and the disk cell's tooltip read.
+ * definition the Clusters expanded row, Nodes & shards and the disk cell's tooltip read.
  */
 export function fullestNode(rows) {
   let best = null;

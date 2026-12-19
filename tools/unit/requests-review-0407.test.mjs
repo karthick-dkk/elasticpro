@@ -1,7 +1,8 @@
 /**
  * The 0.3.106 review (feat/requests-ui-0407): each finding has a test here that failed before its
  * fix. Nodes & shards' address, the Daily volume ring and Top 10 with a record that could not be
- * read, the one shard split, the hover view's keys, rebuilds and placement, and the heap line.
+ * read, the one shard split, the not-green list's rows, and the heap line. (The hover view's tests
+ * went with it in 0.3.114; the expanded row's are in tools/behaviour-check.mjs.)
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -152,93 +153,19 @@ test('the Clusters list sorts "Shards" by the same whole as every card', () => {
   assert.equal(CO.SORTS.shards.get({ c: { id: 'y' }, d: {}, cl: null }), null, 'not read is unknown, not 0');
 });
 
-/* ---- 6. the hover view's place: in the window always, never under the sticky heads ---- */
-
-const rect = (top, height = 32, left = 20) => ({ top, bottom: top + height, left, right: left + 900, height });
-const fits = (p, view) => p.top >= view.top && p.top + p.maxHeight <= view.bottom;
-
-test('hover placement: under its row when there is room, above it when there is more room there', () => {
-  const view = { vw: 1280, vh: 800, top: 90, bottom: 800 };
-  const b = CO.hoverPlacement(rect(200), view, 300);
-  assert.equal(b.side, 'below');
-  assert.equal(b.top, 235, 'just under the row (3 px)');
-  assert.ok(fits(b, { top: 90, bottom: 792 }), JSON.stringify(b));
-  const a = CO.hoverPlacement(rect(700), view, 400);
-  assert.equal(a.side, 'above');
-  assert.equal(a.top + Math.min(400, a.maxHeight), 697, 'its foot 3 px over the row');
-  assert.ok(a.top >= 90, 'not under the sticky heads');
-});
-
-test('hover placement: room on neither side: over its row, the whole band at most, never past the heads or the foot (0.3.112)', () => {
-  // 200 px window, heads to 100: 47 px below the row, 7 above. All of it cannot fit beside the row:
-  // the view goes over it, as tall as the band (84 px), and fitHover cuts the lists to that — it never scrolls.
-  const p = CO.hoverPlacement(rect(110), { vw: 1280, vh: 200, top: 100, bottom: 200 }, 900);
-  assert.equal(p.side, 'over');
-  assert.equal(p.band, 84);
-  assert.equal(p.maxHeight, 84);
-  assert.ok(p.top >= 108 && p.top + Math.min(900, p.maxHeight) <= 192, `spans ${p.top}..${p.top + p.maxHeight}`);
-  // A mid-list row at 1366 x 768 (heads end at 130): neither 300 below nor 300 above holds 560 — over the row, centred on it.
-  const q = CO.hoverPlacement(rect(420), { vw: 1366, vh: 768, top: 130, bottom: 768 }, 560);
-  assert.equal(q.side, 'over');
-  assert.ok(q.top >= 138 && q.top + 560 <= 760, `spans ${q.top}..${q.top + 560}`);
-  assert.equal(q.top, Math.round(420 + 16 - 280), 'centred on its row while the band allows');
-  // Taller than the band: the band, top to foot.
-  const t = CO.hoverPlacement(rect(420), { vw: 1366, vh: 768, top: 130, bottom: 768 }, 2000);
-  assert.deepEqual([t.side, t.top, t.maxHeight], ['over', 138, 622]);
-});
-
-test('hover placement: 92 % of the window, at most 1500 px, centred; a phone the window\'s width (0.3.112)', () => {
-  const v = (vw) => CO.hoverPlacement(rect(200), { vw, vh: 800, top: 90, bottom: 800 }, 100);
-  assert.deepEqual([v(1366).width, v(1366).left], [Math.round(1366 * 0.92), Math.round((1366 - Math.round(1366 * 0.92)) / 2)]);
-  assert.equal(v(1920).width, 1500);
-  assert.equal(v(1920).left, 210);
-  assert.deepEqual([v(390).width, v(390).left], [374, 8]);
-});
-
-test('fitRows: rows go from the longest list first, never below each list\'s minimum', () => {
-  const lists = [{ id: 'repo', shown: 3, min: 1, rowH: 32 }, { id: 'nodes', shown: 12, min: 1, rowH: 32 }];
-  assert.deepEqual(CO.fitRows(0, lists), { repo: 3, nodes: 12 });
-  assert.deepEqual(CO.fitRows(32 * 5, lists), { repo: 3, nodes: 7 });
-  assert.deepEqual(CO.fitRows(32 * 11, lists), { repo: 2, nodes: 2 }, 'even once the nodes are down to the repositories');
-  assert.deepEqual(CO.fitRows(10_000, lists), { repo: 1, nodes: 1 }, 'never below the minimum: the rest is the "All N" link');
-  assert.deepEqual(CO.fitRows(20, lists), { repo: 3, nodes: 11 }, 'part of a row is a row');
-});
-
-test('idleCloser: activity starts the wait again; a dialog open holds it; stop ends it (0.3.112, HOVER_IDLE_MS)', () => {
-  assert.equal(CO.HOVER_IDLE_MS, 15000);
-  let now = 0; const due = new Map(); let seq = 0;
-  const T = { set: (f, ms) => { const id = ++seq; due.set(id, { f, at: now + ms }); return id; }, clear: (id) => due.delete(id) };
-  const tick = (ms) => { now += ms; for (const [id, t] of [...due]) if (t.at <= now) { due.delete(id); t.f(); } };
-  let closed = 0, dialog = false;
-  const I = CO.idleCloser(15000, () => { closed++; }, () => dialog, T);
-  I.poke();
-  tick(14000); assert.equal(closed, 0);
-  I.poke();                       // a pointer move at 14 s
-  tick(14000); assert.equal(closed, 0, 'the wait started again at the move');
-  tick(1000); assert.equal(closed, 1, '15 s after the last activity');
-  dialog = true; I.poke();
-  tick(15000); assert.equal(closed, 1, 'Edit open over it: not closed');
-  assert.equal(I.armed, true, 'and it waits again');
-  dialog = false; tick(15000); assert.equal(closed, 2, 'closed once the dialog is gone and 15 s passed');
-  I.poke(); I.stop(); tick(60000); assert.equal(closed, 2, 'stopped: nothing fires');
-  assert.equal(CO.idleCloser(0, () => { closed++; }, () => false, T).armed, false);
-});
+/* ---- 6. the not-green list under its button shows what fits ---- */
 
 test('problemRows: the not-green list shows what fits under its button, at least three', () => {
   assert.equal(CO.problemRows(600), Math.floor((600 - 92) / 29));
   assert.equal(CO.problemRows(50), 3);
 });
 
-test('hover placement: a row scrolled under the sticky heads hides the view (not closed); a row in view shows it', () => {
-  const view = { vw: 1280, vh: 800, top: 100, bottom: 800 };
-  assert.equal(CO.hoverPlacement(rect(66), view, 300).hidden, true, 'the row sits wholly under the heads (66–98)');
-  assert.equal(CO.hoverPlacement(rect(810), view, 300).hidden, true, 'below the window');
-  assert.equal(CO.hoverPlacement(rect(90), view, 300).hidden, false, 'partly showing under the heads: shown');
-  const w = CO.hoverPlacement(rect(200, 32, 1200), { vw: 1280, vh: 800, top: 0, bottom: 800 }, 100);
-  assert.ok(w.left >= 8 && w.left + w.width <= 1272, 'in the window sideways');
+test('the hover view is gone (0.3.114): no placement, fitting, idle close or hover switch is left', () => {
+  for (const k of ['hoverPlacement', 'fitRows', 'idleCloser', 'HOVER_IDLE_MS', 'HOVER_NODES', 'setHoverIdleMs', 'onKey']) assert.equal(CO[k], undefined, k);
+  assert.equal(CO.DETAIL_NODES, 10, 'the expanded row lists the busiest 10 nodes');
 });
 
-/* ---- 9. the expanded row's "open every row" choice is gone with the expanded row ---- */
+/* ---- 9. the old "open every row" choice and the hover switch are dropped from what is stored ---- */
 
 const CV = await at('ui/js/core/cluster-view.js');
 
@@ -249,6 +176,14 @@ test('a stored "expand" choice is dropped harmlessly; nothing reads or writes it
   assert.ok(!('expand' in p), 'not carried into the preferences');
   assert.deepEqual(p.columns.order, ['name', 'health'], 'the rest of what was stored is kept');
   assert.ok(!('expand' in CV.resetColumns({ expand: true })));
+});
+
+test('a stored "hover" switch (0.3.112) is dropped harmlessly; the hover view has no switch left', () => {
+  assert.equal(CV.hoverViewOn, undefined);
+  assert.equal(CV.setHoverView, undefined);
+  const p = CV.sanitizePrefs({ hover: false, columns: { order: ['name', 'health'] } });
+  assert.ok(!('hover' in p), 'not carried into the preferences');
+  assert.deepEqual(p.columns.order, ['name', 'health']);
 });
 
 /* ---- 10. the heap's red line is the High alert's: over 85 %, not at it ---- */

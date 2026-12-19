@@ -324,7 +324,7 @@ pub struct Core {
     /// Each cluster's type, ULM bucket and whether SLM is expected (hosted). See `cluster_meta`.
     pub(crate) cluster_meta: crate::cluster_meta::ClusterMeta,
     saved_queries: crate::saved_queries::SavedQueries,
-    /// Each person's "Your settings": menu position, theme, what opens first. See `user_prefs`.
+    /// Each person's "Your settings": theme, what opens first. See `user_prefs`.
     user_prefs: crate::user_prefs::UserPrefs,
     /// Reports › Planning's templates, shared by everyone (hosted: a file). See `plan_templates`.
     pub(crate) plan_templates: crate::plan_templates::PlanTemplates,

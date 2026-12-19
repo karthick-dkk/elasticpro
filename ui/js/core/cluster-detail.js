@@ -61,7 +61,7 @@ export function roleKind(role) {
 
 /**
  * The shard allocation from `_cluster/health` — THE split every shard card reads (Nodes & shards,
- * the Clusters hover view, Play): assigned / moving / unassigned. `active_shards` already counts a
+ * the Clusters expanded row, Play): assigned / moving / unassigned. `active_shards` already counts a
  * relocating shard (it is active while it moves), so the whole is active + initializing +
  * unassigned, and the parts are assigned = active − relocating, moving = relocating +
  * initializing, unassigned. `pct` is Elasticsearch's own `active_shards_percent_as_number`;

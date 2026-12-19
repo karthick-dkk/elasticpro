@@ -80,7 +80,7 @@ test('health counts, one bucket per row', () => {
 
 /* ---- the open row's show/hide groups live with the column preferences ---- */
 
-test('the hover view: every box, card, section and column shown by default except the node id', () => {
+test('the expanded row: every box, card, section and column shown by default except the node id', () => {
   const p = V.sanitizePrefs(null);
   assert.deepEqual(V.detailShown(p, 'tiles').map((x) => x.id), ['health', 'url', 'jump', 'bucket', 'shards', 'disk', 'ilm', 'slm', 'tasks', 'rate']);
   assert.deepEqual(V.detailShown(p, 'sections').map((x) => x.id), ['repo', 'nodes']);

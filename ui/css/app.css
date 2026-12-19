@@ -699,7 +699,7 @@ table.cl-tbl > tbody > tr.cl-detail-row > td { white-space: normal; }
 .cl-detail-loc { overflow-wrap: anywhere; min-width: 120px; }
 .cl-end { padding: 10px 14px; border-top: 1px solid var(--grid); color: var(--text-muted); text-align: center; font-size: 12px; }
 
-/* A cluster's name opens its hover view (0.3.112; it was a menu): reads as a name, behaves as a button. */
+/* A cluster's name opens its expanded row (0.3.114; a menu until 0.3.112): reads as a name, behaves as a button. */
 .cl-name-td { max-width: 300px; }
 .cl-name {
   display: inline-flex; align-items: center; gap: 5px; max-width: 100%;
@@ -711,10 +711,6 @@ table.cl-tbl > tbody > tr.cl-detail-row > td { white-space: normal; }
 /* Never squeezed below its own length by the other columns (a wide table scrolls instead);
    only a name longer than this is cut, and the tooltip has it whole. */
 .cl-name-t { flex: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 230px; } /* name and type badge within .cl-name-td's 300 px */
-/* The hover view's switch beside the Find box (0.3.112): lit when on. */
-.cl-hvt { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 8px; white-space: nowrap; color: var(--text-secondary); }
-.cl-hvt.on { color: var(--accent); background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 35%, var(--border)); }
-.cl-hvt > svg { flex: none; }
 /* CI / DI / On-Prem beside the name (core/cluster-kind.js). A label, not a state: neutral. */
 .cl-type { display: inline-block; margin-left: 4px; padding: 0 5px; border: 1px solid var(--border); border-radius: var(--radius-sm);
   font-size: 10px; font-weight: 650; line-height: 15px; color: var(--text-secondary); background: var(--surface-2); vertical-align: middle; white-space: nowrap; }
@@ -726,10 +722,6 @@ table.cl-tbl > tbody > tr.cl-detail-row > td { white-space: normal; }
 /* Unreachable clusters are rows in the table. One line above it points at the Alerts page,
    where the reasons, Retry and Diagnose are. Tints are mixed from the theme's own status
    colours, so they follow every theme. */
-/* A pinned hover view that had to close says so in the list (0.3.106 review), until ✕. */
-.cl-hv-closed { display: flex; align-items: center; gap: 8px; margin: 0 0 6px; padding: 4px 10px; font-size: 12px;
-  color: var(--text-secondary); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius); }
-.cl-hv-closed > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .cl-down-note {
   display: flex; align-items: center; gap: 9px; flex-wrap: wrap; min-width: 0;
   padding: 8px 12px; margin-bottom: 12px; font-size: 13px; color: var(--text-primary);
@@ -1699,7 +1691,7 @@ tr.pol-iv-idle > td:first-child { color: var(--text-secondary); }
 table.cl-tbl > tbody > tr > td { text-align: center; padding-top: 5px; padding-bottom: 5px; }
 table.cl-tbl > tbody > tr > td.cl-name-td { text-align: left; }
 table.cl-tbl > tbody > tr > td.num { text-align: center; }
-table.cl-tbl > tbody > tr.cl-row { cursor: pointer; }
+table.cl-tbl > tbody > tr.cl-row, table.cl-tbl > tbody > tr.cl-row-down { cursor: pointer; }
 /* An open cluster and its details read as one block that is not another cluster row
    (0.3.44): the row tinted with the accent, an accent edge running from it down the whole
    details, the details on the recessed ground with their summary tiles in a box of their own.
@@ -2558,7 +2550,7 @@ table.cl-tbl > tbody > tr.cl-detail-row:hover > td {
 .cl-warnink { font-size: 12px; color: var(--warning-ink); font-weight: 600; }
 .cl-dwrap { display: flex; align-items: center; gap: 10px; }
 .cl-donut { flex: none; transform: rotate(-90deg); }
-.cl-card .ring-gauge .ring-centre { font-size: 13px; } /* the hover view's 64 px disk ring (0.3.108) */
+.cl-card .ring-gauge .ring-centre { font-size: 13px; } /* the expanded row's 64 px disk ring (0.3.108) */
 .cl-dleg { flex: 1; min-width: 0; min-height: 64px; display: flex; flex-direction: column; justify-content: center; gap: 1px; font-size: 12px; line-height: 14px; }
 /* 0.3.109: a figure never breaks inside ("156 / GB"); the words after it wrap under it instead. */
 .cl-dhead { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 5px; line-height: 16px; }
@@ -2820,64 +2812,37 @@ details.pol-fine.card > .pol-fine-body { padding: 0 14px 12px; }
 .nav-me { display: none; }
 .nav-brand { display: flex; }
 
-/* --- the page menu on the left (Your settings › Page menu: Left), wide windows only --- */
+/* --- the page menu on the left (static since 0.3.114; across the top only inside Zabbix,
+       html[data-menu="top"], stamped by js/theme-boot.js), wide windows only --- */
 @media (min-width: 901px) {
-  html[data-menu="left"] .app > .head-fix, html[data-menu="left"] .app > .main { margin-left: 200px; }
-  html[data-menu="left"] .head-fix { margin-left: 200px; border-bottom: 0; }
-  html[data-menu="left"] .head-fix > .topbar { flex: 1 1 auto; min-width: 0; max-width: none; height: 32px; padding: 8px 16px 0; background: transparent; }
-  html[data-menu="left"] .main .page { padding-top: 8px; }
-  html[data-menu="left"] #nav.nav { position: fixed; left: 0; top: 0; bottom: 0; width: 200px; z-index: 30; flex-direction: column;
+  html:not([data-menu="top"]) .app > .head-fix, html:not([data-menu="top"]) .app > .main { margin-left: 200px; }
+  html:not([data-menu="top"]) .head-fix { margin-left: 200px; border-bottom: 0; }
+  html:not([data-menu="top"]) .head-fix > .topbar { flex: 1 1 auto; min-width: 0; max-width: none; height: 32px; padding: 8px 16px 0; background: transparent; }
+  html:not([data-menu="top"]) .main .page { padding-top: 8px; }
+  html:not([data-menu="top"]) #nav.nav { position: fixed; left: 0; top: 0; bottom: 0; width: 200px; z-index: 30; flex-direction: column;
     align-items: stretch; gap: 2px; padding: 14px 10px 44px; overflow-x: hidden; overflow-y: auto; flex-wrap: nowrap;
     background: #1a1a19; color: #e7e6e2; border-right: 1px solid #000; }
-  html[data-menu="left"] #nav.nav button[data-page] { height: 32px; padding: 0 10px; border-bottom: 0; border-radius: var(--radius-sm); color: #d6d5d0; background: transparent; }
-  html[data-menu="left"] #nav.nav button[data-page]:hover { background: #2a2a28; color: #fff; }
-  html[data-menu="left"] #nav.nav button[data-page][aria-current="page"] { background: #3987e5; color: #fff; }
-  html[data-menu="left"] #nav.nav .nav-run-dot { background: #3fcf3f; box-shadow: none; }
-  html[data-menu="left"] #nav.nav button[data-page] .nav-run-dot { margin-left: auto; }
-  html[data-menu="left"] .nav-brand { display: flex; align-items: center; gap: 8px; padding: 0 8px 12px; font-size: 15px; color: #fff; }
-  html[data-menu="left"] .nav-brand img { width: 22px; height: 22px; border-radius: 6px; }
-  html[data-menu="left"] .nav-me { display: block; margin-top: auto; padding-top: 8px; }
-  html[data-menu="left"] .nav-me .me-btn { width: 100%; justify-content: flex-start; height: 40px; max-width: none; background: #2a2a28; color: #e7e6e2; border-color: transparent; }
-  html[data-menu="left"] .topbar .brand { display: none; }
-  /* « / »: folds the menu to an icon rail and back (app.js toggleRail), at its foot above the account button. */
-  html[data-menu="left"] #nav.nav .nav-rail-btn { display: inline-flex; align-items: center; justify-content: center; margin-top: auto; align-self: flex-end;
-    width: 32px; height: 26px; padding: 0; border: 0; border-radius: var(--radius-sm); background: transparent; color: #a9a8a0; font-size: 15px; line-height: 1; }
-  html[data-menu="left"] #nav.nav .nav-rail-btn:hover { background: #2a2a28; color: #fff; }
-  html[data-menu="left"] #nav.nav .nav-rail-btn + .nav-me { margin-top: 0; }
-  /* The rail: icons only, 56 px; the page takes the width it frees. The names stay for screen readers
-     and as each button's tooltip; the alert count is a badge on the Alerts icon; no sub-item. */
-  html[data-menu="left"][data-rail="on"] .app > .head-fix, html[data-menu="left"][data-rail="on"] .app > .main,
-  html[data-menu="left"][data-rail="on"] .head-fix { margin-left: 56px; }
-  html[data-menu="left"][data-rail="on"] #nav.nav { width: 56px; padding: 14px 6px 44px; }
-  html[data-menu="left"][data-rail="on"] #nav.nav button[data-page] { position: relative; justify-content: center; padding: 0; gap: 0; }
-  html[data-menu="left"][data-rail="on"] #nav.nav button[data-page] .ico { font-size: 15px; }
-  html[data-menu="left"][data-rail="on"] #nav.nav .nav-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; }
-  html[data-menu="left"][data-rail="on"] #nav.nav button[data-page] > .pill { position: absolute; top: 1px; right: 1px; font-size: 9px !important; padding: 0 3px !important; line-height: 13px; min-width: 14px; justify-content: center; gap: 0; }
-  html[data-menu="left"][data-rail="on"] #nav.nav button[data-page] .nav-run-dot,
-  html[data-menu="left"][data-rail="on"] #nav.nav button[data-page] .nav-health-dot { position: absolute; top: 5px; right: 5px; margin: 0; }
-  html[data-menu="left"][data-rail="on"] .nav-brand { justify-content: center; padding: 0 0 12px; }
-  html[data-menu="left"][data-rail="on"] .nav-brand b { display: none; }
-  html[data-menu="left"][data-rail="on"] #nav.nav .nav-rail-btn { align-self: center; }
-  html[data-menu="left"][data-rail="on"] .nav-me .me-btn { justify-content: center; padding: 0; }
-  html[data-menu="left"][data-rail="on"] .nav-me .me-name { display: none; }
-  /* The second « beside the brand (0.3.72): at the top of the menu, not pushed to its foot. */
-  html[data-menu="left"] #nav.nav .nav-brand .nav-rail-top { margin: 0 0 0 auto; align-self: center; }
-  html[data-menu="left"][data-rail="on"] .nav-brand { flex-direction: column; gap: 8px; }
-  html[data-menu="left"][data-rail="on"] #nav.nav .nav-brand .nav-rail-top { margin: 0; }
-  /* Folded by itself after three idle minutes: the full menu shows OVER the page while the mouse is
-     on it (app.js wireRailPeek); the page keeps its width. Folded by hand never peeks. */
-  html[data-menu="left"][data-rail="on"][data-peek="on"] #nav.nav { width: 200px; padding: 14px 10px 44px; box-shadow: 6px 0 22px rgba(0, 0, 0, .35); }
-  html[data-menu="left"][data-rail="on"][data-peek="on"] #nav.nav button[data-page] { justify-content: flex-start; padding: 0 10px; gap: 7px; }
-  html[data-menu="left"][data-rail="on"][data-peek="on"] #nav.nav button[data-page] .ico { font-size: inherit; }
-  html[data-menu="left"][data-rail="on"][data-peek="on"] #nav.nav .nav-label { position: static; width: auto; height: auto; overflow: visible; clip: auto; clip-path: none; }
-  html[data-menu="left"][data-rail="on"][data-peek="on"] #nav.nav button[data-page] > .pill { position: static; }
-  html[data-menu="left"][data-rail="on"][data-peek="on"] .nav-brand { flex-direction: row; justify-content: flex-start; padding: 0 8px 12px; }
-  html[data-menu="left"][data-rail="on"][data-peek="on"] .nav-brand b { display: inline; }
-  html[data-menu="left"][data-rail="on"][data-peek="on"] #nav.nav .nav-brand .nav-rail-top { margin: 0 0 0 auto; }
-  html[data-menu="left"][data-rail="on"][data-peek="on"] .nav-me .me-btn { justify-content: flex-start; padding: 0 10px; }
-  html[data-menu="left"][data-rail="on"][data-peek="on"] .nav-me .me-name { display: inline; }
+  html:not([data-menu="top"]) #nav.nav button[data-page] { height: 32px; padding: 0 10px; border-bottom: 0; border-radius: var(--radius-sm); color: #d6d5d0; background: transparent; }
+  html:not([data-menu="top"]) #nav.nav button[data-page]:hover { background: #2a2a28; color: #fff; }
+  html:not([data-menu="top"]) #nav.nav button[data-page][aria-current="page"] { background: #3987e5; color: #fff; }
+  html:not([data-menu="top"]) #nav.nav .nav-run-dot { background: #3fcf3f; box-shadow: none; }
+  html:not([data-menu="top"]) #nav.nav button[data-page] .nav-run-dot { margin-left: auto; }
+  html:not([data-menu="top"]) .nav-brand { display: flex; align-items: center; gap: 8px; padding: 0 8px 12px; font-size: 15px; color: #fff; }
+  html:not([data-menu="top"]) .nav-brand img { width: 22px; height: 22px; border-radius: 6px; }
+  html:not([data-menu="top"]) .nav-me { display: block; margin-top: auto; padding-top: 8px; }
+  html:not([data-menu="top"]) .nav-me .me-btn { width: 100%; justify-content: flex-start; height: 40px; max-width: none; background: #2a2a28; color: #e7e6e2; border-color: transparent; }
+  html:not([data-menu="top"]) .topbar .brand { display: none; }
+  /* Every page's icon and its name, always (0.3.114, the owner: a static menu; the fold to an icon
+     rail, by hand or after three idle minutes, and its peek over the page are gone, so no rule
+     hides a name here). The menu's width never changes, so the page beside it never moves. */
 }
-.nav-rail-btn { display: none; }
+/* A window of 900 px or less (a phone, a narrow tablet) has no room for a 200 px menu beside the
+   page: the same static menu runs across the top, each page's icon and name, scrolling sideways
+   inside itself (.nav), with the person's initials at its end for Your settings and Sign out. */
+@media (max-width: 900px) {
+  html:not([data-menu="top"]) .nav-me { display: flex; align-items: center; flex: none; margin-left: auto; padding: 0 0 0 6px; }
+  html:not([data-menu="top"]) .nav-me .me-name { display: none; }
+}
 /* Log Delay › By cluster: a long worst-device name is cut, the whole name in its title (0.3.77). */
 #ld-by-cluster td.ld-worst { max-width: 210px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #ld-by-cluster td.ld-tz-cell { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -3732,55 +3697,25 @@ html.ov-fit .page.ns-page { flex: 1 1 auto; min-height: 0; display: flex; flex-d
   .topbar .ns-refresh { flex: 0 0 auto; }
 }
 
-/* ------------------------------ Clusters: the hover view ------------------------------ */
-/* A row's details float just under it (pages/overview.js; board 3B, 0.3.106), over the rows below:
-   the list never moves. Fixed to the window, so a redraw of the list never removes it; at most as
-   tall as the room it has, scrolling inside. */
-.cl-hover { position: fixed; z-index: 60; overflow: hidden auto; overscroll-behavior: contain; background: var(--surface-1); border: 1px solid var(--border-strong);
-  border-radius: var(--radius); box-shadow: 0 10px 28px rgba(0, 0, 0, .18); padding: 8px 10px 10px; }
-.cl-hover.pinned { border-color: var(--accent); }
-.cl-hover:focus { outline: none; }
-.cl-hover:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.cl-hv-body { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
-.cl-hv-h { display: flex; align-items: center; gap: 8px; min-height: 26px; }
-.cl-hv-name { font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-.cl-hv-age { font-size: 11.5px; white-space: nowrap; }
-.cl-hv-sp { flex: 1 1 auto; }
-.cl-hv-pin[aria-pressed="true"] { color: var(--accent); font-weight: 650; }
-/* The actions that were the name's menu (0.3.112): Edit and the cluster's pages, one row with Pin and ✕. */
-.cl-hv-acts { display: inline-flex; align-items: center; gap: 12px; white-space: nowrap; margin-right: 4px; }
-.cl-hv-edit { height: 24px; padding: 0 8px; }
-.cl-hv-down { display: flex; align-items: center; gap: 8px; padding: 6px 10px; font-size: 12.5px; color: var(--text-secondary);
+/* ------------------------------ Clusters: the expanded row's head ------------------------------ */
+/* Edit and the cluster's pages (0.3.112 the hover view's head; 0.3.114 the expanded row's), the age at the right. */
+.cl-dt-h { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; min-height: 26px; }
+.cl-dt-acts { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; min-width: 0; }
+.cl-dt-edit { height: 24px; padding: 0 8px; }
+.cl-dt-sp { flex: 1 1 auto; }
+.cl-dt-age { font-size: 11.5px; white-space: nowrap; }
+/* A cluster not answering: the head, then where to see why. */
+.cl-dt-down { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 6px 10px; font-size: 12.5px; color: var(--text-secondary);
   background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); }
-/* The not-green list floats over the view, fixed under its button (pages/overview.js placeProblems): it never makes the view scroll. */
-.cl-hover .cl-hp-pop { position: fixed; top: auto; left: auto; z-index: 61; }
-/* Room for fewer than three rows on either side: the list scrolls inside itself, never cut. */
-.cl-hover .cl-hp-pop { overflow-y: auto; overscroll-behavior: contain; }
-/* The four boxes, two by two; content never spills out of a box. */
-.cl-hover .cl-strip { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
-/* The view is 92 % of the window (0.3.112): the four boxes go in one line where it is wide enough. */
-@media (min-width: 1200px) { .cl-hover .cl-strip { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
-.cl-hover .cl-box { height: 34px; min-width: 0; overflow: hidden; }
-.cl-hover .cl-box-v { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cl-hover .cl-box-v > * { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cl-hover .cl-cards { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; }
-.cl-hover .cl-sec .table-wrap, .cl-hover .cl-sec .tbl-wrap { max-height: none; }
-.cl-hover .use-bar { min-width: 0; gap: 4px; }
-.cl-hover .use-bar > .bar-mini { flex: 1 1 40px; min-width: 22px; max-width: 56px; }
-tr.cl-row.open > td { background: var(--accent-soft); }
-@media (max-width: 900px) { .cl-hover .cl-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-/* A phone (390 px): the name on a line of its own, one box and one card per row, so a pill, a
-   legend's figure or a count is never cut or laid over its label. */
-/* Narrower than the head's one row (about 800 px): it wraps, so Pin and ✕ are never cut by the view's edge. */
-@media (max-width: 800px) {
-  .cl-hv-h { flex-wrap: wrap; row-gap: 4px; }
-  .cl-hv-acts { flex-wrap: wrap; white-space: normal; row-gap: 4px; }
-}
+.cl-dt-down > span { min-width: 0; overflow-wrap: anywhere; }
+/* The not-green list is fixed to the window under its button (pages/overview.js placeProblems): the
+   table's scroll box would cut an absolutely placed one. Room for fewer than three rows on either
+   side: it scrolls inside itself, never cut. */
+.cl-detail .cl-hp-pop { position: fixed; top: auto; left: auto; z-index: 61; overflow-y: auto; overscroll-behavior: contain; }
+/* A phone (390 px): a legend's figure is never laid over its label. */
 @media (max-width: 520px) {
-  .cl-hv-name { flex: 1 1 100%; }
-  .cl-hover .cl-strip, .cl-hover .cl-cards { grid-template-columns: minmax(0, 1fr); }
-  .cl-hover .cl-dl { flex-wrap: wrap; }
-  .cl-hover .cl-dc { margin-left: auto; white-space: nowrap; }
+  .cl-detail .cl-dl { flex-wrap: wrap; }
+  .cl-detail .cl-dc { margin-left: auto; white-space: nowrap; }
 }
 
 /* ------------------------------ Reports › Overview: Daily volume ring ------------------------------ */
